@@ -125,7 +125,7 @@ fi
 
 # 4. Generate UniFFI Kotlin bindings into app/src/main/kotlin/uniffi/astra_ffi/
 echo "==> Generating UniFFI Kotlin bindings..."
-cargo run -p astra-ffi --bin uniffi-bindgen -- \
+cargo run -p astra-ffi --features bindgen-cli --bin uniffi-bindgen -- \
   generate \
   --library "$HOST_CDYLIB" \
   --language kotlin \
