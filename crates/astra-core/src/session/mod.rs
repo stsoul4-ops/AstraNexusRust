@@ -11,13 +11,14 @@ use uuid::Uuid;
 use crate::auth::{BootstrapBundle, META_KEY_LAST_SYNC_MS};
 use crate::crypto::{
     AttachmentEncryptInput, E2EE_ATTACHMENT_FILENAME, E2EE_ATTACHMENT_MIME, E2eeIdentity,
-    decrypt_attachment_bytes, encrypt_attachment_bytes, format_payload_with_meta,
+    SafetyFingerprint, compute_safety_fingerprint, decrypt_attachment_bytes,
+    encrypt_attachment_bytes, format_payload_with_meta,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
     DmCallBanner, E2eeAttachmentMetaItem, LivekitTokenResponse, NexusAttachment, NexusChannel,
-    NexusMessage, NexusUser, SendMessageRequest, UserCustomMeta, VoicePeerState,
-    canonicalize_channel_id,
+    NexusMessage, NexusPoll, NexusUser, PinnedMessageRecord, ReplyToInfo, SendMessageRequest,
+    UserCustomMeta, VoicePeerState, canonicalize_channel_id,
 };
 use crate::net::{AstraHttpClient, ChunkedUploadRequest};
 use crate::realtime::{
@@ -25,7 +26,7 @@ use crate::realtime::{
     ServerEvent,
 };
 use crate::reducer::{AppState, CoreAction, CoreEffect, reduce};
-use crate::store::LocalStore;
+use crate::store::{LocalStore, PeerKeyPinStatus};
 
 #[derive(Debug, Clone)]
 pub enum SessionUiEvent {
@@ -58,6 +59,17 @@ pub struct DecryptedAttachmentBytes {
     pub bytes: Vec<u8>,
     pub mime_type: String,
     pub file_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmSafetyInfo {
+    pub channel_id: String,
+    pub peer_user_id: String,
+    pub peer_display_name: String,
+    pub peer_public_key: String,
+    pub my_public_key: String,
+    pub fingerprint: SafetyFingerprint,
+    pub pin_status: PeerKeyPinStatus,
 }
 
 /// Live session orchestrator tying `RealtimeClient` (WS / `polling-only` anti-TSPU),
@@ -356,6 +368,16 @@ impl AstraSessionEngine {
     /// Queues an outgoing text message into optimistic UI state + SQLite `outbox` (with E2EE plaintext
     /// stored strictly in RAM!) and wakes the background outbox worker immediately.
     pub async fn send_text_message(&self, channel_id: &str, text: String) -> CoreResult<String> {
+        self.send_text_message_with_reply(channel_id, text, None)
+            .await
+    }
+
+    pub async fn send_text_message_with_reply(
+        &self,
+        channel_id: &str,
+        text: String,
+        reply_to: Option<ReplyToInfo>,
+    ) -> CoreResult<String> {
         let trimmed = text.trim().to_string();
         if trimmed.is_empty() {
             return Err(CoreError::InvalidArgument("empty message".into()));
@@ -384,6 +406,7 @@ impl AstraSessionEngine {
             channel_id: canon.clone(),
             text: wire_preview,
             client_temp_id: Some(temp_id.clone()),
+            reply_to: reply_to.clone(),
             ..Default::default()
         })?;
 
@@ -398,6 +421,7 @@ impl AstraSessionEngine {
                     payload_json,
                     timestamp_ms: now,
                     is_e2ee,
+                    reply_to,
                 },
             )
         };
@@ -417,6 +441,21 @@ impl AstraSessionEngine {
         file_name: String,
         mime_type: String,
         data: Vec<u8>,
+    ) -> CoreResult<String> {
+        self.send_attachment_message_with_reply(
+            channel_id, caption, file_name, mime_type, data, None,
+        )
+        .await
+    }
+
+    pub async fn send_attachment_message_with_reply(
+        &self,
+        channel_id: &str,
+        caption: String,
+        file_name: String,
+        mime_type: String,
+        data: Vec<u8>,
+        reply_to: Option<ReplyToInfo>,
     ) -> CoreResult<String> {
         let canon = canonicalize_channel_id(channel_id);
         let temp_id = format!("tmp_{}", Uuid::new_v4().simple());
@@ -501,6 +540,7 @@ impl AstraSessionEngine {
             },
             client_temp_id: Some(temp_id.clone()),
             attachment: Some(uploaded_att),
+            reply_to: reply_to.clone(),
             ..Default::default()
         };
         let payload_json = serde_json::to_string(&wire_req)?;
@@ -516,6 +556,7 @@ impl AstraSessionEngine {
                     payload_json,
                     timestamp_ms: now,
                     is_e2ee,
+                    reply_to,
                 },
             )
         };
@@ -523,6 +564,228 @@ impl AstraSessionEngine {
         self.notify_ui();
         self.outbox_notify.notify_one();
         Ok(temp_id)
+    }
+
+    // --- Chat Parity Actions: Reactions, Pins, Polls, Local FTS5 Search, E2EE Safety Number ---
+
+    pub async fn toggle_reaction(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+        added: bool,
+    ) {
+        let canon = canonicalize_channel_id(channel_id);
+        let effs = {
+            let mut st = self.state.write();
+            reduce(
+                &mut st,
+                CoreAction::ApplyReactionDelta {
+                    channel_id: Some(canon.clone()),
+                    message_id: message_id.to_string(),
+                    emoji: emoji.to_string(),
+                    user_id: self.current_user.id.clone(),
+                    added,
+                },
+            )
+        };
+        self.apply_effects(effs).await;
+        self.notify_ui();
+
+        let payload = json!({
+            "channelId": canon,
+            "messageId": message_id,
+            "emoji": emoji,
+            "userId": self.current_user.id,
+            "added": added,
+        });
+        if self
+            .realtime
+            .emit(ClientEvent::ChatReaction(payload.clone()))
+            .await
+            .is_err()
+        {
+            let _ = self.http.socket_action("chat:reaction", &payload).await;
+        }
+    }
+
+    pub async fn toggle_pin_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        pinned: bool,
+        author_name: String,
+        preview_text: String,
+        timestamp: i64,
+    ) {
+        let canon = canonicalize_channel_id(channel_id);
+        let pin_rec = if pinned {
+            Some(PinnedMessageRecord {
+                id: message_id.to_string(),
+                channel_id: canon.clone(),
+                author_name: author_name.clone(),
+                preview_text: preview_text.clone(),
+                timestamp,
+                pinned_at: Some(unix_now_ms()),
+            })
+        } else {
+            None
+        };
+        {
+            let mut st = self.state.write();
+            reduce(
+                &mut st,
+                CoreAction::ApplyPinMessage {
+                    channel_id: canon.clone(),
+                    message_id: message_id.to_string(),
+                    pinned,
+                    pin: pin_rec,
+                },
+            );
+        }
+        self.notify_ui();
+
+        let payload = if pinned {
+            json!({
+                "channelId": canon,
+                "messageId": message_id,
+                "authorName": author_name,
+                "previewText": preview_text,
+                "timestamp": timestamp,
+                "pinned": true,
+            })
+        } else {
+            json!({
+                "channelId": canon,
+                "messageId": message_id,
+                "pinned": false,
+            })
+        };
+        if self
+            .realtime
+            .emit(ClientEvent::ChatPinMessage(payload.clone()))
+            .await
+            .is_err()
+        {
+            let _ = self.http.socket_action("chat:pin_message", &payload).await;
+        }
+    }
+
+    pub async fn vote_poll(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        poll_id: Option<&str>,
+        option_ids: Vec<String>,
+    ) -> CoreResult<Option<NexusPoll>> {
+        let canon = canonicalize_channel_id(channel_id);
+        let updated = self
+            .http
+            .vote_poll(&canon, message_id, poll_id, &option_ids)
+            .await?;
+        if let Some(ref poll) = updated {
+            let effs = {
+                let mut st = self.state.write();
+                reduce(
+                    &mut st,
+                    CoreAction::ApplyPollUpdated {
+                        channel_id: Some(canon),
+                        message_id: message_id.to_string(),
+                        poll: poll.clone(),
+                    },
+                )
+            };
+            self.apply_effects(effs).await;
+            self.notify_ui();
+        }
+        Ok(updated)
+    }
+
+    pub async fn close_poll(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        poll_id: Option<&str>,
+    ) -> CoreResult<Option<NexusPoll>> {
+        let canon = canonicalize_channel_id(channel_id);
+        let updated = self.http.close_poll(&canon, message_id, poll_id).await?;
+        if let Some(ref poll) = updated {
+            let effs = {
+                let mut st = self.state.write();
+                reduce(
+                    &mut st,
+                    CoreAction::ApplyPollUpdated {
+                        channel_id: Some(canon),
+                        message_id: message_id.to_string(),
+                        poll: poll.clone(),
+                    },
+                )
+            };
+            self.apply_effects(effs).await;
+            self.notify_ui();
+        }
+        Ok(updated)
+    }
+
+    /// Searches local non-E2EE, non-View-Once message history via SQLite FTS5 (`messages_fts`).
+    pub fn search_messages_local(
+        &self,
+        query: &str,
+        channel_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Vec<NexusMessage>> {
+        self.store.search_messages_fts(query, channel_id, limit)
+    }
+
+    /// Computes the deterministic Safety Number (6 emojis + 6x4 digits) and TOFU pin status
+    /// from `e2ee_peer_pins` for the DM peer in `channel_id`.
+    pub fn inspect_dm_safety_info(&self, channel_id: &str) -> Option<DmSafetyInfo> {
+        let canon = canonicalize_channel_id(channel_id);
+        let peer = {
+            let st = self.state.read();
+            st.dm_peer_for_channel(&canon).cloned()?
+        };
+        let peer_pub = peer
+            .e2ee_public_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())?
+            .to_string();
+        let my_pub = self.e2ee.public_key_base64().to_string();
+        let fingerprint =
+            compute_safety_fingerprint(&self.current_user.id, &my_pub, &peer.id, &peer_pub);
+        let pin_status = self
+            .store
+            .inspect_peer_key_pin(&self.current_user.id, &peer.id, &peer_pub, unix_now_ms())
+            .unwrap_or(PeerKeyPinStatus {
+                key_changed: false,
+                verified: false,
+                previous_key: None,
+            });
+        Some(DmSafetyInfo {
+            channel_id: canon,
+            peer_user_id: peer.id.clone(),
+            peer_display_name: peer.effective_display_name().to_string(),
+            peer_public_key: peer_pub,
+            my_public_key: my_pub,
+            fingerprint,
+            pin_status,
+        })
+    }
+
+    /// Marks the current DM peer's E2EE public key as manually verified in `e2ee_peer_pins`.
+    pub fn verify_dm_peer_key(&self, channel_id: &str) -> CoreResult<DmSafetyInfo> {
+        let info = self.inspect_dm_safety_info(channel_id).ok_or_else(|| {
+            CoreError::InvalidArgument("У собеседника отсутствует активный ключ E2EE".into())
+        })?;
+        self.store.mark_peer_key_verified(
+            &self.current_user.id,
+            &info.peer_user_id,
+            &info.peer_public_key,
+            unix_now_ms(),
+        )?;
+        self.inspect_dm_safety_info(channel_id)
+            .ok_or_else(|| CoreError::Storage("failed to reload peer pin status".into()))
     }
 
     /// Downloads an attachment via `/api/media/chunk?close=1` (with 9.8 KB anti-TSPU step-down)
@@ -1099,22 +1362,116 @@ impl AstraSessionEngine {
                 }
             }
             ServerEvent::ChatReaction(val) => {
-                let ch = val.get("channelId").and_then(|v| v.as_str()).unwrap_or("");
+                let ch = val
+                    .get("channelId")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
                 let mid = val.get("messageId").and_then(|v| v.as_str()).unwrap_or("");
-                if !ch.is_empty()
-                    && !mid.is_empty()
-                    && let Some(r_val) = val.get("reactions").cloned()
-                    && let Ok(reactions) =
-                        serde_json::from_value::<HashMap<String, Vec<String>>>(r_val)
+                if !mid.is_empty() {
+                    if let Some(r_val) = val.get("reactions").cloned()
+                        && let Ok(reactions) =
+                            serde_json::from_value::<HashMap<String, Vec<String>>>(r_val)
+                        && let Some(channel_id) = ch
+                    {
+                        let effs = {
+                            let mut st = self.state.write();
+                            reduce(
+                                &mut st,
+                                CoreAction::ApplyReactionUpdated {
+                                    channel_id,
+                                    message_id: mid.to_string(),
+                                    reactions,
+                                },
+                            )
+                        };
+                        self.apply_effects(effs).await;
+                        self.notify_ui();
+                    } else if let Some(emoji) = val.get("emoji").and_then(|v| v.as_str())
+                        && let Some(uid) = val.get("userId").and_then(|v| v.as_str())
+                        && !emoji.is_empty()
+                        && !uid.is_empty()
+                    {
+                        let added = val.get("added").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let effs = {
+                            let mut st = self.state.write();
+                            reduce(
+                                &mut st,
+                                CoreAction::ApplyReactionDelta {
+                                    channel_id: ch,
+                                    message_id: mid.to_string(),
+                                    emoji: emoji.to_string(),
+                                    user_id: uid.to_string(),
+                                    added,
+                                },
+                            )
+                        };
+                        self.apply_effects(effs).await;
+                        self.notify_ui();
+                    }
+                }
+            }
+            ServerEvent::ChatPinMessage(val) => {
+                let ch = val.get("channelId").and_then(|v| v.as_str()).unwrap_or("");
+                let mid = val
+                    .get("messageId")
+                    .or_else(|| val.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let pinned = val.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !ch.is_empty() && !mid.is_empty() {
+                    let pin = if pinned {
+                        Some(PinnedMessageRecord {
+                            id: mid.to_string(),
+                            channel_id: canonicalize_channel_id(ch),
+                            author_name: val
+                                .get("authorName")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Участник")
+                                .to_string(),
+                            preview_text: val
+                                .get("previewText")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            timestamp: val.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(now),
+                            pinned_at: Some(now),
+                        })
+                    } else {
+                        None
+                    };
+                    {
+                        let mut st = self.state.write();
+                        reduce(
+                            &mut st,
+                            CoreAction::ApplyPinMessage {
+                                channel_id: ch.to_string(),
+                                message_id: mid.to_string(),
+                                pinned,
+                                pin,
+                            },
+                        );
+                    }
+                    self.notify_ui();
+                }
+            }
+            ServerEvent::ChatPollUpdated(val) => {
+                let ch = val
+                    .get("channelId")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let mid = val.get("messageId").and_then(|v| v.as_str()).unwrap_or("");
+                if !mid.is_empty()
+                    && let Some(p_val) = val.get("poll").cloned()
+                    && let Ok(poll) = serde_json::from_value::<NexusPoll>(p_val)
                 {
                     let effs = {
                         let mut st = self.state.write();
                         reduce(
                             &mut st,
-                            CoreAction::ApplyReactionUpdated {
-                                channel_id: ch.to_string(),
+                            CoreAction::ApplyPollUpdated {
+                                channel_id: ch,
                                 message_id: mid.to_string(),
-                                reactions,
+                                poll,
                             },
                         )
                     };
@@ -2197,5 +2554,165 @@ mod tests {
         assert_eq!(peers.len(), 1);
         assert!(peers[0].is_speaking);
         assert!(peers[0].has_screen);
+    }
+
+    #[tokio::test]
+    async fn chat_parity_reactions_pins_polls_fts5_and_e2ee_safety_number() {
+        let http = AstraHttpClient::new("http://127.0.0.1:1").unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        let peer_identity = E2eeIdentity::generate().unwrap();
+        let peer_pub = peer_identity.public_key_base64().to_string();
+
+        let bundle = BootstrapBundle {
+            token: "tok_parity".into(),
+            user: NexusUser {
+                id: "usr_a".into(),
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            },
+            e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+            initial_data: crate::models::InitialDataResponse {
+                channels: vec![
+                    NexusChannel {
+                        id: "general".into(),
+                        name: "Основной".into(),
+                        kind: "text".into(),
+                        ..Default::default()
+                    },
+                    NexusChannel {
+                        id: "dm:usr_a_usr_b".into(),
+                        name: "Bob".into(),
+                        kind: "dm".into(),
+                        ..Default::default()
+                    },
+                ],
+                users: vec![NexusUser {
+                    id: "usr_b".into(),
+                    username: "bob".into(),
+                    display_name: "Bob".into(),
+                    e2ee_public_key: Some(peer_pub.clone()),
+                    ..Default::default()
+                }],
+                messages: vec![NexusMessage {
+                    id: "msg_1".into(),
+                    channel_id: "general".into(),
+                    user_id: "usr_b".into(),
+                    display_name: "Bob".into(),
+                    text: "Привет Astra Nexus FTS5 поиск".into(),
+                    timestamp: 1000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            contacts: vec![],
+            offline_cached: false,
+        };
+        let engine = AstraSessionEngine::from_bootstrap(http, store, bundle);
+
+        // Persist bootstrap message into SQLite FTS5
+        engine
+            .store
+            .upsert_messages(&engine.snapshot_state().messages_by_channel["general"])
+            .unwrap();
+
+        // 1. Delta reaction add + remove
+        engine
+            .handle_server_event(ServerEvent::ChatReaction(json!({
+                "messageId": "msg_1",
+                "emoji": "🔥",
+                "userId": "usr_b",
+                "added": true
+            })))
+            .await;
+        assert_eq!(
+            engine.snapshot_state().messages_by_channel["general"][0]
+                .reactions
+                .as_ref()
+                .unwrap()["🔥"],
+            vec!["usr_b".to_string()]
+        );
+        engine
+            .handle_server_event(ServerEvent::ChatReaction(json!({
+                "messageId": "msg_1",
+                "emoji": "🔥",
+                "userId": "usr_b",
+                "added": false
+            })))
+            .await;
+        assert!(
+            engine.snapshot_state().messages_by_channel["general"][0]
+                .reactions
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Pin & unpin
+        engine
+            .handle_server_event(ServerEvent::ChatPinMessage(json!({
+                "channelId": "general",
+                "messageId": "msg_1",
+                "authorName": "Bob",
+                "previewText": "Привет Astra Nexus FTS5 поиск",
+                "timestamp": 1000,
+                "pinned": true
+            })))
+            .await;
+        assert_eq!(engine.snapshot_state().pinned_messages["general"].len(), 1);
+        engine
+            .handle_server_event(ServerEvent::ChatPinMessage(json!({
+                "channelId": "general",
+                "messageId": "msg_1",
+                "pinned": false
+            })))
+            .await;
+        assert!(
+            !engine
+                .snapshot_state()
+                .pinned_messages
+                .contains_key("general")
+        );
+
+        // 3. Poll update
+        engine
+            .handle_server_event(ServerEvent::ChatPollUpdated(json!({
+                "channelId": "general",
+                "messageId": "msg_1",
+                "poll": {
+                    "id": "poll_1",
+                    "question": "Выкатываем Rust?",
+                    "options": [{ "id": "opt_1", "text": "Да!", "count": 5, "voterIds": ["usr_b"] }],
+                    "totalVotes": 5
+                }
+            })))
+            .await;
+        assert_eq!(
+            engine.snapshot_state().messages_by_channel["general"][0]
+                .poll
+                .as_ref()
+                .unwrap()
+                .total_votes,
+            5
+        );
+
+        // 4. Local FTS5 search
+        let hits = engine
+            .search_messages_local("FTS5", Some("general"), 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "msg_1");
+
+        // 5. E2EE Safety Number + TOFU e2ee_peer_pins verification
+        let info = engine
+            .inspect_dm_safety_info("dm:usr_b_usr_a")
+            .expect("safety info");
+        assert_eq!(info.fingerprint.emojis.len(), 6);
+        assert_eq!(info.fingerprint.groups.len(), 6);
+        assert!(!info.pin_status.verified);
+        assert!(!info.pin_status.key_changed);
+
+        let verified = engine.verify_dm_peer_key("dm:usr_a_usr_b").unwrap();
+        assert!(verified.pin_status.verified);
     }
 }

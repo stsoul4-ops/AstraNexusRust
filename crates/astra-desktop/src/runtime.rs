@@ -9,9 +9,11 @@ use tokio::runtime::{Builder, Handle, Runtime};
 use astra_core::auth::{
     BootstrapBundle, PasswordLoginOutcome, QrApprovalOutcome, QrCancelGuard, SessionRestoreOutcome,
 };
-use astra_core::models::{DmCallBanner, QrInitResponse};
+use astra_core::models::{DmCallBanner, NexusMessage, QrInitResponse};
 use astra_core::net::MirrorDiscoveryResult;
+use astra_core::updater::{UpdateCheckOutcome, UpdateDownloadProgress, VerifiedUpdateFile};
 
+use crate::platform::PlatformEvent;
 use crate::rtc::audio::AudioDevicesSnapshot;
 use crate::rtc::{VideoTrackKind, VoiceConnectionState, VoiceParticipantView};
 
@@ -71,6 +73,15 @@ pub enum DesktopCoreEvent {
         reason: String,
     },
     VoiceKicked(String),
+    // --- Stage 4 Win32 Platform Events, Local FTS5 Search & Anti-TSPU Updater ---
+    PlatformAction(PlatformEvent),
+    LocalSearchCompleted {
+        query: String,
+        results: Vec<NexusMessage>,
+    },
+    UpdateCheckFinished(Result<UpdateCheckOutcome, String>),
+    UpdateDownloadProgress(UpdateDownloadProgress),
+    UpdateDownloadFinished(Result<VerifiedUpdateFile, String>),
     LoggedOut,
     StatusNotice(String),
 }

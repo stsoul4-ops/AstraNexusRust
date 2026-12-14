@@ -1,14 +1,17 @@
 use std::path::{Path, PathBuf};
 
+use tokio::sync::broadcast;
+
 use crate::platform::{
-    DesktopPlatformHooks, ScreenCaptureCapability, delete_dev_secret_file, read_dev_secret_file,
-    write_dev_secret_file,
+    DesktopPlatformHooks, PlatformEvent, ScreenCaptureCapability, ScreenCaptureSource,
+    delete_dev_secret_file, read_dev_secret_file, write_dev_secret_file,
 };
 
 #[allow(dead_code)]
 pub struct StubPlatformHooks {
     data_dir: PathBuf,
     dev_fallback_path: PathBuf,
+    events_tx: broadcast::Sender<PlatformEvent>,
 }
 
 #[allow(dead_code)]
@@ -19,9 +22,11 @@ impl StubPlatformHooks {
             .unwrap_or_else(|| PathBuf::from("."));
         let data_dir = base.join("astra-nexus-rust");
         let dev_fallback_path = data_dir.join(".dev_secrets.json");
+        let (events_tx, _) = broadcast::channel(16);
         Self {
             data_dir,
             dev_fallback_path,
+            events_tx,
         }
     }
 }
@@ -41,6 +46,18 @@ impl DesktopPlatformHooks for StubPlatformHooks {
             supports_system_audio_loopback: true,
             supports_per_window_capture: false,
         }
+    }
+
+    fn subscribe_platform_events(&self) -> broadcast::Receiver<PlatformEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn list_capture_sources(&self) -> Vec<ScreenCaptureSource> {
+        Vec::new()
+    }
+
+    fn launch_verified_update(&self, _installer_path: &Path) -> Result<(), String> {
+        Err("Запуск установщика доступен на Windows/macOS".into())
     }
 
     fn protect_secret(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {

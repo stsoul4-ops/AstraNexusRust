@@ -15,17 +15,24 @@ use astra_core::auth::{
 use astra_core::config::ALT_TLS_ORIGINS;
 use astra_core::models::{
     DeliveryState, DmCallBanner, E2eeAttachmentMetaItem, NexusAttachment, NexusChannel,
-    NexusMessage, VoicePeerState,
+    NexusMessage, NexusPoll, PinnedMessageRecord, ReplyToInfo, VoicePeerState,
 };
 use astra_core::net::AstraHttpClient;
 use astra_core::reducer::AppState;
-use astra_core::session::{AstraSessionEngine, SessionUiEvent};
+use astra_core::session::{AstraSessionEngine, DmSafetyInfo, SessionUiEvent};
 use astra_core::store::LocalStore;
+use astra_core::updater::{
+    AntiTspuUpdater, UpdateArtifactInfo, UpdateCheckOutcome, UpdateDownloadProgress,
+    VerifiedUpdateFile,
+};
 
-use crate::platform::{DesktopPlatformHooks, PlatformSecretStoreAdapter, create_platform_hooks};
+use crate::platform::{
+    DesktopPlatformHooks, PlatformEvent, PlatformSecretStoreAdapter, ScreenCaptureSource,
+    create_platform_hooks,
+};
 use crate::rtc::{
-    VideoTrackKind, VoiceConnectionState, VoiceEngine, VoiceEngineEvent, VoiceJoinConfig,
-    create_voice_engine,
+    ScreenShareTarget, VideoTrackKind, VoiceConnectionState, VoiceEngine, VoiceEngineEvent,
+    VoiceJoinConfig, create_voice_engine,
 };
 use crate::runtime::{DesktopCoreEvent, PickedAttachmentFile, TokioBridge};
 use crate::ui::composer::{ComposerBuffer, ComposerKeyOutcome};
@@ -56,6 +63,20 @@ enum AppScreen {
     Workspace(Box<LiveWorkspaceState>),
 }
 
+#[derive(Debug, Clone)]
+enum UpdaterUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(UpdateArtifactInfo),
+    Downloading {
+        info: UpdateArtifactInfo,
+        progress: UpdateDownloadProgress,
+    },
+    Ready(VerifiedUpdateFile),
+    Error,
+}
+
 struct LiveWorkspaceState {
     engine: AstraSessionEngine,
     snapshot: AppState,
@@ -71,6 +92,15 @@ struct LiveWorkspaceState {
     last_scroll_autoload_ms: i64,
     voice_ui: VoiceUiState,
     voice_refresh_stop: Option<tokio::sync::oneshot::Sender<()>>,
+    // --- Stage 4 Chat Parity & E2EE Safety Number ---
+    replying_to: Option<ReplyToInfo>,
+    show_pins_panel: bool,
+    search_open: bool,
+    search_query: String,
+    search_all_channels: bool,
+    search_results: Vec<NexusMessage>,
+    highlighted_message_id: Option<String>,
+    safety_modal: Option<DmSafetyInfo>,
 }
 
 impl LiveWorkspaceState {
@@ -90,6 +120,14 @@ impl LiveWorkspaceState {
             last_scroll_autoload_ms: 0,
             voice_ui: VoiceUiState::default(),
             voice_refresh_stop: None,
+            replying_to: None,
+            show_pins_panel: false,
+            search_open: false,
+            search_query: String::new(),
+            search_all_channels: false,
+            search_results: Vec::new(),
+            highlighted_message_id: None,
+            safety_modal: None,
         }
     }
 
@@ -131,6 +169,7 @@ pub struct AstraWorkspaceView {
     route_16k_capped: bool,
     transport_badge: SharedString,
     status_banner: SharedString,
+    updater_state: UpdaterUiState,
 }
 
 impl Focusable for AstraWorkspaceView {
@@ -218,6 +257,21 @@ impl AstraWorkspaceView {
             }
         });
 
+        // Forward OS tray commands & global WH_KEYBOARD_LL hotkeys (PTT / Mute / Deafen) into GPUI
+        let mut platform_rx = platform.subscribe_platform_events();
+        let platform_tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            loop {
+                match platform_rx.recv().await {
+                    Ok(ev) => {
+                        let _ = platform_tx.send(DesktopCoreEvent::PlatformAction(ev)).await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
         // Kick off initial 2-stage mirror discovery + saved session restore on tokio
         let bridge = cx.global::<TokioBridge>();
         let tx = bridge.sender();
@@ -267,6 +321,7 @@ impl AstraWorkspaceView {
             route_16k_capped: false,
             transport_badge: "Поиск зеркала (?probe=18k)...".into(),
             status_banner,
+            updater_state: UpdaterUiState::Idle,
         }
     }
 
@@ -692,6 +747,79 @@ impl AstraWorkspaceView {
                 self.leave_voice_channel(cx);
                 return;
             }
+            DesktopCoreEvent::PlatformAction(act) => match act {
+                PlatformEvent::TrayShowWindow => {
+                    cx.activate(true);
+                }
+                PlatformEvent::TrayToggleMute | PlatformEvent::HotkeyToggleMute => {
+                    self.toggle_voice_mute(cx);
+                }
+                PlatformEvent::TrayToggleDeafen | PlatformEvent::HotkeyToggleDeafen => {
+                    self.toggle_voice_deafen(cx);
+                }
+                PlatformEvent::PushToTalkPressed(down) => {
+                    self.handle_push_to_talk(down, cx);
+                }
+                PlatformEvent::TrayQuit => {
+                    if let AppScreen::Workspace(ref mut ws) = self.screen {
+                        if let Some(stop_tx) = ws.voice_refresh_stop.take() {
+                            let _ = stop_tx.send(());
+                        }
+                        ws.engine.stop();
+                    }
+                    let voice = self.voice.clone();
+                    cx.global::<TokioBridge>().spawn(async move {
+                        let _ = voice.leave_room().await;
+                    });
+                    cx.quit();
+                }
+            },
+            DesktopCoreEvent::LocalSearchCompleted { query, results } => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen
+                    && ws.search_query == query
+                {
+                    ws.search_results = results;
+                }
+            }
+            DesktopCoreEvent::UpdateCheckFinished(res) => match res {
+                Ok(UpdateCheckOutcome::UpToDate { current_version }) => {
+                    self.updater_state = UpdaterUiState::UpToDate;
+                    self.status_banner =
+                        format!("Актуальная версия v{current_version} (обновлений нет)").into();
+                }
+                Ok(UpdateCheckOutcome::Available(info)) => {
+                    self.status_banner =
+                        format!("⬆️ Доступно обновление v{} (SHA-256)", info.version).into();
+                    self.updater_state = UpdaterUiState::Available(info);
+                }
+                Err(err) => {
+                    self.updater_state = UpdaterUiState::Error;
+                    self.status_banner = format!("Обновления: {err}").into();
+                }
+            },
+            DesktopCoreEvent::UpdateDownloadProgress(progress) => {
+                if let UpdaterUiState::Downloading { ref info, .. } = self.updater_state {
+                    let info_clone = info.clone();
+                    self.status_banner =
+                        format!("{} ({}%)", progress.stage_label, progress.percent).into();
+                    self.updater_state = UpdaterUiState::Downloading {
+                        info: info_clone,
+                        progress,
+                    };
+                }
+            }
+            DesktopCoreEvent::UpdateDownloadFinished(res) => match res {
+                Ok(verified) => {
+                    self.status_banner =
+                        format!("✅ Обновление v{} проверено (SHA-256 OK)", verified.version)
+                            .into();
+                    self.updater_state = UpdaterUiState::Ready(verified);
+                }
+                Err(err) => {
+                    self.status_banner = format!("Ошибка загрузки обновления: {err}").into();
+                    self.updater_state = UpdaterUiState::Error;
+                }
+            },
             DesktopCoreEvent::LoggedOut => {
                 self.screen = AppScreen::Login(Box::new(LoginScreenState {
                     info_message: Some("Вы вышли из аккаунта".into()),
@@ -994,7 +1122,7 @@ impl AstraWorkspaceView {
     }
 
     fn toggle_screen_share(&mut self, cx: &mut Context<Self>) {
-        let AppScreen::Workspace(ref ws) = self.screen else {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
         let VoiceConnectionState::Connected {
@@ -1005,22 +1133,101 @@ impl AstraWorkspaceView {
         else {
             return;
         };
-        let next = !screen_share_on;
+
+        if screen_share_on {
+            // Stop active screen share & WASAPI loopback immediately
+            ws.voice_ui.show_screen_picker = false;
+            let voice = self.voice.clone();
+            let engine = ws.engine.clone();
+            let tx = cx.global::<TokioBridge>().sender();
+            cx.global::<TokioBridge>().spawn(async move {
+                match voice.set_screen_share_enabled(false, None).await {
+                    Ok(()) => {
+                        engine
+                            .emit_voice_video_state("screen", camera_on, false)
+                            .await;
+                        let _ = tx
+                            .send(DesktopCoreEvent::StatusNotice(
+                                "Демонстрация экрана остановлена".into(),
+                            ))
+                            .await;
+                    }
+                    Err(err) => {
+                        let _ = tx
+                            .send(DesktopCoreEvent::StatusNotice(format!(
+                                "Ошибка остановки экрана: {err}"
+                            )))
+                            .await;
+                    }
+                }
+            });
+            cx.notify();
+            return;
+        }
+
+        // Open WGC window/monitor + WASAPI Process Loopback source picker
+        ws.voice_ui.show_screen_picker = !ws.voice_ui.show_screen_picker;
+        if ws.voice_ui.show_screen_picker {
+            ws.voice_ui.show_audio_picker = false;
+            let sources = self.platform.list_capture_sources();
+            if ws.voice_ui.selected_capture_source_id.is_none()
+                && let Some(first) = sources.first()
+            {
+                ws.voice_ui.selected_capture_source_id = Some(first.id.clone());
+            }
+            ws.voice_ui.capture_sources = sources;
+        }
+        cx.notify();
+    }
+
+    fn start_selected_screen_share(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        let VoiceConnectionState::Connected { camera_on, .. } = ws.voice_ui.connection else {
+            return;
+        };
+        let chosen = ws
+            .voice_ui
+            .selected_capture_source_id
+            .as_deref()
+            .and_then(|id| ws.voice_ui.capture_sources.iter().find(|s| s.id == id))
+            .or_else(|| ws.voice_ui.capture_sources.first())
+            .cloned();
+        let cap_audio = ws.voice_ui.capture_process_audio;
+        ws.voice_ui.show_screen_picker = false;
+
+        let (target, label) = match chosen {
+            Some(src) => {
+                let with_audio = cap_audio && src.process_id > 0;
+                let desc = if with_audio {
+                    format!("🖥️ Экран: {} + 🔊 звук процесса (WASAPI)", src.title)
+                } else {
+                    format!("🖥️ Экран: {}", src.title)
+                };
+                (
+                    Some(ScreenShareTarget {
+                        is_monitor: src.is_monitor,
+                        handle_raw: src.handle_raw,
+                        process_id: src.process_id,
+                        capture_process_audio: with_audio,
+                    }),
+                    desc,
+                )
+            }
+            None => (None, "🖥️ Демонстрация экрана (LiveKit H.264)".to_string()),
+        };
+
         let voice = self.voice.clone();
         let engine = ws.engine.clone();
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
-            match voice.set_screen_share_enabled(next, None).await {
+            match voice.set_screen_share_enabled(true, target).await {
                 Ok(()) => {
                     engine
-                        .emit_voice_video_state("screen", camera_on, next)
+                        .emit_voice_video_state("screen", camera_on, true)
                         .await;
-                    let msg = if next {
-                        "🖥️ Демонстрация экрана запущена (LiveKit H.264)"
-                    } else {
-                        "Демонстрация экрана остановлена"
-                    };
-                    let _ = tx.send(DesktopCoreEvent::StatusNotice(msg.into())).await;
+                    let _ = tx.send(DesktopCoreEvent::StatusNotice(label)).await;
                 }
                 Err(err) => {
                     let _ = tx
@@ -1031,6 +1238,175 @@ impl AstraWorkspaceView {
                 }
             }
         });
+        cx.notify();
+    }
+
+    fn toggle_ptt_mode(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        ws.voice_ui.ptt_mode = !ws.voice_ui.ptt_mode;
+        ws.voice_ui.ptt_active = false;
+        let enabled = ws.voice_ui.ptt_mode;
+        let _ = self
+            .platform
+            .set_push_to_talk_hotkey(if enabled { Some("V") } else { None });
+        if enabled {
+            let voice = self.voice.clone();
+            let engine = ws.engine.clone();
+            cx.global::<TokioBridge>().spawn(async move {
+                if voice.set_microphone_muted(true).await.is_ok() {
+                    engine.emit_voice_mute_state(true).await;
+                }
+            });
+            self.status_banner = "⌨️ Режим Push-to-Talk включён (удерживайте V поверх игр)".into();
+        } else {
+            self.status_banner = "🎙️ Режим активации голосом (VAD)".into();
+        }
+        cx.notify();
+    }
+
+    fn handle_push_to_talk(&mut self, pressed: bool, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if !ws.voice_ui.ptt_mode || !ws.voice_ui.is_active() {
+            return;
+        }
+        ws.voice_ui.ptt_active = pressed;
+        let voice = self.voice.clone();
+        let engine = ws.engine.clone();
+        let should_mute = !pressed;
+        cx.global::<TokioBridge>().spawn(async move {
+            if voice.set_microphone_muted(should_mute).await.is_ok() {
+                engine.emit_voice_mute_state(should_mute).await;
+            }
+        });
+    }
+
+    fn trigger_check_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.updater_state,
+            UpdaterUiState::Checking | UpdaterUiState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.updater_state = UpdaterUiState::Checking;
+        self.status_banner = "Этап 1/3: Проверка обновлений со статических хостов Astra...".into();
+        let updater = AntiTspuUpdater::new(self.http.clone(), true);
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = updater.check_for_update().await.map_err(|e| e.to_string());
+            let _ = tx.send(DesktopCoreEvent::UpdateCheckFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    fn trigger_download_update(&mut self, info: UpdateArtifactInfo, cx: &mut Context<Self>) {
+        self.updater_state = UpdaterUiState::Downloading {
+            info: info.clone(),
+            progress: UpdateDownloadProgress {
+                percent: 0,
+                downloaded_bytes: 0,
+                total_bytes: info.expected_size.unwrap_or(0),
+                stage_label: "Этап 2/3: Подготовка Anti-TSPU загрузки...".into(),
+            },
+        };
+        let updater = AntiTspuUpdater::new(self.http.clone(), info.is_portable);
+        let dest_dir = self.platform.app_data_dir().join("updates");
+        let tx = cx.global::<TokioBridge>().sender();
+        let tx_prog = tx.clone();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = updater
+                .download_and_verify(&info, &dest_dir, cfg!(target_os = "windows"), move |p| {
+                    let _ = tx_prog.try_send(DesktopCoreEvent::UpdateDownloadProgress(p));
+                })
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(DesktopCoreEvent::UpdateDownloadFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    fn trigger_install_verified_update(
+        &mut self,
+        verified: VerifiedUpdateFile,
+        cx: &mut Context<Self>,
+    ) {
+        match self.platform.launch_verified_update(&verified.path) {
+            Ok(()) => {
+                self.status_banner = format!(
+                    "🚀 Запущено обновление v{} ({})",
+                    verified.version,
+                    verified.path.display()
+                )
+                .into();
+            }
+            Err(err) => {
+                self.status_banner = format!("Ошибка запуска обновления: {err}").into();
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_local_fts_search(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        let query = ws.search_query.clone();
+        if query.trim().is_empty() {
+            ws.search_results.clear();
+            return;
+        }
+        let scope_ch = if ws.search_all_channels {
+            None
+        } else {
+            ws.snapshot.active_channel_id.clone()
+        };
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let results = engine
+                .search_messages_local(&query, scope_ch.as_deref(), 25)
+                .unwrap_or_default();
+            let _ = tx
+                .send(DesktopCoreEvent::LocalSearchCompleted { query, results })
+                .await;
+        });
+    }
+
+    fn open_safety_number_modal(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        let Some(ch_id) = ws.snapshot.active_channel_id.clone() else {
+            return;
+        };
+        ws.safety_modal = ws.engine.inspect_dm_safety_info(&ch_id);
+        cx.notify();
+    }
+
+    fn confirm_verify_peer_key(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        let Some(ch_id) = ws.safety_modal.as_ref().map(|m| m.channel_id.clone()) else {
+            return;
+        };
+        match ws.engine.verify_dm_peer_key(&ch_id) {
+            Ok(updated) => {
+                self.status_banner = format!(
+                    "✓ E2EE-ключ {} подтверждён в локальном хранилище",
+                    updated.peer_display_name
+                )
+                .into();
+                ws.safety_modal = Some(updated);
+            }
+            Err(err) => {
+                self.status_banner = format!("Ошибка верификации ключа: {err}").into();
+            }
+        }
+        cx.notify();
     }
 
     fn toggle_audio_picker(&mut self, cx: &mut Context<Self>) {
@@ -1217,6 +1593,7 @@ impl AstraWorkspaceView {
         };
         let caption = ws.composer.take_trimmed().unwrap_or_default();
         let pending_file = ws.pending_attachment.take();
+        let reply_to = ws.replying_to.take();
 
         if let Some(file) = pending_file {
             ws.uploading_attachment = true;
@@ -1229,12 +1606,13 @@ impl AstraWorkspaceView {
             let tx = cx.global::<TokioBridge>().sender();
             cx.global::<TokioBridge>().spawn(async move {
                 let res = engine
-                    .send_attachment_message(
+                    .send_attachment_message_with_reply(
                         &channel_id,
                         caption,
                         file.file_name,
                         file.mime_type,
                         file.bytes,
+                        reply_to,
                     )
                     .await
                     .map(|_| ())
@@ -1252,7 +1630,9 @@ impl AstraWorkspaceView {
         }
         let engine = ws.engine.clone();
         cx.global::<TokioBridge>().spawn(async move {
-            let _ = engine.send_text_message(&channel_id, caption).await;
+            let _ = engine
+                .send_text_message_with_reply(&channel_id, caption, reply_to)
+                .await;
         });
         cx.notify();
     }
@@ -1393,22 +1773,76 @@ impl AstraWorkspaceView {
                 LoginKeyOutcome::Changed => cx.notify(),
                 LoginKeyOutcome::SubmitPassword => self.submit_password_login(cx),
             },
-            AppScreen::Workspace(ws) => match ws.composer.handle_key_down(event, cx) {
-                ComposerKeyOutcome::Ignored => {}
-                ComposerKeyOutcome::Changed => {
-                    if let Some(ch) = ws.snapshot.active_channel_id.clone() {
-                        let eng = ws.engine.clone();
-                        cx.global::<TokioBridge>().spawn(async move {
-                            eng.send_typing(&ch).await;
-                        });
+            AppScreen::Workspace(ws) => {
+                // Cmd/Ctrl+F toggles local SQLite FTS5 search bar
+                let mods = &event.keystroke.modifiers;
+                if (mods.platform || mods.control) && event.keystroke.key.eq_ignore_ascii_case("f")
+                {
+                    ws.search_open = !ws.search_open;
+                    if !ws.search_open {
+                        ws.search_query.clear();
+                        ws.search_results.clear();
                     }
                     cx.notify();
+                    return;
                 }
-                ComposerKeyOutcome::Submit(text) => {
-                    ws.composer.text = text;
-                    self.submit_workspace_composer(cx);
+                if event.keystroke.key == "escape" {
+                    if ws.safety_modal.is_some() {
+                        ws.safety_modal = None;
+                        cx.notify();
+                        return;
+                    }
+                    if ws.search_open {
+                        ws.search_open = false;
+                        ws.search_query.clear();
+                        ws.search_results.clear();
+                        cx.notify();
+                        return;
+                    }
+                    if ws.replying_to.is_some() {
+                        ws.replying_to = None;
+                        cx.notify();
+                        return;
+                    }
                 }
-            },
+                if ws.search_open {
+                    let key = event.keystroke.key.as_str();
+                    if key == "backspace" {
+                        ws.search_query.pop();
+                        self.run_local_fts_search(cx);
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(ref ch) = event.keystroke.key_char
+                        && !mods.control
+                        && !mods.platform
+                        && !mods.alt
+                        && !ch.chars().any(char::is_control)
+                    {
+                        ws.search_query.push_str(ch);
+                        self.run_local_fts_search(cx);
+                        cx.notify();
+                        return;
+                    }
+                    return;
+                }
+                match ws.composer.handle_key_down(event, cx) {
+                    ComposerKeyOutcome::Ignored => {}
+                    ComposerKeyOutcome::Changed => {
+                        if let Some(ch) = ws.snapshot.active_channel_id.clone() {
+                            let eng = ws.engine.clone();
+                            cx.global::<TokioBridge>().spawn(async move {
+                                eng.send_typing(&ch).await;
+                            });
+                        }
+                        cx.notify();
+                    }
+                    ComposerKeyOutcome::Submit(text) => {
+                        ws.composer.text = text;
+                        self.submit_workspace_composer(cx);
+                    }
+                }
+            }
         }
     }
 
@@ -1932,6 +2366,28 @@ impl AstraWorkspaceView {
             .and_then(|c| ws.snapshot.dm_peer_for_channel(&c.id))
             .and_then(|u| u.e2ee_public_key.as_deref())
             .is_some_and(|k| !k.trim().is_empty());
+        let dm_safety_badge = if is_dm_active && dm_peer_has_e2ee {
+            ws.engine.inspect_dm_safety_info(&active_id)
+        } else {
+            None
+        };
+        let me_user_id = ws.snapshot.current_user_id.clone().unwrap_or_default();
+        let active_pins: Vec<PinnedMessageRecord> = ws
+            .snapshot
+            .pinned_messages
+            .get(&active_id)
+            .cloned()
+            .unwrap_or_default();
+        let pinned_id_set: HashSet<String> = active_pins.iter().map(|p| p.id.clone()).collect();
+        let show_pins_panel = ws.show_pins_panel && !active_pins.is_empty();
+        let replying_to = ws.replying_to.clone();
+        let search_open = ws.search_open;
+        let search_query = ws.search_query.clone();
+        let search_all_channels = ws.search_all_channels;
+        let search_results = ws.search_results.clone();
+        let highlighted_message_id = ws.highlighted_message_id.clone();
+        let safety_modal = ws.safety_modal.clone();
+        let updater_state = self.updater_state.clone();
 
         let has_more = ws.snapshot.has_more_messages(&active_id);
         let loading_older = ws.snapshot.loading_older_by_channel.contains(&active_id);
@@ -1981,6 +2437,12 @@ impl AstraWorkspaceView {
         let voice_ping_ms = ws.voice_ui.ping_ms;
         let show_voice_stage = ws.voice_ui.show_voice_stage && voice_active;
         let show_audio_picker = ws.voice_ui.show_audio_picker && voice_active;
+        let show_screen_picker = ws.voice_ui.show_screen_picker && voice_active;
+        let ptt_mode = ws.voice_ui.ptt_mode;
+        let ptt_active = ws.voice_ui.ptt_active;
+        let capture_sources = ws.voice_ui.capture_sources.clone();
+        let selected_capture_source_id = ws.voice_ui.selected_capture_source_id.clone();
+        let capture_process_audio = ws.voice_ui.capture_process_audio;
         let audio_devices = ws.voice_ui.audio_devices.clone();
         let video_frames: Vec<(String, VideoTrackKind, Arc<gpui::RenderImage>)> = ws
             .voice_ui
@@ -2500,17 +2962,35 @@ impl AstraWorkspaceView {
                                         )
                                     })
                                     .when(is_dm_active && dm_peer_has_e2ee, |el| {
+                                        let (badge_text, badge_color) = match dm_safety_badge
+                                            .as_ref()
+                                        {
+                                            Some(info) if info.pin_status.key_changed => (
+                                                "⚠️ Ключ E2EE изменился!",
+                                                AstraTheme::accent_tspu_warn(),
+                                            ),
+                                            Some(info) if info.pin_status.verified => {
+                                                ("🔒✓ E2EE подтверждён", AstraTheme::accent_e2ee())
+                                            }
+                                            _ => ("🔒 E2EE • Проверить", AstraTheme::accent_e2ee()),
+                                        };
                                         el.child(
                                             div()
+                                                .id("btn-open-safety-number")
                                                 .px_2()
                                                 .py(px(2.0))
                                                 .rounded_md()
+                                                .cursor_pointer()
                                                 .bg(AstraTheme::bg_surface())
+                                                .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
                                                 .border_1()
-                                                .border_color(AstraTheme::accent_e2ee())
+                                                .border_color(badge_color)
                                                 .text_xs()
-                                                .text_color(AstraTheme::accent_e2ee())
-                                                .child("🔒 E2EE P-256"),
+                                                .text_color(badge_color)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_safety_number_modal(cx);
+                                                }))
+                                                .child(badge_text),
                                         )
                                     }),
                             )
@@ -2618,6 +3098,53 @@ impl AstraWorkspaceView {
                                     })
                                     .child(
                                         div()
+                                            .id("btn-toggle-fts-search")
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(if search_open {
+                                                AstraTheme::bg_active_item()
+                                            } else {
+                                                AstraTheme::bg_surface()
+                                            })
+                                            .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
+                                            .text_xs()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Workspace(ref mut w) = this.screen
+                                                {
+                                                    w.search_open = !w.search_open;
+                                                    if !w.search_open {
+                                                        w.search_query.clear();
+                                                        w.search_results.clear();
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child("🔍 Поиск"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-check-updates")
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(AstraTheme::bg_surface())
+                                            .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
+                                            .text_xs()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.trigger_check_updates(cx);
+                                            }))
+                                            .child(match &updater_state {
+                                                UpdaterUiState::Checking => "⏳ Обнов...",
+                                                UpdaterUiState::Available(_) => "⬆️ Есть обнов.!",
+                                                UpdaterUiState::Ready(_) => "✅ Готово",
+                                                _ => "⬆️ Обнов.",
+                                            }),
+                                    )
+                                    .child(
+                                        div()
                                             .id("btn-delta-sync")
                                             .px_2()
                                             .py_1()
@@ -2654,6 +3181,33 @@ impl AstraWorkspaceView {
                                     ),
                             ),
                     )
+                    // 3-Stage Anti-TSPU Auto-Updater banner (Available / Downloading / Verified SHA-256 Ready)
+                    .when(
+                        matches!(
+                            updater_state,
+                            UpdaterUiState::Available(_)
+                                | UpdaterUiState::Downloading { .. }
+                                | UpdaterUiState::Ready(_)
+                        ),
+                        |el| el.child(self.render_updater_banner(&updater_state, cx)),
+                    )
+                    // Local SQLite FTS5 Search bar + live hits dropdown
+                    .when(search_open, |el| {
+                        el.child(self.render_fts_search_panel(
+                            &search_query,
+                            search_all_channels,
+                            &search_results,
+                            cx,
+                        ))
+                    })
+                    // Pinned messages summary bar + expandable pins list
+                    .when(!show_voice_stage && !active_pins.is_empty(), |el| {
+                        el.child(self.render_pins_bar(&active_id, &active_pins, show_pins_panel, cx))
+                    })
+                    // E2EE Safety Number Verification Modal (6 emojis + 6x4 digits + e2ee_peer_pins)
+                    .when_some(safety_modal, |el, info| {
+                        el.child(self.render_safety_number_modal(&info, cx))
+                    })
                     // Incoming DM call banner
                     .when_some(incoming_call, |el, banner| {
                         let accept_audio = banner.clone();
@@ -2867,16 +3421,53 @@ impl AstraWorkspaceView {
                                     msg.avatar.clone()
                                 };
                                 let att_pair = primary_attachment_and_meta(&msg);
+                                let is_highlighted = highlighted_message_id.as_deref()
+                                    == Some(msg.id.as_str());
+                                let is_pinned = pinned_id_set.contains(&msg.id);
+                                let msg_id_for_actions = msg.id.clone();
+                                let msg_ch_for_actions = msg.channel_id.clone();
+                                let msg_ts = msg.timestamp;
+                                let reply_info = msg.reply_to.clone();
+                                let poll_opt = msg.poll.clone();
+                                let reactions_map = msg.reactions.clone().unwrap_or_default();
+                                let author_for_reply = author.clone();
+                                let snippet_for_reply: String =
+                                    body_text.chars().take(90).collect();
 
                                 div()
                                     .p_3()
                                     .rounded_xl()
-                                    .bg(AstraTheme::bg_surface())
+                                    .bg(if is_highlighted {
+                                        AstraTheme::bg_active_item()
+                                    } else {
+                                        AstraTheme::bg_surface()
+                                    })
                                     .border_1()
-                                    .border_color(AstraTheme::border_subtle())
+                                    .border_color(if is_highlighted {
+                                        AstraTheme::accent_primary()
+                                    } else {
+                                        AstraTheme::border_subtle()
+                                    })
                                     .flex()
                                     .flex_col()
                                     .gap_2()
+                                    .when_some(reply_info, |card, r| {
+                                        card.child(
+                                            div()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_md()
+                                                .bg(AstraTheme::bg_rail())
+                                                .border_l_2()
+                                                .border_color(AstraTheme::accent_primary())
+                                                .text_xs()
+                                                .text_color(AstraTheme::text_secondary())
+                                                .child(format!(
+                                                    "↩ {}: {}",
+                                                    r.author_name, r.snippet
+                                                )),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .flex()
@@ -3023,11 +3614,293 @@ impl AstraWorkspaceView {
                                                                     .child("⬇ Скачать"),
                                                             )
                                                         }),
-                                                ),
-                                        )
+                                                 ),
+                                         )
+                                     })
+                                     // Poll card (display + interactive voting)
+                                     .when_some(poll_opt, |card, poll| {
+                                         card.child(self.render_poll_card(
+                                             &msg_ch_for_actions,
+                                             &msg_id_for_actions,
+                                             &poll,
+                                             &me_user_id,
+                                             cx,
+                                         ))
+                                     })
+                                     // Existing reactions + quick reaction / reply / pin action bar
+                                     .child({
+                                         let mut sorted_reactions: Vec<(String, Vec<String>)> =
+                                             reactions_map.into_iter().collect();
+                                         sorted_reactions.sort_by(|a, b| a.0.cmp(&b.0));
+                                         let quick_emojis = ["👍", "❤️", "🔥", "😂", "👀"];
+                                         let reply_msg_id = msg_id_for_actions.clone();
+                                         let reply_author = author_for_reply.clone();
+                                         let reply_snippet = snippet_for_reply.clone();
+                                         let pin_ch = msg_ch_for_actions.clone();
+                                         let pin_mid = msg_id_for_actions.clone();
+                                         let pin_author = author_for_reply.clone();
+                                         let pin_preview = snippet_for_reply.clone();
+
+                                         div()
+                                             .flex()
+                                             .flex_wrap()
+                                             .items_center()
+                                             .justify_between()
+                                             .gap_2()
+                                             .pt_1()
+                                             .child(
+                                                 div()
+                                                     .flex()
+                                                     .flex_wrap()
+                                                     .items_center()
+                                                     .gap_1()
+                                                     .children(sorted_reactions.into_iter().enumerate().map(
+                                                         |(r_idx, (emoji, users))| {
+                                                             let reacted_by_me = users
+                                                                 .iter()
+                                                                 .any(|u| u == &me_user_id);
+                                                             let count = users.len();
+                                                             let ch_c = msg_ch_for_actions.clone();
+                                                             let mid_c = msg_id_for_actions.clone();
+                                                             let em_c = emoji.clone();
+                                                             let chip_id = SharedString::from(format!(
+                                                                 "react-{}-{r_idx}",
+                                                                 msg_id_for_actions
+                                                             ));
+                                                             div()
+                                                                 .id(chip_id)
+                                                                 .px_2()
+                                                                 .py(px(1.0))
+                                                                 .rounded_full()
+                                                                 .cursor_pointer()
+                                                                 .bg(if reacted_by_me {
+                                                                     AstraTheme::bg_active_item()
+                                                                 } else {
+                                                                     AstraTheme::bg_rail()
+                                                                 })
+                                                                 .border_1()
+                                                                 .border_color(if reacted_by_me {
+                                                                     AstraTheme::accent_primary()
+                                                                 } else {
+                                                                     AstraTheme::border_subtle()
+                                                                 })
+                                                                 .text_xs()
+                                                                 .on_click(cx.listener(
+                                                                     move |this, _, _, cx| {
+                                                                         if let AppScreen::Workspace(
+                                                                             ref w,
+                                                                         ) = this.screen
+                                                                         {
+                                                                             let eng =
+                                                                                 w.engine.clone();
+                                                                             let c = ch_c.clone();
+                                                                             let m = mid_c.clone();
+                                                                             let e = em_c.clone();
+                                                                             let add =
+                                                                                 !reacted_by_me;
+                                                                             cx.global::<TokioBridge>()
+                                                                                 .spawn(async move {
+                                                                                     eng.toggle_reaction(
+                                                                                         &c, &m, &e, add,
+                                                                                     )
+                                                                                     .await;
+                                                                                 });
+                                                                         }
+                                                                     },
+                                                                 ))
+                                                                 .child(format!("{emoji} {count}"))
+                                                         },
+                                                     )),
+                                             )
+                                             .child(
+                                                 div()
+                                                     .flex()
+                                                     .items_center()
+                                                     .gap_1()
+                                                     .children(quick_emojis.into_iter().enumerate().map(
+                                                         |(q_idx, emoji)| {
+                                                             let ch_c = msg_ch_for_actions.clone();
+                                                             let mid_c = msg_id_for_actions.clone();
+                                                             let em_str = emoji.to_string();
+                                                             let qid = SharedString::from(format!(
+                                                                 "qreact-{}-{q_idx}",
+                                                                 msg_id_for_actions
+                                                             ));
+                                                             div()
+                                                                 .id(qid)
+                                                                 .px_1()
+                                                                 .py(px(1.0))
+                                                                 .rounded_md()
+                                                                 .cursor_pointer()
+                                                                 .hover(|s| {
+                                                                     s.bg(AstraTheme::bg_surface_hover())
+                                                                 })
+                                                                 .text_xs()
+                                                                 .on_click(cx.listener(
+                                                                     move |this, _, _, cx| {
+                                                                         if let AppScreen::Workspace(
+                                                                             ref w,
+                                                                         ) = this.screen
+                                                                         {
+                                                                             let eng =
+                                                                                 w.engine.clone();
+                                                                             let c = ch_c.clone();
+                                                                             let m = mid_c.clone();
+                                                                             let e = em_str.clone();
+                                                                             cx.global::<TokioBridge>()
+                                                                                 .spawn(async move {
+                                                                                     eng.toggle_reaction(
+                                                                                         &c, &m, &e, true,
+                                                                                     )
+                                                                                     .await;
+                                                                                 });
+                                                                         }
+                                                                     },
+                                                                 ))
+                                                                 .child(emoji)
+                                                         },
+                                                     ))
+                                                     .child(
+                                                         div()
+                                                             .id(SharedString::from(format!(
+                                                                 "btn-reply-{}",
+                                                                 reply_msg_id
+                                                             )))
+                                                             .px_2()
+                                                             .py(px(1.0))
+                                                             .rounded_md()
+                                                             .cursor_pointer()
+                                                             .bg(AstraTheme::bg_rail())
+                                                             .hover(|s| {
+                                                                 s.bg(AstraTheme::bg_surface_hover())
+                                                             })
+                                                             .text_xs()
+                                                             .text_color(AstraTheme::text_secondary())
+                                                             .on_click(cx.listener(
+                                                                 move |this, _, _, cx| {
+                                                                     if let AppScreen::Workspace(
+                                                                         ref mut w,
+                                                                     ) = this.screen
+                                                                     {
+                                                                         w.replying_to =
+                                                                             Some(ReplyToInfo {
+                                                                                 id: Some(
+                                                                                     reply_msg_id
+                                                                                         .clone(),
+                                                                                 ),
+                                                                                 author_name:
+                                                                                     reply_author
+                                                                                         .clone(),
+                                                                                 snippet:
+                                                                                     reply_snippet
+                                                                                         .clone(),
+                                                                             });
+                                                                         cx.notify();
+                                                                     }
+                                                                 },
+                                                             ))
+                                                             .child("↩"),
+                                                     )
+                                                     .child(
+                                                         div()
+                                                             .id(SharedString::from(format!(
+                                                                 "btn-pin-{}",
+                                                                 pin_mid
+                                                             )))
+                                                             .px_2()
+                                                             .py(px(1.0))
+                                                             .rounded_md()
+                                                             .cursor_pointer()
+                                                             .bg(if is_pinned {
+                                                                 AstraTheme::bg_active_item()
+                                                             } else {
+                                                                 AstraTheme::bg_rail()
+                                                             })
+                                                             .hover(|s| {
+                                                                 s.bg(AstraTheme::bg_surface_hover())
+                                                             })
+                                                             .text_xs()
+                                                             .text_color(if is_pinned {
+                                                                 AstraTheme::accent_tspu_warn()
+                                                             } else {
+                                                                 AstraTheme::text_secondary()
+                                                             })
+                                                             .on_click(cx.listener(
+                                                                 move |this, _, _, cx| {
+                                                                     if let AppScreen::Workspace(
+                                                                         ref w,
+                                                                     ) = this.screen
+                                                                     {
+                                                                         let eng = w.engine.clone();
+                                                                         let c = pin_ch.clone();
+                                                                         let m = pin_mid.clone();
+                                                                         let a = pin_author.clone();
+                                                                         let p =
+                                                                             pin_preview.clone();
+                                                                         let next_pin = !is_pinned;
+                                                                         cx.global::<TokioBridge>()
+                                                                             .spawn(async move {
+                                                                                 eng.toggle_pin_message(
+                                                                                     &c, &m,
+                                                                                     next_pin, a, p,
+                                                                                     msg_ts,
+                                                                                 )
+                                                                                 .await;
+                                                                             });
+                                                                     }
+                                                                 },
+                                                             ))
+                                                             .child("📌"),
+                                                     ),
+                                             )
                                      })
                              })),
                      )
+                    })
+                    // Reply preview chip right above composer
+                    .when(!show_voice_stage, |el| {
+                        el.when_some(replying_to, |el, r| {
+                            el.child(
+                                div()
+                                    .px_5()
+                                    .py_2()
+                                    .bg(AstraTheme::bg_rail())
+                                    .border_t_1()
+                                    .border_color(AstraTheme::accent_primary())
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(AstraTheme::text_secondary())
+                                            .child(format!(
+                                                "↩ Ответ для {}: {}",
+                                                r.author_name, r.snippet
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-cancel-reply")
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(AstraTheme::bg_surface())
+                                            .text_xs()
+                                            .text_color(AstraTheme::accent_danger())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Workspace(ref mut w) =
+                                                    this.screen
+                                                {
+                                                    w.replying_to = None;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child("✕ Отменить"),
+                                    ),
+                            )
+                        })
                     })
                      // Live typing indicator bar
                     .when(!show_voice_stage && !typing_names.is_empty(), |el| {
@@ -3165,18 +4038,663 @@ impl AstraWorkspaceView {
                             ),
                         )
                     })
-                    // Pinned bottom LiveKit Voice Control Bar + Audio Device Picker
+                    // Pinned bottom LiveKit Voice Control Bar + Audio Device & WGC Screen Pickers
                     .when(voice_active, |el| {
                         el.child(self.render_voice_control_bar(
                             &voice_room_label,
                             &voice_connection,
                             voice_local_speaking,
                             voice_ping_ms,
+                            ptt_mode,
+                            ptt_active,
                             show_audio_picker,
+                            show_screen_picker,
+                            &capture_sources,
+                            selected_capture_source_id.as_deref(),
+                            capture_process_audio,
                             &audio_devices,
                             cx,
                         ))
                     }),
+            )
+    }
+
+    fn render_updater_banner(&self, state: &UpdaterUiState, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .px_5()
+            .py_2()
+            .bg(AstraTheme::bg_active_item())
+            .border_b_1()
+            .border_color(AstraTheme::accent_primary())
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(match state {
+                UpdaterUiState::Available(info) => div()
+                    .text_xs()
+                    .text_color(AstraTheme::text_primary())
+                    .child(format!(
+                        "⬆️ Доступно обновление Astra Nexus v{} (статический хост • SHA-256)",
+                        info.version
+                    )),
+                UpdaterUiState::Downloading { info, progress } => div()
+                    .text_xs()
+                    .text_color(AstraTheme::accent_e2ee())
+                    .child(format!(
+                        "⏳ v{} • {} ({}% • {} / {})",
+                        info.version,
+                        progress.stage_label,
+                        progress.percent,
+                        format_bytes(progress.downloaded_bytes),
+                        format_bytes(progress.total_bytes),
+                    )),
+                UpdaterUiState::Ready(verified) => div()
+                    .text_xs()
+                    .text_color(AstraTheme::accent_e2ee())
+                    .child(format!(
+                        "✅ Обновление v{} готово (SHA-256: {}…)",
+                        verified.version,
+                        &verified.sha256_hex[..verified.sha256_hex.len().min(12)]
+                    )),
+                _ => div(),
+            })
+            .child(match state {
+                UpdaterUiState::Available(info) => {
+                    let info_c = info.clone();
+                    div()
+                        .id("btn-start-update-download")
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(AstraTheme::accent_primary())
+                        .text_xs()
+                        .text_color(AstraTheme::text_primary())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.trigger_download_update(info_c.clone(), cx);
+                        }))
+                        .child("⬇ Скачать (Anti-TSPU)")
+                }
+                UpdaterUiState::Ready(verified) => {
+                    let ver_c = verified.clone();
+                    div()
+                        .id("btn-install-verified-update")
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(AstraTheme::accent_e2ee())
+                        .text_xs()
+                        .text_color(AstraTheme::bg_rail())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.trigger_install_verified_update(ver_c.clone(), cx);
+                        }))
+                        .child("🚀 Установить")
+                }
+                _ => div().id("updater-busy-spacer"),
+            })
+    }
+
+    fn render_fts_search_panel(
+        &self,
+        query: &str,
+        all_channels: bool,
+        results: &[NexusMessage],
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let input_display = if query.is_empty() {
+            "Введите текст для поиска в SQLite FTS5 (E2EE исключены)...▌".to_string()
+        } else {
+            format!("{query}▌")
+        };
+
+        div()
+            .px_5()
+            .py_2()
+            .bg(AstraTheme::bg_rail())
+            .border_b_1()
+            .border_color(AstraTheme::accent_primary())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .bg(AstraTheme::bg_surface())
+                            .border_1()
+                            .border_color(AstraTheme::accent_primary())
+                            .text_xs()
+                            .text_color(if query.is_empty() {
+                                AstraTheme::text_muted()
+                            } else {
+                                AstraTheme::text_primary()
+                            })
+                            .child(input_display),
+                    )
+                    .child(
+                        div()
+                            .id("btn-fts-scope-toggle")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(AstraTheme::bg_surface())
+                            .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
+                            .text_xs()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let AppScreen::Workspace(ref mut w) = this.screen {
+                                    w.search_all_channels = !w.search_all_channels;
+                                }
+                                this.run_local_fts_search(cx);
+                                cx.notify();
+                            }))
+                            .child(if all_channels {
+                                "🌐 Все каналы"
+                            } else {
+                                "# Текущий канал"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("btn-fts-close")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(AstraTheme::bg_surface())
+                            .text_xs()
+                            .text_color(AstraTheme::accent_danger())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let AppScreen::Workspace(ref mut w) = this.screen {
+                                    w.search_open = false;
+                                    w.search_query.clear();
+                                    w.search_results.clear();
+                                    w.highlighted_message_id = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child("✕"),
+                    ),
+            )
+            .when(!query.trim().is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .max_h(px(170.0))
+                        .overflow_hidden()
+                        .when(results.is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(AstraTheme::text_muted())
+                                    .child("Совпадений в локальном индексе FTS5 не найдено"),
+                            )
+                        })
+                        .children(results.iter().take(6).enumerate().map(|(idx, hit)| {
+                            let target_ch = hit.channel_id.clone();
+                            let target_mid = hit.id.clone();
+                            let author = if hit.display_name.is_empty() {
+                                hit.user_id.clone()
+                            } else {
+                                hit.display_name.clone()
+                            };
+                            let preview: String = hit.display_text().chars().take(80).collect();
+                            div()
+                                .id(SharedString::from(format!("fts-hit-{idx}")))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(AstraTheme::bg_surface())
+                                .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
+                                .text_xs()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.highlighted_message_id = Some(target_mid.clone());
+                                        w.voice_ui.show_voice_stage = false;
+                                        let eng = w.engine.clone();
+                                        let ch = target_ch.clone();
+                                        cx.global::<TokioBridge>().spawn(async move {
+                                            eng.select_channel(&ch).await;
+                                        });
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(format!("[{}] {}: {preview}", hit.channel_id, author))
+                        })),
+                )
+            })
+    }
+
+    fn render_pins_bar(
+        &self,
+        channel_id: &str,
+        pins: &[PinnedMessageRecord],
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let latest = &pins[0];
+        let summary = format!(
+            "📌 Закреплено ({}): {} — {}",
+            pins.len(),
+            latest.author_name,
+            latest.preview_text.chars().take(70).collect::<String>()
+        );
+
+        div()
+            .px_5()
+            .py_2()
+            .bg(AstraTheme::bg_rail())
+            .border_b_1()
+            .border_color(AstraTheme::border_subtle())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .id("btn-toggle-pins-panel")
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.show_pins_panel = !w.show_pins_panel;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(AstraTheme::accent_tspu_warn())
+                            .child(summary),
+                    )
+                    .child(div().text_xs().text_color(AstraTheme::text_muted()).child(
+                        if expanded {
+                            "▲ Скрыть"
+                        } else {
+                            "▼ Показать все"
+                        },
+                    )),
+            )
+            .when(expanded, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(pins.iter().enumerate().map(|(idx, p)| {
+                            let ch_c = channel_id.to_string();
+                            let mid_c = p.id.clone();
+                            let mid_hl = p.id.clone();
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(AstraTheme::bg_surface())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("pin-jump-{idx}")))
+                                        .flex_1()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(AstraTheme::text_primary())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let AppScreen::Workspace(ref mut w) = this.screen {
+                                                w.highlighted_message_id = Some(mid_hl.clone());
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(format!("{}: {}", p.author_name, p.preview_text)),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("pin-remove-{idx}")))
+                                        .px_2()
+                                        .py(px(1.0))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(AstraTheme::bg_rail())
+                                        .text_xs()
+                                        .text_color(AstraTheme::accent_danger())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let AppScreen::Workspace(ref w) = this.screen {
+                                                let eng = w.engine.clone();
+                                                let c = ch_c.clone();
+                                                let m = mid_c.clone();
+                                                cx.global::<TokioBridge>().spawn(async move {
+                                                    eng.toggle_pin_message(
+                                                        &c,
+                                                        &m,
+                                                        false,
+                                                        String::new(),
+                                                        String::new(),
+                                                        0,
+                                                    )
+                                                    .await;
+                                                });
+                                            }
+                                        }))
+                                        .child("✕ Открепить"),
+                                )
+                        })),
+                )
+            })
+    }
+
+    fn render_poll_card(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        poll: &NexusPoll,
+        me_user_id: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let total_votes = poll
+            .total_votes
+            .max(poll.options.iter().map(|o| o.count).sum());
+        let is_closed = poll.closed;
+
+        div()
+            .p_3()
+            .rounded_lg()
+            .bg(AstraTheme::bg_rail())
+            .border_1()
+            .border_color(AstraTheme::accent_primary())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(AstraTheme::text_primary())
+                            .child(format!("📊 {}", poll.question)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if is_closed {
+                                AstraTheme::accent_danger()
+                            } else {
+                                AstraTheme::text_muted()
+                            })
+                            .child(if is_closed {
+                                format!("Закрыт • {total_votes} гол.")
+                            } else if poll.multiple {
+                                format!("Несколько ответов • {total_votes} гол.")
+                            } else {
+                                format!("Опрос • {total_votes} гол.")
+                            }),
+                    ),
+            )
+            .children(poll.options.iter().enumerate().map(|(o_idx, opt)| {
+                let pct = if total_votes > 0 {
+                    ((u64::from(opt.count) * 100) / u64::from(total_votes)) as u32
+                } else {
+                    0
+                };
+                let voted_by_me = poll.my_option_ids.iter().any(|id| id == &opt.id)
+                    || opt.voter_ids.iter().any(|u| u == me_user_id);
+
+                let ch_c = channel_id.to_string();
+                let mid_c = message_id.to_string();
+                let pid_c = if poll.id.is_empty() {
+                    None
+                } else {
+                    Some(poll.id.clone())
+                };
+                let opt_id = opt.id.clone();
+                let multiple = poll.multiple;
+                let current_mine: Vec<String> = poll
+                    .options
+                    .iter()
+                    .filter(|o| {
+                        poll.my_option_ids.iter().any(|id| id == &o.id)
+                            || o.voter_ids.iter().any(|u| u == me_user_id)
+                    })
+                    .map(|o| o.id.clone())
+                    .collect();
+
+                div()
+                    .id(SharedString::from(format!("poll-{message_id}-{o_idx}")))
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if voted_by_me {
+                        AstraTheme::bg_active_item()
+                    } else {
+                        AstraTheme::bg_surface()
+                    })
+                    .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
+                    .border_1()
+                    .border_color(if voted_by_me {
+                        AstraTheme::accent_e2ee()
+                    } else {
+                        AstraTheme::border_subtle()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_closed {
+                            return;
+                        }
+                        if let AppScreen::Workspace(ref w) = this.screen {
+                            let next_ids = if multiple {
+                                let mut set = current_mine.clone();
+                                if let Some(pos) = set.iter().position(|id| id == &opt_id) {
+                                    set.remove(pos);
+                                } else {
+                                    set.push(opt_id.clone());
+                                }
+                                set
+                            } else if voted_by_me {
+                                Vec::new()
+                            } else {
+                                vec![opt_id.clone()]
+                            };
+                            let eng = w.engine.clone();
+                            let c = ch_c.clone();
+                            let m = mid_c.clone();
+                            let p = pid_c.clone();
+                            let tx = cx.global::<TokioBridge>().sender();
+                            cx.global::<TokioBridge>().spawn(async move {
+                                if let Err(err) =
+                                    eng.vote_poll(&c, &m, p.as_deref(), next_ids).await
+                                {
+                                    let _ = tx
+                                        .send(DesktopCoreEvent::StatusNotice(format!(
+                                            "Ошибка голосования: {err}"
+                                        )))
+                                        .await;
+                                }
+                            });
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(div().text_color(AstraTheme::text_primary()).child(
+                                if voted_by_me {
+                                    format!("✓ {}", opt.text)
+                                } else {
+                                    opt.text.clone()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_color(AstraTheme::text_secondary())
+                                    .child(format!("{} ({pct}%)", opt.count)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(4.0))
+                            .w_full()
+                            .rounded_full()
+                            .bg(AstraTheme::bg_rail())
+                            .child(
+                                div()
+                                    .h(px(4.0))
+                                    .w(px((pct as f32) * 2.2))
+                                    .rounded_full()
+                                    .bg(if voted_by_me {
+                                        AstraTheme::accent_e2ee()
+                                    } else {
+                                        AstraTheme::accent_primary()
+                                    }),
+                            ),
+                    )
+            }))
+    }
+
+    fn render_safety_number_modal(&self, info: &DmSafetyInfo, cx: &mut Context<Self>) -> gpui::Div {
+        let emojis_line = info.fingerprint.emojis.join("  ");
+        div()
+            .px_5()
+            .py_4()
+            .bg(AstraTheme::bg_sidebar())
+            .border_b_2()
+            .border_color(if info.pin_status.key_changed {
+                AstraTheme::accent_tspu_warn()
+            } else {
+                AstraTheme::accent_e2ee()
+            })
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(AstraTheme::text_primary())
+                            .child(format!(
+                                "🛡️ Код безопасности E2EE (Safety Number) — {}",
+                                info.peer_display_name
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("btn-close-safety-modal")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(AstraTheme::bg_surface())
+                            .text_xs()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let AppScreen::Workspace(ref mut w) = this.screen {
+                                    w.safety_modal = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child("✕ Закрыть"),
+                    ),
+            )
+            .when(info.pin_status.key_changed, |el| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(AstraTheme::bg_rail())
+                        .border_1()
+                        .border_color(AstraTheme::accent_tspu_warn())
+                        .text_xs()
+                        .text_color(AstraTheme::accent_tspu_warn())
+                        .child("⚠️ Внимание: публичный P-256 ключ собеседника изменился! Сверьте код безопасности лично или по звонку."),
+                )
+            })
+            .child(
+                div()
+                    .p_3()
+                    .rounded_xl()
+                    .bg(AstraTheme::bg_rail())
+                    .border_1()
+                    .border_color(AstraTheme::border_subtle())
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_2xl().child(emojis_line))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(AstraTheme::accent_e2ee())
+                            .child(info.fingerprint.formatted_digits.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(AstraTheme::text_muted())
+                            .child("SHA-256(AstraNexus-Safety-v1) • 100% совместимо с Android, iOS и Electron"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if info.pin_status.verified {
+                                AstraTheme::accent_e2ee()
+                            } else {
+                                AstraTheme::text_secondary()
+                            })
+                            .child(if info.pin_status.verified {
+                                "✓ Статус (e2ee_peer_pins): ключ подтверждён вами"
+                            } else {
+                                "○ Статус (e2ee_peer_pins): ключ ещё не подтверждён вручную"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("btn-verify-peer-key")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(AstraTheme::accent_e2ee())
+                            .text_xs()
+                            .text_color(AstraTheme::bg_rail())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_verify_peer_key(cx);
+                            }))
+                            .child(if info.pin_status.verified {
+                                "✓ Подтвердить повторно"
+                            } else {
+                                "✓ Подтвердить ключ собеседника"
+                            }),
+                    ),
             )
     }
 
@@ -3450,7 +4968,13 @@ impl AstraWorkspaceView {
         connection: &VoiceConnectionState,
         local_speaking: bool,
         ping_ms: u32,
+        ptt_mode: bool,
+        ptt_active: bool,
         show_audio_picker: bool,
+        show_screen_picker: bool,
+        capture_sources: &[ScreenCaptureSource],
+        selected_source_id: Option<&str>,
+        capture_process_audio: bool,
         devices: &crate::rtc::audio::AudioDevicesSnapshot,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -3505,6 +5029,153 @@ impl AstraWorkspaceView {
             .border_t_1()
             .border_color(AstraTheme::border_subtle())
             .bg(AstraTheme::bg_rail())
+            // Inline WGC Window/Monitor + WASAPI Process Loopback source picker
+            .when(show_screen_picker, |el| {
+                let selected_is_window = selected_source_id
+                    .and_then(|id| capture_sources.iter().find(|s| s.id == id))
+                    .is_some_and(|s| !s.is_monitor && s.process_id > 0);
+                el.child(
+                    div()
+                        .px_5()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(AstraTheme::border_subtle())
+                        .bg(AstraTheme::bg_sidebar())
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(AstraTheme::text_primary())
+                                        .child("🖥️ Выберите экран или окно игры (WGC + WASAPI Process Loopback)"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("btn-start-screen-capture")
+                                                .px_3()
+                                                .py_1()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .bg(AstraTheme::accent_primary())
+                                                .text_xs()
+                                                .text_color(AstraTheme::text_primary())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.start_selected_screen_share(cx);
+                                                }))
+                                                .child("▶ Начать трансляцию"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-cancel-screen-picker")
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .bg(AstraTheme::bg_surface())
+                                                .text_xs()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let AppScreen::Workspace(ref mut w) =
+                                                        this.screen
+                                                    {
+                                                        w.voice_ui.show_screen_picker = false;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child("✕"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .children(capture_sources.iter().take(12).enumerate().map(
+                                    |(idx, src)| {
+                                        let src_id = src.id.clone();
+                                        let selected = selected_source_id == Some(src.id.as_str());
+                                        let label = if src.is_monitor {
+                                            format!("🖥️ {}", src.title)
+                                        } else {
+                                            format!("🪟 {} (PID {})", src.title, src.process_id)
+                                        };
+                                        div()
+                                            .id(SharedString::from(format!("cap-src-{idx}")))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(if selected {
+                                                AstraTheme::bg_active_item()
+                                            } else {
+                                                AstraTheme::bg_surface()
+                                            })
+                                            .border_1()
+                                            .border_color(if selected {
+                                                AstraTheme::accent_e2ee()
+                                            } else {
+                                                AstraTheme::border_subtle()
+                                            })
+                                            .text_xs()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let AppScreen::Workspace(ref mut w) =
+                                                    this.screen
+                                                {
+                                                    w.voice_ui.selected_capture_source_id =
+                                                        Some(src_id.clone());
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(label)
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("btn-toggle-wasapi-loopback")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(AstraTheme::bg_surface())
+                                .border_1()
+                                .border_color(if capture_process_audio && selected_is_window {
+                                    AstraTheme::accent_e2ee()
+                                } else {
+                                    AstraTheme::border_subtle()
+                                })
+                                .text_xs()
+                                .text_color(if selected_is_window {
+                                    AstraTheme::text_primary()
+                                } else {
+                                    AstraTheme::text_muted()
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.voice_ui.capture_process_audio =
+                                            !w.voice_ui.capture_process_audio;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(if capture_process_audio {
+                                    "☑ 🔊 Захватывать звук выбранного окна/игры (WASAPI Process Loopback, без эха голосов)"
+                                } else {
+                                    "☐ 🔇 Без звука приложения (только видео)"
+                                }),
+                        ),
+                )
+            })
             // Inline microphone / speaker selector panel
             .when(show_audio_picker, |el| {
                 el.child(
@@ -3699,6 +5370,43 @@ impl AstraWorkspaceView {
                                         "🔕 Звук выкл."
                                     } else {
                                         "🎧 Звук"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-voice-ptt-mode")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(if ptt_active {
+                                        AstraTheme::accent_e2ee()
+                                    } else if ptt_mode {
+                                        AstraTheme::bg_active_item()
+                                    } else {
+                                        AstraTheme::bg_surface()
+                                    })
+                                    .border_1()
+                                    .border_color(if ptt_mode {
+                                        AstraTheme::accent_primary()
+                                    } else {
+                                        AstraTheme::border_subtle()
+                                    })
+                                    .text_xs()
+                                    .text_color(if ptt_active {
+                                        AstraTheme::bg_rail()
+                                    } else {
+                                        AstraTheme::text_primary()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_ptt_mode(cx);
+                                    }))
+                                    .child(if ptt_active {
+                                        "⌨️ PTT (ГОВОРЮ)"
+                                    } else if ptt_mode {
+                                        "⌨️ PTT (V)"
+                                    } else {
+                                        "🎙️ VAD"
                                     }),
                             )
                             .child(

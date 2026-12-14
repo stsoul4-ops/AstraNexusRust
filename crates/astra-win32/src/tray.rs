@@ -1,113 +1,176 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::thread::JoinHandle;
 
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIconBuilder};
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, ShowWindow, TranslateMessage, WM_QUIT, WM_USER,
 };
 
 use crate::TrayCommand;
 
-/// Native Windows System Tray controller (`tray-icon` + context menu with Show, Mute, Deafen, Quit)
-/// and window hide/restore helpers so closing the window minimizes to tray cleanly.
+const WM_ASTRA_UPDATE_UNREAD: u32 = WM_USER + 101;
+
+/// Thread-safe (`Send + Sync`) native Windows System Tray controller running `tray-icon`
+/// on a dedicated Win32 message-pump thread (`GetMessageW`) so context menu clicks and
+/// unread badge updates work reliably alongside GPUI's window thread.
 pub struct WindowsTrayController {
-    tray: TrayIcon,
-    id_show: MenuId,
-    id_mute: MenuId,
-    id_deafen: MenuId,
-    id_quit: MenuId,
+    thread_id: u32,
+    unread_count: std::sync::Arc<AtomicU32>,
+    join_handle: Option<JoinHandle<()>>,
 }
 
 impl WindowsTrayController {
-    /// Creates the Windows notification area icon and spawns a lightweight menu event forwarder.
+    /// Creates the Windows notification area icon on a dedicated Win32 message-pump thread
+    /// and returns a channel delivering `TrayCommand` menu activations.
     pub fn create() -> Result<(Self, Receiver<TrayCommand>), String> {
-        let menu = Menu::new();
-        let item_show = MenuItem::new("Открыть Astra Nexus", true, None);
-        let item_mute = MenuItem::new("Микрофон (Mute / Unmute)", true, None);
-        let item_deafen = MenuItem::new("Звук (Deafen / Undeafen)", true, None);
-        let item_quit = MenuItem::new("Выйти из Astra Nexus", true, None);
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let (init_tx, init_rx) = mpsc::channel::<Result<u32, String>>();
+        let unread_count = std::sync::Arc::new(AtomicU32::new(0));
+        let unread_for_thread = unread_count.clone();
 
-        let id_show = item_show.id().clone();
-        let id_mute = item_mute.id().clone();
-        let id_deafen = item_deafen.id().clone();
-        let id_quit = item_quit.id().clone();
-
-        menu.append_items(&[
-            &item_show,
-            &PredefinedMenuItem::separator(),
-            &item_mute,
-            &item_deafen,
-            &PredefinedMenuItem::separator(),
-            &item_quit,
-        ])
-        .map_err(|e| format!("tray menu build failed: {e}"))?;
-
-        let icon = build_astra_tray_icon(false)?;
-        let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip("Astra Nexus")
-            .with_icon(icon)
-            .build()
-            .map_err(|e| format!("TrayIconBuilder failed: {e}"))?;
-
-        let (tx, rx) = mpsc::channel();
-        let s_id = id_show.clone();
-        let m_id = id_mute.clone();
-        let d_id = id_deafen.clone();
-        let q_id = id_quit.clone();
-
-        std::thread::Builder::new()
-            .name("astra-win32-tray-events".into())
+        let join_handle = std::thread::Builder::new()
+            .name("astra-win32-tray".into())
             .spawn(move || {
-                let menu_rx = MenuEvent::receiver();
-                while let Ok(ev) = menu_rx.recv() {
-                    let cmd = if ev.id == s_id {
-                        Some(TrayCommand::ShowOrRestoreWindow)
-                    } else if ev.id == m_id {
-                        Some(TrayCommand::ToggleMute)
-                    } else if ev.id == d_id {
-                        Some(TrayCommand::ToggleDeafen)
-                    } else if ev.id == q_id {
-                        Some(TrayCommand::Quit)
-                    } else {
-                        None
-                    };
-                    if let Some(c) = cmd
-                        && tx.send(c).is_err()
-                    {
-                        break;
+                let tid = unsafe { GetCurrentThreadId() };
+
+                let menu = Menu::new();
+                let item_show = MenuItem::new("Открыть Astra Nexus", true, None);
+                let item_mute = MenuItem::new("Микрофон (Mute / Unmute)", true, None);
+                let item_deafen = MenuItem::new("Звук (Deafen / Undeafen)", true, None);
+                let item_quit = MenuItem::new("Выйти из Astra Nexus", true, None);
+
+                let id_show = item_show.id().clone();
+                let id_mute = item_mute.id().clone();
+                let id_deafen = item_deafen.id().clone();
+                let id_quit = item_quit.id().clone();
+
+                if let Err(e) = menu.append_items(&[
+                    &item_show,
+                    &PredefinedMenuItem::separator(),
+                    &item_mute,
+                    &item_deafen,
+                    &PredefinedMenuItem::separator(),
+                    &item_quit,
+                ]) {
+                    let _ = init_tx.send(Err(format!("tray menu build failed: {e}")));
+                    return;
+                }
+
+                let icon = match build_astra_tray_icon(false) {
+                    Ok(ic) => ic,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let tray = match TrayIconBuilder::new()
+                    .with_menu(Box::new(menu))
+                    .with_tooltip("Astra Nexus")
+                    .with_icon(icon)
+                    .build()
+                {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(format!("TrayIconBuilder failed: {e}")));
+                        return;
+                    }
+                };
+
+                // Forward menu activations cleanly from muda's crossbeam receiver
+                let _ = std::thread::Builder::new()
+                    .name("astra-win32-tray-menu".into())
+                    .spawn(move || {
+                        let menu_rx = MenuEvent::receiver();
+                        while let Ok(ev) = menu_rx.recv() {
+                            let cmd = if ev.id == id_show {
+                                Some(TrayCommand::ShowOrRestoreWindow)
+                            } else if ev.id == id_mute {
+                                Some(TrayCommand::ToggleMute)
+                            } else if ev.id == id_deafen {
+                                Some(TrayCommand::ToggleDeafen)
+                            } else if ev.id == id_quit {
+                                Some(TrayCommand::Quit)
+                            } else {
+                                None
+                            };
+                            if let Some(c) = cmd
+                                && ev_tx.send(c).is_err()
+                            {
+                                break;
+                            }
+                        }
+                    });
+
+                let _ = init_tx.send(Ok(tid));
+
+                unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                        if msg.message == WM_ASTRA_UPDATE_UNREAD {
+                            let unread = unread_for_thread.load(Ordering::Relaxed);
+                            let tip = if unread == 0 {
+                                "Astra Nexus".to_string()
+                            } else {
+                                format!("Astra Nexus ({unread} непрочит.)")
+                            };
+                            let _ = tray.set_tooltip(Some(tip));
+                            if let Ok(ic) = build_astra_tray_icon(unread > 0) {
+                                let _ = tray.set_icon(Some(ic));
+                            }
+                            continue;
+                        }
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
                     }
                 }
+                drop(tray);
             })
-            .map_err(|e| format!("tray event thread failed: {e}"))?;
+            .map_err(|e| format!("failed to spawn tray thread: {e}"))?;
+
+        let thread_id = init_rx
+            .recv()
+            .map_err(|_| "tray thread exited before initialization".to_string())??;
 
         Ok((
             Self {
-                tray,
-                id_show,
-                id_mute,
-                id_deafen,
-                id_quit,
+                thread_id,
+                unread_count,
+                join_handle: Some(join_handle),
             },
-            rx,
+            ev_rx,
         ))
     }
 
     pub fn set_unread_count(&self, unread: u32) {
-        let tip = if unread == 0 {
-            "Astra Nexus".to_string()
-        } else {
-            format!("Astra Nexus ({unread} непрочит.)")
-        };
-        let _ = self.tray.set_tooltip(Some(tip));
-        if let Ok(icon) = build_astra_tray_icon(unread > 0) {
-            let _ = self.tray.set_icon(Some(icon));
+        self.unread_count.store(unread, Ordering::Relaxed);
+        if self.thread_id != 0 {
+            unsafe {
+                PostThreadMessageW(self.thread_id, WM_ASTRA_UPDATE_UNREAD, 0, 0);
+            }
         }
     }
 
-    pub fn menu_ids(&self) -> (&MenuId, &MenuId, &MenuId, &MenuId) {
-        (&self.id_show, &self.id_mute, &self.id_deafen, &self.id_quit)
+    pub fn stop(&mut self) {
+        if self.thread_id != 0 {
+            unsafe {
+                PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+            }
+            self.thread_id = 0;
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WindowsTrayController {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

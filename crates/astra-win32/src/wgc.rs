@@ -8,7 +8,7 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -16,6 +16,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -27,6 +30,52 @@ use windows::core::{BOOL, Interface, factory};
 
 use crate::{CaptureSourceInfo, CapturedVideoFrame};
 
+/// Enumerates active Windows displays (`HMONITOR`) for full-monitor WGC screen sharing.
+pub fn list_capturable_monitors() -> Vec<CaptureSourceInfo> {
+    let mut results: Vec<CaptureSourceInfo> = Vec::new();
+    let ptr = (&mut results as *mut Vec<CaptureSourceInfo>) as isize;
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(enum_monitors_cb), LPARAM(ptr));
+    }
+    results
+}
+
+unsafe extern "system" fn enum_monitors_cb(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    unsafe {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        let ok = GetMonitorInfoW(hmonitor, &mut info.monitorInfo as *mut MONITORINFO).as_bool();
+        let list = &mut *(lparam.0 as *mut Vec<CaptureSourceInfo>);
+        let idx = list.len() + 1;
+        let title = if ok {
+            let rc = info.monitorInfo.rcMonitor;
+            let w = (rc.right - rc.left).abs();
+            let h = (rc.bottom - rc.top).abs();
+            let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
+            if is_primary {
+                format!("Экран {idx} (Основной, {w}×{h})")
+            } else {
+                format!("Экран {idx} ({w}×{h})")
+            }
+        } else {
+            format!("Экран {idx}")
+        };
+        list.push(CaptureSourceInfo {
+            id: format!("monitor:{}", hmonitor.0 as isize),
+            title,
+            is_monitor: true,
+            process_id: 0,
+            hwnd_raw: hmonitor.0 as isize,
+        });
+        BOOL(1)
+    }
+}
+
 /// Enumerates visible top-level Windows application/game windows along with their `HWND` and `PID`
 /// so the caller can pair Windows Graphics Capture with WASAPI Process Loopback for that exact game!
 pub fn list_capturable_windows() -> Vec<CaptureSourceInfo> {
@@ -36,6 +85,13 @@ pub fn list_capturable_windows() -> Vec<CaptureSourceInfo> {
         let _ = EnumWindows(Some(enum_windows_cb), LPARAM(ptr));
     }
     results
+}
+
+/// Returns all capturable sources: monitors first, followed by visible top-level windows with PIDs.
+pub fn list_all_capture_sources() -> Vec<CaptureSourceInfo> {
+    let mut all = list_capturable_monitors();
+    all.extend(list_capturable_windows());
+    all
 }
 
 unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -87,6 +143,32 @@ impl WgcWindowCapture {
     pub fn start_for_window(
         hwnd_raw: isize,
     ) -> Result<(Self, Receiver<CapturedVideoFrame>), String> {
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| format!("IGraphicsCaptureItemInterop factory failed: {e}"))?;
+        let item: GraphicsCaptureItem = unsafe {
+            interop
+                .CreateForWindow(HWND(hwnd_raw as *mut _))
+                .map_err(|e| format!("WGC CreateForWindow failed: {e}"))?
+        };
+        Self::start_for_item(item)
+    }
+
+    pub fn start_for_monitor(
+        hmonitor_raw: isize,
+    ) -> Result<(Self, Receiver<CapturedVideoFrame>), String> {
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| format!("IGraphicsCaptureItemInterop factory failed: {e}"))?;
+        let item: GraphicsCaptureItem = unsafe {
+            interop
+                .CreateForMonitor(HMONITOR(hmonitor_raw as *mut _))
+                .map_err(|e| format!("WGC CreateForMonitor failed: {e}"))?
+        };
+        Self::start_for_item(item)
+    }
+
+    fn start_for_item(
+        item: GraphicsCaptureItem,
+    ) -> Result<(Self, Receiver<CapturedVideoFrame>), String> {
         let (d3d_device, d3d_ctx) = create_d3d11_device()?;
         let dxgi_device: IDXGIDevice = d3d_device
             .cast()
@@ -98,14 +180,6 @@ impl WgcWindowCapture {
         let winrt_device: IDirect3DDevice = winrt_inspectable
             .cast()
             .map_err(|e| format!("IDirect3DDevice cast failed: {e}"))?;
-
-        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-            .map_err(|e| format!("IGraphicsCaptureItemInterop factory failed: {e}"))?;
-        let item: GraphicsCaptureItem = unsafe {
-            interop
-                .CreateForWindow(HWND(hwnd_raw as *mut _))
-                .map_err(|e| format!("WGC CreateForWindow failed: {e}"))?
-        };
 
         let size = item
             .Size()

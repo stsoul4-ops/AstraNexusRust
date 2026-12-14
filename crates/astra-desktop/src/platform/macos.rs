@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
+use tokio::sync::broadcast;
 
 use crate::platform::{
-    DesktopPlatformHooks, ScreenCaptureCapability, delete_dev_secret_file, read_dev_secret_file,
-    write_dev_secret_file,
+    DesktopPlatformHooks, PlatformEvent, ScreenCaptureCapability, ScreenCaptureSource,
+    delete_dev_secret_file, read_dev_secret_file, write_dev_secret_file,
 };
 
 const KEYCHAIN_SERVICE: &str = "ru.arlekin.astranexus.rust";
@@ -19,6 +20,7 @@ const KEYCHAIN_SERVICE: &str = "ru.arlekin.astranexus.rust";
 pub struct MacOsPlatformHooks {
     data_dir: PathBuf,
     dev_fallback_path: PathBuf,
+    events_tx: broadcast::Sender<PlatformEvent>,
 }
 
 impl MacOsPlatformHooks {
@@ -31,9 +33,11 @@ impl MacOsPlatformHooks {
             .join("Application Support")
             .join("AstraNexusRust");
         let dev_fallback_path = data_dir.join(".dev_secrets.json");
+        let (events_tx, _) = broadcast::channel(16);
         Self {
             data_dir,
             dev_fallback_path,
+            events_tx,
         }
     }
 }
@@ -53,6 +57,28 @@ impl DesktopPlatformHooks for MacOsPlatformHooks {
             supports_system_audio_loopback: true,
             supports_per_window_capture: true,
         }
+    }
+
+    fn subscribe_platform_events(&self) -> broadcast::Receiver<PlatformEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn list_capture_sources(&self) -> Vec<ScreenCaptureSource> {
+        vec![ScreenCaptureSource {
+            id: "monitor:primary".into(),
+            title: "Основной дисплей (macOS)".into(),
+            is_monitor: true,
+            process_id: 0,
+            handle_raw: 0,
+        }]
+    }
+
+    fn launch_verified_update(&self, installer_path: &Path) -> Result<(), String> {
+        std::process::Command::new("open")
+            .arg(installer_path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("open failed: {e}"))
     }
 
     fn protect_secret(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {

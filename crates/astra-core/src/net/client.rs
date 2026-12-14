@@ -15,7 +15,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::models::{
     AppVersionsManifest, AuthLoginRequest, AuthResponse, BackgroundSyncPayload,
     InitialDataResponse, LivekitTokenResponse, MessagesPage, NexusAttachment, NexusMessage,
-    NexusUser, QrInitResponse, QrPollResponse, QrPollStatus, SendMessageRequest,
+    NexusPoll, NexusUser, QrInitResponse, QrPollResponse, QrPollStatus, SendMessageRequest,
     VerifySessionResponse, ViewOnceConsumeResponse,
 };
 use crate::net::chunk::{
@@ -548,6 +548,61 @@ impl AstraHttpClient {
         let body = json!({ "channelId": channel_id });
         self.request_json(Method::POST, "/api/livekit/refresh", Some(&body))
             .await
+    }
+
+    pub async fn vote_poll(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        poll_id: Option<&str>,
+        option_ids: &[String],
+    ) -> CoreResult<Option<NexusPoll>> {
+        let mut body = json!({
+            "channelId": channel_id,
+            "messageId": message_id,
+            "optionIds": option_ids,
+        });
+        if let Some(pid) = poll_id
+            && !pid.is_empty()
+        {
+            body["pollId"] = Value::String(pid.to_string());
+        }
+        if let Some(first) = option_ids.first() {
+            body["optionId"] = Value::String(first.clone());
+        }
+        let val: Value = self
+            .request_json(Method::POST, "/api/polls/vote", Some(&body))
+            .await?;
+        let poll_val = val
+            .get("poll")
+            .cloned()
+            .or_else(|| val.get("message").and_then(|m| m.get("poll")).cloned());
+        Ok(poll_val.and_then(|v| serde_json::from_value::<NexusPoll>(v).ok()))
+    }
+
+    pub async fn close_poll(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        poll_id: Option<&str>,
+    ) -> CoreResult<Option<NexusPoll>> {
+        let mut body = json!({
+            "channelId": channel_id,
+            "messageId": message_id,
+        });
+        if let Some(pid) = poll_id
+            && !pid.is_empty()
+        {
+            body["pollId"] = Value::String(pid.to_string());
+        }
+        let val: Value = self
+            .request_json(Method::POST, "/api/polls/close", Some(&body))
+            .await?;
+        let poll_val = val
+            .get("poll")
+            .cloned()
+            .or_else(|| val.get("message").and_then(|m| m.get("poll")).cloned());
+        Ok(poll_val.and_then(|v| serde_json::from_value::<NexusPoll>(v).ok()))
     }
 
     /// Fetches `/api/app-versions` ONLY from a static trusted origin (NEVER `*.trycloudflare.com`,

@@ -30,14 +30,20 @@ use crate::rtc::audio::{
     spawn_cpal_input_stream, spawn_cpal_output_stream,
 };
 use crate::rtc::{
-    VideoTrackKind, VoiceConnectionState, VoiceEngine, VoiceEngineEvent, VoiceJoinConfig,
-    VoiceParticipantView, bgra_to_render_image,
+    ScreenShareTarget, VideoTrackKind, VoiceConnectionState, VoiceEngine, VoiceEngineEvent,
+    VoiceJoinConfig, VoiceParticipantView, bgra_to_render_image,
 };
 
 struct ActiveSession {
     room: Room,
     room_id: String,
     screen_track_sid: Option<TrackSid>,
+    screen_audio_track_sid: Option<TrackSid>,
+    screen_capture_stop: Option<Arc<AtomicBool>>,
+    #[allow(dead_code)]
+    screen_wgc_guard: Option<SendStreamGuard>,
+    #[allow(dead_code)]
+    screen_audio_guard: Option<SendStreamGuard>,
     #[allow(dead_code)]
     input_stream_handle: Option<SendStreamGuard>,
     #[allow(dead_code)]
@@ -573,6 +579,10 @@ impl VoiceEngine for LiveKitVoiceEngine {
             room,
             room_id: config.room_id,
             screen_track_sid: None,
+            screen_audio_track_sid: None,
+            screen_capture_stop: None,
+            screen_wgc_guard: None,
+            screen_audio_guard: None,
             input_stream_handle: input_guard,
             output_stream_handle: output_guard,
             stop_signal,
@@ -586,7 +596,12 @@ impl VoiceEngine for LiveKitVoiceEngine {
     }
 
     async fn leave_room(&self) -> Result<(), String> {
-        if let Some(sess) = self.session.lock().await.take() {
+        if let Some(mut sess) = self.session.lock().await.take() {
+            if let Some(flag) = sess.screen_capture_stop.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            sess.screen_wgc_guard = None;
+            sess.screen_audio_guard = None;
             sess.stop_signal.store(true, Ordering::SeqCst);
             let _ = sess.room.close().await;
             tracing::info!(room_id = %sess.room_id, "Left LiveKit voice room");
@@ -648,21 +663,34 @@ impl VoiceEngine for LiveKitVoiceEngine {
     async fn set_screen_share_enabled(
         &self,
         enabled: bool,
-        _source_hwnd: Option<isize>,
+        target: Option<ScreenShareTarget>,
     ) -> Result<(), String> {
         let mut guard = self.session.lock().await;
         if let Some(ref mut sess) = *guard {
-            if enabled && sess.screen_track_sid.is_none() {
+            if enabled {
+                // Stop any existing screen capture first before starting a new target
+                if let Some(flag) = sess.screen_capture_stop.take() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                sess.screen_wgc_guard = None;
+                sess.screen_audio_guard = None;
+                if let Some(sid) = sess.screen_track_sid.take() {
+                    let _ = sess.room.local_participant().unpublish_track(&sid).await;
+                }
+                if let Some(sid) = sess.screen_audio_track_sid.take() {
+                    let _ = sess.room.local_participant().unpublish_track(&sid).await;
+                }
+
                 let video_source = NativeVideoSource::new(
                     VideoResolution {
-                        width: 1280,
-                        height: 720,
+                        width: 1920,
+                        height: 1080,
                     },
                     true,
                 );
                 let track = LocalVideoTrack::create_video_track(
                     "screen",
-                    RtcVideoSource::Native(video_source),
+                    RtcVideoSource::Native(video_source.clone()),
                 );
                 let opts = TrackPublishOptions {
                     source: TrackSource::Screenshare,
@@ -683,8 +711,99 @@ impl VoiceEngine for LiveKitVoiceEngine {
                         return Err(format!("ScreenShare publish failed: {err}"));
                     }
                 }
-            } else if !enabled && let Some(sid) = sess.screen_track_sid.take() {
-                let _ = sess.room.local_participant().unpublish_track(&sid).await;
+
+                let cap_stop = Arc::new(AtomicBool::new(false));
+                sess.screen_capture_stop = Some(cap_stop.clone());
+
+                // On Windows: start native WGC (window or monitor) -> SIMD BGRA->I420 -> LiveKit,
+                // and optionally pair WASAPI Process Loopback (48 kHz stereo game audio, zero voice echo!)
+                #[cfg(target_os = "windows")]
+                if let Some(ref tgt) = target {
+                    if tgt.handle_raw != 0 {
+                        match spawn_windows_wgc_pump(
+                            tgt.is_monitor,
+                            tgt.handle_raw,
+                            video_source,
+                            cap_stop.clone(),
+                        ) {
+                            Ok(wgc_guard) => {
+                                sess.screen_wgc_guard = Some(wgc_guard);
+                            }
+                            Err(err) => {
+                                tracing::warn!(%err, "Windows WGC capture start failed");
+                            }
+                        }
+                    }
+
+                    if tgt.capture_process_audio && tgt.process_id > 0 {
+                        let screen_audio_src = NativeAudioSource::new(
+                            AudioSourceOptions {
+                                echo_cancellation: false,
+                                noise_suppression: false,
+                                auto_gain_control: false,
+                            },
+                            VOICE_SAMPLE_RATE,
+                            2,
+                            100,
+                        );
+                        let screen_audio_track = LocalAudioTrack::create_audio_track(
+                            "screen-audio",
+                            RtcAudioSource::Native(screen_audio_src.clone()),
+                        );
+                        let audio_opts = TrackPublishOptions {
+                            source: TrackSource::ScreenshareAudio,
+                            audio_encoding: Some(AudioEncoding {
+                                max_bitrate: 128_000,
+                            }),
+                            dtx: false,
+                            red: true,
+                            ..Default::default()
+                        };
+                        match sess
+                            .room
+                            .local_participant()
+                            .publish_track(LocalTrack::Audio(screen_audio_track), audio_opts)
+                            .await
+                        {
+                            Ok(pub_audio) => {
+                                sess.screen_audio_track_sid = Some(pub_audio.sid());
+                                match spawn_windows_wasapi_loopback_pump(
+                                    tgt.process_id,
+                                    screen_audio_src,
+                                    cap_stop,
+                                ) {
+                                    Ok(aud_guard) => {
+                                        sess.screen_audio_guard = Some(aud_guard);
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            pid = tgt.process_id,
+                                            %err,
+                                            "WASAPI Process Loopback start failed"
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(%err, "ScreenshareAudio publish failed");
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = (&target, &video_source, &cap_stop);
+            } else {
+                if let Some(flag) = sess.screen_capture_stop.take() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                sess.screen_wgc_guard = None;
+                sess.screen_audio_guard = None;
+                if let Some(sid) = sess.screen_track_sid.take() {
+                    let _ = sess.room.local_participant().unpublish_track(&sid).await;
+                }
+                if let Some(sid) = sess.screen_audio_track_sid.take() {
+                    let _ = sess.room.local_participant().unpublish_track(&sid).await;
+                }
             }
         }
 
@@ -698,6 +817,140 @@ impl VoiceEngine for LiveKitVoiceEngine {
         self.emit_event(VoiceEngineEvent::StateChanged(self.state()));
         Ok(())
     }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_wgc_pump(
+    is_monitor: bool,
+    handle_raw: isize,
+    video_source: NativeVideoSource,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<SendStreamGuard, String> {
+    use livekit::webrtc::native::yuv_helper;
+    use livekit::webrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
+
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
+    std::thread::Builder::new()
+        .name("astra-wgc-livekit-pump".into())
+        .spawn(move || {
+            let started = if is_monitor {
+                astra_win32::wgc::WgcWindowCapture::start_for_monitor(handle_raw)
+            } else {
+                astra_win32::wgc::WgcWindowCapture::start_for_window(handle_raw)
+            };
+            match started {
+                Ok((capture, frame_rx)) => {
+                    let _ = init_tx.send(Ok(()));
+                    let mut last_sent = Instant::now() - Duration::from_millis(40);
+                    while !stop_flag.load(Ordering::Relaxed) && stop_rx.try_recv().is_err() {
+                        match frame_rx.recv_timeout(Duration::from_millis(25)) {
+                            Ok(mut frame) => {
+                                // Drain queued frames so we always encode the freshest screen frame (low latency!)
+                                while let Ok(newer) = frame_rx.try_recv() {
+                                    frame = newer;
+                                }
+                                if last_sent.elapsed() < Duration::from_millis(32) {
+                                    continue;
+                                }
+                                let w = frame.width & !1;
+                                let h = frame.height & !1;
+                                if w < 2 || h < 2 {
+                                    continue;
+                                }
+                                let src_stride = frame.width * 4;
+                                if frame.bgra.len() < (src_stride as usize) * (h as usize) {
+                                    continue;
+                                }
+                                let mut i420 = I420Buffer::new(w, h);
+                                let (sy, su, sv) = i420.strides();
+                                let (dy, du, dv) = i420.data_mut();
+                                yuv_helper::argb_to_i420(
+                                    &frame.bgra,
+                                    src_stride,
+                                    dy,
+                                    sy,
+                                    du,
+                                    su,
+                                    dv,
+                                    sv,
+                                    w as i32,
+                                    h as i32,
+                                );
+                                video_source.capture_frame(&VideoFrame {
+                                    rotation: VideoRotation::VideoRotation0,
+                                    buffer: i420,
+                                    timestamp_us: 0,
+                                    frame_metadata: None,
+                                });
+                                last_sent = Instant::now();
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    capture.stop();
+                }
+                Err(err) => {
+                    let _ = init_tx.send(Err(err));
+                }
+            }
+        })
+        .map_err(|e| format!("failed to spawn WGC pump thread: {e}"))?;
+
+    init_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "WGC init timed out".to_string())??;
+    Ok(SendStreamGuard {
+        stop_tx: Some(stop_tx),
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_wasapi_loopback_pump(
+    process_id: u32,
+    audio_source: NativeAudioSource,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<SendStreamGuard, String> {
+    let (mut loopback, audio_rx) =
+        astra_win32::wasapi_loopback::WasapiProcessLoopbackCapture::start(process_id)?;
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let rt_handle = tokio::runtime::Handle::current();
+
+    std::thread::Builder::new()
+        .name(format!("astra-wasapi-livekit-pump-{process_id}"))
+        .spawn(move || {
+            let mut accum: Vec<i16> = Vec::with_capacity(1920);
+            while !stop_flag.load(Ordering::Relaxed) && stop_rx.try_recv().is_err() {
+                match audio_rx.recv_timeout(Duration::from_millis(15)) {
+                    Ok(chunk) => {
+                        let ch = usize::from(chunk.channels.max(1));
+                        let frame_samples = (VOICE_SAMPLE_RATE as usize / 100) * ch;
+                        accum.extend_from_slice(&chunk.pcm_i16);
+                        while accum.len() >= frame_samples {
+                            let slice: Vec<i16> = accum.drain(..frame_samples).collect();
+                            let samples_per_channel = (frame_samples / ch) as u32;
+                            let frame = AudioFrame {
+                                data: Cow::Owned(slice),
+                                sample_rate: VOICE_SAMPLE_RATE,
+                                num_channels: chunk.channels.into(),
+                                samples_per_channel,
+                            };
+                            let _ = rt_handle.block_on(audio_source.capture_frame(&frame));
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            loopback.stop();
+        })
+        .map_err(|e| format!("failed to spawn WASAPI loopback pump thread: {e}"))?;
+
+    Ok(SendStreamGuard {
+        stop_tx: Some(stop_tx),
+    })
 }
 
 fn parse_ice_servers(raw: &[serde_json::Value]) -> Vec<IceServer> {

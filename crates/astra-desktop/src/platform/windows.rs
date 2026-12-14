@@ -4,12 +4,14 @@ use astra_win32::dpapi;
 use astra_win32::hotkeys::WindowsGlobalHotkeyHook;
 use astra_win32::toast;
 use astra_win32::tray::WindowsTrayController;
-use astra_win32::{HotkeyBindings, parse_virtual_key_label};
+use astra_win32::wgc;
+use astra_win32::{GlobalHotkeyEvent, HotkeyBindings, TrayCommand, parse_virtual_key_label};
 use parking_lot::Mutex;
+use tokio::sync::broadcast;
 
 use crate::platform::{
-    DesktopPlatformHooks, ScreenCaptureCapability, delete_dev_secret_file, read_dev_secret_file,
-    write_dev_secret_file,
+    DesktopPlatformHooks, PlatformEvent, ScreenCaptureCapability, ScreenCaptureSource,
+    delete_dev_secret_file, read_dev_secret_file, write_dev_secret_file,
 };
 
 /// Native Windows desktop integration powered by `crates/astra-win32`:
@@ -24,6 +26,7 @@ pub struct WindowsPlatformHooks {
     dev_fallback_path: PathBuf,
     tray: Mutex<Option<WindowsTrayController>>,
     hotkey_hook: Mutex<Option<WindowsGlobalHotkeyHook>>,
+    events_tx: broadcast::Sender<PlatformEvent>,
 }
 
 impl WindowsPlatformHooks {
@@ -32,9 +35,26 @@ impl WindowsPlatformHooks {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         let data_dir = base.join("AstraNexusRust");
+        let (events_tx, _) = broadcast::channel(64);
 
         let tray = match WindowsTrayController::create() {
-            Ok((ctrl, _rx)) => Some(ctrl),
+            Ok((ctrl, rx)) => {
+                let tx = events_tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("astra-tray-bridge".into())
+                    .spawn(move || {
+                        while let Ok(cmd) = rx.recv() {
+                            let ev = match cmd {
+                                TrayCommand::ShowOrRestoreWindow => PlatformEvent::TrayShowWindow,
+                                TrayCommand::ToggleMute => PlatformEvent::TrayToggleMute,
+                                TrayCommand::ToggleDeafen => PlatformEvent::TrayToggleDeafen,
+                                TrayCommand::Quit => PlatformEvent::TrayQuit,
+                            };
+                            let _ = tx.send(ev);
+                        }
+                    });
+                Some(ctrl)
+            }
             Err(err) => {
                 tracing::warn!(%err, "Windows system tray init skipped");
                 None
@@ -42,7 +62,26 @@ impl WindowsPlatformHooks {
         };
 
         let hotkey_hook = match WindowsGlobalHotkeyHook::start(HotkeyBindings::default()) {
-            Ok((hook, _rx)) => Some(hook),
+            Ok((hook, rx)) => {
+                let tx = events_tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("astra-hotkey-bridge".into())
+                    .spawn(move || {
+                        while let Ok(hk) = rx.recv() {
+                            let ev = match hk {
+                                GlobalHotkeyEvent::PushToTalk(down) => {
+                                    PlatformEvent::PushToTalkPressed(down)
+                                }
+                                GlobalHotkeyEvent::ToggleMute => PlatformEvent::HotkeyToggleMute,
+                                GlobalHotkeyEvent::ToggleDeafen => {
+                                    PlatformEvent::HotkeyToggleDeafen
+                                }
+                            };
+                            let _ = tx.send(ev);
+                        }
+                    });
+                Some(hook)
+            }
             Err(err) => {
                 tracing::warn!(%err, "Windows WH_KEYBOARD_LL hook init skipped");
                 None
@@ -55,6 +94,7 @@ impl WindowsPlatformHooks {
             data_dir,
             tray: Mutex::new(tray),
             hotkey_hook: Mutex::new(hotkey_hook),
+            events_tx,
         }
     }
 }
@@ -74,6 +114,30 @@ impl DesktopPlatformHooks for WindowsPlatformHooks {
             supports_system_audio_loopback: true,
             supports_per_window_capture: true,
         }
+    }
+
+    fn subscribe_platform_events(&self) -> broadcast::Receiver<PlatformEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn list_capture_sources(&self) -> Vec<ScreenCaptureSource> {
+        wgc::list_all_capture_sources()
+            .into_iter()
+            .map(|s| ScreenCaptureSource {
+                id: s.id,
+                title: s.title,
+                is_monitor: s.is_monitor,
+                process_id: s.process_id,
+                handle_raw: s.hwnd_raw,
+            })
+            .collect()
+    }
+
+    fn launch_verified_update(&self, installer_path: &Path) -> Result<(), String> {
+        std::process::Command::new(installer_path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Не удалось запустить установщик: {e}"))
     }
 
     fn protect_secret(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {

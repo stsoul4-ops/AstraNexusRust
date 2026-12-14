@@ -2,8 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::models::{
     BackgroundSyncPayload, DeliveryState, DmCallBanner, InitialDataResponse, NexusChannel,
-    NexusMessage, NexusUser, OutboxItem, OutboxState, UserCustomMeta, VoicePeerState,
-    canonicalize_channel_id, make_dm_channel_id, make_saved_channel_id, split_dm_pair,
+    NexusMessage, NexusPoll, NexusUser, OutboxItem, OutboxState, PinnedMessageRecord, ReplyToInfo,
+    UserCustomMeta, VoicePeerState, canonicalize_channel_id, make_dm_channel_id,
+    make_saved_channel_id, split_dm_pair,
 };
 
 pub const TYPING_TTL_MS: i64 = 5_000;
@@ -36,6 +37,7 @@ pub struct AppState {
     pub unread_counts: HashMap<String, u32>,
     pub unread_mentions: HashMap<String, Vec<String>>,
     pub read_receipts: HashMap<String, HashMap<String, i64>>,
+    pub pinned_messages: HashMap<String, Vec<PinnedMessageRecord>>,
     pub typing_by_channel: HashMap<String, HashMap<String, TypingIndicator>>,
     pub voice_states: HashMap<String, Vec<VoicePeerState>>,
     pub active_voice_channel_id: Option<String>,
@@ -170,6 +172,24 @@ pub enum CoreAction {
         message_id: String,
         reactions: HashMap<String, Vec<String>>,
     },
+    ApplyReactionDelta {
+        channel_id: Option<String>,
+        message_id: String,
+        emoji: String,
+        user_id: String,
+        added: bool,
+    },
+    ApplyPinMessage {
+        channel_id: String,
+        message_id: String,
+        pinned: bool,
+        pin: Option<PinnedMessageRecord>,
+    },
+    ApplyPollUpdated {
+        channel_id: Option<String>,
+        message_id: String,
+        poll: NexusPoll,
+    },
     QueueOutgoingMessage {
         client_temp_id: String,
         channel_id: String,
@@ -177,6 +197,7 @@ pub enum CoreAction {
         payload_json: String,
         timestamp_ms: i64,
         is_e2ee: bool,
+        reply_to: Option<ReplyToInfo>,
     },
     OutgoingMessageAcked {
         client_temp_id: String,
@@ -365,6 +386,14 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                         .entry(uid)
                         .and_modify(|cur| *cur = (*cur).max(ts))
                         .or_insert(ts);
+                }
+            }
+
+            state.pinned_messages.clear();
+            for (ch_id, pins) in init.pinned_messages {
+                let canon = canonicalize_channel_id(&ch_id);
+                if !pins.is_empty() {
+                    state.pinned_messages.insert(canon, pins);
                 }
             }
 
@@ -572,6 +601,88 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             }
         }
 
+        CoreAction::ApplyReactionDelta {
+            channel_id,
+            message_id,
+            emoji,
+            user_id,
+            added,
+        } => {
+            let mut apply_to_msg = |msg: &mut NexusMessage| {
+                let map = msg.reactions.get_or_insert_with(HashMap::new);
+                let users = map.entry(emoji.clone()).or_default();
+                if added {
+                    if !users.iter().any(|u| u == &user_id) {
+                        users.push(user_id.clone());
+                    }
+                } else {
+                    users.retain(|u| u != &user_id);
+                    if users.is_empty() {
+                        map.remove(&emoji);
+                    }
+                }
+                effects.push(CoreEffect::PersistMessage(Box::new(msg.clone())));
+            };
+
+            if let Some(ch) = channel_id.filter(|c| !c.trim().is_empty()) {
+                let canon = canonicalize_channel_id(&ch);
+                if let Some(list) = state.messages_by_channel.get_mut(&canon)
+                    && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                {
+                    apply_to_msg(msg);
+                }
+            } else {
+                for list in state.messages_by_channel.values_mut() {
+                    if let Some(msg) = list.iter_mut().find(|m| m.id == message_id) {
+                        apply_to_msg(msg);
+                        break;
+                    }
+                }
+            }
+        }
+
+        CoreAction::ApplyPinMessage {
+            channel_id,
+            message_id,
+            pinned,
+            pin,
+        } => {
+            let canon = canonicalize_channel_id(&channel_id);
+            let entry = state.pinned_messages.entry(canon.clone()).or_default();
+            entry.retain(|p| p.id != message_id);
+            if pinned && let Some(mut rec) = pin {
+                rec.channel_id = canon.clone();
+                entry.insert(0, rec);
+            }
+            if entry.is_empty() {
+                state.pinned_messages.remove(&canon);
+            }
+        }
+
+        CoreAction::ApplyPollUpdated {
+            channel_id,
+            message_id,
+            poll,
+        } => {
+            if let Some(ch) = channel_id.filter(|c| !c.trim().is_empty()) {
+                let canon = canonicalize_channel_id(&ch);
+                if let Some(list) = state.messages_by_channel.get_mut(&canon)
+                    && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                {
+                    msg.poll = Some(poll);
+                    effects.push(CoreEffect::PersistMessage(Box::new(msg.clone())));
+                }
+            } else {
+                for list in state.messages_by_channel.values_mut() {
+                    if let Some(msg) = list.iter_mut().find(|m| m.id == message_id) {
+                        msg.poll = Some(poll);
+                        effects.push(CoreEffect::PersistMessage(Box::new(msg.clone())));
+                        break;
+                    }
+                }
+            }
+        }
+
         CoreAction::QueueOutgoingMessage {
             client_temp_id,
             channel_id,
@@ -579,6 +690,7 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             payload_json,
             timestamp_ms,
             is_e2ee,
+            reply_to,
         } => {
             let canon = canonicalize_channel_id(&channel_id);
             let me_id = state
@@ -612,6 +724,7 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                 decrypted_text: if is_e2ee { Some(text.clone()) } else { None },
                 timestamp: timestamp_ms,
                 client_temp_id: Some(client_temp_id.clone()),
+                reply_to,
                 delivery_state: Some(DeliveryState::Sending),
                 ..Default::default()
             };
@@ -1222,6 +1335,7 @@ mod tests {
                 payload_json: "{}".into(),
                 timestamp_ms: 1000,
                 is_e2ee: false,
+                reply_to: None,
             },
         );
         assert!(

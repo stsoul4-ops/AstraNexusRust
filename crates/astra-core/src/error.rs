@@ -79,3 +79,9 @@ impl From<url::ParseError> for CoreError {
         Self::InvalidUrl(err.to_string())
     }
 }
+
+impl From<std::io::Error> for CoreError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Storage(err.to_string())
+    }
+}

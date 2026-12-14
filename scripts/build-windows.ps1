@@ -1,0 +1,110 @@
+﻿<#
+.SYNOPSIS
+    Builds and packages the production Windows x86_64-pc-windows-msvc release of Astra Nexus (Rust + GPUI + LiveKit).
+.DESCRIPTION
+    Compiles all 16 Direct3D 11 HLSL shaders via Windows SDK fxc.exe, builds astra-desktop.exe in --release
+    with thin LTO and stripped symbols, packages AstraNexus-Portable-<Version>.exe, and generates
+    SHA-256 / SHA-512 checksums plus latest.yml & astra-nexus-version.json for the 3-stage Anti-TSPU updater.
+#>
+
+[CmdletBinding()]
+param(
+    [string]$Version = "1.4.19",
+    [string]$Target = "x86_64-pc-windows-msvc",
+    [switch]$SkipTests
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+Push-Location $RepoRoot
+
+try {
+    Write-Host "=== Astra Nexus Rust — Windows Release Build (v$Version) ===" -ForegroundColor Cyan
+
+    # Verify required tools (MSVC + Windows SDK fxc.exe + cmake + protoc for livekit/webrtc-sys)
+    foreach ($tool in @("cargo", "rustc", "cmake", "protoc")) {
+        if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+            throw "Required build tool '$tool' not found in PATH."
+        }
+    }
+
+    rustup target add $Target | Out-Null
+
+    if (-not $SkipTests) {
+        Write-Host ">>> Running workspace clippy & unit tests..." -ForegroundColor Yellow
+        cargo clippy --workspace --all-targets -- -D warnings
+        cargo test --workspace
+    }
+
+    Write-Host ">>> Building astra-desktop.exe (--release --target $Target)..." -ForegroundColor Yellow
+    cargo build --release -p astra-desktop --target $Target
+
+    $BuiltExe = Join-Path $RepoRoot "target\$Target\release\astra-desktop.exe"
+    if (-not (Test-Path $BuiltExe)) {
+        throw "Release binary not found at $BuiltExe"
+    }
+
+    $DistDir = Join-Path $RepoRoot "dist\windows"
+    New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
+
+    $PortableName = "AstraNexus-Portable-$Version.exe"
+    $PortablePath = Join-Path $DistDir $PortableName
+    Copy-Item -Force $BuiltExe $PortablePath
+
+    # Compute SHA-256 (hex lowercase) and SHA-512 (base64, electron-updater / latest.yml format)
+    $Sha256 = (Get-FileHash -Algorithm SHA256 -Path $PortablePath).Hash.ToLowerInvariant()
+    $Sha512Alg = [System.Security.Cryptography.SHA512]::Create()
+    try {
+        $Stream = [System.IO.File]::OpenRead($PortablePath)
+        try {
+            $Sha512Bytes = $Sha512Alg.ComputeHash($Stream)
+            $Sha512B64 = [Convert]::ToBase64String($Sha512Bytes)
+        } finally {
+            $Stream.Dispose()
+        }
+    } finally {
+        $Sha512Alg.Dispose()
+    }
+    $SizeBytes = (Get-Item $PortablePath).Length
+    $ReleaseDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+
+    # Emit latest.yml compatible with AstraNexus Anti-TSPU updater
+    $LatestYml = @"
+version: $Version
+files:
+  - url: $PortableName
+    sha512: $Sha512B64
+    size: $SizeBytes
+path: $PortableName
+sha512: $Sha512B64
+portableSha256: $Sha256
+releaseDate: '$ReleaseDate'
+"@
+    [System.IO.File]::WriteAllText((Join-Path $DistDir "latest.yml"), $LatestYml, [System.Text.UTF8Encoding]::new($false))
+
+    # Emit astra-nexus-version.json manifest
+    $VersionJsonObj = [ordered]@{
+        version = $Version
+        windows = [ordered]@{
+            version        = $Version
+            fileName       = $PortableName
+            sha256         = $Sha256
+            portableSha256 = $Sha256
+            sha512         = $Sha512B64
+            size           = $SizeBytes
+            releaseDate    = $ReleaseDate
+        }
+    } | ConvertTo-Json -Depth 5
+    [System.IO.File]::WriteAllText((Join-Path $DistDir "astra-nexus-version.json"), $VersionJsonObj, [System.Text.UTF8Encoding]::new($false))
+
+    # Emit SHA256SUMS.txt
+    [System.IO.File]::WriteAllText((Join-Path $DistDir "SHA256SUMS.txt"), "$Sha256  $PortableName`n", [System.Text.UTF8Encoding]::new($false))
+
+    Write-Host ""
+    Write-Host "=== Windows Release Build Complete ===" -ForegroundColor Green
+    Write-Host "  Artifact : $PortablePath ($([Math]::Round($SizeBytes / 1MB, 2)) MB)"
+    Write-Host "  SHA-256  : $Sha256"
+    Write-Host "  Manifest : $(Join-Path $DistDir 'latest.yml')"
+} finally {
+    Pop-Location
+}

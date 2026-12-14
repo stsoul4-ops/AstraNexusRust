@@ -1,0 +1,5 @@
+# Static MSVC CRT (/MT) for Windows builds:
+# 1. Matches LiveKit's prebuilt Windows `webrtc.lib` (compiled with MT_StaticRelease).
+# 2. Produces a self-contained portable `astra-desktop.exe` with zero external VCRUNTIME140.dll dependency.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

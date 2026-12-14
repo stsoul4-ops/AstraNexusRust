@@ -22,12 +22,42 @@ pub struct ScreenCaptureCapability {
     pub supports_per_window_capture: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenCaptureSource {
+    pub id: String,
+    pub title: String,
+    pub is_monitor: bool,
+    pub process_id: u32,
+    pub handle_raw: isize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformEvent {
+    TrayShowWindow,
+    TrayToggleMute,
+    TrayToggleDeafen,
+    TrayQuit,
+    PushToTalkPressed(bool),
+    HotkeyToggleMute,
+    HotkeyToggleDeafen,
+}
+
 /// Isolated OS integration boundary keeping GPUI views 100% free of Win32 / AppKit specifics.
 #[allow(dead_code)]
 pub trait DesktopPlatformHooks: Send + Sync {
     fn platform_name(&self) -> &'static str;
     fn app_data_dir(&self) -> PathBuf;
     fn screen_capture_capability(&self) -> ScreenCaptureCapability;
+
+    /// Stream of OS tray commands and global keyboard hook events (`WH_KEYBOARD_LL` PTT/Mute/Deafen).
+    fn subscribe_platform_events(&self) -> tokio::sync::broadcast::Receiver<PlatformEvent>;
+
+    /// Lists available displays and top-level windows (with `PID` for WASAPI Process Loopback).
+    fn list_capture_sources(&self) -> Vec<ScreenCaptureSource>;
+
+    /// Launches a cryptographically verified (SHA-256) update installer cleanly on the host OS.
+    fn launch_verified_update(&self, installer_path: &Path) -> Result<(), String>;
 
     /// Encrypts/decrypts small secrets via OS secret store (Windows DPAPI / macOS Keychain).
     fn protect_secret(&self, plaintext: &[u8]) -> Result<Vec<u8>, String>;

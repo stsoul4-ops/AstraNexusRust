@@ -72,6 +72,15 @@ pub enum VoiceEngineEvent {
 }
 
 #[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenShareTarget {
+    pub is_monitor: bool,
+    pub handle_raw: isize,
+    pub process_id: u32,
+    pub capture_process_audio: bool,
+}
+
+#[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct VoiceJoinConfig {
     pub room_id: String,
@@ -137,7 +146,7 @@ pub trait VoiceEngine: Send + Sync {
     async fn set_screen_share_enabled(
         &self,
         enabled: bool,
-        source_hwnd: Option<isize>,
+        target: Option<ScreenShareTarget>,
     ) -> Result<(), String>;
 }
 
@@ -274,7 +283,7 @@ impl VoiceEngine for StubVoiceEngine {
     async fn set_screen_share_enabled(
         &self,
         enabled: bool,
-        _source_hwnd: Option<isize>,
+        _target: Option<ScreenShareTarget>,
     ) -> Result<(), String> {
         if let VoiceConnectionState::Connected {
             screen_share_on, ..

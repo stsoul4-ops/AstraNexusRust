@@ -3,17 +3,24 @@ use std::sync::Arc;
 
 use gpui::{RenderImage, Window};
 
+use crate::platform::ScreenCaptureSource;
 use crate::rtc::audio::AudioDevicesSnapshot;
 use crate::rtc::{VideoTrackKind, VoiceConnectionState, VoiceParticipantView};
 
-/// UI state for the active LiveKit voice channel, video/screen streams, and audio device picker.
+/// UI state for the active LiveKit voice channel, video/screen streams, PTT mode, and pickers.
 pub struct VoiceUiState {
     pub connection: VoiceConnectionState,
     pub participants: Vec<VoiceParticipantView>,
     pub local_speaking: bool,
     pub ping_ms: u32,
+    pub ptt_mode: bool,
+    pub ptt_active: bool,
     pub show_voice_stage: bool,
     pub show_audio_picker: bool,
+    pub show_screen_picker: bool,
+    pub capture_sources: Vec<ScreenCaptureSource>,
+    pub selected_capture_source_id: Option<String>,
+    pub capture_process_audio: bool,
     pub audio_devices: AudioDevicesSnapshot,
     pub video_frames: HashMap<(String, VideoTrackKind), Arc<RenderImage>>,
     /// Previous video frames queued for `window.drop_image(...)` on the next GPUI frame so VRAM never leaks.
@@ -27,8 +34,14 @@ impl Default for VoiceUiState {
             participants: Vec::new(),
             local_speaking: false,
             ping_ms: 0,
+            ptt_mode: false,
+            ptt_active: false,
             show_voice_stage: false,
             show_audio_picker: false,
+            show_screen_picker: false,
+            capture_sources: Vec::new(),
+            selected_capture_source_id: None,
+            capture_process_audio: true,
             audio_devices: AudioDevicesSnapshot::default(),
             video_frames: HashMap::new(),
             stale_frames: Vec::new(),

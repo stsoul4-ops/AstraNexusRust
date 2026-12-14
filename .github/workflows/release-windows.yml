@@ -1,0 +1,60 @@
+name: Release Windows (x86_64-pc-windows-msvc)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (semver, e.g. 1.4.19)"
+        required: true
+        default: "1.4.19"
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build & Package astra-desktop.exe (D3D11 + LiveKit + Win32)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout AstraNexusRust
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Install protoc (required by livekit-protocol / webrtc-sys)
+        uses: arduino/setup-protoc@v3
+        with:
+          version: "29.3"
+
+      - name: Cache Cargo & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Build, test, and package Windows portable release
+        shell: pwsh
+        env:
+          RUST_BACKTRACE: "1"
+        run: |
+          $ver = "${{ inputs.version }}"
+          if (-not $ver) {
+            $ver = "${{ github.ref_name }}".TrimStart("v")
+          }
+          .\scripts\build-windows.ps1 -Version $ver
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: astra-nexus-windows-x64
+          path: dist/windows/*
+          if-no-files-found: error
