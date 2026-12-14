@@ -147,10 +147,7 @@ pub struct FfiQrSession {
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiQrPollOutcome {
     Pending,
-    Approved {
-        token: String,
-        user_json: String,
-    },
+    Approved { token: String, user_json: String },
     Expired,
 }
 
@@ -364,7 +361,12 @@ pub fn encrypt_dm_envelope_stateless_json(
     extra_device_pubs: Vec<String>,
 ) -> Result<String, FfiError> {
     let id = identity_from_scalar_or_pkcs8(&private_scalar)?;
-    let env = id.encrypt_dm_text(&plaintext, &peer_pub_b64, &dm_channel_id, &extra_device_pubs)?;
+    let env = id.encrypt_dm_text(
+        &plaintext,
+        &peer_pub_b64,
+        &dm_channel_id,
+        &extra_device_pubs,
+    )?;
     serde_json::to_string(&env).map_err(|e| FfiError::Serialization { msg: e.to_string() })
 }
 
@@ -592,13 +594,7 @@ impl AstraCoreHandle {
             .collect();
         let (status, bytes, active_origin, via_slice) = self
             .http
-            .request_raw_str(
-                &method,
-                &path,
-                body_json.as_deref(),
-                include_auth,
-                &headers,
-            )
+            .request_raw_str(&method, &path, body_json.as_deref(), include_auth, &headers)
             .await?;
         let body = String::from_utf8_lossy(&bytes).to_string();
         Ok(FfiHttpResponse {
@@ -693,18 +689,18 @@ impl AstraCoreHandle {
             });
         }
 
-        let token = resp
-            .token
-            .filter(|t| !t.trim().is_empty())
-            .ok_or_else(|| FfiError::Network {
-                msg: "Сервер не вернул токен сессии".to_string(),
-            })?;
+        let token =
+            resp.token
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| FfiError::Network {
+                    msg: "Сервер не вернул токен сессии".to_string(),
+                })?;
         let user = resp.user.ok_or_else(|| FfiError::Network {
             msg: "Сервер не вернул профиль пользователя".to_string(),
         })?;
 
-        let user_json =
-            serde_json::to_string(&user).map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+        let user_json = serde_json::to_string(&user)
+            .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
         let _ = self.store.set_meta("current_user_json", &user_json);
         let _ = self.store.upsert_users(std::slice::from_ref(&user));
         self.set_bearer_token(Some(token.clone()));
@@ -732,17 +728,17 @@ impl AstraCoreHandle {
             .http
             .register(&display_name, &username, &password, &avatar)
             .await?;
-        let token = resp
-            .token
-            .filter(|t| !t.trim().is_empty())
-            .ok_or_else(|| FfiError::Network {
-                msg: "Сервер не вернул токен после регистрации".to_string(),
-            })?;
+        let token =
+            resp.token
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| FfiError::Network {
+                    msg: "Сервер не вернул токен после регистрации".to_string(),
+                })?;
         let user = resp.user.ok_or_else(|| FfiError::Network {
             msg: "Сервер не вернул профиль пользователя".to_string(),
         })?;
-        let user_json =
-            serde_json::to_string(&user).map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+        let user_json = serde_json::to_string(&user)
+            .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
         let _ = self.store.set_meta("current_user_json", &user_json);
         let _ = self.store.upsert_users(std::slice::from_ref(&user));
         self.set_bearer_token(Some(token.clone()));
@@ -874,7 +870,10 @@ impl AstraCoreHandle {
                 message: "invalid JSON from verify-session".to_string(),
             });
         };
-        let success = obj.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+        let success = obj
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         if success && let Some(user_val) = obj.get("user") {
             let user_json = serde_json::to_string(user_val)
                 .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
@@ -1193,7 +1192,8 @@ impl AstraCoreHandle {
     pub fn upsert_messages_batch_json(&self, messages_json: String) -> Result<u32, FfiError> {
         let raw_msgs: Vec<NexusMessage> = serde_json::from_str(&messages_json)
             .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
-        let normalized: Vec<NexusMessage> = raw_msgs.into_iter().map(NexusMessage::normalize).collect();
+        let normalized: Vec<NexusMessage> =
+            raw_msgs.into_iter().map(NexusMessage::normalize).collect();
         let count = normalized.len() as u32;
         self.store.upsert_messages(&normalized)?;
         Ok(count)
@@ -1537,7 +1537,10 @@ mod tests {
             )
             .unwrap();
         assert!(p2.key_changed);
-        assert_eq!(p2.previous_key.as_deref(), Some(bob.public_key_b64.as_str()));
+        assert_eq!(
+            p2.previous_key.as_deref(),
+            Some(bob.public_key_b64.as_str())
+        );
 
         handle
             .trust_e2ee_peer_pin(
@@ -1548,20 +1551,14 @@ mod tests {
             )
             .unwrap();
         let p3 = handle
-            .inspect_e2ee_peer_pin(
-                "usr_1".into(),
-                "usr_2".into(),
-                bob_rotated.public_key_b64,
-            )
+            .inspect_e2ee_peer_pin("usr_1".into(), "usr_2".into(), bob_rotated.public_key_b64)
             .unwrap();
         assert!(!p3.key_changed);
         assert!(p3.verified);
 
         // 5. Batch SQLite WAL + FTS5 + Outbox + meta
         handle
-            .upsert_channels_batch_json(
-                r#"[{"id":"general","name":"Общий","type":"text"}]"#.into(),
-            )
+            .upsert_channels_batch_json(r#"[{"id":"general","name":"Общий","type":"text"}]"#.into())
             .unwrap();
         handle
             .upsert_messages_batch_json(

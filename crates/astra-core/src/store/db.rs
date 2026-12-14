@@ -384,7 +384,11 @@ impl LocalStore {
         Ok(out)
     }
 
-    pub fn list_messages_raw_json(&self, channel_id: &str, limit: usize) -> CoreResult<Vec<String>> {
+    pub fn list_messages_raw_json(
+        &self,
+        channel_id: &str,
+        limit: usize,
+    ) -> CoreResult<Vec<String>> {
         let canon = canonicalize_channel_id(channel_id);
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(

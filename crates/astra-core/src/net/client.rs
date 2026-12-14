@@ -488,7 +488,8 @@ impl AstraHttpClient {
             )
             .await?;
         if let Ok(parsed) = serde_json::from_slice::<AuthResponse>(&bytes) {
-            if (200..300).contains(&status) && parsed.token.as_deref().is_some_and(|t| !t.is_empty())
+            if (200..300).contains(&status)
+                && parsed.token.as_deref().is_some_and(|t| !t.is_empty())
             {
                 if let Some(ref tok) = parsed.token {
                     self.set_bearer_token(Some(tok.clone()));
