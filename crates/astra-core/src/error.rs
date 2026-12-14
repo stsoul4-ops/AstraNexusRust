@@ -1,0 +1,81 @@
+use thiserror::Error;
+
+pub type CoreResult<T> = Result<T, CoreError>;
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("network error: {0}")]
+    Network(String),
+
+    #[error("TLS error: {0}")]
+    Tls(String),
+
+    #[error("invalid URL: {0}")]
+    InvalidUrl(String),
+
+    #[error("untrusted host: {0}")]
+    UntrustedHost(String),
+
+    #[error("HTTP {status}: {body}")]
+    HttpStatus { status: u16, body: String },
+
+    #[error("unauthorized (HTTP 401)")]
+    Unauthorized,
+
+    #[error("account banned: {0}")]
+    Banned(String),
+
+    #[error("invalid sliced response: {0}")]
+    SlicedEnvelope(String),
+
+    #[error("size limit exceeded: {actual} > {limit} bytes")]
+    SizeLimitExceeded { actual: usize, limit: usize },
+
+    #[error("crypto error: {0}")]
+    Crypto(String),
+
+    #[error("invalid base64: {0}")]
+    InvalidBase64(String),
+
+    #[error("invalid P-256 public key: {0}")]
+    InvalidPublicKey(String),
+
+    #[error("E2EE decryption failed: {0}")]
+    DecryptionFailed(String),
+
+    #[error("storage error: {0}")]
+    Storage(String),
+
+    #[error("serialization error: {0}")]
+    Serialization(String),
+
+    #[error("realtime protocol error: {0}")]
+    Protocol(String),
+
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+}
+
+impl From<reqwest::Error> for CoreError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Network(err.to_string())
+    }
+}
+
+impl From<serde_json::Error> for CoreError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Serialization(err.to_string())
+    }
+}
+
+impl From<rusqlite::Error> for CoreError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Storage(err.to_string())
+    }
+}
+
+impl From<url::ParseError> for CoreError {
+    fn from(err: url::ParseError) -> Self {
+        Self::InvalidUrl(err.to_string())
+    }
+}

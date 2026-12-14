@@ -1,0 +1,31 @@
+[package]
+name = "astra-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+# Enable official LiveKit Rust SDK (requires cmake + protoc for webrtc-sys)
+livekit-rtc = ["dep:livekit"]
+
+[dependencies]
+astra-core.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+tokio.workspace = true
+async-channel.workspace = true
+async-trait.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+livekit = { workspace = true, optional = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/astra-core",
+    "crates/astra-ffi",
+    "crates/astra-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Proprietary"
+authors = ["Astra Nexus Team"]
+
+[workspace.dependencies]
+# Internal crates
+astra-core = { path = "crates/astra-core" }
+
+# Async & concurrency
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+futures-util = "0.3"
+async-channel = "2.5"
+async-trait = "0.1"
+parking_lot = "0.12"
+
+# Serialization & errors
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+base64 = "0.22"
+hex = "0.4"
+uuid = { version = "1", features = ["v4"] }
+
+# Networking & TLS (anti-TSPU, direct-IP TLS pinning, DoH, WebSocket)
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "gzip", "deflate", "brotli", "stream", "multipart", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = "1"
+rustls-webpki = "0.103"
+webpki-roots = "1"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+
+# E2EE & AppLock Cryptography (100% byte-compatible with WebCrypto / Android / Apple)
+p256 = { version = "0.14", features = ["ecdh", "getrandom", "pkcs8"] }
+hkdf = "0.13"
+aes-gcm = { version = "0.11", features = ["aes", "alloc", "getrandom"] }
+sha2 = "0.11"
+hmac = "0.13"
+pbkdf2 = { version = "0.13", features = ["hmac", "sha2"] }
+subtle = "2"
+getrandom = "0.3"
+
+# Local SQLite WAL + FTS5 storage
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+# Mobile FFI (Kotlin + Swift bindings)
+uniffi = { version = "0.33", features = ["tokio"] }
+
+# Desktop GPU UI (GPUI 0.3) & Optional LiveKit Rust SDK
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
+livekit = "0.13"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

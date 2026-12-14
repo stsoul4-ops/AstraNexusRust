@@ -1,0 +1,52 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# OS & Editor artifacts
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Windows native & debug artifacts
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+
+# macOS / iOS / Android UniFFI & native build outputs
+*.dylib
+*.so
+*.a
+*.xcframework/
+/generated/
+/dist/
+/build/
+
+# Local SQLite databases, WAL/SHM & test runtime data
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+
+# Secrets & environment files
+.env
+.env.*
+*.pem
+*.key
+*.jks
+*.keystore
+keystore.properties

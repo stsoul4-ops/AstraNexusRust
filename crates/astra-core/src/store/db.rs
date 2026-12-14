@@ -1,0 +1,991 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::error::CoreResult;
+use crate::models::{
+    ChannelSettingsRecord, CloudDraftRecord, NexusChannel, NexusMessage, NexusUser, OutboxItem,
+    OutboxState, canonicalize_channel_id,
+};
+use crate::store::migrations::apply_migrations;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerKeyPinStatus {
+    pub key_changed: bool,
+    pub verified: bool,
+    pub previous_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredChannelRow {
+    pub channel: NexusChannel,
+    pub sort_order: i64,
+    pub last_activity_ms: i64,
+    pub unread_count: u32,
+    pub unread_mentions: Vec<String>,
+    pub settings: Option<ChannelSettingsRecord>,
+}
+
+/// Thread-safe ACID SQLite WAL + FTS5 local cache & outbox store (`rusqlite` bundled).
+/// Replaces legacy flat JSON snapshots + IndexedDB + localStorage across all platforms.
+#[derive(Clone)]
+pub struct LocalStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl LocalStore {
+    pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        apply_migrations(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn open_in_memory() -> CoreResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        apply_migrations(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn schema_version(&self) -> CoreResult<u32> {
+        let conn = self.conn.lock();
+        let v: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        Ok(v)
+    }
+
+    // --- schema_meta ---
+
+    pub fn get_meta(&self, key: &str) -> CoreResult<Option<String>> {
+        let conn = self.conn.lock();
+        let val = conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> CoreResult<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO schema_meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    // --- users ---
+
+    pub fn upsert_users(&self, users: &[NexusUser]) -> CoreResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO users (
+                    id, username, display_name, role, avatar, custom_avatar_url,
+                    e2ee_public_key, e2ee_public_keys_json, last_seen, raw_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                    username = excluded.username,
+                    display_name = excluded.display_name,
+                    role = excluded.role,
+                    avatar = excluded.avatar,
+                    custom_avatar_url = excluded.custom_avatar_url,
+                    e2ee_public_key = excluded.e2ee_public_key,
+                    e2ee_public_keys_json = excluded.e2ee_public_keys_json,
+                    last_seen = COALESCE(excluded.last_seen, users.last_seen),
+                    raw_json = excluded.raw_json",
+            )?;
+            for u in users {
+                let keys_json = serde_json::to_string(&u.e2ee_public_keys)?;
+                let raw_json = serde_json::to_string(u)?;
+                stmt.execute(params![
+                    u.id,
+                    u.username,
+                    u.display_name,
+                    u.role,
+                    u.avatar,
+                    u.custom_avatar_url,
+                    u.e2ee_public_key,
+                    keys_json,
+                    u.last_seen,
+                    raw_json,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_users(&self) -> CoreResult<Vec<NexusUser>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT raw_json FROM users ORDER BY display_name ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row?;
+            if let Ok(u) = serde_json::from_str::<NexusUser>(&raw) {
+                out.push(u);
+            }
+        }
+        Ok(out)
+    }
+
+    // --- channels ---
+
+    pub fn upsert_channels(&self, channels: &[NexusChannel]) -> CoreResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO channels (
+                    id, name, kind, icon, owner_id, sort_order, raw_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    kind = excluded.kind,
+                    icon = excluded.icon,
+                    owner_id = excluded.owner_id,
+                    sort_order = excluded.sort_order,
+                    raw_json = excluded.raw_json",
+            )?;
+            for (idx, ch) in channels.iter().enumerate() {
+                let canon_id = canonicalize_channel_id(&ch.id);
+                let mut ch_norm = ch.clone();
+                ch_norm.id = canon_id.clone();
+                let raw_json = serde_json::to_string(&ch_norm)?;
+                stmt.execute(params![
+                    canon_id,
+                    ch.name,
+                    ch.kind,
+                    ch.icon,
+                    ch.owner_id,
+                    idx as i64,
+                    raw_json,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_channels(&self) -> CoreResult<Vec<StoredChannelRow>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT sort_order, last_activity_ms, unread_count, unread_mentions_json, settings_json, raw_json
+             FROM channels
+             ORDER BY sort_order ASC, last_activity_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, u32>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (sort_order, last_activity_ms, unread_count, mentions_json, settings_json, raw) =
+                row?;
+            if let Ok(channel) = serde_json::from_str::<NexusChannel>(&raw) {
+                let unread_mentions = serde_json::from_str(&mentions_json).unwrap_or_default();
+                let settings = settings_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok());
+                out.push(StoredChannelRow {
+                    channel,
+                    sort_order,
+                    last_activity_ms,
+                    unread_count,
+                    unread_mentions,
+                    settings,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn update_channel_activity(
+        &self,
+        channel_id: &str,
+        timestamp_ms: i64,
+        unread_count: Option<u32>,
+        unread_mentions: Option<&[String]>,
+    ) -> CoreResult<()> {
+        let canon = canonicalize_channel_id(channel_id);
+        let conn = self.conn.lock();
+        if let Some(unread) = unread_count {
+            let mentions_json = match unread_mentions {
+                Some(m) => serde_json::to_string(m)?,
+                None => "[]".to_string(),
+            };
+            conn.execute(
+                "UPDATE channels
+                 SET last_activity_ms = MAX(last_activity_ms, ?2),
+                     unread_count = ?3,
+                     unread_mentions_json = ?4
+                 WHERE id = ?1",
+                params![canon, timestamp_ms, unread, mentions_json],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE channels
+                 SET last_activity_ms = MAX(last_activity_ms, ?2)
+                 WHERE id = ?1",
+                params![canon, timestamp_ms],
+            )?;
+        }
+        Ok(())
+    }
+
+    // --- messages + FTS5 (with strict E2EE / View-Once scrubbing) ---
+
+    pub fn upsert_message(&self, msg: &NexusMessage) -> CoreResult<()> {
+        self.upsert_messages(std::slice::from_ref(msg))
+    }
+
+    pub fn upsert_messages(&self, messages: &[NexusMessage]) -> CoreResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for raw_msg in messages {
+            let canon_ch = canonicalize_channel_id(&raw_msg.channel_id);
+
+            // Enforce monotonic view_once_consumed: never revert a consumed message back to unconsumed!
+            let already_consumed: bool = tx
+                .query_row(
+                    "SELECT view_once_consumed FROM messages WHERE id = ?1",
+                    params![raw_msg.id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(0)
+                != 0;
+
+            let mut prepared = raw_msg.clone();
+            prepared.channel_id = canon_ch.clone();
+            if already_consumed {
+                prepared = prepared.scrub_consumed_view_once(None);
+            }
+            // Security invariant: scrub RAM-only decrypted plaintext, E2EE att metadata & View-Once content.
+            let clean = prepared.scrub_for_offline_storage();
+
+            // If this real server message replaces an optimistic temp row, remove the temp row first.
+            if let Some(ref temp_id) = clean.client_temp_id
+                && temp_id != &clean.id
+            {
+                tx.execute(
+                    "DELETE FROM messages WHERE id = ?1 OR (client_temp_id = ?1 AND id != ?2)",
+                    params![temp_id, clean.id],
+                )?;
+                tx.execute(
+                    "DELETE FROM messages_fts WHERE message_id = ?1",
+                    params![temp_id],
+                )?;
+            }
+
+            let is_e2ee = i32::from(clean.is_e2ee());
+            let is_view_once = i32::from(clean.is_view_once());
+            let vo_consumed =
+                i32::from(clean.view_once_consumed.unwrap_or(false) || already_consumed);
+            let raw_json = serde_json::to_string(&clean)?;
+            let indexed_text = clean.edited_text.as_deref().unwrap_or(&clean.text);
+
+            tx.execute(
+                "INSERT INTO messages (
+                    id, client_temp_id, channel_id, user_id, timestamp, edited_at,
+                    text, view_once, view_once_consumed, expires_at, is_e2ee, raw_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                    client_temp_id = COALESCE(excluded.client_temp_id, messages.client_temp_id),
+                    channel_id = excluded.channel_id,
+                    timestamp = excluded.timestamp,
+                    edited_at = excluded.edited_at,
+                    text = excluded.text,
+                    view_once = MAX(messages.view_once, excluded.view_once),
+                    view_once_consumed = MAX(messages.view_once_consumed, excluded.view_once_consumed),
+                    expires_at = excluded.expires_at,
+                    is_e2ee = excluded.is_e2ee,
+                    raw_json = excluded.raw_json",
+                params![
+                    clean.id,
+                    clean.client_temp_id,
+                    canon_ch,
+                    clean.user_id,
+                    clean.timestamp,
+                    clean.edited_at,
+                    indexed_text,
+                    is_view_once,
+                    vo_consumed,
+                    clean.expires_at,
+                    is_e2ee,
+                    raw_json,
+                ],
+            )?;
+
+            // FTS5 index invariant: NEVER index E2EE or View-Once messages!
+            tx.execute(
+                "DELETE FROM messages_fts WHERE message_id = ?1",
+                params![clean.id],
+            )?;
+            if is_e2ee == 0 && is_view_once == 0 && !indexed_text.trim().is_empty() {
+                tx.execute(
+                    "INSERT INTO messages_fts(message_id, channel_id, text) VALUES (?1, ?2, ?3)",
+                    params![clean.id, canon_ch, indexed_text],
+                )?;
+            }
+
+            tx.execute(
+                "UPDATE channels SET last_activity_ms = MAX(last_activity_ms, ?2) WHERE id = ?1",
+                params![canon_ch, clean.timestamp],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_messages(&self, channel_id: &str, limit: usize) -> CoreResult<Vec<NexusMessage>> {
+        let canon = canonicalize_channel_id(channel_id);
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT raw_json FROM (
+                SELECT raw_json, timestamp FROM messages
+                WHERE channel_id = ?1
+                ORDER BY timestamp DESC
+                LIMIT ?2
+             ) ORDER BY timestamp ASC",
+        )?;
+        let rows = stmt.query_map(params![canon, limit as i64], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row?;
+            if let Ok(m) = serde_json::from_str::<NexusMessage>(&raw) {
+                out.push(m);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_message(&self, message_id: &str) -> CoreResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+        tx.execute(
+            "DELETE FROM messages_fts WHERE message_id = ?1",
+            params![message_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_channel_messages(&self, channel_id: &str) -> CoreResult<()> {
+        let canon = canonicalize_channel_id(channel_id);
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM messages WHERE channel_id = ?1", params![canon])?;
+        tx.execute(
+            "DELETE FROM messages_fts WHERE channel_id = ?1",
+            params![canon],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Monotonically marks a View-Once message consumed and scrubs its stored payload & FTS entry.
+    pub fn mark_view_once_consumed(
+        &self,
+        message_id: &str,
+        consumed_by: Option<Vec<String>>,
+    ) -> CoreResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let existing_raw: Option<String> = tx
+            .query_row(
+                "SELECT raw_json FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = existing_raw
+            && let Ok(msg) = serde_json::from_str::<NexusMessage>(&raw)
+        {
+            let scrubbed = msg.scrub_consumed_view_once(consumed_by);
+            let next_raw = serde_json::to_string(&scrubbed)?;
+            tx.execute(
+                "UPDATE messages
+                 SET view_once = 1, view_once_consumed = 1, text = ?2, raw_json = ?3
+                 WHERE id = ?1",
+                params![message_id, scrubbed.text, next_raw],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM messages_fts WHERE message_id = ?1",
+            params![message_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Full-text search across non-E2EE, non-View-Once messages using SQLite FTS5.
+    pub fn search_messages_fts(
+        &self,
+        query: &str,
+        channel_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Vec<NexusMessage>> {
+        let clean_q = sanitize_fts_query(query);
+        if clean_q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock();
+        let mut out = Vec::new();
+        if let Some(ch) = channel_id {
+            let canon = canonicalize_channel_id(ch);
+            let mut stmt = conn.prepare(
+                "SELECT m.raw_json
+                 FROM messages_fts f
+                 JOIN messages m ON m.id = f.message_id
+                 WHERE messages_fts MATCH ?1
+                   AND f.channel_id = ?2
+                   AND m.is_e2ee = 0
+                   AND m.view_once = 0
+                 ORDER BY m.timestamp DESC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![clean_q, canon, limit as i64], |r| {
+                r.get::<_, String>(0)
+            })?;
+            for row in rows {
+                if let Ok(m) = serde_json::from_str::<NexusMessage>(&row?) {
+                    out.push(m);
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT m.raw_json
+                 FROM messages_fts f
+                 JOIN messages m ON m.id = f.message_id
+                 WHERE messages_fts MATCH ?1
+                   AND m.is_e2ee = 0
+                   AND m.view_once = 0
+                 ORDER BY m.timestamp DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![clean_q, limit as i64], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                if let Ok(m) = serde_json::from_str::<NexusMessage>(&row?) {
+                    out.push(m);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    // --- outbox (FIFO persistent queue; E2EE plaintext must be kept in RAM only!) ---
+
+    pub fn enqueue_outbox(&self, item: &OutboxItem) -> CoreResult<()> {
+        let canon_ch = canonicalize_channel_id(&item.channel_id);
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO outbox (
+                client_temp_id, channel_id, text, payload_json, state,
+                retry_count, last_error, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(client_temp_id) DO UPDATE SET
+                state = excluded.state,
+                retry_count = excluded.retry_count,
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at",
+            params![
+                item.client_temp_id,
+                canon_ch,
+                item.text,
+                item.payload_json,
+                item.state.as_str(),
+                item.retry_count,
+                item.last_error,
+                item.created_at,
+                item.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_outbox_fifo(&self) -> CoreResult<Vec<OutboxItem>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT client_temp_id, channel_id, text, payload_json, state,
+                    retry_count, last_error, created_at, updated_at
+             FROM outbox
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let state_str: String = r.get(4)?;
+            Ok(OutboxItem {
+                client_temp_id: r.get(0)?,
+                channel_id: r.get(1)?,
+                text: r.get(2)?,
+                payload_json: r.get(3)?,
+                state: OutboxState::parse_str(&state_str),
+                retry_count: r.get(5)?,
+                last_error: r.get(6)?,
+                created_at: r.get(7)?,
+                updated_at: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_outbox_state(
+        &self,
+        client_temp_id: &str,
+        state: OutboxState,
+        retry_count: u32,
+        last_error: Option<&str>,
+        updated_at: i64,
+    ) -> CoreResult<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE outbox
+             SET state = ?2, retry_count = ?3, last_error = ?4, updated_at = ?5
+             WHERE client_temp_id = ?1",
+            params![
+                client_temp_id,
+                state.as_str(),
+                retry_count,
+                last_error,
+                updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_outbox(&self, client_temp_id: &str) -> CoreResult<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM outbox WHERE client_temp_id = ?1",
+            params![client_temp_id],
+        )?;
+        Ok(())
+    }
+
+    // --- read_receipts (monotonic MAX(timestamp)) ---
+
+    pub fn upsert_read_receipt(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        timestamp: i64,
+    ) -> CoreResult<()> {
+        let canon = canonicalize_channel_id(channel_id);
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO read_receipts(channel_id, user_id, timestamp) VALUES (?1, ?2, ?3)
+             ON CONFLICT(channel_id, user_id) DO UPDATE SET
+                timestamp = MAX(read_receipts.timestamp, excluded.timestamp)",
+            params![canon, user_id, timestamp],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_read_receipts(&self, channel_id: &str) -> CoreResult<HashMap<String, i64>> {
+        let canon = canonicalize_channel_id(channel_id);
+        let conn = self.conn.lock();
+        let mut stmt =
+            conn.prepare("SELECT user_id, timestamp FROM read_receipts WHERE channel_id = ?1")?;
+        let rows = stmt.query_map(params![canon], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (uid, ts) = row?;
+            map.insert(uid, ts);
+        }
+        Ok(map)
+    }
+
+    // --- drafts (NEVER persisted for E2EE channels!) ---
+
+    pub fn save_draft(
+        &self,
+        channel_id: &str,
+        draft: &CloudDraftRecord,
+        is_e2ee_channel: bool,
+    ) -> CoreResult<()> {
+        let canon = canonicalize_channel_id(channel_id);
+        let conn = self.conn.lock();
+        if is_e2ee_channel || draft.text.trim().is_empty() {
+            conn.execute("DELETE FROM drafts WHERE channel_id = ?1", params![canon])?;
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT INTO drafts(channel_id, text, reply_to_id, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(channel_id) DO UPDATE SET
+                text = excluded.text,
+                reply_to_id = excluded.reply_to_id,
+                updated_at = excluded.updated_at",
+            params![canon, draft.text, draft.reply_to_id, draft.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_draft(&self, channel_id: &str) -> CoreResult<Option<CloudDraftRecord>> {
+        let canon = canonicalize_channel_id(channel_id);
+        let conn = self.conn.lock();
+        let rec = conn
+            .query_row(
+                "SELECT text, reply_to_id, updated_at FROM drafts WHERE channel_id = ?1",
+                params![canon],
+                |r| {
+                    Ok(CloudDraftRecord {
+                        text: r.get(0)?,
+                        reply_to_id: r.get(1)?,
+                        updated_at: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    // --- e2ee_peer_pins (Safety Number TOFU / change detection) ---
+
+    pub fn inspect_peer_key_pin(
+        &self,
+        my_user_id: &str,
+        peer_user_id: &str,
+        current_peer_pub: &str,
+        now_ms: i64,
+    ) -> CoreResult<PeerKeyPinStatus> {
+        let clean_pub = current_peer_pub.trim();
+        if my_user_id.is_empty() || peer_user_id.is_empty() || clean_pub.is_empty() {
+            return Ok(PeerKeyPinStatus {
+                key_changed: false,
+                verified: false,
+                previous_key: None,
+            });
+        }
+        let conn = self.conn.lock();
+        let existing: Option<(String, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT last_seen_pub, verified_pub, changed_from_pub
+                 FROM e2ee_peer_pins WHERE my_user_id = ?1 AND peer_user_id = ?2",
+                params![my_user_id, peer_user_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        match existing {
+            None => {
+                conn.execute(
+                    "INSERT INTO e2ee_peer_pins(my_user_id, peer_user_id, last_seen_pub, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![my_user_id, peer_user_id, clean_pub, now_ms],
+                )?;
+                Ok(PeerKeyPinStatus {
+                    key_changed: false,
+                    verified: false,
+                    previous_key: None,
+                })
+            }
+            Some((last_seen, verified_pub, changed_from)) if last_seen != clean_pub => {
+                let prev_key = changed_from.unwrap_or(last_seen);
+                let still_verified = verified_pub.as_deref() == Some(clean_pub);
+                let next_verified = if still_verified {
+                    Some(clean_pub.to_string())
+                } else {
+                    None
+                };
+                conn.execute(
+                    "UPDATE e2ee_peer_pins
+                     SET last_seen_pub = ?3, verified_pub = ?4, changed_from_pub = ?5, updated_at = ?6
+                     WHERE my_user_id = ?1 AND peer_user_id = ?2",
+                    params![
+                        my_user_id,
+                        peer_user_id,
+                        clean_pub,
+                        next_verified,
+                        prev_key,
+                        now_ms
+                    ],
+                )?;
+                Ok(PeerKeyPinStatus {
+                    key_changed: true,
+                    verified: still_verified,
+                    previous_key: Some(prev_key),
+                })
+            }
+            Some((_, verified_pub, changed_from)) => Ok(PeerKeyPinStatus {
+                key_changed: changed_from.is_some(),
+                verified: verified_pub.as_deref() == Some(clean_pub),
+                previous_key: changed_from,
+            }),
+        }
+    }
+
+    pub fn mark_peer_key_verified(
+        &self,
+        my_user_id: &str,
+        peer_user_id: &str,
+        current_peer_pub: &str,
+        now_ms: i64,
+    ) -> CoreResult<()> {
+        let clean_pub = current_peer_pub.trim();
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO e2ee_peer_pins(my_user_id, peer_user_id, last_seen_pub, verified_pub, changed_from_pub, updated_at)
+             VALUES (?1, ?2, ?3, ?3, NULL, ?4)
+             ON CONFLICT(my_user_id, peer_user_id) DO UPDATE SET
+                last_seen_pub = excluded.last_seen_pub,
+                verified_pub = excluded.verified_pub,
+                changed_from_pub = NULL,
+                updated_at = excluded.updated_at",
+            params![my_user_id, peer_user_id, clean_pub, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Logout hygiene: removes user messages, FTS index, outbox, drafts, receipts, and session metadata.
+    pub fn wipe_sensitive_session_data(&self) -> CoreResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM messages;
+             DELETE FROM messages_fts;
+             DELETE FROM outbox;
+             DELETE FROM drafts;
+             DELETE FROM read_receipts;
+             DELETE FROM channels;
+             DELETE FROM users;
+             DELETE FROM schema_meta;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn sanitize_fts_query(raw: &str) -> String {
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .filter_map(|word| {
+            let clean: String = word
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if clean.is_empty() {
+                None
+            } else {
+                Some(format!("{clean}*"))
+            }
+        })
+        .collect();
+    tokens.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{E2eeEnvelope, NexusAttachment};
+
+    #[test]
+    fn wal_migrations_fts5_excludes_e2ee_and_view_once_and_scrubs_on_disk() {
+        let store = LocalStore::open_in_memory().expect("open memory db");
+        assert_eq!(store.schema_version().unwrap(), 1);
+
+        store
+            .upsert_channels(&[NexusChannel {
+                id: "general".into(),
+                name: "Основной".into(),
+                kind: "text".into(),
+                ..Default::default()
+            }])
+            .unwrap();
+
+        let plain_msg = NexusMessage {
+            id: "m1".into(),
+            channel_id: "general".into(),
+            user_id: "usr_1".into(),
+            display_name: "Alice".into(),
+            text: "Astra Rust GPUI migration rocks!".into(),
+            timestamp: 1000,
+            ..Default::default()
+        };
+
+        let e2ee_msg = NexusMessage {
+            id: "m2".into(),
+            channel_id: "dm:usr_1_usr_2".into(),
+            user_id: "usr_1".into(),
+            text: "🔒 Зашифрованное сообщение".into(),
+            decrypted_text: Some("UltraSecretNuclearCode999".into()),
+            timestamp: 2000,
+            e2ee: Some(E2eeEnvelope {
+                alg: "P256-AES256GCM".into(),
+                iv: "aaaa".into(),
+                ct: "bbbb".into(),
+                sender_pub: None,
+                recipient_pub: None,
+                envelopes: None,
+            }),
+            ..Default::default()
+        };
+
+        let vo_msg = NexusMessage {
+            id: "m3".into(),
+            channel_id: "general".into(),
+            user_id: "usr_2".into(),
+            text: "OneTimeSecretCaption777".into(),
+            timestamp: 3000,
+            view_once: Some(true),
+            attachment: Some(NexusAttachment {
+                url: "/uploads/private_vo.jpg".into(),
+                view_once: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        store
+            .upsert_messages(&[plain_msg, e2ee_msg, vo_msg])
+            .unwrap();
+
+        // FTS5 finds normal message
+        let hits = store.search_messages_fts("GPUI", None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "m1");
+
+        // FTS5 NEVER indexes E2EE or View-Once text!
+        assert!(
+            store
+                .search_messages_fts("UltraSecretNuclearCode999", None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_messages_fts("OneTimeSecretCaption777", None, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // On-disk row for E2EE has decrypted_text scrubbed
+        let dm_rows = store.list_messages("dm:usr_2_usr_1", 10).unwrap();
+        assert_eq!(dm_rows.len(), 1);
+        assert!(dm_rows[0].decrypted_text.is_none());
+
+        // Monotonic view_once_consumed: once marked consumed, stale upsert CANNOT un-consume it
+        store
+            .mark_view_once_consumed("m3", Some(vec!["usr_1".into()]))
+            .unwrap();
+        let stale_unconsumed = NexusMessage {
+            id: "m3".into(),
+            channel_id: "general".into(),
+            user_id: "usr_2".into(),
+            text: "Stale unconsumed".into(),
+            timestamp: 3000,
+            view_once: Some(true),
+            view_once_consumed: Some(false),
+            ..Default::default()
+        };
+        store.upsert_message(&stale_unconsumed).unwrap();
+        let gen_rows = store.list_messages("general", 10).unwrap();
+        let m3 = gen_rows.iter().find(|m| m.id == "m3").unwrap();
+        assert_eq!(m3.view_once_consumed, Some(true));
+        assert!(m3.e2ee.is_none());
+    }
+
+    #[test]
+    fn outbox_fifo_draft_e2ee_exclusion_and_monotonic_receipts() {
+        let store = LocalStore::open_in_memory().unwrap();
+
+        store
+            .enqueue_outbox(&OutboxItem {
+                client_temp_id: "tmp_2".into(),
+                channel_id: "general".into(),
+                text: "second".into(),
+                payload_json: "{}".into(),
+                state: OutboxState::Queued,
+                retry_count: 0,
+                last_error: None,
+                created_at: 200,
+                updated_at: 200,
+            })
+            .unwrap();
+        store
+            .enqueue_outbox(&OutboxItem {
+                client_temp_id: "tmp_1".into(),
+                channel_id: "general".into(),
+                text: "first".into(),
+                payload_json: "{}".into(),
+                state: OutboxState::Queued,
+                retry_count: 0,
+                last_error: None,
+                created_at: 100,
+                updated_at: 100,
+            })
+            .unwrap();
+
+        let fifo = store.list_outbox_fifo().unwrap();
+        assert_eq!(fifo.len(), 2);
+        assert_eq!(fifo[0].client_temp_id, "tmp_1");
+        assert_eq!(fifo[1].client_temp_id, "tmp_2");
+
+        // Monotonic read receipts
+        store.upsert_read_receipt("general", "usr_1", 5000).unwrap();
+        store.upsert_read_receipt("general", "usr_1", 3000).unwrap();
+        let receipts = store.list_read_receipts("general").unwrap();
+        assert_eq!(receipts.get("usr_1"), Some(&5000));
+
+        // Drafts refuse to persist for E2EE channels
+        let draft = CloudDraftRecord {
+            text: "secret draft".into(),
+            reply_to_id: None,
+            updated_at: 1234,
+        };
+        store.save_draft("dm:usr_1_usr_2", &draft, true).unwrap();
+        assert!(store.load_draft("dm:usr_1_usr_2").unwrap().is_none());
+        store.save_draft("general", &draft, false).unwrap();
+        assert_eq!(
+            store.load_draft("general").unwrap().unwrap().text,
+            "secret draft"
+        );
+
+        // Peer key TOFU + rotation detection
+        let st1 = store
+            .inspect_peer_key_pin("me", "peer", "PUB_V1", 100)
+            .unwrap();
+        assert!(!st1.key_changed);
+        let st2 = store
+            .inspect_peer_key_pin("me", "peer", "PUB_V2", 200)
+            .unwrap();
+        assert!(st2.key_changed);
+        assert_eq!(st2.previous_key.as_deref(), Some("PUB_V1"));
+        store
+            .mark_peer_key_verified("me", "peer", "PUB_V2", 300)
+            .unwrap();
+        let st3 = store
+            .inspect_peer_key_pin("me", "peer", "PUB_V2", 400)
+            .unwrap();
+        assert!(!st3.key_changed);
+        assert!(st3.verified);
+    }
+}
