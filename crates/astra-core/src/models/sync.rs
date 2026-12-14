@@ -15,9 +15,13 @@ pub struct AuthLoginRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_info: Option<String>,
 }
@@ -57,11 +61,11 @@ pub struct VerifySessionResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QrInitResponse {
-    #[serde(default, alias = "id")]
+    #[serde(default, alias = "id", alias = "token", alias = "qrToken")]
     pub qr_id: String,
     #[serde(default, alias = "code")]
     pub secret: String,
-    #[serde(default)]
+    #[serde(default, alias = "qrPayload")]
     pub payload: String,
     #[serde(default)]
     pub expires_at: Option<i64>,

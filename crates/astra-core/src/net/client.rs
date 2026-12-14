@@ -145,6 +145,123 @@ impl AstraHttpClient {
         Ok(res)
     }
 
+    /// Runs the 2-stage `?probe=18k` -> `/api/ping` mirror race while prioritizing an optional
+    /// user-configured preferred origin (e.g., from Android's Server URL field) at tier 0.
+    pub async fn discover_and_select_mirror_with_preferred(
+        &self,
+        preferred_origin: Option<&str>,
+    ) -> CoreResult<MirrorDiscoveryResult> {
+        let dynamic = self.state.read().dynamic_tunnel_origin.clone();
+        let mut list = default_mirror_candidates(dynamic.as_deref());
+        if let Some(pref) = preferred_origin
+            .map(str::trim)
+            .map(|s| s.trim_end_matches('/'))
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        {
+            list.retain(|c| !c.origin.eq_ignore_ascii_case(pref));
+            list.insert(
+                0,
+                MirrorCandidate {
+                    origin: pref.to_string(),
+                    stagger_ms: 0,
+                },
+            );
+        }
+        self.discover_and_select_mirror(Some(&list)).await
+    }
+
+    pub async fn request_raw_str(
+        &self,
+        method: &str,
+        path: &str,
+        body_json: Option<&str>,
+        include_auth: bool,
+        extra_headers: &[(String, String)],
+    ) -> CoreResult<(u16, Vec<u8>, String, bool)> {
+        let parsed = Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
+            .map_err(|_| CoreError::InvalidArgument(format!("invalid HTTP method: {method}")))?;
+        self.request_raw(parsed, path, body_json, include_auth, extra_headers)
+            .await
+    }
+
+    /// Low-level Anti-TSPU HTTP request that returns `(status, body_bytes, active_origin, via_slice)`
+    /// without converting 4xx/5xx into `CoreError::HttpStatus`, allowing FFI/mobile callers to
+    /// inspect exact backend error payloads and distinguish JSON 401/403 from HTML captive portals.
+    pub async fn request_raw(
+        &self,
+        method: Method,
+        path: &str,
+        body_json: Option<&str>,
+        include_auth: bool,
+        extra_headers: &[(String, String)],
+    ) -> CoreResult<(u16, Vec<u8>, String, bool)> {
+        let (origin, token, use_anti_tspu) = {
+            let st = self.state.read();
+            (
+                st.active_origin.clone(),
+                st.bearer_token.clone(),
+                st.route_16k_capped || is_port_443_or_cloudflare_url(&st.active_origin),
+            )
+        };
+        let url = if path.starts_with("http://") || path.starts_with("https://") {
+            path.to_string()
+        } else {
+            let rel = if path.starts_with('/') {
+                path.to_string()
+            } else {
+                format!("/{path}")
+            };
+            format!("{origin}{rel}")
+        };
+
+        let client = if use_anti_tspu {
+            &self.ephemeral
+        } else {
+            &self.pooled
+        };
+
+        let mut req = client.request(method, &url).timeout(self.timeout);
+        if include_auth
+            && let Some(ref tok) = token
+            && !tok.trim().is_empty()
+        {
+            req = req.bearer_auth(tok);
+        }
+        if use_anti_tspu {
+            req = req
+                .header(HEADER_ASTRA_SLICE, "1")
+                .header("Connection", "close");
+        }
+        for (k, v) in extra_headers {
+            if !k.trim().is_empty() {
+                req = req.header(k.trim(), v.as_str());
+            }
+        }
+        if let Some(body) = body_json {
+            req = req
+                .header("Content-Type", "application/json; charset=utf-8")
+                .body(body.to_string());
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status().as_u16();
+        let bytes = resp.bytes().await?.to_vec();
+        if (200..300).contains(&status)
+            && let Some(envelope) = try_parse_sliced_envelope(&bytes)
+        {
+            let reassembled = reassemble_sliced_response(
+                &self.ephemeral,
+                &origin,
+                if include_auth { token.as_deref() } else { None },
+                envelope,
+                self.timeout,
+            )
+            .await?;
+            return Ok((status, reassembled, origin, true));
+        }
+        Ok((status, bytes, origin, false))
+    }
+
     /// Sends a JSON API request with automatic Anti-TSPU slicing (`X-Astra-Slice: 1` -> 4-worker `/api/slice`).
     pub async fn request_json<T: DeserializeOwned, B: Serialize>(
         &self,
@@ -232,7 +349,7 @@ impl AstraHttpClient {
 
     // --- Typed REST API methods (100% compatible with existing Astra Nexus backend) ---
 
-    /// Authenticates with username + password (+ optional 6-digit TOTP / backup code).
+    /// Authenticates with username + password (+ optional 6-digit TOTP / backup code / tempToken).
     /// Properly preserves `requires2FA: true` even when the server responds with HTTP 401 on wrong TOTP.
     pub async fn login(&self, req: &AuthLoginRequest) -> CoreResult<AuthResponse> {
         let (origin, use_anti_tspu) = {
@@ -242,12 +359,69 @@ impl AstraHttpClient {
                 st.route_16k_capped || is_port_443_or_cloudflare_url(&st.active_origin),
             )
         };
-        let url = format!("{origin}/api/auth/login");
         let client = if use_anti_tspu {
             &self.ephemeral
         } else {
             &self.pooled
         };
+
+        // Fast-path `/api/auth/2fa/verify-login` when `temp_token` + `totp_code` are both supplied
+        // (matching Android `AstraApiClient.loginWith2faSupport`), falling back to `/api/auth/login` on 404.
+        if let (Some(temp_tok), Some(code)) = (
+            req.temp_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            req.totp_code
+                .as_deref()
+                .or(req.code.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            let verify_url = format!("{origin}/api/auth/2fa/verify-login");
+            let verify_body = json!({
+                "tempToken": temp_tok,
+                "code": code,
+                "totp": code,
+                "totpCode": code,
+            });
+            let mut vb = client
+                .post(&verify_url)
+                .json(&verify_body)
+                .timeout(self.timeout);
+            if use_anti_tspu {
+                vb = vb.header("Connection", "close");
+            }
+            if let Ok(vresp) = vb.send().await {
+                let vstatus = vresp.status();
+                if vstatus.as_u16() != 404 {
+                    let vbytes = vresp.bytes().await?.to_vec();
+                    if let Ok(parsed) = serde_json::from_slice::<AuthResponse>(&vbytes) {
+                        if vstatus.is_success() {
+                            if let Some(ref tok) = parsed.token {
+                                self.set_bearer_token(Some(tok.clone()));
+                            }
+                            return Ok(parsed);
+                        }
+                        if parsed.requires_2fa.unwrap_or(false) {
+                            return Ok(parsed);
+                        }
+                        if let Some(err) = parsed.error {
+                            return Err(CoreError::HttpStatus {
+                                status: vstatus.as_u16(),
+                                body: err,
+                            });
+                        }
+                    }
+                    return Err(CoreError::HttpStatus {
+                        status: vstatus.as_u16(),
+                        body: String::from_utf8_lossy(&vbytes).to_string(),
+                    });
+                }
+            }
+        }
+
+        let url = format!("{origin}/api/auth/login");
         let mut builder = client.post(&url).json(req).timeout(self.timeout);
         if use_anti_tspu {
             builder = builder.header("Connection", "close");
@@ -287,6 +461,46 @@ impl AstraHttpClient {
         }
         Err(CoreError::HttpStatus {
             status: status.as_u16(),
+            body: String::from_utf8_lossy(&bytes).to_string(),
+        })
+    }
+
+    pub async fn register(
+        &self,
+        display_name: &str,
+        username: &str,
+        password: &str,
+        avatar: &str,
+    ) -> CoreResult<AuthResponse> {
+        let body = json!({
+            "displayName": display_name.trim(),
+            "username": username.trim().to_ascii_lowercase(),
+            "password": password,
+            "avatar": avatar,
+        });
+        let (status, bytes, _, _) = self
+            .request_raw(
+                Method::POST,
+                "/api/auth/register",
+                Some(&body.to_string()),
+                false,
+                &[],
+            )
+            .await?;
+        if let Ok(parsed) = serde_json::from_slice::<AuthResponse>(&bytes) {
+            if (200..300).contains(&status) && parsed.token.as_deref().is_some_and(|t| !t.is_empty())
+            {
+                if let Some(ref tok) = parsed.token {
+                    self.set_bearer_token(Some(tok.clone()));
+                }
+                return Ok(parsed);
+            }
+            if let Some(err) = parsed.error {
+                return Err(CoreError::HttpStatus { status, body: err });
+            }
+        }
+        Err(CoreError::HttpStatus {
+            status,
             body: String::from_utf8_lossy(&bytes).to_string(),
         })
     }
@@ -338,24 +552,38 @@ impl AstraHttpClient {
             .await?;
         res.qr_id = res.qr_id.trim().to_string();
         res.secret = res.secret.trim().to_string();
-        if res.qr_id.is_empty() || res.secret.is_empty() {
+        res.payload = res.payload.trim().to_string();
+        if res.qr_id.is_empty() && res.payload.is_empty() {
             return Err(CoreError::Protocol(
                 "server returned empty QR login parameters".into(),
             ));
         }
-        if !res.payload.starts_with("astra-qr:") {
-            res.payload = format!("astra-qr:{}:{}", res.qr_id, res.secret);
+        if res.payload.is_empty() {
+            if res.secret.is_empty() {
+                res.payload = format!("astra-qr:{}", res.qr_id);
+            } else {
+                res.payload = format!("astra-qr:{}:{}", res.qr_id, res.secret);
+            }
         }
         Ok(res)
     }
 
     pub async fn poll_qr_login(&self, qr_id: &str, secret: &str) -> CoreResult<QrPollResponse> {
         let origin = self.active_origin();
-        let url = format!(
-            "{origin}/api/auth/qr/poll?qrId={}&secret={}",
-            urlencoding_component(qr_id),
-            urlencoding_component(secret)
-        );
+        let clean_id = qr_id.trim();
+        let clean_secret = secret.trim();
+        let url = if !clean_secret.is_empty() {
+            format!(
+                "{origin}/api/auth/qr/poll?qrId={}&secret={}",
+                urlencoding_component(clean_id),
+                urlencoding_component(clean_secret)
+            )
+        } else {
+            format!(
+                "{origin}/api/auth/qr/status?token={}",
+                urlencoding_component(clean_id)
+            )
+        };
         let resp = self
             .ephemeral
             .get(&url)
@@ -387,6 +615,7 @@ impl AstraHttpClient {
             .to_ascii_lowercase();
         let tok = val
             .get("token")
+            .or_else(|| val.get("authToken"))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
@@ -421,6 +650,39 @@ impl AstraHttpClient {
             token: None,
             user: None,
         })
+    }
+
+    pub async fn approve_qr_login(&self, raw_qr_input: &str) -> CoreResult<String> {
+        let trimmed = raw_qr_input.trim();
+        let stripped = trimmed
+            .strip_prefix("astra-qr:")
+            .or_else(|| trimmed.strip_prefix("astranexus://qr/"))
+            .unwrap_or(trimmed);
+        let mut parts = stripped.splitn(2, ':');
+        let first = parts.next().unwrap_or("").trim();
+        let second = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        if first.is_empty() {
+            return Err(CoreError::InvalidArgument("Некорректный QR-код".into()));
+        }
+        let mut body = json!({
+            "token": first,
+            "qrToken": first,
+            "qrId": first,
+            "code": first,
+        });
+        if let Some(sec) = second {
+            body["secret"] = Value::String(sec.to_string());
+        }
+        let val: Value = self
+            .request_json(Method::POST, "/api/auth/qr/approve", Some(&body))
+            .await?;
+        Ok(val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Вход на устройстве подтверждён!")
+            .to_string())
     }
 
     pub async fn fetch_initial_data(&self) -> CoreResult<InitialDataResponse> {

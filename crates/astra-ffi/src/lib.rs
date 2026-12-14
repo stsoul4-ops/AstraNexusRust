@@ -5,13 +5,20 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use thiserror::Error;
 
-use astra_core::config::is_trusted_static_backend_host;
-use astra_core::crypto::{E2eeIdentity, compute_safety_fingerprint};
-use astra_core::error::CoreError;
-use astra_core::models::{
-    E2eeEnvelope, NexusChannel, NexusMessage, OutboxItem, OutboxState, canonicalize_channel_id,
+use astra_core::auth::{
+    AuthManager, PasswordLoginOutcome, SECRET_KEY_AUTH_TOKEN, SecretStore, SessionRestoreOutcome,
 };
-use astra_core::net::AstraHttpClient;
+use astra_core::config::is_trusted_static_backend_host;
+use astra_core::crypto::{
+    AttachmentEncryptInput, E2eeIdentity, compute_safety_fingerprint, decrypt_attachment_bytes,
+    encrypt_attachment_bytes,
+};
+use astra_core::error::{CoreError, CoreResult};
+use astra_core::models::{
+    AuthLoginRequest, E2eeAttachmentMetaItem, E2eeEnvelope, NexusChannel, NexusMessage, NexusUser,
+    OutboxItem, OutboxState, QrPollStatus, canonicalize_channel_id,
+};
+use astra_core::net::{AstraHttpClient, ChunkedUploadRequest};
 use astra_core::store::LocalStore;
 
 uniffi::setup_scaffolding!();
@@ -30,12 +37,15 @@ pub enum FfiError {
     InvalidArgument { msg: String },
     #[error("unauthorized")]
     Unauthorized,
+    #[error("banned: {msg}")]
+    Banned { msg: String },
 }
 
 impl From<CoreError> for FfiError {
     fn from(err: CoreError) -> Self {
         match err {
             CoreError::Unauthorized => Self::Unauthorized,
+            CoreError::Banned(msg) => Self::Banned { msg },
             CoreError::Crypto(msg)
             | CoreError::InvalidBase64(msg)
             | CoreError::InvalidPublicKey(msg)
@@ -50,6 +60,20 @@ impl From<CoreError> for FfiError {
             },
         }
     }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiHeaderPair {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiHttpResponse {
+    pub status: u16,
+    pub body: String,
+    pub active_origin: String,
+    pub via_slice: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -72,6 +96,101 @@ pub struct FfiSafetyFingerprint {
 pub struct FfiE2eeKeypair {
     pub public_key_b64: String,
     pub private_scalar_bytes: Vec<u8>,
+    pub pkcs8_b64: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiEncryptedAttachment {
+    pub ciphertext: Vec<u8>,
+    pub key_b64: String,
+    pub iv_b64: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPeerPinStatus {
+    pub key_changed: bool,
+    pub verified: bool,
+    pub previous_key: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiAuthResult {
+    pub token: String,
+    pub user_json: String,
+    pub active_origin: String,
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiLoginOutcome {
+    Authenticated {
+        token: String,
+        user_json: String,
+        active_origin: String,
+    },
+    Requires2Fa {
+        message: String,
+        temp_token: Option<String>,
+    },
+    Invalid2Fa {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiQrSession {
+    pub qr_id: String,
+    pub secret: String,
+    pub payload: String,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiQrPollOutcome {
+    Pending,
+    Approved {
+        token: String,
+        user_json: String,
+    },
+    Expired,
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiVerifySessionOutcome {
+    Valid { user_json: String },
+    InvalidToken,
+    Banned { reason: String },
+    NetworkError { message: String },
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiSessionRestoreOutcome {
+    Restored {
+        token: String,
+        user_json: String,
+        initial_data_json: String,
+        contacts_json: String,
+        offline_cached: bool,
+        active_origin: String,
+    },
+    NeedsLogin,
+    Banned {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiChunkUploadResult {
+    pub attachment_json: String,
+    pub e2ee_key_b64: Option<String>,
+    pub e2ee_iv_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiMediaDownloadResult {
+    pub file_path: String,
+    pub mime_type: String,
+    pub bytes_written: u64,
+    pub used_anti_tspu_stepdown: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -102,8 +221,10 @@ pub struct FfiOutboxItem {
     pub client_temp_id: String,
     pub channel_id: String,
     pub text: String,
+    pub payload_json: String,
     pub state: String,
     pub retry_count: u32,
+    pub last_error: Option<String>,
     pub created_at: i64,
 }
 
@@ -113,9 +234,25 @@ pub enum FfiCoreEvent {
         origin: String,
         route_16k_capped: bool,
     },
+    AuthStateChanged {
+        authenticated: bool,
+        user_id: Option<String>,
+        reason: Option<String>,
+    },
     MessageUpserted {
         channel_id: String,
         message_id: String,
+    },
+    OutboxStatusChanged {
+        client_temp_id: String,
+        channel_id: String,
+        state: String,
+        error: Option<String>,
+    },
+    PeerKeyChanged {
+        peer_user_id: String,
+        previous_pub_b64: String,
+        observed_pub_b64: String,
     },
     ViewOnceConsumed {
         channel_id: String,
@@ -123,7 +260,7 @@ pub enum FfiCoreEvent {
     },
 }
 
-/// Implemented on Android (Android Keystore) and iOS/macOS (Keychain Services).
+/// Implemented on Android (Android Keystore AES-256-GCM) and iOS/macOS (Keychain Services).
 #[uniffi::export(callback_interface)]
 pub trait PlatformSecretStore: Send + Sync {
     fn get_secret(&self, key: String) -> Option<Vec<u8>>;
@@ -143,13 +280,64 @@ pub trait CoreEventListener: Send + Sync {
     fn on_core_event(&self, event: FfiCoreEvent);
 }
 
-#[uniffi::export]
-pub fn generate_e2ee_keypair() -> Result<FfiE2eeKeypair, FfiError> {
-    let id = E2eeIdentity::generate()?;
+struct FfiSecretStoreAdapter {
+    inner: Box<dyn PlatformSecretStore>,
+}
+
+impl SecretStore for FfiSecretStoreAdapter {
+    fn get_secret(&self, key: &str) -> Option<Vec<u8>> {
+        self.inner.get_secret(key.to_string())
+    }
+
+    fn set_secret(&self, key: &str, value: &[u8]) -> CoreResult<()> {
+        if self.inner.set_secret(key.to_string(), value.to_vec()) {
+            Ok(())
+        } else {
+            Err(CoreError::Storage(format!(
+                "platform secret store rejected write for key '{key}'"
+            )))
+        }
+    }
+
+    fn delete_secret(&self, key: &str) -> CoreResult<()> {
+        self.inner.delete_secret(key.to_string());
+        Ok(())
+    }
+}
+
+fn identity_to_ffi(id: &E2eeIdentity) -> Result<FfiE2eeKeypair, FfiError> {
     Ok(FfiE2eeKeypair {
         public_key_b64: id.public_key_base64().to_string(),
         private_scalar_bytes: id.to_raw_private_bytes().to_vec(),
+        pkcs8_b64: id.to_pkcs8_base64()?,
     })
+}
+
+fn identity_from_scalar_or_pkcs8(raw: &[u8]) -> Result<E2eeIdentity, FfiError> {
+    if raw.len() == 32 {
+        return Ok(E2eeIdentity::from_raw_private_bytes(raw)?);
+    }
+    Ok(E2eeIdentity::from_pkcs8_der(raw)?)
+}
+
+// --- Stateless Crypto & Utility Exports ---
+
+#[uniffi::export]
+pub fn generate_e2ee_keypair() -> Result<FfiE2eeKeypair, FfiError> {
+    let id = E2eeIdentity::generate()?;
+    identity_to_ffi(&id)
+}
+
+#[uniffi::export]
+pub fn import_e2ee_keypair_pkcs8(pkcs8_b64: String) -> Result<FfiE2eeKeypair, FfiError> {
+    let id = E2eeIdentity::from_pkcs8_base64(&pkcs8_b64)?;
+    identity_to_ffi(&id)
+}
+
+#[uniffi::export]
+pub fn export_e2ee_keypair_pkcs8(private_scalar: Vec<u8>) -> Result<String, FfiError> {
+    let id = identity_from_scalar_or_pkcs8(&private_scalar)?;
+    Ok(id.to_pkcs8_base64()?)
 }
 
 #[uniffi::export]
@@ -168,6 +356,79 @@ pub fn compute_safety_number(
 }
 
 #[uniffi::export]
+pub fn encrypt_dm_envelope_stateless_json(
+    private_scalar: Vec<u8>,
+    plaintext: String,
+    peer_pub_b64: String,
+    dm_channel_id: String,
+    extra_device_pubs: Vec<String>,
+) -> Result<String, FfiError> {
+    let id = identity_from_scalar_or_pkcs8(&private_scalar)?;
+    let env = id.encrypt_dm_text(&plaintext, &peer_pub_b64, &dm_channel_id, &extra_device_pubs)?;
+    serde_json::to_string(&env).map_err(|e| FfiError::Serialization { msg: e.to_string() })
+}
+
+#[uniffi::export]
+pub fn decrypt_dm_envelope_stateless_json(
+    private_scalar: Vec<u8>,
+    envelope_json: String,
+    dm_channel_id: String,
+    is_own_message: bool,
+    peer_pub_fallback: Option<String>,
+) -> Result<String, FfiError> {
+    let id = identity_from_scalar_or_pkcs8(&private_scalar)?;
+    let env: E2eeEnvelope = serde_json::from_str(&envelope_json)
+        .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+    Ok(id.decrypt_envelope(
+        &env,
+        &dm_channel_id,
+        is_own_message,
+        peer_pub_fallback.as_deref(),
+    )?)
+}
+
+#[uniffi::export]
+pub fn encrypt_attachment_bytes_stateless(
+    plaintext: Vec<u8>,
+) -> Result<FfiEncryptedAttachment, FfiError> {
+    let res = encrypt_attachment_bytes(
+        &plaintext,
+        AttachmentEncryptInput {
+            mime: None,
+            name: None,
+            width: None,
+            height: None,
+            blur: None,
+            spoiler: false,
+        },
+    )?;
+    Ok(FfiEncryptedAttachment {
+        ciphertext: res.ciphertext,
+        key_b64: res.meta.k,
+        iv_b64: res.meta.iv,
+    })
+}
+
+#[uniffi::export]
+pub fn decrypt_attachment_bytes_stateless(
+    ciphertext: Vec<u8>,
+    key_b64: String,
+    iv_b64: String,
+) -> Result<Vec<u8>, FfiError> {
+    let meta = E2eeAttachmentMetaItem {
+        k: key_b64,
+        iv: iv_b64,
+        mime: String::new(),
+        name: String::new(),
+        w: None,
+        h: None,
+        blur: None,
+        spoiler: None,
+    };
+    Ok(decrypt_attachment_bytes(&ciphertext, &meta)?)
+}
+
+#[uniffi::export]
 pub fn canonicalize_astra_channel_id(raw: String) -> String {
     canonicalize_channel_id(&raw)
 }
@@ -177,11 +438,14 @@ pub fn is_trusted_static_update_host(host: String) -> bool {
     is_trusted_static_backend_host(&host)
 }
 
+// --- Stateful Core Handle ---
+
 #[derive(uniffi::Object)]
 pub struct AstraCoreHandle {
     http: AstraHttpClient,
     store: LocalStore,
-    secrets: Box<dyn PlatformSecretStore>,
+    secrets: Arc<FfiSecretStoreAdapter>,
+    auth: AuthManager,
     clock: Box<dyn PlatformClock>,
     listener: Mutex<Option<Box<dyn CoreEventListener>>>,
 }
@@ -201,10 +465,13 @@ impl AstraCoreHandle {
             LocalStore::open(&db_path)?
         };
         let http = AstraHttpClient::new(initial_origin)?;
+        let secret_adapter = Arc::new(FfiSecretStoreAdapter { inner: secrets });
+        let auth = AuthManager::new(http.clone(), store.clone(), secret_adapter.clone());
         Ok(Arc::new(Self {
             http,
             store,
-            secrets,
+            secrets: secret_adapter,
+            auth,
             clock,
             listener: Mutex::new(None),
         }))
@@ -216,13 +483,50 @@ impl AstraCoreHandle {
 
     pub fn set_bearer_token(&self, token: Option<String>) {
         if let Some(ref t) = token {
+            let clean = t.trim();
+            if clean.is_empty() {
+                let _ = self.secrets.delete_secret(SECRET_KEY_AUTH_TOKEN);
+                self.http.set_bearer_token(None);
+                return;
+            }
             let _ = self
                 .secrets
-                .set_secret("astra_auth_token".to_string(), t.as_bytes().to_vec());
+                .set_secret(SECRET_KEY_AUTH_TOKEN, clean.as_bytes());
+            self.http.set_bearer_token(Some(clean.to_string()));
         } else {
-            self.secrets.delete_secret("astra_auth_token".to_string());
+            let _ = self.secrets.delete_secret(SECRET_KEY_AUTH_TOKEN);
+            self.http.set_bearer_token(None);
         }
-        self.http.set_bearer_token(token);
+    }
+
+    /// Synchronizes an already-persisted bearer token into the in-memory HTTP client without
+    /// rewriting AndroidKeyStore (preserves `AND-5`/`AND-7` write minimization).
+    pub fn set_bearer_token_in_memory(&self, token: Option<String>) {
+        let clean = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        self.http.set_bearer_token(clean);
+    }
+
+    pub fn set_active_origin(&self, origin: String) {
+        let clean = origin.trim().trim_end_matches('/').to_string();
+        if clean.is_empty() {
+            return;
+        }
+        self.http.set_active_origin(&clean);
+        let capped = self.http.is_route_16k_capped();
+        let _ = self.store.set_meta("active_origin", &clean);
+        self.emit_event(FfiCoreEvent::TransportUpdated {
+            origin: clean,
+            route_16k_capped: capped,
+        });
+    }
+
+    pub fn set_route_16k_capped(&self, capped: bool) {
+        self.http.set_route_16k_capped(capped);
+        let _ = self
+            .store
+            .set_meta("route_16k_capped", if capped { "1" } else { "0" });
     }
 
     pub fn active_origin(&self) -> String {
@@ -237,8 +541,25 @@ impl AstraCoreHandle {
         Ok(self.store.schema_version()?)
     }
 
-    pub async fn discover_best_mirror(&self) -> Result<FfiMirrorStatus, FfiError> {
-        let res = self.http.discover_and_select_mirror(None).await?;
+    pub fn get_meta(&self, key: String) -> Result<Option<String>, FfiError> {
+        Ok(self.store.get_meta(&key)?)
+    }
+
+    pub fn set_meta(&self, key: String, value: String) -> Result<(), FfiError> {
+        self.store.set_meta(&key, &value)?;
+        Ok(())
+    }
+
+    // --- Anti-TSPU Discovery & HTTP/Slice/Chunk ---
+
+    pub async fn discover_best_mirror(
+        &self,
+        preferred_origin: Option<String>,
+    ) -> Result<FfiMirrorStatus, FfiError> {
+        let res = self
+            .http
+            .discover_and_select_mirror_with_preferred(preferred_origin.as_deref())
+            .await?;
         let _ = self.store.set_meta("active_origin", &res.origin);
         let _ = self.store.set_meta(
             "route_16k_capped",
@@ -257,6 +578,483 @@ impl AstraCoreHandle {
         })
     }
 
+    pub async fn api_request_json(
+        &self,
+        method: String,
+        path: String,
+        body_json: Option<String>,
+        include_auth: bool,
+        extra_headers: Vec<FfiHeaderPair>,
+    ) -> Result<FfiHttpResponse, FfiError> {
+        let headers: Vec<(String, String)> = extra_headers
+            .into_iter()
+            .map(|h| (h.name, h.value))
+            .collect();
+        let (status, bytes, active_origin, via_slice) = self
+            .http
+            .request_raw_str(
+                &method,
+                &path,
+                body_json.as_deref(),
+                include_auth,
+                &headers,
+            )
+            .await?;
+        let body = String::from_utf8_lossy(&bytes).to_string();
+        Ok(FfiHttpResponse {
+            status,
+            body,
+            active_origin,
+            via_slice,
+        })
+    }
+
+    pub async fn background_sync_json(&self, since_ms: i64) -> Result<String, FfiError> {
+        let payload = self.http.background_sync(since_ms).await?;
+        if let Some(ref channels) = payload.channels
+            && !channels.is_empty()
+        {
+            let _ = self.store.upsert_channels(channels);
+        }
+        if !payload.messages.is_empty() {
+            let _ = self.store.upsert_messages(&payload.messages);
+            for m in &payload.messages {
+                self.emit_event(FfiCoreEvent::MessageUpserted {
+                    channel_id: canonicalize_channel_id(&m.channel_id),
+                    message_id: m.id.clone(),
+                });
+            }
+        }
+        for del_id in &payload.deleted_message_ids {
+            let _ = self.store.delete_message(del_id);
+        }
+        for cleared_ch in &payload.cleared_channel_ids {
+            let _ = self.store.clear_channel_messages(cleared_ch);
+        }
+        if payload.server_time > 0 {
+            let _ = self
+                .store
+                .set_meta("last_sync_ms", &payload.server_time.to_string());
+        }
+        serde_json::to_string(&payload).map_err(|e| FfiError::Serialization { msg: e.to_string() })
+    }
+
+    // --- Authentication (Password + 2FA + Register + QR + Session Restore/Logout) ---
+
+    pub async fn login_password(
+        &self,
+        username: String,
+        password: String,
+        totp_code: Option<String>,
+        temp_token: Option<String>,
+        device_info: Option<String>,
+    ) -> Result<FfiLoginOutcome, FfiError> {
+        let clean_user = username.trim().to_ascii_lowercase();
+        if clean_user.is_empty() || password.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "Введите логин и пароль".to_string(),
+            });
+        }
+        let clean_totp = totp_code
+            .map(|c| c.trim().replace([' ', '-'], ""))
+            .filter(|c| !c.is_empty());
+        let clean_temp = temp_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+
+        let req = AuthLoginRequest {
+            username: clean_user,
+            password,
+            totp_code: clean_totp.clone(),
+            totp: clean_totp.clone(),
+            code: clean_totp.clone(),
+            backup_code: None,
+            temp_token: clean_temp,
+            device_info: Some(
+                device_info
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Android • Astra Nexus (Rust Core)".to_string()),
+            ),
+        };
+
+        let resp = self.http.login(&req).await?;
+        if resp.requires_2fa.unwrap_or(false) {
+            let msg = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| "Введите 6-значный код двухфакторной защиты (2FA)".to_string());
+            if clean_totp.is_some() {
+                return Ok(FfiLoginOutcome::Invalid2Fa { message: msg });
+            }
+            return Ok(FfiLoginOutcome::Requires2Fa {
+                message: msg,
+                temp_token: resp.temp_token,
+            });
+        }
+
+        let token = resp
+            .token
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| FfiError::Network {
+                msg: "Сервер не вернул токен сессии".to_string(),
+            })?;
+        let user = resp.user.ok_or_else(|| FfiError::Network {
+            msg: "Сервер не вернул профиль пользователя".to_string(),
+        })?;
+
+        let user_json =
+            serde_json::to_string(&user).map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+        let _ = self.store.set_meta("current_user_json", &user_json);
+        let _ = self.store.upsert_users(std::slice::from_ref(&user));
+        self.set_bearer_token(Some(token.clone()));
+        self.emit_event(FfiCoreEvent::AuthStateChanged {
+            authenticated: true,
+            user_id: Some(user.id),
+            reason: None,
+        });
+
+        Ok(FfiLoginOutcome::Authenticated {
+            token,
+            user_json,
+            active_origin: self.http.active_origin(),
+        })
+    }
+
+    pub async fn register_account(
+        &self,
+        display_name: String,
+        username: String,
+        password: String,
+        avatar: String,
+    ) -> Result<FfiAuthResult, FfiError> {
+        let resp = self
+            .http
+            .register(&display_name, &username, &password, &avatar)
+            .await?;
+        let token = resp
+            .token
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| FfiError::Network {
+                msg: "Сервер не вернул токен после регистрации".to_string(),
+            })?;
+        let user = resp.user.ok_or_else(|| FfiError::Network {
+            msg: "Сервер не вернул профиль пользователя".to_string(),
+        })?;
+        let user_json =
+            serde_json::to_string(&user).map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+        let _ = self.store.set_meta("current_user_json", &user_json);
+        let _ = self.store.upsert_users(std::slice::from_ref(&user));
+        self.set_bearer_token(Some(token.clone()));
+        self.emit_event(FfiCoreEvent::AuthStateChanged {
+            authenticated: true,
+            user_id: Some(user.id),
+            reason: None,
+        });
+        Ok(FfiAuthResult {
+            token,
+            user_json,
+            active_origin: self.http.active_origin(),
+        })
+    }
+
+    pub async fn init_qr_login(&self, device_info: String) -> Result<FfiQrSession, FfiError> {
+        let info = self.http.init_qr_login(&device_info).await?;
+        Ok(FfiQrSession {
+            qr_id: info.qr_id,
+            secret: info.secret,
+            payload: info.payload,
+            expires_at: info.expires_at,
+        })
+    }
+
+    pub async fn poll_qr_login(
+        &self,
+        qr_id: String,
+        secret: String,
+    ) -> Result<FfiQrPollOutcome, FfiError> {
+        let resp = self.http.poll_qr_login(&qr_id, &secret).await?;
+        match resp.status {
+            QrPollStatus::Pending => Ok(FfiQrPollOutcome::Pending),
+            QrPollStatus::Expired => Ok(FfiQrPollOutcome::Expired),
+            QrPollStatus::Approved => {
+                let token = resp.token.ok_or_else(|| FfiError::Network {
+                    msg: "QR approved without token".to_string(),
+                })?;
+                let user = resp.user.ok_or_else(|| FfiError::Network {
+                    msg: "QR approved without user".to_string(),
+                })?;
+                let user_json = serde_json::to_string(&user)
+                    .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+                Ok(FfiQrPollOutcome::Approved { token, user_json })
+            }
+        }
+    }
+
+    pub async fn approve_qr_login(&self, raw_qr_input: String) -> Result<String, FfiError> {
+        Ok(self.http.approve_qr_login(&raw_qr_input).await?)
+    }
+
+    pub async fn verify_session(
+        &self,
+        explicit_token: Option<String>,
+    ) -> Result<FfiVerifySessionOutcome, FfiError> {
+        let tok = explicit_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .or_else(|| self.http.bearer_token())
+            .or_else(|| {
+                self.secrets
+                    .get_secret(SECRET_KEY_AUTH_TOKEN)
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let Some(token) = tok else {
+            return Ok(FfiVerifySessionOutcome::InvalidToken);
+        };
+
+        let body = serde_json::json!({ "token": token }).to_string();
+        let headers = vec![("Authorization".to_string(), format!("Bearer {token}"))];
+        let (status, bytes, _, _) = match self
+            .http
+            .request_raw_str(
+                "POST",
+                "/api/auth/verify-session",
+                Some(&body),
+                false,
+                &headers,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                return Ok(FfiVerifySessionOutcome::NetworkError {
+                    message: err.to_string(),
+                });
+            }
+        };
+
+        let parsed_val: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+        if status == 401 || status == 403 {
+            // Captive-portal / middlebox safety: only treat 401/403 as invalid token if JSON body
+            // came from Astra backend (`error` or `success` present).
+            let Some(obj) = parsed_val.as_ref().and_then(|v| v.as_object()) else {
+                return Ok(FfiVerifySessionOutcome::NetworkError {
+                    message: format!("non-JSON HTTP {status} from middlebox/captive portal"),
+                });
+            };
+            if obj.get("banned").and_then(|v| v.as_bool()).unwrap_or(false)
+                || obj
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|e| e.contains("заблокирован"))
+            {
+                let reason = obj
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Ваш аккаунт заблокирован")
+                    .to_string();
+                return Ok(FfiVerifySessionOutcome::Banned { reason });
+            }
+            if obj.contains_key("error") || obj.contains_key("success") {
+                return Ok(FfiVerifySessionOutcome::InvalidToken);
+            }
+            return Ok(FfiVerifySessionOutcome::NetworkError {
+                message: format!("unexpected HTTP {status} response"),
+            });
+        }
+        if !(200..300).contains(&status) {
+            return Ok(FfiVerifySessionOutcome::NetworkError {
+                message: format!("HTTP {status}"),
+            });
+        }
+        let Some(obj) = parsed_val.as_ref().and_then(|v| v.as_object()) else {
+            return Ok(FfiVerifySessionOutcome::NetworkError {
+                message: "invalid JSON from verify-session".to_string(),
+            });
+        };
+        let success = obj.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+        if success && let Some(user_val) = obj.get("user") {
+            let user_json = serde_json::to_string(user_val)
+                .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+            self.http.set_bearer_token(Some(token));
+            let _ = self.store.set_meta("current_user_json", &user_json);
+            return Ok(FfiVerifySessionOutcome::Valid { user_json });
+        }
+        if obj.contains_key("success") {
+            return Ok(FfiVerifySessionOutcome::InvalidToken);
+        }
+        Ok(FfiVerifySessionOutcome::NetworkError {
+            message: "incomplete verify-session payload".to_string(),
+        })
+    }
+
+    pub async fn restore_session(
+        &self,
+        preferred_origin: Option<String>,
+    ) -> Result<FfiSessionRestoreOutcome, FfiError> {
+        if let Some(pref) = preferred_origin
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        {
+            self.http.set_active_origin(pref);
+        }
+        match self.auth.restore_session().await? {
+            SessionRestoreOutcome::NeedsLogin => {
+                self.emit_event(FfiCoreEvent::AuthStateChanged {
+                    authenticated: false,
+                    user_id: None,
+                    reason: None,
+                });
+                Ok(FfiSessionRestoreOutcome::NeedsLogin)
+            }
+            SessionRestoreOutcome::Banned(reason) => {
+                self.emit_event(FfiCoreEvent::AuthStateChanged {
+                    authenticated: false,
+                    user_id: None,
+                    reason: Some(reason.clone()),
+                });
+                Ok(FfiSessionRestoreOutcome::Banned { reason })
+            }
+            SessionRestoreOutcome::Restored(bundle) => {
+                let user_json = serde_json::to_string(&bundle.user)
+                    .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+                let initial_data_json = serde_json::to_string(&bundle.initial_data)
+                    .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+                let contacts_json = serde_json::to_string(&bundle.contacts)
+                    .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+                self.emit_event(FfiCoreEvent::AuthStateChanged {
+                    authenticated: true,
+                    user_id: Some(bundle.user.id.clone()),
+                    reason: None,
+                });
+                Ok(FfiSessionRestoreOutcome::Restored {
+                    token: bundle.token,
+                    user_json,
+                    initial_data_json,
+                    contacts_json,
+                    offline_cached: bundle.offline_cached,
+                    active_origin: self.http.active_origin(),
+                })
+            }
+        }
+    }
+
+    pub async fn logout_session(&self) -> Result<(), FfiError> {
+        self.auth.logout().await?;
+        self.emit_event(FfiCoreEvent::AuthStateChanged {
+            authenticated: false,
+            user_id: None,
+            reason: Some("logout".to_string()),
+        });
+        Ok(())
+    }
+
+    // --- Anti-TSPU Chunked Media Upload & Download ---
+
+    pub async fn upload_file_chunked(
+        &self,
+        file_path: String,
+        file_name: String,
+        mime_type: String,
+        view_once: bool,
+        encrypt_e2ee: bool,
+    ) -> Result<FfiChunkUploadResult, FfiError> {
+        let raw_bytes = tokio::fs::read(&file_path)
+            .await
+            .map_err(|e| FfiError::Storage {
+                msg: format!("failed to read upload file '{file_path}': {e}"),
+            })?;
+
+        let (upload_bytes, wire_name, wire_mime, e2ee_key_b64, e2ee_iv_b64) = if encrypt_e2ee {
+            let enc = encrypt_attachment_bytes(
+                &raw_bytes,
+                AttachmentEncryptInput {
+                    mime: Some(mime_type.clone()),
+                    name: Some(file_name.clone()),
+                    width: None,
+                    height: None,
+                    blur: None,
+                    spoiler: false,
+                },
+            )?;
+            (
+                enc.ciphertext,
+                "encrypted.bin".to_string(),
+                "application/AstraE2EE".to_string(),
+                Some(enc.meta.k),
+                Some(enc.meta.iv),
+            )
+        } else {
+            (raw_bytes, file_name, mime_type, None, None)
+        };
+
+        let att = self
+            .http
+            .upload_attachment(ChunkedUploadRequest {
+                file_name: &wire_name,
+                mime_type: &wire_mime,
+                data: &upload_bytes,
+                view_once,
+            })
+            .await?;
+
+        let attachment_json = serde_json::to_string(&att)
+            .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+        Ok(FfiChunkUploadResult {
+            attachment_json,
+            e2ee_key_b64,
+            e2ee_iv_b64,
+        })
+    }
+
+    pub async fn download_media_chunked_to_file(
+        &self,
+        url_or_path: String,
+        dest_path: String,
+        preview: bool,
+        max_bytes: u64,
+    ) -> Result<FfiMediaDownloadResult, FfiError> {
+        let rel_path = normalize_media_rel_path(&url_or_path);
+        let dl = self.http.download_media(&rel_path, preview).await?;
+        if max_bytes > 0 && (dl.bytes.len() as u64) > max_bytes {
+            return Err(FfiError::Network {
+                msg: format!(
+                    "media exceeds max_bytes limit ({} > {max_bytes})",
+                    dl.bytes.len()
+                ),
+            });
+        }
+        if let Some(parent) = std::path::Path::new(&dest_path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        let tmp_path = format!("{dest_path}.astra_ffi_tmp");
+        tokio::fs::write(&tmp_path, &dl.bytes)
+            .await
+            .map_err(|e| FfiError::Storage {
+                msg: format!("failed to write media temp file: {e}"),
+            })?;
+        if tokio::fs::rename(&tmp_path, &dest_path).await.is_err() {
+            tokio::fs::write(&dest_path, &dl.bytes)
+                .await
+                .map_err(|e| FfiError::Storage {
+                    msg: format!("failed to persist media file '{dest_path}': {e}"),
+                })?;
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+        }
+        Ok(FfiMediaDownloadResult {
+            file_path: dest_path,
+            mime_type: dl.mime_type,
+            bytes_written: dl.bytes.len() as u64,
+            used_anti_tspu_stepdown: dl.used_anti_tspu_stepdown,
+        })
+    }
+
+    // --- E2EE & TOFU Peer Pins ---
+
     pub fn encrypt_dm_envelope_json(
         &self,
         private_scalar: Vec<u8>,
@@ -265,14 +1063,13 @@ impl AstraCoreHandle {
         dm_channel_id: String,
         extra_device_pubs: Vec<String>,
     ) -> Result<String, FfiError> {
-        let id = E2eeIdentity::from_raw_private_bytes(&private_scalar)?;
-        let env = id.encrypt_dm_text(
-            &plaintext,
-            &peer_pub_b64,
-            &dm_channel_id,
-            &extra_device_pubs,
-        )?;
-        serde_json::to_string(&env).map_err(|e| FfiError::Serialization { msg: e.to_string() })
+        encrypt_dm_envelope_stateless_json(
+            private_scalar,
+            plaintext,
+            peer_pub_b64,
+            dm_channel_id,
+            extra_device_pubs,
+        )
     }
 
     pub fn decrypt_dm_envelope_json(
@@ -283,22 +1080,100 @@ impl AstraCoreHandle {
         is_own_message: bool,
         peer_pub_fallback: Option<String>,
     ) -> Result<String, FfiError> {
-        let id = E2eeIdentity::from_raw_private_bytes(&private_scalar)?;
-        let env: E2eeEnvelope = serde_json::from_str(&envelope_json)
-            .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
-        Ok(id.decrypt_envelope(
-            &env,
-            &dm_channel_id,
+        decrypt_dm_envelope_stateless_json(
+            private_scalar,
+            envelope_json,
+            dm_channel_id,
             is_own_message,
-            peer_pub_fallback.as_deref(),
-        )?)
+            peer_pub_fallback,
+        )
     }
+
+    pub fn encrypt_attachment_bytes(
+        &self,
+        plaintext: Vec<u8>,
+    ) -> Result<FfiEncryptedAttachment, FfiError> {
+        encrypt_attachment_bytes_stateless(plaintext)
+    }
+
+    pub fn decrypt_attachment_bytes(
+        &self,
+        ciphertext: Vec<u8>,
+        key_b64: String,
+        iv_b64: String,
+    ) -> Result<Vec<u8>, FfiError> {
+        decrypt_attachment_bytes_stateless(ciphertext, key_b64, iv_b64)
+    }
+
+    pub fn inspect_e2ee_peer_pin(
+        &self,
+        owner_user_id: String,
+        peer_user_id: String,
+        observed_pub_b64: String,
+    ) -> Result<FfiPeerPinStatus, FfiError> {
+        let now = self.clock.now_unix_ms();
+        let st = self.store.inspect_peer_key_pin(
+            &owner_user_id,
+            &peer_user_id,
+            &observed_pub_b64,
+            now,
+        )?;
+        if st.key_changed
+            && let Some(ref prev) = st.previous_key
+        {
+            self.emit_event(FfiCoreEvent::PeerKeyChanged {
+                peer_user_id,
+                previous_pub_b64: prev.clone(),
+                observed_pub_b64,
+            });
+        }
+        Ok(FfiPeerPinStatus {
+            key_changed: st.key_changed,
+            verified: st.verified,
+            previous_key: st.previous_key,
+        })
+    }
+
+    pub fn trust_e2ee_peer_pin(
+        &self,
+        owner_user_id: String,
+        peer_user_id: String,
+        pub_b64: String,
+        verified: bool,
+    ) -> Result<(), FfiError> {
+        let now = self.clock.now_unix_ms();
+        self.store
+            .trust_peer_key_pin(&owner_user_id, &peer_user_id, &pub_b64, verified, now)?;
+        Ok(())
+    }
+
+    // --- Local SQLite WAL + FTS5 + Outbox ---
 
     pub fn upsert_channel_json(&self, channel_json: String) -> Result<(), FfiError> {
         let ch: NexusChannel = serde_json::from_str(&channel_json)
             .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
         self.store.upsert_channels(&[ch])?;
         Ok(())
+    }
+
+    pub fn upsert_channels_batch_json(&self, channels_json: String) -> Result<u32, FfiError> {
+        let channels: Vec<NexusChannel> = serde_json::from_str(&channels_json)
+            .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+        let count = channels.len() as u32;
+        self.store.upsert_channels(&channels)?;
+        Ok(count)
+    }
+
+    pub fn upsert_users_batch_json(&self, users_json: String) -> Result<u32, FfiError> {
+        let users: Vec<NexusUser> = serde_json::from_str(&users_json)
+            .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+        let count = users.len() as u32;
+        self.store.upsert_users(&users)?;
+        Ok(count)
+    }
+
+    pub fn list_users_json(&self) -> Result<Vec<String>, FfiError> {
+        Ok(self.store.list_users_raw_json()?)
     }
 
     pub fn upsert_message_json(&self, message_json: String) -> Result<(), FfiError> {
@@ -313,6 +1188,15 @@ impl AstraCoreHandle {
             message_id: msg_id,
         });
         Ok(())
+    }
+
+    pub fn upsert_messages_batch_json(&self, messages_json: String) -> Result<u32, FfiError> {
+        let raw_msgs: Vec<NexusMessage> = serde_json::from_str(&messages_json)
+            .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+        let normalized: Vec<NexusMessage> = raw_msgs.into_iter().map(NexusMessage::normalize).collect();
+        let count = normalized.len() as u32;
+        self.store.upsert_messages(&normalized)?;
+        Ok(count)
     }
 
     pub fn list_channels(&self) -> Result<Vec<FfiChannelSummary>, FfiError> {
@@ -330,6 +1214,10 @@ impl AstraCoreHandle {
             .collect())
     }
 
+    pub fn list_channels_json(&self) -> Result<Vec<String>, FfiError> {
+        Ok(self.store.list_channels_raw_json()?)
+    }
+
     pub fn list_messages(
         &self,
         channel_id: String,
@@ -337,6 +1225,26 @@ impl AstraCoreHandle {
     ) -> Result<Vec<FfiMessageItem>, FfiError> {
         let msgs = self.store.list_messages(&channel_id, limit as usize)?;
         Ok(msgs.into_iter().map(message_to_ffi).collect())
+    }
+
+    pub fn list_messages_json(
+        &self,
+        channel_id: String,
+        limit: u32,
+    ) -> Result<Vec<String>, FfiError> {
+        Ok(self
+            .store
+            .list_messages_raw_json(&channel_id, limit as usize)?)
+    }
+
+    pub fn delete_message(&self, message_id: String) -> Result<(), FfiError> {
+        self.store.delete_message(&message_id)?;
+        Ok(())
+    }
+
+    pub fn clear_channel_messages(&self, channel_id: String) -> Result<(), FfiError> {
+        self.store.clear_channel_messages(&channel_id)?;
+        Ok(())
     }
 
     pub fn search_messages_fts(
@@ -365,9 +1273,10 @@ impl AstraCoreHandle {
         } else {
             text
         };
+        let canon_ch = canonicalize_channel_id(&channel_id);
         self.store.enqueue_outbox(&OutboxItem {
-            client_temp_id,
-            channel_id,
+            client_temp_id: client_temp_id.clone(),
+            channel_id: canon_ch.clone(),
             text: safe_text,
             payload_json,
             state: OutboxState::Queued,
@@ -376,6 +1285,12 @@ impl AstraCoreHandle {
             created_at: now,
             updated_at: now,
         })?;
+        self.emit_event(FfiCoreEvent::OutboxStatusChanged {
+            client_temp_id,
+            channel_id: canon_ch,
+            state: OutboxState::Queued.as_str().to_string(),
+            error: None,
+        });
         Ok(())
     }
 
@@ -387,11 +1302,44 @@ impl AstraCoreHandle {
                 client_temp_id: o.client_temp_id,
                 channel_id: o.channel_id,
                 text: o.text,
+                payload_json: o.payload_json,
                 state: o.state.as_str().to_string(),
                 retry_count: o.retry_count,
+                last_error: o.last_error,
                 created_at: o.created_at,
             })
             .collect())
+    }
+
+    pub fn update_outbox_state(
+        &self,
+        client_temp_id: String,
+        channel_id: String,
+        state: String,
+        retry_count: u32,
+        last_error: Option<String>,
+    ) -> Result<(), FfiError> {
+        let parsed = OutboxState::parse_str(&state);
+        let now = self.clock.now_unix_ms();
+        self.store.update_outbox_state(
+            &client_temp_id,
+            parsed,
+            retry_count,
+            last_error.as_deref(),
+            now,
+        )?;
+        self.emit_event(FfiCoreEvent::OutboxStatusChanged {
+            client_temp_id,
+            channel_id: canonicalize_channel_id(&channel_id),
+            state: parsed.as_str().to_string(),
+            error: last_error,
+        });
+        Ok(())
+    }
+
+    pub fn remove_outbox_item(&self, client_temp_id: String) -> Result<(), FfiError> {
+        self.store.remove_outbox(&client_temp_id)?;
+        Ok(())
     }
 
     pub fn mark_view_once_consumed(
@@ -408,7 +1356,8 @@ impl AstraCoreHandle {
     }
 
     pub fn wipe_sensitive_session_data(&self) -> Result<(), FfiError> {
-        self.secrets.delete_secret("astra_auth_token".to_string());
+        let _ = self.secrets.delete_secret(SECRET_KEY_AUTH_TOKEN);
+        self.http.set_bearer_token(None);
         self.store.wipe_sensitive_session_data()?;
         Ok(())
     }
@@ -420,6 +1369,23 @@ impl AstraCoreHandle {
             listener.on_core_event(ev);
         }
     }
+}
+
+fn normalize_media_rel_path(url_or_path: &str) -> String {
+    let trimmed = url_or_path.trim();
+    if trimmed.starts_with("/uploads/") || trimmed.starts_with("/downloads/") {
+        return trimmed.to_string();
+    }
+    if let Some(idx) = trimmed.find("/uploads/") {
+        return trimmed[idx..].to_string();
+    }
+    if let Some(idx) = trimmed.find("/downloads/") {
+        return trimmed[idx..].to_string();
+    }
+    if trimmed.starts_with("uploads/") || trimmed.starts_with("downloads/") {
+        return format!("/{trimmed}");
+    }
+    trimmed.to_string()
 }
 
 fn message_to_ffi(m: NexusMessage) -> FfiMessageItem {
@@ -440,10 +1406,15 @@ fn message_to_ffi(m: NexusMessage) -> FfiMessageItem {
     }
 }
 
+// Keep unused import check clean when `PasswordLoginOutcome` is referenced in tests or future hooks.
+#[allow(dead_code)]
+fn _assert_auth_types_linked(_: Option<PasswordLoginOutcome>) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MemSecrets(Mutex<HashMap<String, Vec<u8>>>);
     impl PlatformSecretStore for MemSecrets {
@@ -466,8 +1437,15 @@ mod tests {
         }
     }
 
+    struct CountingListener(AtomicUsize);
+    impl CoreEventListener for CountingListener {
+        fn on_core_event(&self, _event: FfiCoreEvent) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     #[test]
-    fn ffi_handle_e2ee_and_sqlite_roundtrip() {
+    fn ffi_handle_e2ee_pkcs8_attachments_pins_and_sqlite_roundtrip() {
         let handle = AstraCoreHandle::new(
             ":memory:".into(),
             "https://arlekin.com.ru:8443".into(),
@@ -476,12 +1454,27 @@ mod tests {
         )
         .expect("handle");
 
+        handle.set_event_listener(Some(Box::new(CountingListener(AtomicUsize::new(0)))));
+
         assert_eq!(handle.schema_version().unwrap(), 1);
         assert!(!handle.is_route_16k_capped());
 
+        // 1. Keypair generation + PKCS#8 roundtrip (AndroidKeyStore backward-compatibility)
         let alice = generate_e2ee_keypair().unwrap();
+        let alice_from_pkcs8 = import_e2ee_keypair_pkcs8(alice.pkcs8_b64.clone()).unwrap();
+        assert_eq!(alice_from_pkcs8.public_key_b64, alice.public_key_b64);
+        assert_eq!(
+            alice_from_pkcs8.private_scalar_bytes,
+            alice.private_scalar_bytes
+        );
+        assert_eq!(
+            export_e2ee_keypair_pkcs8(alice.private_scalar_bytes.clone()).unwrap(),
+            alice.pkcs8_b64
+        );
+
         let bob = generate_e2ee_keypair().unwrap();
 
+        // 2. DM E2EE envelope + Safety Number
         let env_json = handle
             .encrypt_dm_envelope_json(
                 alice.private_scalar_bytes.clone(),
@@ -493,7 +1486,7 @@ mod tests {
             .unwrap();
         let dec = handle
             .decrypt_dm_envelope_json(
-                bob.private_scalar_bytes,
+                bob.private_scalar_bytes.clone(),
                 env_json,
                 "dm:usr_2_usr_1".into(),
                 false,
@@ -502,17 +1495,112 @@ mod tests {
             .unwrap();
         assert_eq!(dec, "Привет из Kotlin/Swift UniFFI!");
 
+        let fp_a = compute_safety_number(
+            "usr_1".into(),
+            alice.public_key_b64.clone(),
+            "usr_2".into(),
+            bob.public_key_b64.clone(),
+        );
+        let fp_b = compute_safety_number(
+            "usr_2".into(),
+            bob.public_key_b64.clone(),
+            "usr_1".into(),
+            alice.public_key_b64.clone(),
+        );
+        assert_eq!(fp_a.emojis, fp_b.emojis);
+        assert_eq!(fp_a.formatted_digits, fp_b.formatted_digits);
+        assert_eq!(fp_a.emojis.len(), 6);
+        assert_eq!(fp_a.groups.len(), 6);
+
+        // 3. E2EE attachment roundtrip
+        let raw_media = b"binary-photo-payload-0123456789".to_vec();
+        let enc_att = handle.encrypt_attachment_bytes(raw_media.clone()).unwrap();
+        assert_ne!(enc_att.ciphertext, raw_media);
+        let dec_att = handle
+            .decrypt_attachment_bytes(enc_att.ciphertext, enc_att.key_b64, enc_att.iv_b64)
+            .unwrap();
+        assert_eq!(dec_att, raw_media);
+
+        // 4. TOFU peer key pin change detection & verification
+        let p1 = handle
+            .inspect_e2ee_peer_pin("usr_1".into(), "usr_2".into(), bob.public_key_b64.clone())
+            .unwrap();
+        assert!(!p1.key_changed);
+        assert!(!p1.verified);
+
+        let bob_rotated = generate_e2ee_keypair().unwrap();
+        let p2 = handle
+            .inspect_e2ee_peer_pin(
+                "usr_1".into(),
+                "usr_2".into(),
+                bob_rotated.public_key_b64.clone(),
+            )
+            .unwrap();
+        assert!(p2.key_changed);
+        assert_eq!(p2.previous_key.as_deref(), Some(bob.public_key_b64.as_str()));
+
+        handle
+            .trust_e2ee_peer_pin(
+                "usr_1".into(),
+                "usr_2".into(),
+                bob_rotated.public_key_b64.clone(),
+                true,
+            )
+            .unwrap();
+        let p3 = handle
+            .inspect_e2ee_peer_pin(
+                "usr_1".into(),
+                "usr_2".into(),
+                bob_rotated.public_key_b64,
+            )
+            .unwrap();
+        assert!(!p3.key_changed);
+        assert!(p3.verified);
+
+        // 5. Batch SQLite WAL + FTS5 + Outbox + meta
+        handle
+            .upsert_channels_batch_json(
+                r#"[{"id":"general","name":"Общий","type":"text"}]"#.into(),
+            )
+            .unwrap();
+        handle
+            .upsert_messages_batch_json(
+                r#"[{"id":"m1","channelId":"general","userId":"usr_1","displayName":"Alice","text":"Проверка полнотекстового поиска FTS5","timestamp":1730000001000}]"#.into(),
+            )
+            .unwrap();
+        let raw_msgs = handle.list_messages_json("general".into(), 50).unwrap();
+        assert_eq!(raw_msgs.len(), 1);
+        let hits = handle
+            .search_messages_fts("полнотекстового".into(), Some("general".into()), 20)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "m1");
+
         handle
             .queue_outbox_message(
                 "tmp_ffi_1".into(),
                 "dm:usr_1_usr_2".into(),
                 "Secret plaintext".into(),
-                "{}".into(),
+                r#"{"clientTempId":"tmp_ffi_1"}"#.into(),
                 true,
             )
             .unwrap();
         let outbox = handle.list_outbox_fifo().unwrap();
         assert_eq!(outbox.len(), 1);
         assert_eq!(outbox[0].text, "🔒 Зашифрованное сообщение");
+        assert_eq!(outbox[0].payload_json, r#"{"clientTempId":"tmp_ffi_1"}"#);
+        handle.remove_outbox_item("tmp_ffi_1".into()).unwrap();
+        assert!(handle.list_outbox_fifo().unwrap().is_empty());
+
+        handle
+            .set_meta("legacy_android_cache_migrated".into(), "1".into())
+            .unwrap();
+        assert_eq!(
+            handle
+                .get_meta("legacy_android_cache_migrated".into())
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
     }
 }

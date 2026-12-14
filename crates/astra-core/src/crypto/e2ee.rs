@@ -6,6 +6,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hkdf::Hkdf;
 use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use p256::{PublicKey, SecretKey};
 use sha2::Sha256;
 
@@ -73,6 +74,33 @@ impl E2eeIdentity {
         let secret = SecretKey::from_slice(raw)
             .map_err(|e| CoreError::Crypto(format!("invalid P-256 private scalar: {e}")))?;
         Ok(Self::from_secret_key(secret))
+    }
+
+    /// Reconstructs an identity from DER-encoded PKCS#8 PrivateKeyInfo (used by Android JCA & WebCrypto).
+    pub fn from_pkcs8_der(der: &[u8]) -> CoreResult<Self> {
+        let secret = SecretKey::from_pkcs8_der(der)
+            .map_err(|e| CoreError::Crypto(format!("invalid PKCS#8 P-256 private key: {e}")))?;
+        Ok(Self::from_secret_key(secret))
+    }
+
+    /// Reconstructs an identity from Base64-encoded PKCS#8 DER.
+    pub fn from_pkcs8_base64(raw_b64: &str) -> CoreResult<Self> {
+        let der = decode_base64_lenient(raw_b64)?;
+        Self::from_pkcs8_der(&der)
+    }
+
+    /// Exports DER-encoded PKCS#8 PrivateKeyInfo (backward-compatible with existing Android Keystore slots).
+    pub fn to_pkcs8_der(&self) -> CoreResult<Vec<u8>> {
+        let doc = self
+            .secret
+            .to_pkcs8_der()
+            .map_err(|e| CoreError::Crypto(format!("PKCS#8 encode failed: {e}")))?;
+        Ok(doc.as_bytes().to_vec())
+    }
+
+    /// Exports standard Base64-encoded PKCS#8 DER.
+    pub fn to_pkcs8_base64(&self) -> CoreResult<String> {
+        Ok(encode_base64(&self.to_pkcs8_der()?))
     }
 
     fn from_secret_key(secret: SecretKey) -> Self {
@@ -505,5 +533,20 @@ mod tests {
             alice.decrypt_envelope(&env, ch, true, None).unwrap(),
             secret
         );
+    }
+
+    #[test]
+    fn pkcs8_der_and_base64_roundtrip_matches_raw_scalar() {
+        let id = E2eeIdentity::generate().expect("generate");
+        let der = id.to_pkcs8_der().expect("to_pkcs8_der");
+        let b64 = id.to_pkcs8_base64().expect("to_pkcs8_base64");
+
+        let from_der = E2eeIdentity::from_pkcs8_der(&der).expect("from_pkcs8_der");
+        let from_b64 = E2eeIdentity::from_pkcs8_base64(&b64).expect("from_pkcs8_base64");
+
+        assert_eq!(from_der.to_raw_private_bytes(), id.to_raw_private_bytes());
+        assert_eq!(from_b64.to_raw_private_bytes(), id.to_raw_private_bytes());
+        assert_eq!(from_der.public_key_base64(), id.public_key_base64());
+        assert_eq!(from_b64.public_key_base64(), id.public_key_base64());
     }
 }

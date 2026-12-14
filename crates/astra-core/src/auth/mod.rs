@@ -158,11 +158,15 @@ impl AuthManager {
     /// a brand-new identity once. Never writes private key material into SQLite!
     pub fn load_or_create_e2ee_identity(&self, user_id: &str) -> CoreResult<Arc<E2eeIdentity>> {
         let secret_key = e2ee_private_key_secret_name(user_id);
-        if let Some(raw_bytes) = self.secrets.get_secret(&secret_key)
-            && raw_bytes.len() == 32
-            && let Ok(id) = E2eeIdentity::from_raw_private_bytes(&raw_bytes)
-        {
-            return Ok(Arc::new(id));
+        if let Some(raw_bytes) = self.secrets.get_secret(&secret_key) {
+            if raw_bytes.len() == 32
+                && let Ok(id) = E2eeIdentity::from_raw_private_bytes(&raw_bytes)
+            {
+                return Ok(Arc::new(id));
+            }
+            if let Ok(id) = E2eeIdentity::from_pkcs8_der(&raw_bytes) {
+                return Ok(Arc::new(id));
+            }
         }
 
         let fresh = E2eeIdentity::generate()?;
@@ -293,8 +297,10 @@ impl AuthManager {
             username: clean_user,
             password: password.to_string(),
             totp_code: clean_totp.clone(),
+            totp: clean_totp.clone(),
             code: clean_totp.clone(),
             backup_code: None,
+            temp_token: None,
             device_info: Some("Astra Nexus Desktop (Rust GPUI)".to_string()),
         };
 

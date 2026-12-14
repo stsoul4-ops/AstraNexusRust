@@ -360,6 +360,49 @@ impl LocalStore {
         Ok(())
     }
 
+    pub fn list_users_raw_json(&self) -> CoreResult<Vec<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT raw_json FROM users ORDER BY display_name ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_channels_raw_json(&self) -> CoreResult<Vec<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT raw_json FROM channels ORDER BY sort_order ASC, last_activity_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_messages_raw_json(&self, channel_id: &str, limit: usize) -> CoreResult<Vec<String>> {
+        let canon = canonicalize_channel_id(channel_id);
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT raw_json FROM (
+                SELECT raw_json, timestamp FROM messages
+                WHERE channel_id = ?1
+                ORDER BY timestamp DESC
+                LIMIT ?2
+             ) ORDER BY timestamp ASC",
+        )?;
+        let rows = stmt.query_map(params![canon, limit as i64], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn list_messages(&self, channel_id: &str, limit: usize) -> CoreResult<Vec<NexusMessage>> {
         let canon = canonicalize_channel_id(channel_id);
         let conn = self.conn.lock();
@@ -750,17 +793,29 @@ impl LocalStore {
         current_peer_pub: &str,
         now_ms: i64,
     ) -> CoreResult<()> {
+        self.trust_peer_key_pin(my_user_id, peer_user_id, current_peer_pub, true, now_ms)
+    }
+
+    pub fn trust_peer_key_pin(
+        &self,
+        my_user_id: &str,
+        peer_user_id: &str,
+        current_peer_pub: &str,
+        verified: bool,
+        now_ms: i64,
+    ) -> CoreResult<()> {
         let clean_pub = current_peer_pub.trim();
+        let verified_pub: Option<&str> = if verified { Some(clean_pub) } else { None };
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO e2ee_peer_pins(my_user_id, peer_user_id, last_seen_pub, verified_pub, changed_from_pub, updated_at)
-             VALUES (?1, ?2, ?3, ?3, NULL, ?4)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5)
              ON CONFLICT(my_user_id, peer_user_id) DO UPDATE SET
                 last_seen_pub = excluded.last_seen_pub,
-                verified_pub = excluded.verified_pub,
+                verified_pub = CASE WHEN ?4 IS NOT NULL THEN ?4 ELSE e2ee_peer_pins.verified_pub END,
                 changed_from_pub = NULL,
                 updated_at = excluded.updated_at",
-            params![my_user_id, peer_user_id, clean_pub, now_ms],
+            params![my_user_id, peer_user_id, clean_pub, verified_pub, now_ms],
         )?;
         Ok(())
     }

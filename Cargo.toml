@@ -19,7 +19,7 @@ astra-core = { path = "crates/astra-core" }
 astra-win32 = { path = "crates/astra-win32" }
 
 # Async & concurrency
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 futures-util = "0.3"
 async-channel = "2.5"
 async-trait = "0.1"
@@ -42,7 +42,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rustls-pki-types = "1"
 rustls-webpki = "0.103"
 webpki-roots = "1"
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 
 # E2EE & AppLock Cryptography (100% byte-compatible with WebCrypto / Android / Apple)
 p256 = { version = "0.14", features = ["ecdh", "getrandom", "pkcs8"] }
