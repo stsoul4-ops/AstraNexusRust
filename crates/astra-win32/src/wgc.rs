@@ -1,0 +1,254 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+
+use windows::Foundation::TypedEventHandler;
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+};
+use windows::core::{BOOL, Interface, factory};
+
+use crate::{CaptureSourceInfo, CapturedVideoFrame};
+
+/// Enumerates visible top-level Windows application/game windows along with their `HWND` and `PID`
+/// so the caller can pair Windows Graphics Capture with WASAPI Process Loopback for that exact game!
+pub fn list_capturable_windows() -> Vec<CaptureSourceInfo> {
+    let mut results: Vec<CaptureSourceInfo> = Vec::new();
+    let ptr = (&mut results as *mut Vec<CaptureSourceInfo>) as isize;
+    unsafe {
+        let _ = EnumWindows(Some(enum_windows_cb), LPARAM(ptr));
+    }
+    results
+}
+
+unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return BOOL(1);
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let written = GetWindowTextW(hwnd, &mut buf);
+        if written <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&buf[..written as usize])
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return BOOL(1);
+        }
+        let list = &mut *(lparam.0 as *mut Vec<CaptureSourceInfo>);
+        list.push(CaptureSourceInfo {
+            id: format!("hwnd:{}", hwnd.0 as isize),
+            title,
+            is_monitor: false,
+            process_id: pid,
+            hwnd_raw: hwnd.0 as isize,
+        });
+        BOOL(1)
+    }
+}
+
+/// Hardware-accelerated Windows Graphics Capture (WGC) session streaming BGRA frames
+/// directly from a target game or application window (`HWND`) into a bounded Rust channel.
+pub struct WgcWindowCapture {
+    frame_pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    running: Arc<AtomicBool>,
+}
+
+impl WgcWindowCapture {
+    pub fn start_for_window(
+        hwnd_raw: isize,
+    ) -> Result<(Self, Receiver<CapturedVideoFrame>), String> {
+        let (d3d_device, d3d_ctx) = create_d3d11_device()?;
+        let dxgi_device: IDXGIDevice = d3d_device
+            .cast()
+            .map_err(|e| format!("ID3D11Device -> IDXGIDevice cast failed: {e}"))?;
+        let winrt_inspectable = unsafe {
+            CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+                .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice failed: {e}"))?
+        };
+        let winrt_device: IDirect3DDevice = winrt_inspectable
+            .cast()
+            .map_err(|e| format!("IDirect3DDevice cast failed: {e}"))?;
+
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| format!("IGraphicsCaptureItemInterop factory failed: {e}"))?;
+        let item: GraphicsCaptureItem = unsafe {
+            interop
+                .CreateForWindow(HWND(hwnd_raw as *mut _))
+                .map_err(|e| format!("WGC CreateForWindow failed: {e}"))?
+        };
+
+        let size = item
+            .Size()
+            .map_err(|e| format!("WGC item.Size failed: {e}"))?;
+        let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            size,
+        )
+        .map_err(|e| format!("Direct3D11CaptureFramePool::CreateFreeThreaded failed: {e}"))?;
+
+        let session = frame_pool
+            .CreateCaptureSession(&item)
+            .map_err(|e| format!("CreateCaptureSession failed: {e}"))?;
+
+        let (tx, rx) = mpsc::channel();
+        let running = Arc::new(AtomicBool::new(true));
+        let running_cb = running.clone();
+
+        frame_pool
+            .FrameArrived(&TypedEventHandler::new(
+                move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
+                    if !running_cb.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    let Some(pool) = pool.as_ref() else {
+                        return Ok(());
+                    };
+                    if let Ok(frame) = pool.TryGetNextFrame()
+                        && let Ok(surface) = frame.Surface()
+                        && let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>()
+                        && let Ok(tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() }
+                        && let Ok(captured) = copy_texture_to_bgra(&d3d_device, &d3d_ctx, &tex)
+                    {
+                        let _ = tx.send(captured);
+                    }
+                    Ok(())
+                },
+            ))
+            .map_err(|e| format!("FrameArrived subscribe failed: {e}"))?;
+
+        session
+            .StartCapture()
+            .map_err(|e| format!("WGC StartCapture failed: {e}"))?;
+
+        Ok((
+            Self {
+                frame_pool,
+                session,
+                running,
+            },
+            rx,
+        ))
+    }
+
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        let _ = self.session.Close();
+        let _ = self.frame_pool.Close();
+    }
+}
+
+impl Drop for WgcWindowCapture {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+    let mut device = None;
+    let mut ctx = None;
+    let levels = [D3D_FEATURE_LEVEL_11_0];
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            windows::Win32::Foundation::HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut ctx),
+        )
+        .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
+    }
+    let dev = device.ok_or_else(|| "D3D11CreateDevice returned null device".to_string())?;
+    let context = ctx.ok_or_else(|| "D3D11CreateDevice returned null context".to_string())?;
+    Ok((dev, context))
+}
+
+fn copy_texture_to_bgra(
+    device: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    src: &ID3D11Texture2D,
+) -> Result<CapturedVideoFrame, String> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe {
+        src.GetDesc(&mut desc);
+    }
+    let width = desc.Width;
+    let height = desc.Height;
+    if width == 0 || height == 0 {
+        return Err("empty WGC frame".into());
+    }
+
+    let mut staging_desc = desc;
+    staging_desc.Usage = D3D11_USAGE_STAGING;
+    staging_desc.BindFlags = 0;
+    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+    staging_desc.MiscFlags = 0;
+
+    let mut staging: Option<ID3D11Texture2D> = None;
+    unsafe {
+        device
+            .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+            .map_err(|e| format!("CreateTexture2D staging failed: {e}"))?;
+    }
+    let staging = staging.ok_or_else(|| "null staging texture".to_string())?;
+
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe {
+        ctx.CopyResource(&staging, src);
+        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|e| format!("D3D11 Map failed: {e}"))?;
+    }
+
+    let row_bytes = (width as usize) * 4;
+    let mut bgra = vec![0u8; row_bytes * (height as usize)];
+    let pitch = mapped.RowPitch as usize;
+    unsafe {
+        let src_ptr = mapped.pData as *const u8;
+        for y in 0..(height as usize) {
+            let src_row = std::slice::from_raw_parts(src_ptr.add(y * pitch), row_bytes);
+            bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
+        }
+        ctx.Unmap(&staging, 0);
+    }
+
+    Ok(CapturedVideoFrame {
+        width,
+        height,
+        bgra,
+    })
+}

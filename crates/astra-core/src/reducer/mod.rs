@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::models::{
-    BackgroundSyncPayload, DeliveryState, InitialDataResponse, NexusChannel, NexusMessage,
-    NexusUser, OutboxItem, OutboxState, UserCustomMeta, canonicalize_channel_id,
-    make_dm_channel_id, make_saved_channel_id, split_dm_pair,
+    BackgroundSyncPayload, DeliveryState, DmCallBanner, InitialDataResponse, NexusChannel,
+    NexusMessage, NexusUser, OutboxItem, OutboxState, UserCustomMeta, VoicePeerState,
+    canonicalize_channel_id, make_dm_channel_id, make_saved_channel_id, split_dm_pair,
 };
 
 pub const TYPING_TTL_MS: i64 = 5_000;
@@ -37,6 +37,10 @@ pub struct AppState {
     pub unread_mentions: HashMap<String, Vec<String>>,
     pub read_receipts: HashMap<String, HashMap<String, i64>>,
     pub typing_by_channel: HashMap<String, HashMap<String, TypingIndicator>>,
+    pub voice_states: HashMap<String, Vec<VoicePeerState>>,
+    pub active_voice_channel_id: Option<String>,
+    pub incoming_call: Option<DmCallBanner>,
+    pub outgoing_call: Option<DmCallBanner>,
     pub outbox: Vec<OutboxItem>,
     pub last_sync_ms: i64,
 }
@@ -238,6 +242,33 @@ pub enum CoreAction {
         connected: bool,
         transport: String,
     },
+    ApplyVoiceStateUpdate(HashMap<String, Vec<VoicePeerState>>),
+    ApplyVoicePeerJoined {
+        channel_id: String,
+        peer: VoicePeerState,
+    },
+    ApplyVoicePeerLeft {
+        channel_id: String,
+        user_id: String,
+        socket_id: Option<String>,
+    },
+    ApplyVoicePeerMute {
+        user_id: String,
+        is_muted: bool,
+    },
+    ApplyVoicePeerVideo {
+        user_id: String,
+        has_video: bool,
+        has_camera: bool,
+        has_screen: bool,
+    },
+    ApplyVoicePeerSpeaking {
+        user_id: String,
+        is_speaking: bool,
+    },
+    SetActiveVoiceChannel(Option<String>),
+    SetIncomingCall(Option<DmCallBanner>),
+    SetOutgoingCall(Option<DmCallBanner>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -334,6 +365,29 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                         .entry(uid)
                         .and_modify(|cur| *cur = (*cur).max(ts))
                         .or_insert(ts);
+                }
+            }
+
+            state.voice_states.clear();
+            for (ch_id, peers) in init.voice_states {
+                let canon = canonicalize_channel_id(&ch_id);
+                let mapped: Vec<VoicePeerState> = peers
+                    .into_iter()
+                    .map(|u| VoicePeerState {
+                        user_id: u.id,
+                        socket_id: u.socket_id,
+                        display_name: u.display_name,
+                        avatar: u.avatar,
+                        is_muted: u.is_muted.unwrap_or(false),
+                        has_video: u.has_video.unwrap_or(false),
+                        has_camera: u.has_camera.unwrap_or(false),
+                        has_screen: u.has_screen.unwrap_or(false),
+                        sfu: true,
+                        is_speaking: false,
+                    })
+                    .collect();
+                if !mapped.is_empty() {
+                    state.voice_states.insert(canon, mapped);
                 }
             }
 
@@ -863,6 +917,92 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
         } => {
             state.realtime_connected = connected;
             state.realtime_transport = transport;
+        }
+
+        CoreAction::ApplyVoiceStateUpdate(map) => {
+            state.voice_states.clear();
+            for (ch_id, peers) in map {
+                let canon = canonicalize_channel_id(&ch_id);
+                if !peers.is_empty() {
+                    state.voice_states.insert(canon, peers);
+                }
+            }
+        }
+
+        CoreAction::ApplyVoicePeerJoined { channel_id, peer } => {
+            let canon = canonicalize_channel_id(&channel_id);
+            let list = state.voice_states.entry(canon).or_default();
+            if let Some(existing) = list.iter_mut().find(|p| p.user_id == peer.user_id) {
+                *existing = peer;
+            } else {
+                list.push(peer);
+            }
+        }
+
+        CoreAction::ApplyVoicePeerLeft {
+            channel_id,
+            user_id,
+            socket_id,
+        } => {
+            let canon = canonicalize_channel_id(&channel_id);
+            if let Some(list) = state.voice_states.get_mut(&canon) {
+                list.retain(|p| {
+                    let same_uid = !user_id.is_empty() && p.user_id == user_id;
+                    let same_sock = socket_id
+                        .as_deref()
+                        .is_some_and(|s| p.socket_id.as_deref() == Some(s));
+                    !(same_uid || same_sock)
+                });
+                if list.is_empty() {
+                    state.voice_states.remove(&canon);
+                }
+            }
+        }
+
+        CoreAction::ApplyVoicePeerMute { user_id, is_muted } => {
+            for peers in state.voice_states.values_mut() {
+                for p in peers.iter_mut().filter(|p| p.user_id == user_id) {
+                    p.is_muted = is_muted;
+                }
+            }
+        }
+
+        CoreAction::ApplyVoicePeerVideo {
+            user_id,
+            has_video,
+            has_camera,
+            has_screen,
+        } => {
+            for peers in state.voice_states.values_mut() {
+                for p in peers.iter_mut().filter(|p| p.user_id == user_id) {
+                    p.has_video = has_video;
+                    p.has_camera = has_camera;
+                    p.has_screen = has_screen;
+                }
+            }
+        }
+
+        CoreAction::ApplyVoicePeerSpeaking {
+            user_id,
+            is_speaking,
+        } => {
+            for peers in state.voice_states.values_mut() {
+                for p in peers.iter_mut().filter(|p| p.user_id == user_id) {
+                    p.is_speaking = is_speaking;
+                }
+            }
+        }
+
+        CoreAction::SetActiveVoiceChannel(ch) => {
+            state.active_voice_channel_id = ch.map(|c| canonicalize_channel_id(&c));
+        }
+
+        CoreAction::SetIncomingCall(call) => {
+            state.incoming_call = call;
+        }
+
+        CoreAction::SetOutgoingCall(call) => {
+            state.outgoing_call = call;
         }
     }
     effects

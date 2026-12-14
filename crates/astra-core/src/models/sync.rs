@@ -219,21 +219,88 @@ pub struct SendMessageRequest {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LivekitTokenResponse {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
     pub token: String,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
     pub ws_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "fallbackUrls")]
     pub urls: Vec<String>,
     #[serde(default)]
     pub room: Option<String>,
     #[serde(default)]
     pub identity: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "expiresInSec")]
     pub ttl_seconds: Option<u64>,
     #[serde(default)]
     pub ice_servers: Vec<Value>,
+}
+
+impl LivekitTokenResponse {
+    /// Returns ordered unique LiveKit WebSocket URLs: primary `ws_url`/`url` first, then `fallbackUrls`.
+    pub fn all_ws_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for cand in [self.ws_url.as_deref(), self.url.as_deref()]
+            .into_iter()
+            .flatten()
+            .chain(self.urls.iter().map(String::as_str))
+        {
+            let clean = cand.trim();
+            if !clean.is_empty() && !out.iter().any(|existing: &String| existing == clean) {
+                out.push(clean.to_string());
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoicePeerState {
+    #[serde(default, alias = "id")]
+    pub user_id: String,
+    #[serde(default)]
+    pub socket_id: Option<String>,
+    #[serde(default, alias = "name")]
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub is_muted: bool,
+    #[serde(default)]
+    pub has_video: bool,
+    #[serde(default)]
+    pub has_camera: bool,
+    #[serde(default)]
+    pub has_screen: bool,
+    #[serde(default)]
+    pub sfu: bool,
+    #[serde(default)]
+    pub is_speaking: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmCallBanner {
+    #[serde(default)]
+    pub call_id: String,
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
+    pub caller_id: String,
+    #[serde(default)]
+    pub caller_name: String,
+    #[serde(default)]
+    pub target_user_id: String,
+    #[serde(default)]
+    pub with_video: bool,
+    #[serde(default)]
+    pub started_at: i64,
+    #[serde(default)]
+    pub incoming: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

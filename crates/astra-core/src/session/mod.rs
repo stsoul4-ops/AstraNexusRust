@@ -15,8 +15,9 @@ use crate::crypto::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    E2eeAttachmentMetaItem, NexusAttachment, NexusChannel, NexusMessage, NexusUser,
-    SendMessageRequest, UserCustomMeta, canonicalize_channel_id,
+    DmCallBanner, E2eeAttachmentMetaItem, LivekitTokenResponse, NexusAttachment, NexusChannel,
+    NexusMessage, NexusUser, SendMessageRequest, UserCustomMeta, VoicePeerState,
+    canonicalize_channel_id,
 };
 use crate::net::{AstraHttpClient, ChunkedUploadRequest};
 use crate::realtime::{
@@ -31,6 +32,18 @@ pub enum SessionUiEvent {
     StateChanged,
     SessionRevoked,
     AccountBanned(String),
+    IncomingCall(Box<DmCallBanner>),
+    CallAccepted {
+        channel_id: String,
+        with_video: bool,
+    },
+    CallEnded {
+        channel_id: String,
+        reason: String,
+    },
+    VoiceKicked {
+        channel_id: String,
+    },
     Notice(String),
 }
 
@@ -611,6 +624,232 @@ impl AstraSessionEngine {
         Ok(count)
     }
 
+    // --- Voice Channels & DM Call Signaling (100% compatible with server.js & LiveKit SFU) ---
+
+    pub async fn fetch_livekit_token(&self, channel_id: &str) -> CoreResult<LivekitTokenResponse> {
+        let canon = canonicalize_channel_id(channel_id);
+        self.http.fetch_livekit_token(&canon).await
+    }
+
+    pub async fn refresh_livekit_token(
+        &self,
+        channel_id: &str,
+    ) -> CoreResult<LivekitTokenResponse> {
+        let canon = canonicalize_channel_id(channel_id);
+        self.http.refresh_livekit_token(&canon).await
+    }
+
+    pub async fn join_voice_signaling(
+        &self,
+        channel_id: &str,
+        is_muted: bool,
+        sfu: bool,
+        has_camera: bool,
+        has_screen: bool,
+    ) {
+        let canon = canonicalize_channel_id(channel_id);
+        {
+            let mut st = self.state.write();
+            reduce(
+                &mut st,
+                CoreAction::SetActiveVoiceChannel(Some(canon.clone())),
+            );
+        }
+        let has_video = has_camera || has_screen;
+        let _ = self
+            .realtime
+            .emit(ClientEvent::VoiceJoin(json!({
+                "channelId": canon,
+                "sfu": sfu,
+                "isMuted": is_muted,
+                "hasVideo": has_video,
+                "hasCamera": has_camera,
+                "hasScreen": has_screen,
+                "token": self.token,
+            })))
+            .await;
+        self.notify_ui();
+    }
+
+    pub async fn leave_voice_signaling(&self) {
+        {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::SetActiveVoiceChannel(None));
+        }
+        let _ = self.realtime.emit(ClientEvent::VoiceLeave(json!({}))).await;
+        self.notify_ui();
+    }
+
+    pub async fn emit_voice_mute_state(&self, is_muted: bool) {
+        let _ = self
+            .realtime
+            .emit(ClientEvent::VoiceMuteState(json!({ "isMuted": is_muted })))
+            .await;
+    }
+
+    pub async fn emit_voice_sfu_state(&self, sfu: bool) {
+        let _ = self
+            .realtime
+            .emit(ClientEvent::VoiceSfuState(json!({ "sfu": sfu })))
+            .await;
+    }
+
+    pub async fn emit_voice_video_state(&self, kind: &str, has_camera: bool, has_screen: bool) {
+        let _ = self
+            .realtime
+            .emit(ClientEvent::VoiceVideoState(json!({
+                "kind": kind,
+                "hasVideo": has_camera || has_screen,
+                "hasCamera": has_camera,
+                "hasScreen": has_screen,
+            })))
+            .await;
+    }
+
+    pub async fn emit_voice_speaking(&self, is_speaking: bool) {
+        let _ = self
+            .realtime
+            .emit(ClientEvent::VoiceSpeaking(
+                json!({ "isSpeaking": is_speaking }),
+            ))
+            .await;
+    }
+
+    /// Starts an outgoing DM call via dual-path (`dm:call_start` ack -> fallback `POST /api/dm/call`).
+    /// For audio calls `with_video` MUST be `false` so camera never auto-enables.
+    pub async fn start_dm_call(
+        &self,
+        channel_id: &str,
+        target_user_id: &str,
+        with_video: bool,
+    ) -> CoreResult<DmCallBanner> {
+        let canon = canonicalize_channel_id(channel_id);
+        let call_id = format!("call_{}", Uuid::new_v4().simple());
+        let now = unix_now_ms();
+        let payload = json!({
+            "channelId": canon,
+            "targetUserId": target_user_id,
+            "withVideo": with_video,
+            "callId": call_id,
+            "startedAt": now,
+        });
+        let sent = self
+            .realtime
+            .emit_with_ack(
+                ClientEvent::DmCallStart(payload.clone()),
+                Duration::from_secs(4),
+            )
+            .await;
+        if sent.is_err() {
+            let _ = self.http.dm_call_http("start", &payload).await?;
+        }
+        let banner = DmCallBanner {
+            call_id,
+            channel_id: canon,
+            caller_id: self.current_user.id.clone(),
+            caller_name: self.current_user.effective_display_name().to_string(),
+            target_user_id: target_user_id.to_string(),
+            with_video,
+            started_at: now,
+            incoming: false,
+        };
+        {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::SetOutgoingCall(Some(banner.clone())));
+        }
+        self.notify_ui();
+        Ok(banner)
+    }
+
+    pub async fn accept_dm_call(
+        &self,
+        channel_id: &str,
+        target_user_id: &str,
+        with_video: bool,
+    ) -> CoreResult<()> {
+        let canon = canonicalize_channel_id(channel_id);
+        let payload = json!({
+            "channelId": canon,
+            "targetUserId": target_user_id,
+            "withVideo": with_video,
+        });
+        let sent = self
+            .realtime
+            .emit_with_ack(
+                ClientEvent::DmCallAccept(payload.clone()),
+                Duration::from_secs(4),
+            )
+            .await;
+        if sent.is_err() {
+            let _ = self.http.dm_call_http("accept", &payload).await?;
+        }
+        {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::SetIncomingCall(None));
+        }
+        self.notify_ui();
+        Ok(())
+    }
+
+    pub async fn decline_dm_call(&self, channel_id: &str, target_user_id: &str) {
+        let canon = canonicalize_channel_id(channel_id);
+        let payload = json!({
+            "channelId": canon,
+            "targetUserId": target_user_id,
+        });
+        if self
+            .realtime
+            .emit_with_ack(
+                ClientEvent::DmCallDecline(payload.clone()),
+                Duration::from_secs(3),
+            )
+            .await
+            .is_err()
+        {
+            let _ = self.http.dm_call_http("decline", &payload).await;
+        }
+        {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::SetIncomingCall(None));
+        }
+        self.notify_ui();
+    }
+
+    pub async fn cancel_or_end_dm_call(
+        &self,
+        channel_id: &str,
+        target_user_id: &str,
+        is_cancel: bool,
+    ) {
+        let canon = canonicalize_channel_id(channel_id);
+        let payload = json!({
+            "channelId": canon,
+            "targetUserId": target_user_id,
+        });
+        let ev = if is_cancel {
+            ClientEvent::DmCallCancel(payload.clone())
+        } else {
+            ClientEvent::DmCallEnd(payload.clone())
+        };
+        if self
+            .realtime
+            .emit_with_ack(ev, Duration::from_secs(3))
+            .await
+            .is_err()
+        {
+            let _ = self
+                .http
+                .dm_call_http(if is_cancel { "cancel" } else { "end" }, &payload)
+                .await;
+        }
+        {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::SetOutgoingCall(None));
+            reduce(&mut st, CoreAction::SetIncomingCall(None));
+        }
+        self.notify_ui();
+    }
+
     fn should_encrypt_channel(&self, canon_channel_id: &str) -> bool {
         if !canon_channel_id.starts_with("dm:") {
             return false;
@@ -716,6 +955,23 @@ impl AstraSessionEngine {
                 "activeChannelId": active_ch,
             })))
             .await;
+
+        // Re-join voice room signaling automatically after reconnect
+        let active_voice = self.state.read().active_voice_channel_id.clone();
+        if let Some(voice_ch) = active_voice {
+            let _ = self
+                .realtime
+                .emit(ClientEvent::VoiceJoin(json!({
+                    "channelId": voice_ch,
+                    "sfu": true,
+                    "isMuted": false,
+                    "hasVideo": false,
+                    "hasCamera": false,
+                    "hasScreen": false,
+                    "token": self.token,
+                })))
+                .await;
+        }
     }
 
     async fn handle_server_event(&self, ev: ServerEvent) {
@@ -1033,6 +1289,257 @@ impl AstraSessionEngine {
             }
             ServerEvent::VoiceAuthRequired(_) => {
                 self.emit_user_login_and_presence().await;
+            }
+            ServerEvent::VoiceStateUpdate(val) => {
+                if let Some(obj) = val.as_object() {
+                    let mut map: HashMap<String, Vec<VoicePeerState>> = HashMap::new();
+                    for (ch_id, peers_val) in obj {
+                        if let Ok(peers) =
+                            serde_json::from_value::<Vec<VoicePeerState>>(peers_val.clone())
+                        {
+                            map.insert(ch_id.clone(), peers);
+                        }
+                    }
+                    {
+                        let mut st = self.state.write();
+                        reduce(&mut st, CoreAction::ApplyVoiceStateUpdate(map));
+                    }
+                    self.notify_ui();
+                }
+            }
+            ServerEvent::VoicePeerJoined(val) => {
+                let ch = val
+                    .get("channelId")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| self.state.read().active_voice_channel_id.clone())
+                    .unwrap_or_default();
+                let peer_val = val.get("user").cloned().unwrap_or(val);
+                if !ch.is_empty()
+                    && let Ok(peer) = serde_json::from_value::<VoicePeerState>(peer_val)
+                    && !peer.user_id.is_empty()
+                {
+                    {
+                        let mut st = self.state.write();
+                        reduce(
+                            &mut st,
+                            CoreAction::ApplyVoicePeerJoined {
+                                channel_id: ch,
+                                peer,
+                            },
+                        );
+                    }
+                    self.notify_ui();
+                }
+            }
+            ServerEvent::VoicePeerLeft(val) => {
+                let ch = val
+                    .get("channelId")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| self.state.read().active_voice_channel_id.clone())
+                    .unwrap_or_default();
+                let uid = val
+                    .get("userId")
+                    .or_else(|| val.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let sock = val
+                    .get("socketId")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                if !ch.is_empty() {
+                    {
+                        let mut st = self.state.write();
+                        reduce(
+                            &mut st,
+                            CoreAction::ApplyVoicePeerLeft {
+                                channel_id: ch,
+                                user_id: uid,
+                                socket_id: sock,
+                            },
+                        );
+                    }
+                    self.notify_ui();
+                }
+            }
+            ServerEvent::VoiceMuteState(val) => {
+                let uid = val.get("userId").and_then(|v| v.as_str()).unwrap_or("");
+                let muted = val
+                    .get("isMuted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !uid.is_empty() {
+                    {
+                        let mut st = self.state.write();
+                        reduce(
+                            &mut st,
+                            CoreAction::ApplyVoicePeerMute {
+                                user_id: uid.to_string(),
+                                is_muted: muted,
+                            },
+                        );
+                    }
+                    self.notify_ui();
+                }
+            }
+            ServerEvent::VoiceVideoState(val) => {
+                let uid = val.get("userId").and_then(|v| v.as_str()).unwrap_or("");
+                if !uid.is_empty() {
+                    let has_camera = val
+                        .get("hasCamera")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let has_screen = val
+                        .get("hasScreen")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let has_video = val
+                        .get("hasVideo")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(has_camera || has_screen);
+                    {
+                        let mut st = self.state.write();
+                        reduce(
+                            &mut st,
+                            CoreAction::ApplyVoicePeerVideo {
+                                user_id: uid.to_string(),
+                                has_video,
+                                has_camera,
+                                has_screen,
+                            },
+                        );
+                    }
+                    self.notify_ui();
+                }
+            }
+            ServerEvent::VoiceSpeaking(val) => {
+                let uid = val.get("userId").and_then(|v| v.as_str()).unwrap_or("");
+                let speaking = val
+                    .get("isSpeaking")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !uid.is_empty() {
+                    {
+                        let mut st = self.state.write();
+                        reduce(
+                            &mut st,
+                            CoreAction::ApplyVoicePeerSpeaking {
+                                user_id: uid.to_string(),
+                                is_speaking: speaking,
+                            },
+                        );
+                    }
+                    self.notify_ui();
+                }
+            }
+            ServerEvent::VoiceKicked(val) => {
+                let ch = val
+                    .get("channelId")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| self.state.read().active_voice_channel_id.clone())
+                    .unwrap_or_default();
+                {
+                    let mut st = self.state.write();
+                    reduce(&mut st, CoreAction::SetActiveVoiceChannel(None));
+                }
+                let _ = self
+                    .ui_tx
+                    .send(SessionUiEvent::VoiceKicked { channel_id: ch });
+                self.notify_ui();
+            }
+            ServerEvent::DmIncomingCall(val) => {
+                let ch = val
+                    .get("channelId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let caller_obj = val.get("caller");
+                let caller_id = val
+                    .get("callerId")
+                    .or_else(|| caller_obj.and_then(|c| c.get("id")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let caller_name = val
+                    .get("callerName")
+                    .or_else(|| caller_obj.and_then(|c| c.get("displayName")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Собеседник")
+                    .to_string();
+                let banner = DmCallBanner {
+                    call_id: val
+                        .get("callId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    channel_id: canonicalize_channel_id(&ch),
+                    caller_id,
+                    caller_name,
+                    target_user_id: self.current_user.id.clone(),
+                    with_video: val
+                        .get("withVideo")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    started_at: val.get("startedAt").and_then(|v| v.as_i64()).unwrap_or(now),
+                    incoming: true,
+                };
+                if !banner.channel_id.is_empty() {
+                    {
+                        let mut st = self.state.write();
+                        reduce(&mut st, CoreAction::SetIncomingCall(Some(banner.clone())));
+                    }
+                    let _ = self
+                        .ui_tx
+                        .send(SessionUiEvent::IncomingCall(Box::new(banner)));
+                    self.notify_ui();
+                }
+            }
+            ServerEvent::DmCallAccepted(val) => {
+                let ch = val
+                    .get("channelId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let with_video = val
+                    .get("withVideo")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                {
+                    let mut st = self.state.write();
+                    reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                }
+                let _ = self.ui_tx.send(SessionUiEvent::CallAccepted {
+                    channel_id: canonicalize_channel_id(&ch),
+                    with_video,
+                });
+                self.notify_ui();
+            }
+            ServerEvent::DmCallDeclined(val)
+            | ServerEvent::DmCallCanceled(val)
+            | ServerEvent::DmCallEnded(val) => {
+                let ch = val
+                    .get("channelId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let reason = val
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Звонок завершён")
+                    .to_string();
+                {
+                    let mut st = self.state.write();
+                    reduce(&mut st, CoreAction::SetIncomingCall(None));
+                    reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                }
+                let _ = self.ui_tx.send(SessionUiEvent::CallEnded {
+                    channel_id: canonicalize_channel_id(&ch),
+                    reason,
+                });
+                self.notify_ui();
             }
             _ => {}
         }
@@ -1584,5 +2091,111 @@ mod tests {
                 .iter()
                 .any(|m| m.id == "sync_1")
         );
+    }
+
+    #[tokio::test]
+    async fn voice_token_refresh_and_audio_dm_call_contract() {
+        let last_dm_call = Arc::new(tokio::sync::Mutex::new(Value::Null));
+        let dm_c = last_dm_call.clone();
+
+        let origin = spawn_session_mock(move |_method, path, body| {
+            let dm_ref = dm_c.clone();
+            async move {
+                if path == "/api/livekit/token" || path == "/api/livekit/refresh" {
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&json!({
+                            "enabled": true,
+                            "url": "wss://arlekin.com.ru:8443/livekit",
+                            "fallbackUrls": [
+                                "wss://pampuganaramon.twilightparadox.com:8443/livekit",
+                                "wss://www.arlekin.com.ru/livekit"
+                            ],
+                            "token": if path.ends_with("refresh") { "jwt_refreshed" } else { "jwt_initial" },
+                            "room": "voice-lobby",
+                            "expiresInSec": 1800,
+                            "iceServers": [{"urls": ["turn:31.57.13.130:3478"]}]
+                        }))
+                        .unwrap(),
+                    );
+                }
+                if path == "/api/dm/call" {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    *dm_ref.lock().await = v;
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"success":true}"#.to_vec(),
+                    );
+                }
+                (404, vec![], b"{}".to_vec())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_voice".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let bundle = BootstrapBundle {
+            token: "tok_voice".into(),
+            user: NexusUser {
+                id: "usr_a".into(),
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            },
+            e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+            initial_data: Default::default(),
+            contacts: vec![],
+            offline_cached: false,
+        };
+        let engine = AstraSessionEngine::from_bootstrap(http, store, bundle);
+
+        let tok = engine.fetch_livekit_token("voice-lobby").await.unwrap();
+        assert_eq!(tok.token, "jwt_initial");
+        assert_eq!(tok.ttl_seconds, Some(1800));
+        assert_eq!(tok.all_ws_urls().len(), 3);
+        assert_eq!(tok.all_ws_urls()[0], "wss://arlekin.com.ru:8443/livekit");
+
+        let refreshed = engine.refresh_livekit_token("voice-lobby").await.unwrap();
+        assert_eq!(refreshed.token, "jwt_refreshed");
+
+        // Audio DM call MUST pass flat body with action="start" & withVideo=false
+        let banner = engine
+            .start_dm_call("dm:usr_b_usr_a", "usr_b", false)
+            .await
+            .unwrap();
+        assert_eq!(banner.channel_id, "dm:usr_a_usr_b");
+        assert!(!banner.with_video);
+        let sent = last_dm_call.lock().await.clone();
+        assert_eq!(sent["action"].as_str(), Some("start"));
+        assert_eq!(sent["withVideo"].as_bool(), Some(false));
+        assert_eq!(sent["targetUserId"].as_str(), Some("usr_b"));
+
+        // Incoming voice state & speaking updates propagate to AppState
+        engine
+            .handle_server_event(ServerEvent::VoiceStateUpdate(json!({
+                "voice-lobby": [{
+                    "id": "usr_b",
+                    "displayName": "Bob",
+                    "isMuted": false,
+                    "hasScreen": true,
+                    "sfu": true
+                }]
+            })))
+            .await;
+        engine
+            .handle_server_event(ServerEvent::VoiceSpeaking(json!({
+                "userId": "usr_b",
+                "isSpeaking": true
+            })))
+            .await;
+
+        let snap = engine.snapshot_state();
+        let peers = &snap.voice_states["voice-lobby"];
+        assert_eq!(peers.len(), 1);
+        assert!(peers[0].is_speaking);
+        assert!(peers[0].has_screen);
     }
 }

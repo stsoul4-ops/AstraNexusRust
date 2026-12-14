@@ -2,15 +2,18 @@ use std::future::Future;
 use std::sync::Arc;
 
 use async_channel::{Receiver, Sender};
-use gpui::{Global, Image};
+use gpui::{Global, Image, RenderImage};
 use parking_lot::Mutex;
 use tokio::runtime::{Builder, Handle, Runtime};
 
 use astra_core::auth::{
     BootstrapBundle, PasswordLoginOutcome, QrApprovalOutcome, QrCancelGuard, SessionRestoreOutcome,
 };
-use astra_core::models::QrInitResponse;
+use astra_core::models::{DmCallBanner, QrInitResponse};
 use astra_core::net::MirrorDiscoveryResult;
+
+use crate::rtc::audio::AudioDevicesSnapshot;
+use crate::rtc::{VideoTrackKind, VoiceConnectionState, VoiceParticipantView};
 
 #[derive(Debug, Clone)]
 pub struct PickedAttachmentFile {
@@ -43,12 +46,37 @@ pub enum DesktopCoreEvent {
         cache_key: String,
     },
     AttachmentDownloadFinished(Result<String, String>),
+    // --- Stage 3 Voice, Video & Calls ---
+    VoiceStateChanged(VoiceConnectionState),
+    VoiceParticipantsChanged(Vec<VoiceParticipantView>),
+    VoiceLocalSpeakingChanged(bool),
+    VoicePingUpdated(u32),
+    VoiceVideoFrameReady {
+        identity: String,
+        kind: VideoTrackKind,
+        frame: Arc<RenderImage>,
+    },
+    VoiceVideoTrackClosed {
+        identity: String,
+        kind: VideoTrackKind,
+    },
+    VoiceAudioDevicesLoaded(AudioDevicesSnapshot),
+    IncomingCallReceived(Box<DmCallBanner>),
+    CallAccepted {
+        channel_id: String,
+        with_video: bool,
+    },
+    CallEnded {
+        channel_id: String,
+        reason: String,
+    },
+    VoiceKicked(String),
     LoggedOut,
     StatusNotice(String),
 }
 
 /// Global bridge owning the multi-threaded `tokio` runtime and the `async_channel` pipe into GPUI.
-/// Guarantees GPUI's main rendering thread NEVER blocks on HTTP, TLS, DNS, SQLite, or file dialogs.
+/// Guarantees GPUI's main rendering thread NEVER blocks on HTTP, TLS, DNS, SQLite, audio, or file dialogs.
 pub struct TokioBridge {
     _runtime: Runtime,
     handle: Handle,

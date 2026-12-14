@@ -526,8 +526,11 @@ impl AstraHttpClient {
     }
 
     /// Guaranteed HTTP signaling fallback for DM calls (`POST /api/dm/call`).
+    /// Merges `action` into a flat JSON body matching `server.js:6113`.
     pub async fn dm_call_http(&self, action: &str, payload: &Value) -> CoreResult<Value> {
-        let body = json!({ "action": action, "payload": payload });
+        let mut map = payload.as_object().cloned().unwrap_or_default();
+        map.insert("action".to_string(), Value::String(action.to_string()));
+        let body = Value::Object(map);
         self.request_json(Method::POST, "/api/dm/call", Some(&body))
             .await
     }
@@ -535,6 +538,15 @@ impl AstraHttpClient {
     pub async fn fetch_livekit_token(&self, channel_id: &str) -> CoreResult<LivekitTokenResponse> {
         let body = json!({ "channelId": channel_id });
         self.request_json(Method::POST, "/api/livekit/token", Some(&body))
+            .await
+    }
+
+    pub async fn refresh_livekit_token(
+        &self,
+        channel_id: &str,
+    ) -> CoreResult<LivekitTokenResponse> {
+        let body = json!({ "channelId": channel_id });
+        self.request_json(Method::POST, "/api/livekit/refresh", Some(&body))
             .await
     }
 

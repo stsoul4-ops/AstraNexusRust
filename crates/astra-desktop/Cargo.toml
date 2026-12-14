@@ -6,8 +6,8 @@ license.workspace = true
 authors.workspace = true
 
 [features]
-default = []
-# Enable official LiveKit Rust SDK (requires cmake + protoc for webrtc-sys)
+default = ["livekit-rtc"]
+# Official LiveKit Rust SDK (uses cmake + protoc for webrtc-sys)
 livekit-rtc = ["dep:livekit"]
 
 [dependencies]
@@ -27,6 +27,11 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 qrcode.workspace = true
 rfd.workspace = true
+cpal.workspace = true
+nnnoiseless.workspace = true
+image.workspace = true
+smallvec.workspace = true
+futures-util.workspace = true
 
 livekit = { workspace = true, optional = true }
 
@@ -34,7 +39,7 @@ livekit = { workspace = true, optional = true }
 security-framework = "3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
+astra-win32.workspace = true
 
 [lints]
 workspace = true

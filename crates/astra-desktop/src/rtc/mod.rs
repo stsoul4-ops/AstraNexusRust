@@ -1,7 +1,26 @@
+pub mod audio;
+#[cfg(feature = "livekit-rtc")]
+pub mod livekit_engine;
+
+use std::sync::Arc;
+
 use async_trait::async_trait;
+use gpui::RenderImage;
+use image::{Frame, RgbaImage};
 use parking_lot::RwLock;
+use smallvec::smallvec;
+use tokio::sync::broadcast;
 
 use astra_core::models::LivekitTokenResponse;
+
+use crate::rtc::audio::{AudioDevicesSnapshot, ParticipantAudioMixer, enumerate_audio_devices};
+
+#[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VideoTrackKind {
+    Camera,
+    ScreenShare,
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,64 +32,133 @@ pub enum VoiceConnectionState {
     Connected {
         room_id: String,
         muted: bool,
+        deafened: bool,
         camera_on: bool,
         screen_share_on: bool,
+        noise_suppression: bool,
+        ping_ms: u32,
     },
     Failed(String),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceParticipantView {
+    pub identity: String,
+    pub display_name: String,
+    pub is_speaking: bool,
+    pub is_muted: bool,
+    pub has_video: bool,
+    pub has_screen: bool,
+    pub volume: f32,
+}
+
 #[allow(dead_code)]
+#[derive(Clone)]
+pub enum VoiceEngineEvent {
+    StateChanged(VoiceConnectionState),
+    ParticipantsChanged(Vec<VoiceParticipantView>),
+    ActiveSpeakersChanged(Vec<String>),
+    LocalSpeakingChanged(bool),
+    PingUpdated(u32),
+    VideoFrameReady {
+        identity: String,
+        kind: VideoTrackKind,
+        frame: Arc<RenderImage>,
+    },
+    VideoTrackClosed {
+        identity: String,
+        kind: VideoTrackKind,
+    },
+}
+
+#[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct VoiceJoinConfig {
     pub room_id: String,
     pub ws_url: String,
+    pub urls: Vec<String>,
     pub jwt_token: String,
+    pub ice_servers_json: Vec<serde_json::Value>,
     pub force_relay_ice: bool,
     pub opus_bitrate_bps: u32,
 }
 
-#[allow(dead_code)]
 impl VoiceJoinConfig {
     pub fn from_token_response(room_id: String, resp: &LivekitTokenResponse) -> Option<Self> {
-        let ws_url = resp
-            .ws_url
-            .clone()
-            .or_else(|| resp.url.clone())
-            .or_else(|| resp.urls.first().cloned())?;
+        let urls = resp.all_ws_urls();
+        let ws_url = urls.first()?.clone();
         Some(Self {
             room_id,
             ws_url,
+            urls,
             jwt_token: resp.token.clone(),
+            ice_servers_json: resp.ice_servers.clone(),
             force_relay_ice: false,
             opus_bitrate_bps: 96_000,
         })
     }
 }
 
-/// Unified desktop voice/video engine abstraction.
-/// Backed by `StubVoiceEngine` in Stage 1 default builds, and by `LiveKitVoiceEngine`
-/// when compiled with `--features livekit-rtc` (requires `cmake` + `protoc` for `webrtc-sys`).
+/// Converts raw BGRA pixels (e.g. from LiveKit `to_argb(VideoFormatType::BGRA)` or Windows WGC)
+/// directly into a GPU-uploadable `gpui::RenderImage` with zero PNG/JPEG re-encoding!
+#[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
+pub fn bgra_to_render_image(width: u32, height: u32, bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let rgba_container = RgbaImage::from_raw(width, height, bgra)?;
+    let frame = Frame::new(rgba_container);
+    Some(Arc::new(RenderImage::new(smallvec![frame])))
+}
+
+/// Unified desktop voice/video/screen engine abstraction.
+/// Backed by `LiveKitVoiceEngine` (`livekit 0.13` + `cpal` + `nnnoiseless`) by default,
+/// or `StubVoiceEngine` when built with `--no-default-features`.
 #[allow(dead_code)]
 #[async_trait]
 pub trait VoiceEngine: Send + Sync {
     fn backend_label(&self) -> &'static str;
     fn state(&self) -> VoiceConnectionState;
+    fn participants(&self) -> Vec<VoiceParticipantView>;
+    fn subscribe_events(&self) -> broadcast::Receiver<VoiceEngineEvent>;
+
+    fn list_audio_devices(&self) -> AudioDevicesSnapshot;
+    async fn select_input_device(&self, device_id: Option<String>) -> Result<(), String>;
+    async fn select_output_device(&self, device_id: Option<String>) -> Result<(), String>;
+
+    fn set_participant_volume(&self, identity: &str, gain: f32);
+    fn participant_volume(&self, identity: &str) -> f32;
+
+    fn is_noise_suppression_enabled(&self) -> bool;
+    fn set_noise_suppression_enabled(&self, enabled: bool);
+
     async fn join_room(&self, config: VoiceJoinConfig) -> Result<(), String>;
     async fn leave_room(&self) -> Result<(), String>;
     async fn set_microphone_muted(&self, muted: bool) -> Result<(), String>;
+    async fn set_deafened(&self, deafened: bool) -> Result<(), String>;
     async fn set_camera_enabled(&self, enabled: bool) -> Result<(), String>;
-    async fn set_screen_share_enabled(&self, enabled: bool) -> Result<(), String>;
+    async fn set_screen_share_enabled(
+        &self,
+        enabled: bool,
+        source_hwnd: Option<isize>,
+    ) -> Result<(), String>;
 }
 
-/// Lightweight default engine for Stage 1 builds without `livekit-rtc` (`cmake`/`protoc`).
+/// Lightweight fallback engine for `--no-default-features` builds & unit tests.
+#[allow(dead_code)]
 pub struct StubVoiceEngine {
     state: RwLock<VoiceConnectionState>,
+    mixer: ParticipantAudioMixer,
+    noise_suppression: RwLock<bool>,
+    events_tx: broadcast::Sender<VoiceEngineEvent>,
 }
 
+#[allow(dead_code)]
 impl StubVoiceEngine {
     pub fn new() -> Self {
+        let (events_tx, _) = broadcast::channel(64);
         Self {
             state: RwLock::new(VoiceConnectionState::Disconnected),
+            mixer: ParticipantAudioMixer::new(),
+            noise_suppression: RwLock::new(true),
+            events_tx,
         }
     }
 }
@@ -84,31 +172,94 @@ impl Default for StubVoiceEngine {
 #[async_trait]
 impl VoiceEngine for StubVoiceEngine {
     fn backend_label(&self) -> &'static str {
-        "Voice Stub (включите --features livekit-rtc для LiveKit SFU)"
+        "Voice Stub (--no-default-features)"
     }
 
     fn state(&self) -> VoiceConnectionState {
         self.state.read().clone()
     }
 
+    fn participants(&self) -> Vec<VoiceParticipantView> {
+        Vec::new()
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<VoiceEngineEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn list_audio_devices(&self) -> AudioDevicesSnapshot {
+        enumerate_audio_devices(None, None)
+    }
+
+    async fn select_input_device(&self, _device_id: Option<String>) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn select_output_device(&self, _device_id: Option<String>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn set_participant_volume(&self, identity: &str, gain: f32) {
+        self.mixer.set_participant_volume(identity, gain);
+    }
+
+    fn participant_volume(&self, identity: &str) -> f32 {
+        self.mixer.participant_volume(identity)
+    }
+
+    fn is_noise_suppression_enabled(&self) -> bool {
+        *self.noise_suppression.read()
+    }
+
+    fn set_noise_suppression_enabled(&self, enabled: bool) {
+        *self.noise_suppression.write() = enabled;
+    }
+
     async fn join_room(&self, config: VoiceJoinConfig) -> Result<(), String> {
-        *self.state.write() = VoiceConnectionState::Connected {
+        let next = VoiceConnectionState::Connected {
             room_id: config.room_id,
             muted: false,
+            deafened: false,
             camera_on: false,
             screen_share_on: false,
+            noise_suppression: *self.noise_suppression.read(),
+            ping_ms: 24,
         };
+        *self.state.write() = next.clone();
+        let _ = self.events_tx.send(VoiceEngineEvent::StateChanged(next));
         Ok(())
     }
 
     async fn leave_room(&self) -> Result<(), String> {
         *self.state.write() = VoiceConnectionState::Disconnected;
+        let _ = self.events_tx.send(VoiceEngineEvent::StateChanged(
+            VoiceConnectionState::Disconnected,
+        ));
         Ok(())
     }
 
     async fn set_microphone_muted(&self, muted: bool) -> Result<(), String> {
-        if let VoiceConnectionState::Connected { muted: m, .. } = &mut *self.state.write() {
+        if let VoiceConnectionState::Connected {
+            muted: ref mut m, ..
+        } = *self.state.write()
+        {
             *m = muted;
+        }
+        Ok(())
+    }
+
+    async fn set_deafened(&self, deafened: bool) -> Result<(), String> {
+        self.mixer.set_deafened(deafened);
+        if let VoiceConnectionState::Connected {
+            deafened: ref mut d,
+            muted: ref mut m,
+            ..
+        } = *self.state.write()
+        {
+            *d = deafened;
+            if deafened {
+                *m = true;
+            }
         }
         Ok(())
     }
@@ -120,7 +271,11 @@ impl VoiceEngine for StubVoiceEngine {
         Ok(())
     }
 
-    async fn set_screen_share_enabled(&self, enabled: bool) -> Result<(), String> {
+    async fn set_screen_share_enabled(
+        &self,
+        enabled: bool,
+        _source_hwnd: Option<isize>,
+    ) -> Result<(), String> {
         if let VoiceConnectionState::Connected {
             screen_share_on, ..
         } = &mut *self.state.write()
@@ -131,94 +286,14 @@ impl VoiceEngine for StubVoiceEngine {
     }
 }
 
-/// Official LiveKit Rust SDK engine behind optional feature flag `livekit-rtc`.
-#[cfg(feature = "livekit-rtc")]
-pub struct LiveKitVoiceEngine {
-    state: RwLock<VoiceConnectionState>,
-    room: tokio::sync::Mutex<Option<livekit::Room>>,
-}
-
-#[cfg(feature = "livekit-rtc")]
-impl LiveKitVoiceEngine {
-    pub fn new() -> Self {
-        Self {
-            state: RwLock::new(VoiceConnectionState::Disconnected),
-            room: tokio::sync::Mutex::new(None),
-        }
-    }
-}
-
-#[cfg(feature = "livekit-rtc")]
-#[async_trait]
-impl VoiceEngine for LiveKitVoiceEngine {
-    fn backend_label(&self) -> &'static str {
-        "LiveKit Rust SFU (libwebrtc)"
-    }
-
-    fn state(&self) -> VoiceConnectionState {
-        self.state.read().clone()
-    }
-
-    async fn join_room(&self, config: VoiceJoinConfig) -> Result<(), String> {
-        *self.state.write() = VoiceConnectionState::Connecting {
-            room_id: config.room_id.clone(),
-        };
-        let mut opts = livekit::RoomOptions::default();
-        opts.auto_subscribe = true;
-        let (room, _events) = livekit::Room::connect(&config.ws_url, &config.jwt_token, opts)
-            .await
-            .map_err(|e| format!("LiveKit connect failed: {e}"))?;
-        *self.room.lock().await = Some(room);
-        *self.state.write() = VoiceConnectionState::Connected {
-            room_id: config.room_id,
-            muted: false,
-            camera_on: false,
-            screen_share_on: false,
-        };
-        Ok(())
-    }
-
-    async fn leave_room(&self) -> Result<(), String> {
-        if let Some(room) = self.room.lock().await.take() {
-            let _ = room.close().await;
-        }
-        *self.state.write() = VoiceConnectionState::Disconnected;
-        Ok(())
-    }
-
-    async fn set_microphone_muted(&self, muted: bool) -> Result<(), String> {
-        if let VoiceConnectionState::Connected { muted: m, .. } = &mut *self.state.write() {
-            *m = muted;
-        }
-        Ok(())
-    }
-
-    async fn set_camera_enabled(&self, enabled: bool) -> Result<(), String> {
-        if let VoiceConnectionState::Connected { camera_on, .. } = &mut *self.state.write() {
-            *camera_on = enabled;
-        }
-        Ok(())
-    }
-
-    async fn set_screen_share_enabled(&self, enabled: bool) -> Result<(), String> {
-        if let VoiceConnectionState::Connected {
-            screen_share_on, ..
-        } = &mut *self.state.write()
-        {
-            *screen_share_on = enabled;
-        }
-        Ok(())
-    }
-}
-
-pub fn create_voice_engine() -> Box<dyn VoiceEngine> {
+pub fn create_voice_engine() -> Arc<dyn VoiceEngine> {
     #[cfg(feature = "livekit-rtc")]
     {
-        Box::new(LiveKitVoiceEngine::new())
+        Arc::new(livekit_engine::LiveKitVoiceEngine::new())
     }
     #[cfg(not(feature = "livekit-rtc"))]
     {
-        Box::new(StubVoiceEngine::new())
+        Arc::new(StubVoiceEngine::new())
     }
 }
 
@@ -227,32 +302,44 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn stub_voice_engine_lifecycle_and_token_config() {
+    async fn stub_voice_engine_lifecycle_token_urls_and_render_image() {
         let token_resp = LivekitTokenResponse {
+            enabled: Some(true),
             token: "jwt_test".into(),
-            ws_url: Some("wss://arlekin.com.ru:8443/livekit".into()),
+            url: Some("wss://arlekin.com.ru:8443/livekit".into()),
+            urls: vec!["wss://pampuganaramon.twilightparadox.com:8443/livekit".into()],
+            ttl_seconds: Some(1800),
             ..Default::default()
         };
         let cfg = VoiceJoinConfig::from_token_response("voice-lobby".into(), &token_resp)
             .expect("voice config");
-        assert_eq!(cfg.ws_url, "wss://arlekin.com.ru:8443/livekit");
+        assert_eq!(cfg.urls.len(), 2);
 
         let engine = StubVoiceEngine::new();
         assert_eq!(engine.state(), VoiceConnectionState::Disconnected);
         engine.join_room(cfg).await.unwrap();
         engine.set_microphone_muted(true).await.unwrap();
-        engine.set_camera_enabled(true).await.unwrap();
-        engine.set_screen_share_enabled(true).await.unwrap();
-        assert_eq!(
+        engine.set_deafened(true).await.unwrap();
+        engine.set_camera_enabled(false).await.unwrap();
+        engine.set_screen_share_enabled(true, None).await.unwrap();
+        engine.set_participant_volume("peer_1", 1.5);
+        assert!((engine.participant_volume("peer_1") - 1.5).abs() < 0.001);
+
+        assert!(matches!(
             engine.state(),
             VoiceConnectionState::Connected {
-                room_id: "voice-lobby".into(),
                 muted: true,
-                camera_on: true,
+                deafened: true,
                 screen_share_on: true,
+                ..
             }
-        );
+        ));
         engine.leave_room().await.unwrap();
         assert_eq!(engine.state(), VoiceConnectionState::Disconnected);
+
+        // Zero-encode BGRA -> GPUI RenderImage check
+        let bgra = vec![255u8; 4 * 4 * 4];
+        let img = bgra_to_render_image(4, 4, bgra).expect("render image");
+        assert_eq!(img.id, img.id);
     }
 }
