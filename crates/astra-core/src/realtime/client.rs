@@ -305,13 +305,17 @@ impl RealtimeClient {
         }
         let open_body = open_resp.text().await?;
         let open_packets = decode_polling_payload(&open_body)?;
-        let sid = open_packets
+        let open_info = open_packets
             .into_iter()
             .find_map(|p| match p {
-                EngineIoPacket::Open(o) => Some(o.sid),
+                EngineIoPacket::Open(o) => Some(o),
                 _ => None,
             })
             .ok_or_else(|| CoreError::Protocol("Engine.IO polling handshake missing sid".into()))?;
+        let sid = open_info.sid;
+        let poll_timeout = Duration::from_millis(
+            (open_info.ping_interval + open_info.ping_timeout).clamp(15_000, 60_000),
+        );
 
         // 2. Socket.IO namespace Connect (`40{"token":"..."}`)
         let auth_val = token.as_ref().map(|t| json!({ "token": t }));
@@ -371,7 +375,7 @@ impl RealtimeClient {
             let get_fut = cli
                 .get(&poll_url)
                 .header("Connection", "close")
-                .timeout(Duration::from_secs(30))
+                .timeout(poll_timeout)
                 .send();
 
             tokio::select! {
@@ -445,14 +449,19 @@ impl RealtimeClient {
         let open_text = first_msg
             .into_text()
             .map_err(|e| CoreError::Protocol(e.to_string()))?;
-        let sid = match EngineIoPacket::decode(&open_text)? {
-            EngineIoPacket::Open(o) => o.sid,
+        let open_info = match EngineIoPacket::decode(&open_text)? {
+            EngineIoPacket::Open(o) => o,
             other => {
                 return Err(CoreError::Protocol(format!(
                     "expected Engine.IO Open, got {other:?}"
                 )));
             }
         };
+        let sid = open_info.sid;
+        // Engine.IO v4 heartbeat watchdog: server MUST ping within ping_interval + ping_timeout.
+        let heartbeat_timeout = Duration::from_millis(
+            (open_info.ping_interval + open_info.ping_timeout + 5_000).clamp(20_000, 70_000),
+        );
 
         // Send Socket.IO Connect `40{"token":"..."}`
         let auth_val = self.http.bearer_token().map(|t| json!({ "token": t }));
@@ -470,10 +479,16 @@ impl RealtimeClient {
         });
 
         loop {
+            let watchdog = tokio::time::sleep(heartbeat_timeout);
             tokio::select! {
                 _ = &mut *stop_rx => {
                     let _ = ws_stream.close(None).await;
                     return Ok(());
+                }
+                _ = watchdog => {
+                    tracing::warn!("Engine.IO WS heartbeat timeout exceeded; forcing reconnect");
+                    let _ = ws_stream.close(None).await;
+                    return Err(CoreError::Network("WS heartbeat timeout".into()));
                 }
                 maybe_out = out_rx.recv() => {
                     match maybe_out {

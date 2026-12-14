@@ -1,14 +1,24 @@
 use std::path::{Path, PathBuf};
 
-use crate::platform::{DesktopPlatformHooks, ScreenCaptureCapability};
+use security_framework::passwords::{
+    delete_generic_password, get_generic_password, set_generic_password,
+};
 
-/// macOS desktop integration boundary (used for local development & future native macOS GPUI):
+use crate::platform::{
+    DesktopPlatformHooks, ScreenCaptureCapability, delete_dev_secret_file, read_dev_secret_file,
+    write_dev_secret_file,
+};
+
+const KEYCHAIN_SERVICE: &str = "ru.arlekin.astranexus.rust";
+
+/// macOS desktop integration:
 /// - Data directory: `~/Library/Application Support/AstraNexusRust`
-/// - Secret storage: Keychain Services (`SecItemAdd` / `SecItemCopyMatching`)
+/// - Secret storage: macOS Keychain Services (`security-framework`) with `0600` dev-file fallback
+///   when Keychain interaction is unavailable (unsigned dev/CI sessions).
 /// - Screen & audio capture: ScreenCaptureKit (`SCStream` + `capturesAudio`)
-/// - Tray & notifications: `NSStatusItem` + `UNUserNotificationCenter`
 pub struct MacOsPlatformHooks {
     data_dir: PathBuf,
+    dev_fallback_path: PathBuf,
 }
 
 impl MacOsPlatformHooks {
@@ -16,11 +26,14 @@ impl MacOsPlatformHooks {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
+        let data_dir = home
+            .join("Library")
+            .join("Application Support")
+            .join("AstraNexusRust");
+        let dev_fallback_path = data_dir.join(".dev_secrets.json");
         Self {
-            data_dir: home
-                .join("Library")
-                .join("Application Support")
-                .join("AstraNexusRust"),
+            data_dir,
+            dev_fallback_path,
         }
     }
 }
@@ -43,12 +56,42 @@ impl DesktopPlatformHooks for MacOsPlatformHooks {
     }
 
     fn protect_secret(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
-        // Stage 2: wire macOS Keychain Services
         Ok(plaintext.to_vec())
     }
 
     fn unprotect_secret(&self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
         Ok(ciphertext.to_vec())
+    }
+
+    fn get_named_secret(&self, key: &str) -> Option<Vec<u8>> {
+        match get_generic_password(KEYCHAIN_SERVICE, key) {
+            Ok(bytes) if !bytes.is_empty() => Some(bytes),
+            Ok(_) => read_dev_secret_file(&self.dev_fallback_path, key),
+            Err(_) => read_dev_secret_file(&self.dev_fallback_path, key),
+        }
+    }
+
+    fn set_named_secret(&self, key: &str, value: &[u8]) -> Result<(), String> {
+        match set_generic_password(KEYCHAIN_SERVICE, key, value) {
+            Ok(()) => {
+                // Remove stale dev-fallback copy once Keychain succeeds
+                let _ = delete_dev_secret_file(&self.dev_fallback_path, key);
+                Ok(())
+            }
+            Err(err) => {
+                tracing::warn!(
+                    key,
+                    %err,
+                    "macOS Keychain unavailable in dev session; storing secret in 0600 fallback file"
+                );
+                write_dev_secret_file(&self.dev_fallback_path, key, value)
+            }
+        }
+    }
+
+    fn delete_named_secret(&self, key: &str) -> Result<(), String> {
+        let _ = delete_generic_password(KEYCHAIN_SERVICE, key);
+        delete_dev_secret_file(&self.dev_fallback_path, key)
     }
 
     fn apply_download_security_mark(&self, _file_path: &Path) -> Result<(), String> {

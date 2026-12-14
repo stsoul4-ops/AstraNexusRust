@@ -1,0 +1,877 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use serde_json::json;
+use tokio::sync::oneshot;
+
+use crate::crypto::E2eeIdentity;
+use crate::error::{CoreError, CoreResult};
+use crate::models::{
+    AuthLoginRequest, InitialDataResponse, NexusChannel, NexusUser, QrInitResponse, QrPollStatus,
+    make_dm_channel_id, make_saved_channel_id,
+};
+use crate::net::AstraHttpClient;
+use crate::realtime::{
+    ClientEvent, RealtimeClient, RealtimeNotification, RealtimeStatus, RealtimeTransportMode,
+    ServerEvent,
+};
+use crate::store::LocalStore;
+
+pub const SECRET_KEY_AUTH_TOKEN: &str = "astra_session_token";
+pub const META_KEY_CURRENT_USER_JSON: &str = "current_user_json";
+pub const META_KEY_ACTIVE_ORIGIN: &str = "active_origin";
+pub const META_KEY_ROUTE_16K_CAPPED: &str = "route_16k_capped";
+pub const META_KEY_LAST_SYNC_MS: &str = "last_sync_ms";
+pub const META_KEY_SERVER_NAME: &str = "server_name";
+
+pub fn e2ee_private_key_secret_name(user_id: &str) -> String {
+    format!("astra_e2ee_priv_{}", user_id.trim())
+}
+
+/// Platform-agnostic secret storage abstraction (implemented via Windows DPAPI, macOS Keychain,
+/// Android Keystore, iOS Keychain, or in-memory map in tests).
+pub trait SecretStore: Send + Sync {
+    fn get_secret(&self, key: &str) -> Option<Vec<u8>>;
+    fn set_secret(&self, key: &str, value: &[u8]) -> CoreResult<()>;
+    fn delete_secret(&self, key: &str) -> CoreResult<()>;
+}
+
+/// In-memory `SecretStore` for unit tests and ephemeral sessions.
+#[derive(Default)]
+pub struct MemorySecretStore {
+    inner: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl SecretStore for MemorySecretStore {
+    fn get_secret(&self, key: &str) -> Option<Vec<u8>> {
+        self.inner.lock().get(key).cloned()
+    }
+
+    fn set_secret(&self, key: &str, value: &[u8]) -> CoreResult<()> {
+        self.inner.lock().insert(key.to_string(), value.to_vec());
+        Ok(())
+    }
+
+    fn delete_secret(&self, key: &str) -> CoreResult<()> {
+        self.inner.lock().remove(key);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BootstrapBundle {
+    pub token: String,
+    pub user: NexusUser,
+    pub e2ee_identity: Arc<E2eeIdentity>,
+    pub initial_data: InitialDataResponse,
+    pub contacts: Vec<NexusUser>,
+    pub offline_cached: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum PasswordLoginOutcome {
+    Authenticated(Box<BootstrapBundle>),
+    Requires2FA { message: String },
+    Invalid2FA { message: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum SessionRestoreOutcome {
+    Restored(Box<BootstrapBundle>),
+    NeedsLogin,
+    Banned(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum QrApprovalOutcome {
+    Approved { token: String, user: Box<NexusUser> },
+    Expired,
+    Cancelled,
+    Error(String),
+}
+
+pub struct QrCancelGuard {
+    cancel_tx: Option<oneshot::Sender<()>>,
+}
+
+impl QrCancelGuard {
+    pub fn cancel(&mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for QrCancelGuard {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+pub struct QrLoginHandle {
+    pub info: QrInitResponse,
+    pub result_rx: oneshot::Receiver<QrApprovalOutcome>,
+    pub cancel_guard: QrCancelGuard,
+}
+
+impl QrLoginHandle {
+    pub fn split(
+        self,
+    ) -> (
+        QrInitResponse,
+        oneshot::Receiver<QrApprovalOutcome>,
+        QrCancelGuard,
+    ) {
+        (self.info, self.result_rx, self.cancel_guard)
+    }
+}
+
+/// Coordinates password + 2FA login, QR login (`qr:<id>`), saved session restoration,
+/// OS-protected E2EE identity persistence, and `InitialData` + `Contacts` SQLite bootstrapping.
+#[derive(Clone)]
+pub struct AuthManager {
+    http: AstraHttpClient,
+    store: LocalStore,
+    secrets: Arc<dyn SecretStore>,
+}
+
+impl AuthManager {
+    pub fn new(http: AstraHttpClient, store: LocalStore, secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
+            http,
+            store,
+            secrets,
+        }
+    }
+
+    pub fn http(&self) -> &AstraHttpClient {
+        &self.http
+    }
+
+    pub fn store(&self) -> &LocalStore {
+        &self.store
+    }
+
+    /// Loads existing P-256 identity for `user_id` from OS `SecretStore`, or generates and persists
+    /// a brand-new identity once. Never writes private key material into SQLite!
+    pub fn load_or_create_e2ee_identity(&self, user_id: &str) -> CoreResult<Arc<E2eeIdentity>> {
+        let secret_key = e2ee_private_key_secret_name(user_id);
+        if let Some(raw_bytes) = self.secrets.get_secret(&secret_key)
+            && raw_bytes.len() == 32
+            && let Ok(id) = E2eeIdentity::from_raw_private_bytes(&raw_bytes)
+        {
+            return Ok(Arc::new(id));
+        }
+
+        let fresh = E2eeIdentity::generate()?;
+        let raw_scalar = fresh.to_raw_private_bytes();
+        self.secrets.set_secret(&secret_key, &raw_scalar)?;
+        Ok(Arc::new(fresh))
+    }
+
+    /// Attempts to restore a previously saved session token from `SecretStore`:
+    /// - Restores saved mirror origin from `LocalStore` if present.
+    /// - Calls `POST /api/auth/verify-session`.
+    /// - On 401/403(banned): wipes token & local session tables and returns `NeedsLogin` / `Banned`.
+    /// - On transient offline network error: if SQLite holds a cached user + channels, returns
+    ///   `Restored` with `offline_cached = true` so the user can still view cached chats!
+    pub async fn restore_session(&self) -> CoreResult<SessionRestoreOutcome> {
+        if let Ok(Some(saved_origin)) = self.store.get_meta(META_KEY_ACTIVE_ORIGIN)
+            && !saved_origin.trim().is_empty()
+        {
+            self.http.set_active_origin(saved_origin);
+        }
+        if let Ok(Some(capped)) = self.store.get_meta(META_KEY_ROUTE_16K_CAPPED) {
+            self.http.set_route_16k_capped(capped == "1");
+        }
+
+        let Some(token_bytes) = self.secrets.get_secret(SECRET_KEY_AUTH_TOKEN) else {
+            return Ok(SessionRestoreOutcome::NeedsLogin);
+        };
+        let Ok(token) = String::from_utf8(token_bytes) else {
+            let _ = self.secrets.delete_secret(SECRET_KEY_AUTH_TOKEN);
+            return Ok(SessionRestoreOutcome::NeedsLogin);
+        };
+        let clean_token = token.trim().to_string();
+        if clean_token.is_empty() {
+            return Ok(SessionRestoreOutcome::NeedsLogin);
+        }
+
+        match self.http.verify_session(&clean_token).await {
+            Ok(resp) if resp.success => {
+                if let Some(user) = resp.user {
+                    let bundle = self.complete_login_bootstrap(clean_token, user).await?;
+                    Ok(SessionRestoreOutcome::Restored(Box::new(bundle)))
+                } else {
+                    let _ = self.secrets.delete_secret(SECRET_KEY_AUTH_TOKEN);
+                    Ok(SessionRestoreOutcome::NeedsLogin)
+                }
+            }
+            Ok(resp) if resp.banned.unwrap_or(false) => {
+                self.wipe_local_session_keep_e2ee_key();
+                Ok(SessionRestoreOutcome::Banned(
+                    resp.error
+                        .unwrap_or_else(|| "Ваш аккаунт заблокирован".to_string()),
+                ))
+            }
+            Ok(_) | Err(CoreError::Unauthorized) => {
+                self.wipe_local_session_keep_e2ee_key();
+                Ok(SessionRestoreOutcome::NeedsLogin)
+            }
+            Err(CoreError::Banned(msg)) => {
+                self.wipe_local_session_keep_e2ee_key();
+                Ok(SessionRestoreOutcome::Banned(msg))
+            }
+            Err(CoreError::HttpStatus { status: 401, .. }) => {
+                self.wipe_local_session_keep_e2ee_key();
+                Ok(SessionRestoreOutcome::NeedsLogin)
+            }
+            Err(CoreError::HttpStatus {
+                status: 403, body, ..
+            }) => {
+                self.wipe_local_session_keep_e2ee_key();
+                Ok(SessionRestoreOutcome::Banned(body))
+            }
+            Err(_network_err) => {
+                // Offline fallback: open cached SQLite workspace if we have a cached user profile
+                if let Ok(Some(user_json)) = self.store.get_meta(META_KEY_CURRENT_USER_JSON)
+                    && let Ok(cached_user) = serde_json::from_str::<NexusUser>(&user_json)
+                {
+                    self.http.set_bearer_token(Some(clean_token.clone()));
+                    let e2ee_identity = self.load_or_create_e2ee_identity(&cached_user.id)?;
+                    let cached_channels: Vec<NexusChannel> = self
+                        .store
+                        .list_channels()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|r| r.channel)
+                        .collect();
+                    let cached_users = self.store.list_users().unwrap_or_default();
+                    let server_name = self.store.get_meta(META_KEY_SERVER_NAME).ok().flatten();
+                    let bundle = BootstrapBundle {
+                        token: clean_token,
+                        user: cached_user.clone(),
+                        e2ee_identity,
+                        initial_data: InitialDataResponse {
+                            server_name,
+                            user: Some(cached_user),
+                            channels: cached_channels,
+                            users: cached_users,
+                            ..Default::default()
+                        },
+                        contacts: Vec::new(),
+                        offline_cached: true,
+                    };
+                    return Ok(SessionRestoreOutcome::Restored(Box::new(bundle)));
+                }
+                Ok(SessionRestoreOutcome::NeedsLogin)
+            }
+        }
+    }
+
+    /// Password + optional 2FA/backup code login flow against `POST /api/auth/login`.
+    pub async fn login_password(
+        &self,
+        username: &str,
+        password: &str,
+        totp_code: Option<&str>,
+    ) -> CoreResult<PasswordLoginOutcome> {
+        let clean_user = username.trim().to_ascii_lowercase();
+        if clean_user.is_empty() || password.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Введите логин и пароль".to_string(),
+            ));
+        }
+        let clean_totp = totp_code
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let req = AuthLoginRequest {
+            username: clean_user,
+            password: password.to_string(),
+            totp_code: clean_totp.clone(),
+            code: clean_totp.clone(),
+            backup_code: None,
+            device_info: Some("Astra Nexus Desktop (Rust GPUI)".to_string()),
+        };
+
+        let resp = self.http.login(&req).await?;
+        if resp.requires_2fa.unwrap_or(false) {
+            let msg = resp
+                .error
+                .or(resp.message)
+                .unwrap_or_else(|| "Введите 6-значный код двухфакторной защиты (2FA)".to_string());
+            if clean_totp.is_some() {
+                return Ok(PasswordLoginOutcome::Invalid2FA { message: msg });
+            }
+            return Ok(PasswordLoginOutcome::Requires2FA { message: msg });
+        }
+
+        let token = resp
+            .token
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| CoreError::Protocol("Сервер не вернул токен сессии".into()))?;
+        let user = resp
+            .user
+            .ok_or_else(|| CoreError::Protocol("Сервер не вернул профиль пользователя".into()))?;
+
+        let bundle = self.complete_login_bootstrap(token, user).await?;
+        Ok(PasswordLoginOutcome::Authenticated(Box::new(bundle)))
+    }
+
+    /// Starts a live QR login session:
+    /// 1. Calls `POST /api/auth/qr/init` to obtain `{ qrId, secret, payload, expiresAt }`.
+    /// 2. Opens an unauthenticated `RealtimeClient` (auto `PollingOnly` on `:443`/CF/16KB TSPU)
+    ///    and emits `ClientEvent::QrWatch({ qrId, secret })` to join room `qr:<qrId>`.
+    /// 3. Races `ServerEvent::QrApproved` against backup HTTP polling `GET /api/auth/qr/poll` (2.5s).
+    pub async fn start_qr_login(&self, device_info: &str) -> CoreResult<QrLoginHandle> {
+        let info = self.http.init_qr_login(device_info).await?;
+        let (result_tx, result_rx) = oneshot::channel();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+
+        // Clone HTTP client WITHOUT bearer token so QR watcher socket connects unauthenticated
+        let qr_http = AstraHttpClient::new(self.http.active_origin())?;
+        qr_http.set_route_16k_capped(self.http.is_route_16k_capped());
+
+        let rt = RealtimeClient::new(qr_http.clone(), RealtimeTransportMode::Auto);
+        let mut rt_rx = rt.subscribe();
+        rt.start();
+
+        let qr_id = info.qr_id.clone();
+        let secret = info.secret.clone();
+
+        tokio::spawn(async move {
+            let mut poll_interval = tokio::time::interval(Duration::from_millis(2_500));
+            // Skip immediate tick so Socket.IO qr:watch gets first chance
+            poll_interval.tick().await;
+
+            let outcome = loop {
+                tokio::select! {
+                    _ = &mut cancel_rx => {
+                        break QrApprovalOutcome::Cancelled;
+                    }
+                    maybe_notif = rt_rx.recv() => {
+                        match maybe_notif {
+                            Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Connected { .. })) => {
+                                let _ = rt.emit(ClientEvent::QrWatch(json!({
+                                    "qrId": qr_id,
+                                    "secret": secret,
+                                }))).await;
+                            }
+                            Ok(RealtimeNotification::Event(ServerEvent::QrApproved(payload))) => {
+                                let tok = payload
+                                    .get("token")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned);
+                                let user = payload
+                                    .get("user")
+                                    .cloned()
+                                    .and_then(|u| serde_json::from_value::<NexusUser>(u).ok());
+                                if let (Some(token), Some(user)) = (tok, user) {
+                                    break QrApprovalOutcome::Approved {
+                                        token,
+                                        user: Box::new(user),
+                                    };
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ = poll_interval.tick() => {
+                        match qr_http.poll_qr_login(&qr_id, &secret).await {
+                            Ok(poll) => match poll.status {
+                                QrPollStatus::Approved => {
+                                    if let (Some(token), Some(user)) = (poll.token, poll.user) {
+                                        break QrApprovalOutcome::Approved {
+                                            token,
+                                            user: Box::new(user),
+                                        };
+                                    }
+                                }
+                                QrPollStatus::Expired => {
+                                    break QrApprovalOutcome::Expired;
+                                }
+                                QrPollStatus::Pending => {}
+                            },
+                            Err(err) => {
+                                tracing::debug!(%err, "QR poll transient error");
+                            }
+                        }
+                    }
+                }
+            };
+
+            rt.stop();
+            let _ = result_tx.send(outcome);
+        });
+
+        Ok(QrLoginHandle {
+            info,
+            result_rx,
+            cancel_guard: QrCancelGuard {
+                cancel_tx: Some(cancel_tx),
+            },
+        })
+    }
+
+    /// Persists token, loads/uploads E2EE P-256 identity, downloads `InitialData` + `Contacts`,
+    /// synthesizes DM channels, and persists the full snapshot into SQLite WAL `LocalStore`.
+    pub async fn complete_login_bootstrap(
+        &self,
+        token: String,
+        user: NexusUser,
+    ) -> CoreResult<BootstrapBundle> {
+        self.http.set_bearer_token(Some(token.clone()));
+        self.secrets
+            .set_secret(SECRET_KEY_AUTH_TOKEN, token.as_bytes())?;
+
+        let e2ee_identity = self.load_or_create_e2ee_identity(&user.id)?;
+
+        // Best-effort upload of our 65B uncompressed P-256 public key
+        if let Err(err) = self
+            .http
+            .upload_e2ee_public_key(e2ee_identity.public_key_base64())
+            .await
+        {
+            tracing::warn!(%err, "Deferred E2EE public key upload");
+        }
+
+        // Fetch initial-data and contacts concurrently
+        let (init_res, contacts_res) =
+            tokio::join!(self.http.fetch_initial_data(), self.http.fetch_contacts());
+        let mut initial_data = init_res?;
+        let contacts = contacts_res.unwrap_or_default();
+
+        if initial_data.user.is_none() {
+            initial_data.user = Some(user.clone());
+        }
+
+        // Persist bootstrap snapshot into SQLite WAL
+        self.persist_bootstrap_to_store(&user, &initial_data, &contacts)?;
+
+        Ok(BootstrapBundle {
+            token,
+            user,
+            e2ee_identity,
+            initial_data,
+            contacts,
+            offline_cached: false,
+        })
+    }
+
+    /// Signs out on the server, deletes `astra_session_token` from OS `SecretStore`
+    /// (preserving `astra_e2ee_priv_<uid>` so E2EE history survives re-login), and wipes SQLite cache.
+    pub async fn logout(&self) -> CoreResult<()> {
+        let _ = self.http.logout().await;
+        self.wipe_local_session_keep_e2ee_key();
+        Ok(())
+    }
+
+    pub fn wipe_local_session_keep_e2ee_key(&self) {
+        self.http.set_bearer_token(None);
+        let _ = self.secrets.delete_secret(SECRET_KEY_AUTH_TOKEN);
+        let _ = self.store.wipe_sensitive_session_data();
+    }
+
+    fn persist_bootstrap_to_store(
+        &self,
+        me: &NexusUser,
+        init: &InitialDataResponse,
+        contacts: &[NexusUser],
+    ) -> CoreResult<()> {
+        let _ = self
+            .store
+            .set_meta(META_KEY_ACTIVE_ORIGIN, &self.http.active_origin());
+        let _ = self.store.set_meta(
+            META_KEY_ROUTE_16K_CAPPED,
+            if self.http.is_route_16k_capped() {
+                "1"
+            } else {
+                "0"
+            },
+        );
+        if let Ok(user_json) = serde_json::to_string(me) {
+            let _ = self.store.set_meta(META_KEY_CURRENT_USER_JSON, &user_json);
+        }
+        if let Some(ref srv) = init.server_name {
+            let _ = self.store.set_meta(META_KEY_SERVER_NAME, srv);
+        }
+        if let Some(ts) = init.server_time {
+            let _ = self.store.set_meta(META_KEY_LAST_SYNC_MS, &ts.to_string());
+        }
+
+        // Merge users from me + init.users + init.online_users + contacts + userMeta E2EE keys
+        let mut users_map: HashMap<String, NexusUser> = HashMap::new();
+        users_map.insert(me.id.clone(), me.clone());
+        for u in &init.users {
+            users_map.insert(u.id.clone(), u.clone());
+        }
+        for u in &init.online_users {
+            users_map.entry(u.id.clone()).or_insert_with(|| u.clone());
+        }
+        for c in contacts {
+            users_map
+                .entry(c.id.clone())
+                .and_modify(|existing| {
+                    if c.last_message_at.is_some() {
+                        existing.last_message_at = c.last_message_at;
+                    }
+                    if c.e2ee_public_key.is_some() {
+                        existing.e2ee_public_key = c.e2ee_public_key.clone();
+                    }
+                    if !c.e2ee_public_keys.is_empty() {
+                        existing.e2ee_public_keys = c.e2ee_public_keys.clone();
+                    }
+                })
+                .or_insert_with(|| c.clone());
+        }
+        for (uid, meta) in &init.user_meta {
+            users_map
+                .entry(uid.clone())
+                .and_modify(|u| {
+                    if meta.e2ee_public_key.is_some() {
+                        u.e2ee_public_key = meta.e2ee_public_key.clone();
+                    }
+                    if !meta.e2ee_public_keys.is_empty() {
+                        u.e2ee_public_keys = meta.e2ee_public_keys.clone();
+                    }
+                    if !meta.custom_avatar_url.is_empty() {
+                        u.custom_avatar_url = Some(meta.custom_avatar_url.clone());
+                    }
+                    if meta.last_seen.is_some() {
+                        u.last_seen = meta.last_seen;
+                    }
+                })
+                .or_insert_with(|| NexusUser {
+                    id: uid.clone(),
+                    display_name: uid.clone(),
+                    e2ee_public_key: meta.e2ee_public_key.clone(),
+                    e2ee_public_keys: meta.e2ee_public_keys.clone(),
+                    last_seen: meta.last_seen,
+                    ..Default::default()
+                });
+        }
+        let all_users: Vec<NexusUser> = users_map.values().cloned().collect();
+        self.store.upsert_users(&all_users)?;
+
+        // Build full channel list = server/group channels + Saved + synthesized DM channels for contacts
+        let mut channels = init.channels.clone();
+        let saved_id = make_saved_channel_id(&me.id);
+        if !channels.iter().any(|c| c.id == saved_id) {
+            channels.push(NexusChannel {
+                id: saved_id,
+                name: "Избранное".to_string(),
+                kind: "saved".to_string(),
+                icon: Some("🔖".to_string()),
+                ..Default::default()
+            });
+        }
+        for peer in contacts {
+            if peer.id.is_empty() || peer.id == me.id {
+                continue;
+            }
+            let dm_id = make_dm_channel_id(&me.id, &peer.id);
+            if !channels.iter().any(|c| c.id == dm_id) {
+                channels.push(NexusChannel {
+                    id: dm_id.clone(),
+                    name: peer.effective_display_name().to_string(),
+                    kind: "dm".to_string(),
+                    icon: Some(if peer.avatar.is_empty() {
+                        "💬".to_string()
+                    } else {
+                        peer.avatar.clone()
+                    }),
+                    member_ids: vec![me.id.clone(), peer.id.clone()],
+                    ..Default::default()
+                });
+            }
+        }
+        self.store.upsert_channels(&channels)?;
+
+        // Persist lastMessageAtByChannel & contact last_message_at timestamps
+        for (ch_id, ts) in &init.last_message_at_by_channel {
+            let _ = self.store.update_channel_activity(ch_id, *ts, None, None);
+        }
+        for peer in contacts {
+            if let Some(ts) = peer.last_message_at
+                && ts > 0
+                && peer.id != me.id
+            {
+                let dm_id = make_dm_channel_id(&me.id, &peer.id);
+                let _ = self.store.update_channel_activity(&dm_id, ts, None, None);
+            }
+        }
+
+        // Persist messages (automatically scrubbed for E2EE / View-Once inside LocalStore!)
+        if !init.messages.is_empty() {
+            self.store.upsert_messages(&init.messages)?;
+        }
+
+        // Persist read receipts
+        for (ch_id, by_user) in &init.read_receipts {
+            for (uid, ts) in by_user {
+                let _ = self.store.upsert_read_receipt(ch_id, uid, *ts);
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_auth_mock<F, Fut>(handler: F) -> String
+    where
+        F: Fn(String, String, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (u16, Vec<u8>)> + Send,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let h = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                    };
+                    let hdr = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = hdr.lines();
+                    let mut first = lines.next().unwrap_or_default().split_whitespace();
+                    let method = first.next().unwrap_or("GET").to_string();
+                    let path = first.next().unwrap_or("/").to_string();
+                    let mut content_len = 0usize;
+                    for l in lines {
+                        if let Some((k, v)) = l.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = buf[header_end + 4..].to_vec();
+                    while body.len() < content_len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(content_len);
+
+                    let (status, resp_body) = h(method, path, body).await;
+                    let head = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn password_2fa_login_restore_and_logout_preserve_e2ee_key() {
+        let uploaded_e2ee = Arc::new(AtomicUsize::new(0));
+        let uploaded_c = uploaded_e2ee.clone();
+
+        let origin = spawn_auth_mock(move |_method, path, body| {
+            let up = uploaded_c.clone();
+            async move {
+                if path == "/api/auth/login" {
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let totp = v.get("totpCode").and_then(|t| t.as_str()).unwrap_or("");
+                    if totp.is_empty() {
+                        return (
+                            200,
+                            r#"{"success":false,"requires2FA":true,"message":"Введите 6-значный код"}"#.as_bytes().to_vec(),
+                        );
+                    }
+                    if totp != "123456" {
+                        return (
+                            401,
+                            r#"{"error":"Неверный код 2FA","requires2FA":true}"#.as_bytes().to_vec(),
+                        );
+                    }
+                    return (
+                        200,
+                        r#"{"success":true,"token":"tok_stage2_ok","user":{"id":"usr_1","username":"alice","displayName":"Alice","avatar":"🦊","role":"developer"}}"#.as_bytes().to_vec(),
+                    );
+                }
+                if path == "/api/auth/verify-session" {
+                    return (
+                        200,
+                        r#"{"success":true,"user":{"id":"usr_1","username":"alice","displayName":"Alice","avatar":"🦊","role":"developer"}}"#.as_bytes().to_vec(),
+                    );
+                }
+                if path == "/api/user/e2ee-key" {
+                    up.fetch_add(1, Ordering::SeqCst);
+                    return (200, br#"{"ok":true}"#.to_vec());
+                }
+                if path == "/api/initial-data" {
+                    return (
+                        200,
+                        r#"{"serverName":"Astra HQ","channels":[{"id":"general","name":"Основной","type":"text"}],"messages":[{"id":"m1","channelId":"general","userId":"usr_2","displayName":"Bob","text":"Hi","timestamp":1000}],"onlineUsers":[{"id":"usr_2","username":"bob","displayName":"Bob","avatar":"🚀","role":"user"}]}"#.as_bytes().to_vec(),
+                    );
+                }
+                if path == "/api/contacts" {
+                    return (
+                        200,
+                        r#"{"contacts":[{"id":"usr_2","username":"bob","displayName":"Bob","avatar":"🚀","role":"user","lastMessageAt":5000}]}"#.as_bytes().to_vec(),
+                    );
+                }
+                if path == "/api/auth/logout" {
+                    return (200, br#"{"ok":true}"#.to_vec());
+                }
+                (404, br#"{"error":"not found"}"#.to_vec())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        let secrets = Arc::new(MemorySecretStore::default());
+        let auth = AuthManager::new(http, store.clone(), secrets.clone());
+
+        // 1. Without TOTP -> Requires2FA
+        let step1 = auth.login_password("Alice", "pw", None).await.unwrap();
+        assert!(matches!(step1, PasswordLoginOutcome::Requires2FA { .. }));
+
+        // 2. Wrong TOTP -> Invalid2FA (HTTP 401 with requires2FA: true preserved!)
+        let step2 = auth
+            .login_password("Alice", "pw", Some("000000"))
+            .await
+            .unwrap();
+        assert!(matches!(step2, PasswordLoginOutcome::Invalid2FA { .. }));
+
+        // 3. Valid TOTP -> Authenticated + E2EE key generated & uploaded + SQLite bootstrapped
+        let step3 = auth
+            .login_password("Alice", "pw", Some("123456"))
+            .await
+            .unwrap();
+        let pub_key_first = match step3 {
+            PasswordLoginOutcome::Authenticated(bundle) => {
+                assert_eq!(bundle.token, "tok_stage2_ok");
+                assert_eq!(bundle.initial_data.server_name.as_deref(), Some("Astra HQ"));
+                assert_eq!(bundle.contacts.len(), 1);
+                bundle.e2ee_identity.public_key_base64().to_string()
+            }
+            other => panic!("expected Authenticated, got {other:?}"),
+        };
+        assert_eq!(uploaded_e2ee.load(Ordering::SeqCst), 1);
+        assert!(
+            store
+                .list_channels()
+                .unwrap()
+                .iter()
+                .any(|c| c.channel.id == "dm:usr_1_usr_2")
+        );
+
+        // 4. Session restore reuses same token AND same persisted E2EE keypair
+        let restored = auth.restore_session().await.unwrap();
+        match restored {
+            SessionRestoreOutcome::Restored(b) => {
+                assert_eq!(b.e2ee_identity.public_key_base64(), pub_key_first);
+            }
+            other => panic!("expected Restored, got {other:?}"),
+        }
+
+        // 5. Logout clears auth token & SQLite cache but preserves E2EE private scalar
+        auth.logout().await.unwrap();
+        assert!(secrets.get_secret(SECRET_KEY_AUTH_TOKEN).is_none());
+        assert!(
+            secrets
+                .get_secret(&e2ee_private_key_secret_name("usr_1"))
+                .is_some()
+        );
+        assert!(store.list_channels().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn qr_login_approves_via_polling_room_watch() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_c = polls.clone();
+
+        let origin = spawn_auth_mock(move |_method, path, _body| {
+            let pc = polls_c.clone();
+            async move {
+                if path == "/api/auth/qr/init" {
+                    return (
+                        200,
+                        br#"{"qrId":"qr_abc","secret":"sec_xyz","payload":"astra-qr:qr_abc:sec_xyz","expiresAt":9999999999999}"#.to_vec(),
+                    );
+                }
+                if path.starts_with("/api/auth/qr/poll") {
+                    let n = pc.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        return (200, br#"{"status":"pending"}"#.to_vec());
+                    }
+                    return (
+                        200,
+                        r#"{"status":"approved","token":"tok_qr_99","user":{"id":"usr_9","username":"neo","displayName":"Neo","avatar":"🕶️","role":"user"}}"#.as_bytes().to_vec(),
+                    );
+                }
+                if path.starts_with("/socket.io/") {
+                    // Simulate Engine.IO polling handshake delivering qr:approved directly over qr:qr_abc!
+                    if !path.contains("sid=") {
+                        return (
+                            200,
+                            br#"0{"sid":"sid_qr","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#.to_vec(),
+                        );
+                    }
+                    if _method == "POST" {
+                        return (200, b"ok".to_vec());
+                    }
+                    return (
+                        200,
+                        r#"42["qr:approved",{"token":"tok_qr_ws","user":{"id":"usr_9","username":"neo","displayName":"Neo","avatar":"🕶️","role":"user"}}]"#.as_bytes().to_vec(),
+                    );
+                }
+                (404, br#"{}"#.to_vec())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_route_16k_capped(true); // force polling-only anti-TSPU path
+        let store = LocalStore::open_in_memory().unwrap();
+        let secrets = Arc::new(MemorySecretStore::default());
+        let auth = AuthManager::new(http, store, secrets);
+
+        let handle = auth.start_qr_login("Astra Rust Test").await.unwrap();
+        let (info, result_rx, _guard) = handle.split();
+        assert_eq!(info.payload, "astra-qr:qr_abc:sec_xyz");
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), result_rx)
+            .await
+            .expect("qr timeout")
+            .expect("qr channel");
+        match outcome {
+            QrApprovalOutcome::Approved { token, user } => {
+                assert_eq!(token, "tok_qr_ws");
+                assert_eq!(user.username, "neo");
+            }
+            other => panic!("expected Approved, got {other:?}"),
+        }
+    }
+}

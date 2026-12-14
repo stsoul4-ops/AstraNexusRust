@@ -1,27 +1,54 @@
 use std::future::Future;
+use std::sync::Arc;
 
 use async_channel::{Receiver, Sender};
-use gpui::Global;
+use gpui::{Global, Image};
+use parking_lot::Mutex;
 use tokio::runtime::{Builder, Handle, Runtime};
 
-use astra_core::models::NexusMessage;
+use astra_core::auth::{
+    BootstrapBundle, PasswordLoginOutcome, QrApprovalOutcome, QrCancelGuard, SessionRestoreOutcome,
+};
+use astra_core::models::QrInitResponse;
 use astra_core::net::MirrorDiscoveryResult;
+
+#[derive(Debug, Clone)]
+pub struct PickedAttachmentFile {
+    pub file_name: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+pub type SharedQrCancelGuard = Arc<Mutex<Option<QrCancelGuard>>>;
 
 /// Events pushed asynchronously from the `tokio` background runtime back to the GPUI UI thread.
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
 pub enum DesktopCoreEvent {
     MirrorProbeStarted,
     MirrorProbeFinished(Result<MirrorDiscoveryResult, String>),
-    LocalMessagePersisted {
-        client_temp_id: String,
-        persisted_msg: Box<NexusMessage>,
+    SessionRestoreFinished(Result<SessionRestoreOutcome, String>),
+    PasswordLoginFinished(Result<PasswordLoginOutcome, String>),
+    QrSessionStarted(Result<(QrInitResponse, SharedQrCancelGuard), String>),
+    QrApprovalUpdate(QrApprovalOutcome),
+    QrBootstrapFinished(Result<Box<BootstrapBundle>, String>),
+    EngineStateChanged,
+    SessionRevoked(String),
+    AttachmentPicked(Option<PickedAttachmentFile>),
+    AttachmentUploadFinished(Result<(), String>),
+    ImagePreviewReady {
+        cache_key: String,
+        image: Arc<Image>,
     },
+    ImagePreviewFailed {
+        cache_key: String,
+    },
+    AttachmentDownloadFinished(Result<String, String>),
+    LoggedOut,
     StatusNotice(String),
 }
 
 /// Global bridge owning the multi-threaded `tokio` runtime and the `async_channel` pipe into GPUI.
-/// Guarantees GPUI's main rendering thread NEVER blocks on HTTP, TLS, DNS, or SQLite I/O.
+/// Guarantees GPUI's main rendering thread NEVER blocks on HTTP, TLS, DNS, SQLite, or file dialogs.
 pub struct TokioBridge {
     _runtime: Runtime,
     handle: Handle,

@@ -15,6 +15,8 @@ pub struct AuthLoginRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_info: Option<String>,
@@ -24,24 +26,87 @@ pub struct AuthLoginRequest {
 #[serde(rename_all = "camelCase")]
 pub struct AuthResponse {
     #[serde(default)]
+    pub success: Option<bool>,
+    #[serde(default)]
     pub token: Option<String>,
     #[serde(default)]
     pub user: Option<NexusUser>,
-    #[serde(default)]
+    #[serde(default, rename = "requires2FA", alias = "requires2fa")]
     pub requires_2fa: Option<bool>,
     #[serde(default)]
     pub temp_token: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct VerifySessionResponse {
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default)]
+    pub user: Option<NexusUser>,
+    #[serde(default)]
+    pub banned: Option<bool>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrInitResponse {
+    #[serde(default, alias = "id")]
+    pub qr_id: String,
+    #[serde(default, alias = "code")]
+    pub secret: String,
+    #[serde(default)]
+    pub payload: String,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QrPollStatus {
+    Pending,
+    Approved,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrPollResponse {
+    pub status: QrPollStatus,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub user: Option<NexusUser>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessagesPage {
+    #[serde(default)]
+    pub messages: Vec<NexusMessage>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InitialDataResponse {
+    #[serde(default)]
+    pub server_name: Option<String>,
     #[serde(default)]
     pub user: Option<NexusUser>,
     #[serde(default)]
     pub channels: Vec<NexusChannel>,
+    #[serde(default)]
+    pub messages: Vec<NexusMessage>,
+    #[serde(default)]
+    pub last_message_at_by_channel: HashMap<String, i64>,
     #[serde(default)]
     pub users: Vec<NexusUser>,
     #[serde(default)]
@@ -52,10 +117,16 @@ pub struct InitialDataResponse {
     pub user_meta: HashMap<String, UserCustomMeta>,
     #[serde(default)]
     pub channel_settings: HashMap<String, ChannelSettingsRecord>,
-    #[serde(default)]
+    #[serde(default, alias = "pins")]
     pub pinned_messages: HashMap<String, Vec<PinnedMessageRecord>>,
     #[serde(default)]
     pub drafts: HashMap<String, CloudDraftRecord>,
+    #[serde(default)]
+    pub pinned_channel_ids: Vec<String>,
+    #[serde(default)]
+    pub muted_channel_ids: Vec<String>,
+    #[serde(default)]
+    pub archived_channel_ids: Vec<String>,
     #[serde(default)]
     pub friends_state: Option<FriendsState>,
     #[serde(default)]
@@ -67,18 +138,26 @@ pub struct InitialDataResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundSyncPayload {
-    #[serde(default)]
+    #[serde(default, alias = "ts")]
     pub server_time: i64,
     #[serde(default)]
     pub messages: Vec<NexusMessage>,
     #[serde(default)]
     pub channels: Option<Vec<NexusChannel>>,
     #[serde(default)]
+    pub online_users: Option<Vec<NexusUser>>,
+    #[serde(default)]
     pub unread_counts: HashMap<String, u32>,
     #[serde(default)]
     pub deleted_message_ids: Vec<String>,
     #[serde(default)]
+    pub cleared_channel_ids: Vec<String>,
+    #[serde(default)]
     pub read_receipts: HashMap<String, HashMap<String, i64>>,
+    #[serde(default)]
+    pub channel_settings: HashMap<String, ChannelSettingsRecord>,
+    #[serde(default)]
+    pub drafts: HashMap<String, CloudDraftRecord>,
     #[serde(default)]
     pub incoming_call: Option<Value>,
 }

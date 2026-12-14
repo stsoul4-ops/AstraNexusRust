@@ -14,8 +14,9 @@ use crate::config::{
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
     AppVersionsManifest, AuthLoginRequest, AuthResponse, BackgroundSyncPayload,
-    InitialDataResponse, LivekitTokenResponse, NexusAttachment, NexusMessage, SendMessageRequest,
-    ViewOnceConsumeResponse,
+    InitialDataResponse, LivekitTokenResponse, MessagesPage, NexusAttachment, NexusMessage,
+    NexusUser, QrInitResponse, QrPollResponse, QrPollStatus, SendMessageRequest,
+    VerifySessionResponse, ViewOnceConsumeResponse,
 };
 use crate::net::chunk::{
     ChunkedUploadRequest, DownloadedMedia, download_media_chunked, upload_attachment_chunked,
@@ -231,29 +232,231 @@ impl AstraHttpClient {
 
     // --- Typed REST API methods (100% compatible with existing Astra Nexus backend) ---
 
+    /// Authenticates with username + password (+ optional 6-digit TOTP / backup code).
+    /// Properly preserves `requires2FA: true` even when the server responds with HTTP 401 on wrong TOTP.
     pub async fn login(&self, req: &AuthLoginRequest) -> CoreResult<AuthResponse> {
-        let res: AuthResponse = self
-            .request_json(Method::POST, "/api/auth/login", Some(req))
+        let (origin, use_anti_tspu) = {
+            let st = self.state.read();
+            (
+                st.active_origin.clone(),
+                st.route_16k_capped || is_port_443_or_cloudflare_url(&st.active_origin),
+            )
+        };
+        let url = format!("{origin}/api/auth/login");
+        let client = if use_anti_tspu {
+            &self.ephemeral
+        } else {
+            &self.pooled
+        };
+        let mut builder = client.post(&url).json(req).timeout(self.timeout);
+        if use_anti_tspu {
+            builder = builder.header("Connection", "close");
+        }
+        let resp = builder.send().await?;
+        let status = resp.status();
+        let bytes = resp.bytes().await?.to_vec();
+
+        if let Ok(parsed) = serde_json::from_slice::<AuthResponse>(&bytes) {
+            if status.is_success() {
+                if let Some(ref tok) = parsed.token {
+                    self.set_bearer_token(Some(tok.clone()));
+                }
+                return Ok(parsed);
+            }
+            if parsed.requires_2fa.unwrap_or(false) {
+                return Ok(parsed);
+            }
+            if status.as_u16() == 403
+                && parsed
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("заблокирован"))
+            {
+                return Err(CoreError::Banned(parsed.error.unwrap_or_default()));
+            }
+            if let Some(err) = parsed.error {
+                return Err(CoreError::HttpStatus {
+                    status: status.as_u16(),
+                    body: err,
+                });
+            }
+        }
+
+        if status.as_u16() == 401 {
+            return Err(CoreError::Unauthorized);
+        }
+        Err(CoreError::HttpStatus {
+            status: status.as_u16(),
+            body: String::from_utf8_lossy(&bytes).to_string(),
+        })
+    }
+
+    pub async fn verify_session(&self, token: &str) -> CoreResult<VerifySessionResponse> {
+        let prev = self.bearer_token();
+        self.set_bearer_token(Some(token.to_string()));
+        let body = json!({ "token": token });
+        match self
+            .request_json::<VerifySessionResponse, _>(
+                Method::POST,
+                "/api/auth/verify-session",
+                Some(&body),
+            )
+            .await
+        {
+            Ok(res) => Ok(res),
+            Err(err) => {
+                self.set_bearer_token(prev);
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn logout(&self) -> CoreResult<()> {
+        let token = self.bearer_token();
+        if let Some(tok) = token {
+            let body = json!({ "token": tok });
+            let _ = self
+                .request_bytes(Method::POST, "/api/auth/logout", Some(&body))
+                .await;
+        }
+        self.set_bearer_token(None);
+        Ok(())
+    }
+
+    pub async fn upload_e2ee_public_key(&self, public_key_b64: &str) -> CoreResult<()> {
+        let body = json!({ "publicKey": public_key_b64 });
+        let _ = self
+            .request_bytes(Method::POST, "/api/user/e2ee-key", Some(&body))
             .await?;
-        if let Some(ref tok) = res.token {
-            self.set_bearer_token(Some(tok.clone()));
+        Ok(())
+    }
+
+    pub async fn init_qr_login(&self, device_info: &str) -> CoreResult<QrInitResponse> {
+        let body = json!({ "deviceInfo": device_info });
+        let mut res: QrInitResponse = self
+            .request_json(Method::POST, "/api/auth/qr/init", Some(&body))
+            .await?;
+        res.qr_id = res.qr_id.trim().to_string();
+        res.secret = res.secret.trim().to_string();
+        if res.qr_id.is_empty() || res.secret.is_empty() {
+            return Err(CoreError::Protocol(
+                "server returned empty QR login parameters".into(),
+            ));
+        }
+        if !res.payload.starts_with("astra-qr:") {
+            res.payload = format!("astra-qr:{}:{}", res.qr_id, res.secret);
         }
         Ok(res)
     }
 
-    pub async fn fetch_initial_data(&self) -> CoreResult<InitialDataResponse> {
-        self.request_json::<InitialDataResponse, ()>(Method::GET, "/api/initial-data", None)
-            .await
+    pub async fn poll_qr_login(&self, qr_id: &str, secret: &str) -> CoreResult<QrPollResponse> {
+        let origin = self.active_origin();
+        let url = format!(
+            "{origin}/api/auth/qr/poll?qrId={}&secret={}",
+            urlencoding_component(qr_id),
+            urlencoding_component(secret)
+        );
+        let resp = self
+            .ephemeral
+            .get(&url)
+            .header("Accept", "application/json")
+            .header("Connection", "close")
+            .header("Cache-Control", "no-store")
+            .timeout(self.timeout)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        if status == 404 || status == 410 {
+            return Ok(QrPollResponse {
+                status: QrPollStatus::Expired,
+                token: None,
+                user: None,
+            });
+        }
+        if !resp.status().is_success() {
+            return Err(CoreError::HttpStatus {
+                status,
+                body: resp.text().await.unwrap_or_default(),
+            });
+        }
+        let val: Value = resp.json().await?;
+        let raw_status = val
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let tok = val
+            .get("token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let user = val
+            .get("user")
+            .cloned()
+            .and_then(|u| serde_json::from_value::<NexusUser>(u).ok());
+        if (raw_status == "approved"
+            || val
+                .get("approved")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || tok.is_some())
+            && tok.is_some()
+            && user.is_some()
+        {
+            return Ok(QrPollResponse {
+                status: QrPollStatus::Approved,
+                token: tok,
+                user,
+            });
+        }
+        if raw_status == "expired" {
+            return Ok(QrPollResponse {
+                status: QrPollStatus::Expired,
+                token: None,
+                user: None,
+            });
+        }
+        Ok(QrPollResponse {
+            status: QrPollStatus::Pending,
+            token: None,
+            user: None,
+        })
     }
 
+    pub async fn fetch_initial_data(&self) -> CoreResult<InitialDataResponse> {
+        let mut data = self
+            .request_json::<InitialDataResponse, ()>(Method::GET, "/api/initial-data", None)
+            .await?;
+        data.messages = data
+            .messages
+            .into_iter()
+            .map(NexusMessage::normalize)
+            .collect();
+        Ok(data)
+    }
+
+    pub async fn fetch_contacts(&self) -> CoreResult<Vec<NexusUser>> {
+        let val: Value = self
+            .request_json::<Value, ()>(Method::GET, "/api/contacts", None)
+            .await?;
+        let arr = val
+            .get("contacts")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(vec![]));
+        let contacts: Vec<NexusUser> = serde_json::from_value(arr)?;
+        Ok(contacts)
+    }
+
+    /// Fetches a paginated history slice via `GET /api/messages/:channelId?limit=&before=`.
     pub async fn fetch_channel_messages(
         &self,
         channel_id: &str,
         limit: usize,
         before: Option<i64>,
-    ) -> CoreResult<Vec<NexusMessage>> {
+    ) -> CoreResult<MessagesPage> {
+        let clamped_limit = limit.clamp(1, 100);
         let mut path = format!(
-            "/api/messages?channelId={}&limit={limit}",
+            "/api/messages/{}?limit={clamped_limit}",
             urlencoding_component(channel_id)
         );
         if let Some(b) = before {
@@ -262,13 +465,24 @@ impl AstraHttpClient {
         let val: Value = self
             .request_json::<Value, ()>(Method::GET, &path, None)
             .await?;
-        let arr = if val.is_array() {
-            val
-        } else {
-            val.get("messages").cloned().unwrap_or(Value::Array(vec![]))
-        };
-        let list: Vec<NexusMessage> = serde_json::from_value(arr)?;
-        Ok(list.into_iter().map(NexusMessage::normalize).collect())
+        if val.is_array() {
+            let list: Vec<NexusMessage> = serde_json::from_value(val)?;
+            let mut normalized: Vec<NexusMessage> =
+                list.into_iter().map(NexusMessage::normalize).collect();
+            normalized.sort_by_key(|m| m.timestamp);
+            return Ok(MessagesPage {
+                has_more: normalized.len() >= clamped_limit,
+                messages: normalized,
+            });
+        }
+        let mut page: MessagesPage = serde_json::from_value(val)?;
+        page.messages = page
+            .messages
+            .into_iter()
+            .map(NexusMessage::normalize)
+            .collect();
+        page.messages.sort_by_key(|m| m.timestamp);
+        Ok(page)
     }
 
     pub async fn send_message_http(&self, req: &SendMessageRequest) -> CoreResult<NexusMessage> {

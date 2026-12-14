@@ -2,32 +2,47 @@ use std::collections::{HashMap, HashSet};
 
 use crate::models::{
     BackgroundSyncPayload, DeliveryState, InitialDataResponse, NexusChannel, NexusMessage,
-    NexusUser, OutboxItem, OutboxState, canonicalize_channel_id,
+    NexusUser, OutboxItem, OutboxState, UserCustomMeta, canonicalize_channel_id,
+    make_dm_channel_id, make_saved_channel_id, split_dm_pair,
 };
+
+pub const TYPING_TTL_MS: i64 = 5_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypingIndicator {
+    pub user_id: String,
+    pub display_name: String,
+    pub expires_at_ms: i64,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct AppState {
+    pub server_name: String,
     pub current_user_id: Option<String>,
+    pub current_user: Option<NexusUser>,
     pub active_channel_id: Option<String>,
     pub active_origin: String,
     pub route_16k_capped: bool,
     pub transport_label: String,
+    pub realtime_connected: bool,
+    pub realtime_transport: String,
     pub channels: Vec<NexusChannel>,
     pub users: HashMap<String, NexusUser>,
     pub online_user_ids: HashSet<String>,
     pub messages_by_channel: HashMap<String, Vec<NexusMessage>>,
+    pub has_more_by_channel: HashMap<String, bool>,
+    pub loading_older_by_channel: HashSet<String>,
     pub last_activity_by_channel: HashMap<String, i64>,
     pub unread_counts: HashMap<String, u32>,
     pub unread_mentions: HashMap<String, Vec<String>>,
     pub read_receipts: HashMap<String, HashMap<String, i64>>,
+    pub typing_by_channel: HashMap<String, HashMap<String, TypingIndicator>>,
     pub outbox: Vec<OutboxItem>,
     pub last_sync_ms: i64,
 }
 
 impl AppState {
-    /// Returns channels sorted for the sidebar:
-    /// - DM channels (`kind == "dm"`) sorted strictly by latest activity (`last_activity_ms DESC`)!
-    /// - Server/group/saved channels preserve server ordering with activity tie-breaker.
+    /// Returns DM channels sorted strictly by latest activity (`last_activity_ms DESC`).
     pub fn sorted_dm_channels(&self) -> Vec<&NexusChannel> {
         let mut dms: Vec<&NexusChannel> = self.channels.iter().filter(|c| c.is_dm()).collect();
         dms.sort_by(|a, b| {
@@ -55,16 +70,102 @@ impl AppState {
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
+
+    pub fn is_user_online(&self, user_id: &str) -> bool {
+        self.online_user_ids.contains(user_id)
+    }
+
+    /// Resolves the peer `NexusUser` for a `dm:<uidA>_<uidB>` channel relative to `current_user_id`.
+    pub fn dm_peer_id_for_channel(&self, channel_id: &str) -> Option<String> {
+        let me = self.current_user_id.as_deref()?;
+        let canon = canonicalize_channel_id(channel_id);
+        let rest = canon.strip_prefix("dm:")?;
+        let (a, b) = split_dm_pair(rest)?;
+        if a == me {
+            Some(b.to_string())
+        } else if b == me {
+            Some(a.to_string())
+        } else {
+            None
+        }
+    }
+
+    pub fn dm_peer_for_channel(&self, channel_id: &str) -> Option<&NexusUser> {
+        let peer_id = self.dm_peer_id_for_channel(channel_id)?;
+        self.users.get(&peer_id)
+    }
+
+    pub fn oldest_timestamp_for_channel(&self, channel_id: &str) -> Option<i64> {
+        let canon = canonicalize_channel_id(channel_id);
+        self.messages_by_channel
+            .get(&canon)
+            .and_then(|list| list.first())
+            .map(|m| m.timestamp)
+    }
+
+    pub fn has_more_messages(&self, channel_id: &str) -> bool {
+        let canon = canonicalize_channel_id(channel_id);
+        self.has_more_by_channel
+            .get(&canon)
+            .copied()
+            .unwrap_or(true)
+    }
+
+    pub fn typing_names_for_channel(&self, channel_id: &str, now_ms: i64) -> Vec<String> {
+        let canon = canonicalize_channel_id(channel_id);
+        let me = self.current_user_id.as_deref().unwrap_or("");
+        let Some(map) = self.typing_by_channel.get(&canon) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = map
+            .values()
+            .filter(|t| t.user_id != me && t.expires_at_ms > now_ms)
+            .map(|t| {
+                if !t.display_name.trim().is_empty() {
+                    t.display_name.clone()
+                } else {
+                    self.users
+                        .get(&t.user_id)
+                        .map(|u| u.effective_display_name().to_string())
+                        .unwrap_or_else(|| t.user_id.clone())
+                }
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum CoreAction {
-    Bootstrap(InitialDataResponse),
+    Bootstrap(Box<InitialDataResponse>),
+    ApplyContacts(Vec<NexusUser>),
     SetActiveChannel {
         channel_id: String,
         now_ms: i64,
     },
     ReceiveMessage(NexusMessage),
+    PrependOlderMessages {
+        channel_id: String,
+        messages: Vec<NexusMessage>,
+        has_more: bool,
+    },
+    SetLoadingOlder {
+        channel_id: String,
+        loading: bool,
+    },
+    ApplyMessageEdited {
+        channel_id: String,
+        message_id: String,
+        edited_text: String,
+        edited_at: i64,
+    },
+    ApplyReactionUpdated {
+        channel_id: String,
+        message_id: String,
+        reactions: HashMap<String, Vec<String>>,
+    },
     QueueOutgoingMessage {
         client_temp_id: String,
         channel_id: String,
@@ -87,6 +188,10 @@ pub enum CoreAction {
         channel_id: String,
         message_id: String,
     },
+    BulkDeleteMessages {
+        channel_id: String,
+        message_ids: Vec<String>,
+    },
     ClearChannel {
         channel_id: String,
     },
@@ -96,6 +201,28 @@ pub enum CoreAction {
         consumed_by: Option<Vec<String>>,
     },
     SetOnlineUsers(Vec<String>),
+    ApplyUserPresence {
+        user_id: String,
+        online: bool,
+        last_seen: Option<i64>,
+    },
+    ApplyUserCustomMeta {
+        user_id: String,
+        meta: UserCustomMeta,
+    },
+    ApplyTypingEvent {
+        channel_id: String,
+        user_id: String,
+        display_name: String,
+        now_ms: i64,
+    },
+    PruneExpiredTyping {
+        now_ms: i64,
+    },
+    ApplyChannelCreated(NexusChannel),
+    ApplyChannelDeleted {
+        channel_id: String,
+    },
     UpdateReadReceipt {
         channel_id: String,
         user_id: String,
@@ -106,6 +233,10 @@ pub enum CoreAction {
         origin: String,
         route_16k_capped: bool,
         label: String,
+    },
+    SetRealtimeConnection {
+        connected: bool,
+        transport: String,
     },
 }
 
@@ -145,14 +276,28 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
     let mut effects = Vec::new();
     match action {
         CoreAction::Bootstrap(init) => {
+            if let Some(srv) = init.server_name
+                && !srv.trim().is_empty()
+            {
+                state.server_name = srv;
+            }
             if let Some(u) = init.user {
                 state.current_user_id = Some(u.id.clone());
+                state.current_user = Some(u.clone());
                 state.users.insert(u.id.clone(), u);
             }
             for u in init.users {
                 state.users.insert(u.id.clone(), u);
             }
-            state.online_user_ids = init.online_users.into_iter().map(|u| u.id).collect();
+            state.online_user_ids.clear();
+            for u in init.online_users {
+                state.online_user_ids.insert(u.id.clone());
+                state.users.entry(u.id.clone()).or_insert(u);
+            }
+            for (uid, meta) in init.user_meta {
+                apply_user_meta_to_map(&mut state.users, &uid, &meta);
+            }
+
             state.channels = init
                 .channels
                 .into_iter()
@@ -161,6 +306,26 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                     ch
                 })
                 .collect();
+
+            if let Some(ref me_id) = state.current_user_id {
+                let saved_id = make_saved_channel_id(me_id);
+                if !state.channels.iter().any(|c| c.id == saved_id) {
+                    state.channels.push(NexusChannel {
+                        id: saved_id,
+                        name: "Избранное".into(),
+                        kind: "saved".into(),
+                        icon: Some("🔖".into()),
+                        ..Default::default()
+                    });
+                }
+            }
+
+            for (ch_id, ts) in init.last_message_at_by_channel {
+                let canon = canonicalize_channel_id(&ch_id);
+                bump_channel_activity(state, &canon, ts);
+                ensure_dm_channel_exists(state, &canon);
+            }
+
             for (ch_id, receipts) in init.read_receipts {
                 let canon = canonicalize_channel_id(&ch_id);
                 let entry = state.read_receipts.entry(canon).or_default();
@@ -171,6 +336,13 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                         .or_insert(ts);
                 }
             }
+
+            for msg in init.messages {
+                let canon = canonicalize_channel_id(&msg.channel_id);
+                ensure_dm_channel_exists(state, &canon);
+                merge_message_into_state(state, msg, &mut effects, false);
+            }
+
             if let Some(ts) = init.server_time {
                 state.last_sync_ms = state.last_sync_ms.max(ts);
             }
@@ -178,6 +350,74 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                 && let Some(first) = state.channels.first()
             {
                 state.active_channel_id = Some(first.id.clone());
+            }
+        }
+
+        CoreAction::ApplyContacts(contacts) => {
+            let me_id = state.current_user_id.clone();
+            for peer in contacts {
+                if peer.id.is_empty() {
+                    continue;
+                }
+                let peer_id = peer.id.clone();
+                let peer_name = peer.effective_display_name().to_string();
+                let peer_avatar = peer.avatar.clone();
+                let last_msg = peer.last_message_at;
+
+                state
+                    .users
+                    .entry(peer_id.clone())
+                    .and_modify(|existing| {
+                        if !peer.display_name.is_empty() {
+                            existing.display_name = peer.display_name.clone();
+                        }
+                        if !peer.username.is_empty() {
+                            existing.username = peer.username.clone();
+                        }
+                        if !peer.avatar.is_empty() {
+                            existing.avatar = peer.avatar.clone();
+                        }
+                        if peer.e2ee_public_key.is_some() {
+                            existing.e2ee_public_key = peer.e2ee_public_key.clone();
+                        }
+                        if !peer.e2ee_public_keys.is_empty() {
+                            existing.e2ee_public_keys = peer.e2ee_public_keys.clone();
+                        }
+                        if peer.last_message_at.is_some() {
+                            existing.last_message_at = peer.last_message_at;
+                        }
+                    })
+                    .or_insert(peer);
+
+                if let Some(ref me) = me_id
+                    && peer_id != *me
+                {
+                    let dm_id = make_dm_channel_id(me, &peer_id);
+                    if let Some(existing_ch) = state.channels.iter_mut().find(|c| c.id == dm_id) {
+                        existing_ch.name = peer_name;
+                        if !peer_avatar.is_empty() {
+                            existing_ch.icon = Some(peer_avatar);
+                        }
+                    } else {
+                        state.channels.push(NexusChannel {
+                            id: dm_id.clone(),
+                            name: peer_name,
+                            kind: "dm".into(),
+                            icon: Some(if peer_avatar.is_empty() {
+                                "💬".into()
+                            } else {
+                                peer_avatar
+                            }),
+                            member_ids: vec![me.clone(), peer_id],
+                            ..Default::default()
+                        });
+                    }
+                    if let Some(ts) = last_msg
+                        && ts > 0
+                    {
+                        bump_channel_activity(state, &dm_id, ts);
+                    }
+                }
             }
         }
 
@@ -214,7 +454,68 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
         }
 
         CoreAction::ReceiveMessage(incoming) => {
-            merge_message_into_state(state, incoming, &mut effects);
+            let canon = canonicalize_channel_id(&incoming.channel_id);
+            ensure_dm_channel_exists(state, &canon);
+            // Clear typing indicator for the message author
+            if let Some(map) = state.typing_by_channel.get_mut(&canon) {
+                map.remove(&incoming.user_id);
+            }
+            merge_message_into_state(state, incoming, &mut effects, true);
+        }
+
+        CoreAction::PrependOlderMessages {
+            channel_id,
+            messages,
+            has_more,
+        } => {
+            let canon = canonicalize_channel_id(&channel_id);
+            state.loading_older_by_channel.remove(&canon);
+            state.has_more_by_channel.insert(canon.clone(), has_more);
+            for msg in messages {
+                merge_message_into_state(state, msg, &mut effects, false);
+            }
+        }
+
+        CoreAction::SetLoadingOlder {
+            channel_id,
+            loading,
+        } => {
+            let canon = canonicalize_channel_id(&channel_id);
+            if loading {
+                state.loading_older_by_channel.insert(canon);
+            } else {
+                state.loading_older_by_channel.remove(&canon);
+            }
+        }
+
+        CoreAction::ApplyMessageEdited {
+            channel_id,
+            message_id,
+            edited_text,
+            edited_at,
+        } => {
+            let canon = canonicalize_channel_id(&channel_id);
+            if let Some(list) = state.messages_by_channel.get_mut(&canon)
+                && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+            {
+                msg.edited_text = Some(edited_text);
+                msg.edited_at = Some(edited_at);
+                effects.push(CoreEffect::PersistMessage(Box::new(msg.clone())));
+            }
+        }
+
+        CoreAction::ApplyReactionUpdated {
+            channel_id,
+            message_id,
+            reactions,
+        } => {
+            let canon = canonicalize_channel_id(&channel_id);
+            if let Some(list) = state.messages_by_channel.get_mut(&canon)
+                && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+            {
+                msg.reactions = Some(reactions);
+                effects.push(CoreEffect::PersistMessage(Box::new(msg.clone())));
+            }
         }
 
         CoreAction::QueueOutgoingMessage {
@@ -297,7 +598,7 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             server_message.delivery_error = None;
             state.outbox.retain(|o| o.client_temp_id != client_temp_id);
             effects.push(CoreEffect::RemoveOutbox { client_temp_id });
-            merge_message_into_state(state, server_message, &mut effects);
+            merge_message_into_state(state, server_message, &mut effects, false);
         }
 
         CoreAction::OutgoingMessageFailed {
@@ -342,6 +643,23 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             effects.push(CoreEffect::EvictE2eePlaintext { message_id });
         }
 
+        CoreAction::BulkDeleteMessages {
+            channel_id,
+            message_ids,
+        } => {
+            let canon = canonicalize_channel_id(&channel_id);
+            let id_set: HashSet<&str> = message_ids.iter().map(String::as_str).collect();
+            if let Some(list) = state.messages_by_channel.get_mut(&canon) {
+                list.retain(|m| !id_set.contains(m.id.as_str()));
+            }
+            for message_id in message_ids {
+                effects.push(CoreEffect::DeleteMessageFromStore {
+                    message_id: message_id.clone(),
+                });
+                effects.push(CoreEffect::EvictE2eePlaintext { message_id });
+            }
+        }
+
         CoreAction::ClearChannel { channel_id } => {
             let canon = canonicalize_channel_id(&channel_id);
             if let Some(removed) = state.messages_by_channel.remove(&canon) {
@@ -376,6 +694,73 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             state.online_user_ids = ids.into_iter().collect();
         }
 
+        CoreAction::ApplyUserPresence {
+            user_id,
+            online,
+            last_seen,
+        } => {
+            if online {
+                state.online_user_ids.insert(user_id.clone());
+            } else {
+                state.online_user_ids.remove(&user_id);
+            }
+            if let Some(ts) = last_seen
+                && let Some(u) = state.users.get_mut(&user_id)
+            {
+                u.last_seen = Some(ts);
+            }
+        }
+
+        CoreAction::ApplyUserCustomMeta { user_id, meta } => {
+            apply_user_meta_to_map(&mut state.users, &user_id, &meta);
+        }
+
+        CoreAction::ApplyTypingEvent {
+            channel_id,
+            user_id,
+            display_name,
+            now_ms,
+        } => {
+            let canon = canonicalize_channel_id(&channel_id);
+            if state.current_user_id.as_deref() == Some(user_id.as_str()) {
+                return effects;
+            }
+            state.typing_by_channel.entry(canon).or_default().insert(
+                user_id.clone(),
+                TypingIndicator {
+                    user_id,
+                    display_name,
+                    expires_at_ms: now_ms + TYPING_TTL_MS,
+                },
+            );
+        }
+
+        CoreAction::PruneExpiredTyping { now_ms } => {
+            for map in state.typing_by_channel.values_mut() {
+                map.retain(|_, ind| ind.expires_at_ms > now_ms);
+            }
+            state.typing_by_channel.retain(|_, m| !m.is_empty());
+        }
+
+        CoreAction::ApplyChannelCreated(mut ch) => {
+            ch.id = canonicalize_channel_id(&ch.id);
+            if let Some(existing) = state.channels.iter_mut().find(|c| c.id == ch.id) {
+                *existing = ch;
+            } else {
+                state.channels.push(ch);
+            }
+        }
+
+        CoreAction::ApplyChannelDeleted { channel_id } => {
+            let canon = canonicalize_channel_id(&channel_id);
+            state.channels.retain(|c| c.id != canon);
+            state.messages_by_channel.remove(&canon);
+            if state.active_channel_id.as_deref() == Some(canon.as_str()) {
+                state.active_channel_id = state.channels.first().map(|c| c.id.clone());
+            }
+            effects.push(CoreEffect::ClearChannelInStore { channel_id: canon });
+        }
+
         CoreAction::UpdateReadReceipt {
             channel_id,
             user_id,
@@ -399,13 +784,37 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
         CoreAction::ApplyBackgroundSync(sync) => {
             state.last_sync_ms = state.last_sync_ms.max(sync.server_time);
             if let Some(channels) = sync.channels {
-                state.channels = channels
+                // Preserve synthesized DMs and Saved while updating server/group channels
+                let existing_dms_and_saved: Vec<NexusChannel> = state
+                    .channels
+                    .iter()
+                    .filter(|c| c.is_dm() || c.is_saved())
+                    .cloned()
+                    .collect();
+                let mut merged: Vec<NexusChannel> = channels
                     .into_iter()
                     .map(|mut c| {
                         c.id = canonicalize_channel_id(&c.id);
                         c
                     })
                     .collect();
+                for dm in existing_dms_and_saved {
+                    if !merged.iter().any(|c| c.id == dm.id) {
+                        merged.push(dm);
+                    }
+                }
+                state.channels = merged;
+            }
+            if let Some(online_users) = sync.online_users {
+                state.online_user_ids = online_users.iter().map(|u| u.id.clone()).collect();
+                for u in online_users {
+                    state.users.entry(u.id.clone()).or_insert(u);
+                }
+            }
+            for cleared_ch in sync.cleared_channel_ids {
+                let canon = canonicalize_channel_id(&cleared_ch);
+                state.messages_by_channel.remove(&canon);
+                effects.push(CoreEffect::ClearChannelInStore { channel_id: canon });
             }
             for del_id in sync.deleted_message_ids {
                 for list in state.messages_by_channel.values_mut() {
@@ -417,7 +826,9 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                 effects.push(CoreEffect::EvictE2eePlaintext { message_id: del_id });
             }
             for msg in sync.messages {
-                merge_message_into_state(state, msg, &mut effects);
+                let canon = canonicalize_channel_id(&msg.channel_id);
+                ensure_dm_channel_exists(state, &canon);
+                merge_message_into_state(state, msg, &mut effects, true);
             }
             for (ch_id, receipts) in sync.read_receipts {
                 let canon = canonicalize_channel_id(&ch_id);
@@ -445,14 +856,120 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             state.route_16k_capped = route_16k_capped;
             state.transport_label = label;
         }
+
+        CoreAction::SetRealtimeConnection {
+            connected,
+            transport,
+        } => {
+            state.realtime_connected = connected;
+            state.realtime_transport = transport;
+        }
     }
     effects
+}
+
+fn ensure_dm_channel_exists(state: &mut AppState, canon_channel_id: &str) {
+    if !canon_channel_id.starts_with("dm:") {
+        return;
+    }
+    if state.channels.iter().any(|c| c.id == canon_channel_id) {
+        return;
+    }
+    let Some(peer_id) = state.dm_peer_id_for_channel(canon_channel_id) else {
+        return;
+    };
+    let (name, icon) = state
+        .users
+        .get(&peer_id)
+        .map(|u| {
+            (
+                u.effective_display_name().to_string(),
+                if u.avatar.is_empty() {
+                    "💬".to_string()
+                } else {
+                    u.avatar.clone()
+                },
+            )
+        })
+        .unwrap_or_else(|| (peer_id.clone(), "💬".to_string()));
+    let me = state.current_user_id.clone().unwrap_or_default();
+    state.channels.push(NexusChannel {
+        id: canon_channel_id.to_string(),
+        name,
+        kind: "dm".to_string(),
+        icon: Some(icon),
+        member_ids: vec![me, peer_id],
+        ..Default::default()
+    });
+}
+
+fn apply_user_meta_to_map(
+    users: &mut HashMap<String, NexusUser>,
+    uid: &str,
+    meta: &UserCustomMeta,
+) {
+    users
+        .entry(uid.to_string())
+        .and_modify(|u| {
+            if !meta.banner_preset_id.is_empty() {
+                u.banner_preset_id = Some(meta.banner_preset_id.clone());
+            }
+            if !meta.status_emoji.is_empty() {
+                u.status_emoji = Some(meta.status_emoji.clone());
+            }
+            if !meta.status_text.is_empty() {
+                u.status_text = Some(meta.status_text.clone());
+            }
+            if !meta.custom_avatar_url.is_empty() {
+                u.custom_avatar_url = Some(meta.custom_avatar_url.clone());
+            }
+            if meta.custom_title.is_some() {
+                u.custom_title = meta.custom_title.clone();
+            }
+            if meta.custom_title_color.is_some() {
+                u.custom_title_color = meta.custom_title_color.clone();
+            }
+            if meta.hide_role_badge.is_some() {
+                u.hide_role_badge = meta.hide_role_badge;
+            }
+            if meta.last_seen.is_some() {
+                u.last_seen = meta.last_seen;
+            }
+            if meta.e2ee_public_key.is_some() {
+                u.e2ee_public_key = meta.e2ee_public_key.clone();
+            }
+            if !meta.e2ee_public_keys.is_empty() {
+                u.e2ee_public_keys = meta.e2ee_public_keys.clone();
+            }
+            if meta.activity.is_some() {
+                u.activity = meta.activity.clone();
+            }
+        })
+        .or_insert_with(|| NexusUser {
+            id: uid.to_string(),
+            display_name: uid.to_string(),
+            banner_preset_id: (!meta.banner_preset_id.is_empty())
+                .then(|| meta.banner_preset_id.clone()),
+            status_emoji: (!meta.status_emoji.is_empty()).then(|| meta.status_emoji.clone()),
+            status_text: (!meta.status_text.is_empty()).then(|| meta.status_text.clone()),
+            custom_avatar_url: (!meta.custom_avatar_url.is_empty())
+                .then(|| meta.custom_avatar_url.clone()),
+            custom_title: meta.custom_title.clone(),
+            custom_title_color: meta.custom_title_color.clone(),
+            hide_role_badge: meta.hide_role_badge,
+            last_seen: meta.last_seen,
+            e2ee_public_key: meta.e2ee_public_key.clone(),
+            e2ee_public_keys: meta.e2ee_public_keys.clone(),
+            activity: meta.activity.clone(),
+            ..Default::default()
+        });
 }
 
 fn merge_message_into_state(
     state: &mut AppState,
     mut incoming: NexusMessage,
     effects: &mut Vec<CoreEffect>,
+    count_unread: bool,
 ) {
     incoming.channel_id = canonicalize_channel_id(&incoming.channel_id);
     let canon = incoming.channel_id.clone();
@@ -497,7 +1014,7 @@ fn merge_message_into_state(
     // Update unread & mention counters if message is new, from another user, and not in active channel
     let is_from_me = state.current_user_id.as_deref() == Some(incoming.user_id.as_str());
     let is_active = state.active_channel_id.as_deref() == Some(canon.as_str());
-    if is_brand_new && !is_from_me && !is_active {
+    if count_unread && is_brand_new && !is_from_me && !is_active {
         *state.unread_counts.entry(canon.clone()).or_insert(0) += 1;
         if let Some(ref me_id) = state.current_user_id
             && incoming.mentions.as_ref().is_some_and(|ms| {
@@ -556,7 +1073,6 @@ mod tests {
             ..Default::default()
         };
 
-        // Queue optimistic message in general
         let eff1 = reduce(
             &mut state,
             CoreAction::QueueOutgoingMessage {
@@ -578,7 +1094,6 @@ mod tests {
             Some(DeliveryState::Sending)
         );
 
-        // Server confirms with real ID + same client_temp_id -> replaces in place, no duplicate!
         reduce(
             &mut state,
             CoreAction::OutgoingMessageAcked {
@@ -603,7 +1118,6 @@ mod tests {
         );
         assert!(state.outbox.is_empty());
 
-        // Incoming DM messages: Bob texts later than Alice -> Bob bubbles to top of DM list!
         reduce(
             &mut state,
             CoreAction::ReceiveMessage(NexusMessage {
@@ -637,7 +1151,6 @@ mod tests {
             Some(1)
         );
 
-        // Opening Bob's DM resets unread & mentions and emits SendReadReceipt
         let eff_open = reduce(
             &mut state,
             CoreAction::SetActiveChannel {
@@ -684,7 +1197,6 @@ mod tests {
                 consumed_by: Some(vec!["usr_me".into()]),
             },
         );
-        // Stale sync arrives saying view_once_consumed = false
         reduce(
             &mut state,
             CoreAction::ReceiveMessage(NexusMessage {
@@ -702,5 +1214,48 @@ mod tests {
         let m = &state.messages_by_channel["general"][0];
         assert_eq!(m.view_once_consumed, Some(true));
         assert_eq!(m.text, crate::models::VIEW_ONCE_CONSUMED_TEXT);
+    }
+
+    #[test]
+    fn typing_ttl_and_contacts_dm_synthesis() {
+        let mut state = AppState {
+            current_user_id: Some("usr_me".into()),
+            ..Default::default()
+        };
+        reduce(
+            &mut state,
+            CoreAction::ApplyContacts(vec![NexusUser {
+                id: "usr_kate".into(),
+                display_name: "Катя".into(),
+                avatar: "🌸".into(),
+                last_message_at: Some(9000),
+                ..Default::default()
+            }]),
+        );
+        assert_eq!(state.sorted_dm_channels().len(), 1);
+        assert_eq!(state.sorted_dm_channels()[0].id, "dm:usr_kate_usr_me");
+
+        reduce(
+            &mut state,
+            CoreAction::ApplyTypingEvent {
+                channel_id: "dm:usr_me_usr_kate".into(),
+                user_id: "usr_kate".into(),
+                display_name: "Катя".into(),
+                now_ms: 10_000,
+            },
+        );
+        assert_eq!(
+            state.typing_names_for_channel("dm:usr_kate_usr_me", 12_000),
+            vec!["Катя"]
+        );
+        reduce(
+            &mut state,
+            CoreAction::PruneExpiredTyping { now_ms: 16_000 },
+        );
+        assert!(
+            state
+                .typing_names_for_channel("dm:usr_kate_usr_me", 16_000)
+                .is_empty()
+        );
     }
 }

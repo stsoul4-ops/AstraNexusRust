@@ -48,7 +48,6 @@ impl AstraTheme {
         rgb(0xf59e0b)
     }
 
-    #[allow(dead_code)]
     pub fn accent_danger() -> Rgba {
         rgb(0xef4444)
     }

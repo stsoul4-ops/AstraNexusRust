@@ -7,7 +7,7 @@ pub const VIEW_ONCE_CONSUMED_TEXT: &str = "🔥 Одноразовое сооб�
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NexusAttachment {
-    #[serde(default)]
+    #[serde(default, alias = "fileUrl")]
     pub url: String,
     #[serde(default)]
     pub thumb_url: Option<String>,

@@ -1,10 +1,14 @@
 use std::path::{Path, PathBuf};
 
-use crate::platform::{DesktopPlatformHooks, ScreenCaptureCapability};
+use crate::platform::{
+    DesktopPlatformHooks, ScreenCaptureCapability, delete_dev_secret_file, read_dev_secret_file,
+    write_dev_secret_file,
+};
 
 #[allow(dead_code)]
 pub struct StubPlatformHooks {
     data_dir: PathBuf,
+    dev_fallback_path: PathBuf,
 }
 
 #[allow(dead_code)]
@@ -13,8 +17,11 @@ impl StubPlatformHooks {
         let base = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
+        let data_dir = base.join("astra-nexus-rust");
+        let dev_fallback_path = data_dir.join(".dev_secrets.json");
         Self {
-            data_dir: base.join("astra-nexus-rust"),
+            data_dir,
+            dev_fallback_path,
         }
     }
 }
@@ -42,6 +49,18 @@ impl DesktopPlatformHooks for StubPlatformHooks {
 
     fn unprotect_secret(&self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
         Ok(ciphertext.to_vec())
+    }
+
+    fn get_named_secret(&self, key: &str) -> Option<Vec<u8>> {
+        read_dev_secret_file(&self.dev_fallback_path, key)
+    }
+
+    fn set_named_secret(&self, key: &str, value: &[u8]) -> Result<(), String> {
+        write_dev_secret_file(&self.dev_fallback_path, key, value)
+    }
+
+    fn delete_named_secret(&self, key: &str) -> Result<(), String> {
+        delete_dev_secret_file(&self.dev_fallback_path, key)
     }
 
     fn apply_download_security_mark(&self, _file_path: &Path) -> Result<(), String> {
