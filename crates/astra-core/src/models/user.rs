@@ -1,9 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+use super::{de_null_default, first_non_empty, pick_non_empty_vec};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserActivity {
+    #[serde(default, deserialize_with = "de_null_default")]
     pub kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub name: String,
     #[serde(default)]
     pub started_at: Option<i64>,
@@ -12,19 +16,19 @@ pub struct UserActivity {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DndConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub schedule_enabled: bool,
     #[serde(default = "default_start_hour")]
     pub start_hour: u8,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub start_minute: u8,
     #[serde(default = "default_end_hour")]
     pub end_hour: u8,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub end_minute: u8,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub tz_offset_min: i32,
     #[serde(default = "default_true")]
     pub allow_calls_from_friends: bool,
@@ -43,68 +47,154 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "NexusUserWire")]
 pub struct NexusUser {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub username: String,
-    #[serde(default, alias = "name")]
     pub display_name: String,
-    #[serde(default)]
     pub avatar: String,
-    #[serde(default = "default_role")]
     pub role: String,
-    #[serde(default)]
     pub is_banned: bool,
-    #[serde(default)]
     pub created_at: Option<i64>,
-    #[serde(default)]
     pub banner_preset_id: Option<String>,
-    #[serde(default)]
     pub status_emoji: Option<String>,
-    #[serde(default)]
     pub status_text: Option<String>,
-    #[serde(default)]
     pub custom_avatar_url: Option<String>,
-    #[serde(default)]
     pub custom_title: Option<String>,
-    #[serde(default)]
     pub custom_title_color: Option<String>,
-    #[serde(default)]
     pub hide_role_badge: Option<bool>,
-    #[serde(default)]
     pub last_seen: Option<i64>,
-    #[serde(default)]
     pub last_message_at: Option<i64>,
-    #[serde(default)]
     pub e2ee_public_key: Option<String>,
-    #[serde(default)]
     pub e2ee_public_keys: Vec<String>,
-    #[serde(default, alias = "pinnedChannels")]
     pub pinned_channel_ids: Vec<String>,
-    #[serde(default, alias = "mutedChannels")]
     pub muted_channel_ids: Vec<String>,
-    #[serde(default, alias = "archivedChannels")]
     pub archived_channel_ids: Vec<String>,
-    #[serde(default, alias = "hideNotificationText")]
     pub hide_notification_preview: Option<bool>,
-    #[serde(default)]
     pub dnd_config: Option<DndConfig>,
-    #[serde(default)]
     pub activity: Option<UserActivity>,
-    #[serde(default)]
     pub is_muted: Option<bool>,
-    #[serde(default)]
     pub has_video: Option<bool>,
-    #[serde(default)]
     pub has_camera: Option<bool>,
-    #[serde(default)]
     pub has_screen: Option<bool>,
-    #[serde(default)]
     pub channel_id: Option<String>,
-    #[serde(default)]
     pub socket_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NexusUserWire {
+    #[serde(default, deserialize_with = "de_null_default")]
+    id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    username: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    avatar: String,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    is_banned: bool,
+    #[serde(default)]
+    created_at: Option<i64>,
+    #[serde(default)]
+    banner_preset_id: Option<String>,
+    #[serde(default)]
+    status_emoji: Option<String>,
+    #[serde(default)]
+    status_text: Option<String>,
+    #[serde(default)]
+    custom_avatar_url: Option<String>,
+    #[serde(default)]
+    custom_title: Option<String>,
+    #[serde(default)]
+    custom_title_color: Option<String>,
+    #[serde(default)]
+    hide_role_badge: Option<bool>,
+    #[serde(default)]
+    last_seen: Option<i64>,
+    #[serde(default)]
+    last_message_at: Option<i64>,
+    #[serde(default)]
+    e2ee_public_key: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    e2ee_public_keys: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pinned_channel_ids: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pinned_channels: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    muted_channel_ids: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    muted_channels: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    archived_channel_ids: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    archived_channels: Vec<String>,
+    #[serde(default)]
+    hide_notification_preview: Option<bool>,
+    #[serde(default)]
+    hide_notification_text: Option<bool>,
+    #[serde(default)]
+    dnd_config: Option<DndConfig>,
+    #[serde(default)]
+    activity: Option<UserActivity>,
+    #[serde(default)]
+    is_muted: Option<bool>,
+    #[serde(default)]
+    has_video: Option<bool>,
+    #[serde(default)]
+    has_camera: Option<bool>,
+    #[serde(default)]
+    has_screen: Option<bool>,
+    #[serde(default)]
+    channel_id: Option<String>,
+    #[serde(default)]
+    socket_id: Option<String>,
+}
+
+impl From<NexusUserWire> for NexusUser {
+    fn from(w: NexusUserWire) -> Self {
+        let role = w
+            .role
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(default_role);
+        Self {
+            id: w.id,
+            username: w.username,
+            display_name: first_non_empty([w.display_name, w.name]),
+            avatar: w.avatar,
+            role,
+            is_banned: w.is_banned,
+            created_at: w.created_at,
+            banner_preset_id: w.banner_preset_id,
+            status_emoji: w.status_emoji,
+            status_text: w.status_text,
+            custom_avatar_url: w.custom_avatar_url,
+            custom_title: w.custom_title,
+            custom_title_color: w.custom_title_color,
+            hide_role_badge: w.hide_role_badge,
+            last_seen: w.last_seen,
+            last_message_at: w.last_message_at,
+            e2ee_public_key: w.e2ee_public_key,
+            e2ee_public_keys: w.e2ee_public_keys,
+            pinned_channel_ids: pick_non_empty_vec(w.pinned_channel_ids, w.pinned_channels),
+            muted_channel_ids: pick_non_empty_vec(w.muted_channel_ids, w.muted_channels),
+            archived_channel_ids: pick_non_empty_vec(w.archived_channel_ids, w.archived_channels),
+            hide_notification_preview: w.hide_notification_preview.or(w.hide_notification_text),
+            dnd_config: w.dnd_config,
+            activity: w.activity,
+            is_muted: w.is_muted,
+            has_video: w.has_video,
+            has_camera: w.has_camera,
+            has_screen: w.has_screen,
+            channel_id: w.channel_id,
+            socket_id: w.socket_id,
+        }
+    }
 }
 
 fn default_role() -> String {
@@ -134,13 +224,13 @@ impl NexusUser {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserCustomMeta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub banner_preset_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub status_emoji: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub status_text: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub custom_avatar_url: String,
     #[serde(default)]
     pub custom_title: Option<String>,
@@ -152,46 +242,98 @@ pub struct UserCustomMeta {
     pub last_seen: Option<i64>,
     #[serde(default)]
     pub e2ee_public_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub e2ee_public_keys: Vec<String>,
     #[serde(default)]
     pub activity: Option<UserActivity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "ActiveSessionRecordWire")]
 pub struct ActiveSessionRecord {
     pub id: String,
-    #[serde(default, alias = "device")]
     pub device_info: String,
-    #[serde(default)]
     pub ip: String,
-    #[serde(default, alias = "lastSeenAt")]
     pub last_seen: i64,
-    #[serde(default)]
     pub created_at: i64,
-    #[serde(default)]
     pub is_current: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ActiveSessionRecordWire {
+    #[serde(default, deserialize_with = "de_null_default")]
+    id: String,
+    #[serde(default)]
+    device_info: Option<String>,
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    ip: String,
+    #[serde(default)]
+    last_seen: Option<i64>,
+    #[serde(default)]
+    last_seen_at: Option<i64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    created_at: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    is_current: bool,
+}
+
+impl From<ActiveSessionRecordWire> for ActiveSessionRecord {
+    fn from(w: ActiveSessionRecordWire) -> Self {
+        Self {
+            id: w.id,
+            device_info: first_non_empty([w.device_info, w.device]),
+            ip: w.ip,
+            last_seen: w.last_seen.or(w.last_seen_at).unwrap_or(0),
+            created_at: w.created_at,
+            is_current: w.is_current,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "FriendRequestItemWire")]
 pub struct FriendRequestItem {
     pub id: String,
     pub from_user: NexusUser,
-    #[serde(default)]
     pub to_user: Option<NexusUser>,
-    #[serde(default, alias = "timestamp")]
     pub created_at: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FriendRequestItemWire {
+    #[serde(default, deserialize_with = "de_null_default")]
+    id: String,
+    from_user: NexusUser,
+    #[serde(default)]
+    to_user: Option<NexusUser>,
+    #[serde(default)]
+    created_at: Option<i64>,
+    #[serde(default)]
+    timestamp: Option<i64>,
+}
+
+impl From<FriendRequestItemWire> for FriendRequestItem {
+    fn from(w: FriendRequestItemWire) -> Self {
+        Self {
+            id: w.id,
+            from_user: w.from_user,
+            to_user: w.to_user,
+            created_at: w.created_at.or(w.timestamp).unwrap_or(0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FriendsState {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub friends: Vec<NexusUser>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub incoming_requests: Vec<FriendRequestItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub outgoing_requests: Vec<FriendRequestItem>,
 }

@@ -6,6 +6,7 @@ use serde_json::Value;
 use super::channel::{ChannelSettingsRecord, CloudDraftRecord, NexusChannel, PinnedMessageRecord};
 use super::message::{E2eeEnvelope, NexusAttachment, NexusMessage, ReplyToInfo};
 use super::user::{FriendsState, NexusUser, UserCustomMeta};
+use super::{de_null_default, first_non_empty, pick_non_empty_vec};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,28 +28,57 @@ pub struct AuthLoginRequest {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "AuthResponseWire")]
 pub struct AuthResponse {
-    #[serde(default)]
     pub success: Option<bool>,
-    #[serde(default)]
     pub token: Option<String>,
-    #[serde(default)]
     pub user: Option<NexusUser>,
-    #[serde(default, rename = "requires2FA", alias = "requires2fa")]
+    #[serde(rename = "requires2FA")]
     pub requires_2fa: Option<bool>,
-    #[serde(default)]
     pub temp_token: Option<String>,
-    #[serde(default)]
     pub message: Option<String>,
-    #[serde(default)]
     pub error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthResponseWire {
+    #[serde(default)]
+    success: Option<bool>,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    user: Option<NexusUser>,
+    #[serde(default, rename = "requires2FA")]
+    requires_2fa: Option<bool>,
+    #[serde(default, rename = "requires2fa")]
+    requires_2fa_lower: Option<bool>,
+    #[serde(default)]
+    temp_token: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+impl From<AuthResponseWire> for AuthResponse {
+    fn from(w: AuthResponseWire) -> Self {
+        Self {
+            success: w.success,
+            token: w.token,
+            user: w.user,
+            requires_2fa: w.requires_2fa.or(w.requires_2fa_lower),
+            temp_token: w.temp_token,
+            message: w.message,
+            error: w.error,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifySessionResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub success: bool,
     #[serde(default)]
     pub user: Option<NexusUser>,
@@ -59,16 +89,47 @@ pub struct VerifySessionResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "QrInitResponseWire")]
 pub struct QrInitResponse {
-    #[serde(default, alias = "id", alias = "token", alias = "qrToken")]
     pub qr_id: String,
-    #[serde(default, alias = "code")]
     pub secret: String,
-    #[serde(default, alias = "qrPayload")]
     pub payload: String,
-    #[serde(default)]
     pub expires_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QrInitResponseWire {
+    #[serde(default)]
+    qr_id: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    qr_token: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    payload: Option<String>,
+    #[serde(default)]
+    qr_payload: Option<String>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+}
+
+impl From<QrInitResponseWire> for QrInitResponse {
+    fn from(w: QrInitResponseWire) -> Self {
+        let qr_token_payload = w.qr_token.clone();
+        Self {
+            qr_id: first_non_empty([w.qr_id, w.id, w.token, w.qr_token]),
+            secret: first_non_empty([w.secret, w.code]),
+            payload: first_non_empty([w.payload, w.qr_payload, qr_token_payload]),
+            expires_at: w.expires_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,84 +153,175 @@ pub struct QrPollResponse {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessagesPage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub messages: Vec<NexusMessage>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "InitialDataResponseWire")]
 pub struct InitialDataResponse {
-    #[serde(default)]
     pub server_name: Option<String>,
-    #[serde(default)]
     pub user: Option<NexusUser>,
-    #[serde(default)]
     pub channels: Vec<NexusChannel>,
-    #[serde(default)]
     pub messages: Vec<NexusMessage>,
-    #[serde(default)]
     pub last_message_at_by_channel: HashMap<String, i64>,
-    #[serde(default)]
     pub users: Vec<NexusUser>,
-    #[serde(default)]
     pub online_users: Vec<NexusUser>,
-    #[serde(default)]
     pub voice_states: HashMap<String, Vec<NexusUser>>,
-    #[serde(default)]
     pub user_meta: HashMap<String, UserCustomMeta>,
-    #[serde(default)]
     pub channel_settings: HashMap<String, ChannelSettingsRecord>,
-    #[serde(default, alias = "pins")]
     pub pinned_messages: HashMap<String, Vec<PinnedMessageRecord>>,
-    #[serde(default)]
     pub drafts: HashMap<String, CloudDraftRecord>,
-    #[serde(default)]
     pub pinned_channel_ids: Vec<String>,
-    #[serde(default)]
     pub muted_channel_ids: Vec<String>,
-    #[serde(default)]
     pub archived_channel_ids: Vec<String>,
-    #[serde(default)]
     pub friends_state: Option<FriendsState>,
-    #[serde(default)]
     pub read_receipts: HashMap<String, HashMap<String, i64>>,
-    #[serde(default)]
     pub server_time: Option<i64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct InitialDataResponseWire {
+    #[serde(default)]
+    server_name: Option<String>,
+    #[serde(default)]
+    user: Option<NexusUser>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    channels: Vec<NexusChannel>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    messages: Vec<NexusMessage>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    last_message_at_by_channel: HashMap<String, i64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    users: Vec<NexusUser>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    online_users: Vec<NexusUser>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    voice_states: HashMap<String, Vec<NexusUser>>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    user_meta: HashMap<String, UserCustomMeta>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    channel_settings: HashMap<String, ChannelSettingsRecord>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pinned_messages: HashMap<String, Vec<PinnedMessageRecord>>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pins: HashMap<String, Vec<PinnedMessageRecord>>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    drafts: HashMap<String, CloudDraftRecord>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pinned_channel_ids: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    muted_channel_ids: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    archived_channel_ids: Vec<String>,
+    #[serde(default)]
+    friends_state: Option<FriendsState>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    read_receipts: HashMap<String, HashMap<String, i64>>,
+    #[serde(default)]
+    server_time: Option<i64>,
+}
+
+impl From<InitialDataResponseWire> for InitialDataResponse {
+    fn from(w: InitialDataResponseWire) -> Self {
+        let pinned_messages = if !w.pinned_messages.is_empty() {
+            w.pinned_messages
+        } else {
+            w.pins
+        };
+        Self {
+            server_name: w.server_name,
+            user: w.user,
+            channels: w.channels,
+            messages: w.messages,
+            last_message_at_by_channel: w.last_message_at_by_channel,
+            users: w.users,
+            online_users: w.online_users,
+            voice_states: w.voice_states,
+            user_meta: w.user_meta,
+            channel_settings: w.channel_settings,
+            pinned_messages,
+            drafts: w.drafts,
+            pinned_channel_ids: w.pinned_channel_ids,
+            muted_channel_ids: w.muted_channel_ids,
+            archived_channel_ids: w.archived_channel_ids,
+            friends_state: w.friends_state,
+            read_receipts: w.read_receipts,
+            server_time: w.server_time,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "BackgroundSyncPayloadWire")]
 pub struct BackgroundSyncPayload {
-    #[serde(default, alias = "ts")]
     pub server_time: i64,
-    #[serde(default)]
     pub messages: Vec<NexusMessage>,
-    #[serde(default)]
     pub channels: Option<Vec<NexusChannel>>,
-    #[serde(default)]
     pub online_users: Option<Vec<NexusUser>>,
-    #[serde(default)]
     pub unread_counts: HashMap<String, u32>,
-    #[serde(default)]
     pub deleted_message_ids: Vec<String>,
-    #[serde(default)]
     pub cleared_channel_ids: Vec<String>,
-    #[serde(default)]
     pub read_receipts: HashMap<String, HashMap<String, i64>>,
-    #[serde(default)]
     pub channel_settings: HashMap<String, ChannelSettingsRecord>,
-    #[serde(default)]
     pub drafts: HashMap<String, CloudDraftRecord>,
-    #[serde(default)]
     pub incoming_call: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackgroundSyncPayloadWire {
+    #[serde(default)]
+    server_time: Option<i64>,
+    #[serde(default)]
+    ts: Option<i64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    messages: Vec<NexusMessage>,
+    #[serde(default)]
+    channels: Option<Vec<NexusChannel>>,
+    #[serde(default)]
+    online_users: Option<Vec<NexusUser>>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    unread_counts: HashMap<String, u32>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    deleted_message_ids: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    cleared_channel_ids: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    read_receipts: HashMap<String, HashMap<String, i64>>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    channel_settings: HashMap<String, ChannelSettingsRecord>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    drafts: HashMap<String, CloudDraftRecord>,
+    #[serde(default)]
+    incoming_call: Option<Value>,
+}
+
+impl From<BackgroundSyncPayloadWire> for BackgroundSyncPayload {
+    fn from(w: BackgroundSyncPayloadWire) -> Self {
+        Self {
+            server_time: w.server_time.or(w.ts).unwrap_or(0),
+            messages: w.messages,
+            channels: w.channels,
+            online_users: w.online_users,
+            unread_counts: w.unread_counts,
+            deleted_message_ids: w.deleted_message_ids,
+            cleared_channel_ids: w.cleared_channel_ids,
+            read_receipts: w.read_receipts,
+            channel_settings: w.channel_settings,
+            drafts: w.drafts,
+            incoming_call: w.incoming_call,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewOnceConsumeResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub ok: bool,
     #[serde(default)]
     pub already_consumed: Option<bool>,
@@ -229,26 +381,60 @@ pub struct SendMessageRequest {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "LivekitTokenResponseWire")]
 pub struct LivekitTokenResponse {
-    #[serde(default)]
     pub enabled: Option<bool>,
-    #[serde(default)]
     pub token: String,
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
     pub ws_url: Option<String>,
-    #[serde(default, alias = "fallbackUrls")]
     pub urls: Vec<String>,
-    #[serde(default)]
     pub room: Option<String>,
-    #[serde(default)]
     pub identity: Option<String>,
-    #[serde(default, alias = "expiresInSec")]
     pub ttl_seconds: Option<u64>,
-    #[serde(default)]
     pub ice_servers: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LivekitTokenResponseWire {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    token: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    ws_url: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    urls: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    fallback_urls: Vec<String>,
+    #[serde(default)]
+    room: Option<String>,
+    #[serde(default)]
+    identity: Option<String>,
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
+    #[serde(default)]
+    expires_in_sec: Option<u64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    ice_servers: Vec<Value>,
+}
+
+impl From<LivekitTokenResponseWire> for LivekitTokenResponse {
+    fn from(w: LivekitTokenResponseWire) -> Self {
+        Self {
+            enabled: w.enabled,
+            token: w.token,
+            url: w.url,
+            ws_url: w.ws_url,
+            urls: pick_non_empty_vec(w.urls, w.fallback_urls),
+            room: w.room,
+            identity: w.identity,
+            ttl_seconds: w.ttl_seconds.or(w.expires_in_sec),
+            ice_servers: w.ice_servers,
+        }
+    }
 }
 
 impl LivekitTokenResponse {
@@ -270,28 +456,64 @@ impl LivekitTokenResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "VoicePeerStateWire")]
 pub struct VoicePeerState {
-    #[serde(default, alias = "id")]
     pub user_id: String,
-    #[serde(default)]
     pub socket_id: Option<String>,
-    #[serde(default, alias = "name")]
     pub display_name: String,
-    #[serde(default)]
     pub avatar: String,
-    #[serde(default)]
     pub is_muted: bool,
-    #[serde(default)]
     pub has_video: bool,
-    #[serde(default)]
     pub has_camera: bool,
-    #[serde(default)]
     pub has_screen: bool,
-    #[serde(default)]
     pub sfu: bool,
-    #[serde(default)]
     pub is_speaking: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VoicePeerStateWire {
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    socket_id: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    avatar: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    is_muted: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    has_video: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    has_camera: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    has_screen: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    sfu: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    is_speaking: bool,
+}
+
+impl From<VoicePeerStateWire> for VoicePeerState {
+    fn from(w: VoicePeerStateWire) -> Self {
+        Self {
+            user_id: first_non_empty([w.user_id, w.id]),
+            socket_id: w.socket_id,
+            display_name: first_non_empty([w.display_name, w.name]),
+            avatar: w.avatar,
+            is_muted: w.is_muted,
+            has_video: w.has_video,
+            has_camera: w.has_camera,
+            has_screen: w.has_screen,
+            sfu: w.sfu,
+            is_speaking: w.is_speaking,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

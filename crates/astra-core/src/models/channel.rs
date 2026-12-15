@@ -1,23 +1,58 @@
 use serde::{Deserialize, Serialize};
 
+use super::{de_null_default, first_non_empty};
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "NexusChannelWire")]
 pub struct NexusChannel {
     pub id: String,
-    #[serde(default)]
     pub name: String,
-    #[serde(rename = "type", default = "default_channel_type")]
+    #[serde(rename = "type")]
     pub kind: String,
-    #[serde(default)]
     pub icon: Option<String>,
-    #[serde(default)]
     pub owner_id: Option<String>,
-    #[serde(default)]
     pub admin_ids: Vec<String>,
-    #[serde(default)]
     pub member_ids: Vec<String>,
-    #[serde(default)]
     pub created_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NexusChannelWire {
+    #[serde(default, deserialize_with = "de_null_default")]
+    id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    name: String,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    owner_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    admin_ids: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    member_ids: Vec<String>,
+    #[serde(default)]
+    created_at: Option<i64>,
+}
+
+impl From<NexusChannelWire> for NexusChannel {
+    fn from(w: NexusChannelWire) -> Self {
+        Self {
+            id: w.id,
+            name: w.name,
+            kind: w
+                .kind
+                .filter(|k| !k.is_empty())
+                .unwrap_or_else(default_channel_type),
+            icon: w.icon,
+            owner_id: w.owner_id,
+            admin_ids: w.admin_ids,
+            member_ids: w.member_ids,
+            created_at: w.created_at,
+        }
+    }
 }
 
 fn default_channel_type() -> String {
@@ -43,41 +78,95 @@ impl NexusChannel {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "ChannelSettingsRecordWire")]
 pub struct ChannelSettingsRecord {
-    #[serde(default, alias = "ttlSeconds")]
     pub disappearing_seconds: Option<u32>,
-    #[serde(default)]
     pub e2ee_enabled: Option<bool>,
-    #[serde(default)]
     pub read_only: Option<bool>,
-    #[serde(default, alias = "slowmode")]
     pub slowmode_seconds: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ChannelSettingsRecordWire {
+    #[serde(default)]
+    disappearing_seconds: Option<u32>,
+    #[serde(default)]
+    ttl_seconds: Option<u32>,
+    #[serde(default)]
+    e2ee_enabled: Option<bool>,
+    #[serde(default)]
+    read_only: Option<bool>,
+    #[serde(default)]
+    slowmode_seconds: Option<u32>,
+    #[serde(default)]
+    slowmode: Option<u32>,
+}
+
+impl From<ChannelSettingsRecordWire> for ChannelSettingsRecord {
+    fn from(w: ChannelSettingsRecordWire) -> Self {
+        Self {
+            disappearing_seconds: w.disappearing_seconds.or(w.ttl_seconds),
+            e2ee_enabled: w.e2ee_enabled,
+            read_only: w.read_only,
+            slowmode_seconds: w.slowmode_seconds.or(w.slowmode),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "PinnedMessageRecordWire")]
 pub struct PinnedMessageRecord {
     pub id: String,
     pub channel_id: String,
-    #[serde(default)]
     pub author_name: String,
-    #[serde(default)]
     pub preview_text: String,
-    #[serde(default)]
     pub timestamp: i64,
-    #[serde(default)]
     pub pinned_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PinnedMessageRecordWire {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    message_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    channel_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    author_name: String,
+    #[serde(default)]
+    preview_text: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    timestamp: i64,
+    #[serde(default)]
+    pinned_at: Option<i64>,
+}
+
+impl From<PinnedMessageRecordWire> for PinnedMessageRecord {
+    fn from(w: PinnedMessageRecordWire) -> Self {
+        Self {
+            id: first_non_empty([w.id, w.message_id]),
+            channel_id: w.channel_id,
+            author_name: w.author_name,
+            preview_text: first_non_empty([w.preview_text, w.text]),
+            timestamp: w.timestamp,
+            pinned_at: w.pinned_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudDraftRecord {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub text: String,
     #[serde(default)]
     pub reply_to_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub updated_at: i64,
 }
 

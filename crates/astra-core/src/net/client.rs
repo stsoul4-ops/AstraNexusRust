@@ -521,16 +521,23 @@ impl AstraHttpClient {
             .get("success")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if success
-            && let Some(user_val) = obj.get("user")
-            && let Ok(user) = serde_json::from_value::<NexusUser>(user_val.clone())
-            && !user.id.trim().is_empty()
-            && let Ok(user_json) = serde_json::to_string(user_val)
-        {
-            return VerifySessionStrictResult::Valid {
-                user: Box::new(user),
-                user_json,
-            };
+        if success && let Some(user_val) = obj.get("user") {
+            match serde_json::from_value::<NexusUser>(user_val.clone()) {
+                Ok(user) if !user.id.trim().is_empty() => {
+                    if let Ok(user_json) = serde_json::to_string(user_val) {
+                        return VerifySessionStrictResult::Valid {
+                            user: Box::new(user),
+                            user_json,
+                        };
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    return VerifySessionStrictResult::TransientNetwork(format!(
+                        "failed to parse verify-session user payload: {err}"
+                    ));
+                }
+            }
         }
         if obj.contains_key("success") {
             return VerifySessionStrictResult::InvalidToken;
@@ -538,6 +545,73 @@ impl AstraHttpClient {
         VerifySessionStrictResult::TransientNetwork(
             "incomplete verify-session payload (missing success/user)".to_string(),
         )
+    }
+
+    fn parse_auth_response(
+        &self,
+        status: u16,
+        bytes: &[u8],
+        require_token_on_success: bool,
+        map_401_unauthorized: bool,
+    ) -> CoreResult<AuthResponse> {
+        let is_success = (200..300).contains(&status);
+        match serde_json::from_slice::<AuthResponse>(bytes) {
+            Ok(parsed) => {
+                if is_success {
+                    if let Some(ref tok) = parsed.token
+                        && !tok.trim().is_empty()
+                    {
+                        self.set_bearer_token(Some(tok.clone()));
+                        return Ok(parsed);
+                    }
+                    if !require_token_on_success {
+                        return Ok(parsed);
+                    }
+                    if let Some(err) = parsed.error {
+                        return Err(CoreError::HttpStatus { status, body: err });
+                    }
+                    return Err(CoreError::Protocol(format!(
+                        "auth response (HTTP {status}) did not contain a session token"
+                    )));
+                }
+                if parsed.requires_2fa.unwrap_or(false) {
+                    return Ok(parsed);
+                }
+                if status == 403
+                    && parsed
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("заблокирован"))
+                {
+                    return Err(CoreError::Banned(parsed.error.unwrap_or_default()));
+                }
+                if let Some(err) = parsed.error {
+                    return Err(CoreError::HttpStatus { status, body: err });
+                }
+            }
+            Err(err) if is_success => {
+                return Err(CoreError::Serialization(format!(
+                    "failed to parse auth response (HTTP {status}): {err}"
+                )));
+            }
+            Err(_) => {}
+        }
+
+        if status == 401 && map_401_unauthorized {
+            if let Ok(val) = serde_json::from_slice::<Value>(bytes)
+                && let Some(obj) = val.as_object()
+                && (obj.contains_key("error") || obj.contains_key("success"))
+            {
+                return Err(CoreError::Unauthorized);
+            }
+            return Err(CoreError::Network(
+                "non-JSON HTTP 401 during login (possible captive portal)".into(),
+            ));
+        }
+        Err(CoreError::HttpStatus {
+            status,
+            body: String::from_utf8_lossy(bytes).to_string(),
+        })
     }
 
     // --- Typed REST API methods (100% compatible with existing Astra Nexus backend) ---
@@ -586,30 +660,10 @@ impl AstraHttpClient {
                 vb = vb.header("Connection", "close");
             }
             if let Ok(vresp) = vb.send().await {
-                let vstatus = vresp.status();
-                if vstatus.as_u16() != 404 {
+                let vstatus = vresp.status().as_u16();
+                if vstatus != 404 {
                     let vbytes = vresp.bytes().await?.to_vec();
-                    if let Ok(parsed) = serde_json::from_slice::<AuthResponse>(&vbytes) {
-                        if vstatus.is_success() {
-                            if let Some(ref tok) = parsed.token {
-                                self.set_bearer_token(Some(tok.clone()));
-                            }
-                            return Ok(parsed);
-                        }
-                        if parsed.requires_2fa.unwrap_or(false) {
-                            return Ok(parsed);
-                        }
-                        if let Some(err) = parsed.error {
-                            return Err(CoreError::HttpStatus {
-                                status: vstatus.as_u16(),
-                                body: err,
-                            });
-                        }
-                    }
-                    return Err(CoreError::HttpStatus {
-                        status: vstatus.as_u16(),
-                        body: String::from_utf8_lossy(&vbytes).to_string(),
-                    });
+                    return self.parse_auth_response(vstatus, &vbytes, false, false);
                 }
             }
         }
@@ -620,50 +674,9 @@ impl AstraHttpClient {
             builder = builder.header("Connection", "close");
         }
         let resp = builder.send().await?;
-        let status = resp.status();
+        let status = resp.status().as_u16();
         let bytes = resp.bytes().await?.to_vec();
-
-        if let Ok(parsed) = serde_json::from_slice::<AuthResponse>(&bytes) {
-            if status.is_success() {
-                if let Some(ref tok) = parsed.token {
-                    self.set_bearer_token(Some(tok.clone()));
-                }
-                return Ok(parsed);
-            }
-            if parsed.requires_2fa.unwrap_or(false) {
-                return Ok(parsed);
-            }
-            if status.as_u16() == 403
-                && parsed
-                    .error
-                    .as_deref()
-                    .is_some_and(|e| e.contains("заблокирован"))
-            {
-                return Err(CoreError::Banned(parsed.error.unwrap_or_default()));
-            }
-            if let Some(err) = parsed.error {
-                return Err(CoreError::HttpStatus {
-                    status: status.as_u16(),
-                    body: err,
-                });
-            }
-        }
-
-        if status.as_u16() == 401 {
-            if let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-                && let Some(obj) = val.as_object()
-                && (obj.contains_key("error") || obj.contains_key("success"))
-            {
-                return Err(CoreError::Unauthorized);
-            }
-            return Err(CoreError::Network(
-                "non-JSON HTTP 401 during login (possible captive portal)".into(),
-            ));
-        }
-        Err(CoreError::HttpStatus {
-            status: status.as_u16(),
-            body: String::from_utf8_lossy(&bytes).to_string(),
-        })
+        self.parse_auth_response(status, &bytes, false, true)
     }
 
     pub async fn register(
@@ -688,25 +701,7 @@ impl AstraHttpClient {
                 &[],
             )
             .await?;
-        let status = raw.status;
-        let bytes = raw.bytes;
-        if let Ok(parsed) = serde_json::from_slice::<AuthResponse>(&bytes) {
-            if (200..300).contains(&status)
-                && parsed.token.as_deref().is_some_and(|t| !t.is_empty())
-            {
-                if let Some(ref tok) = parsed.token {
-                    self.set_bearer_token(Some(tok.clone()));
-                }
-                return Ok(parsed);
-            }
-            if let Some(err) = parsed.error {
-                return Err(CoreError::HttpStatus { status, body: err });
-            }
-        }
-        Err(CoreError::HttpStatus {
-            status,
-            body: String::from_utf8_lossy(&bytes).to_string(),
-        })
+        self.parse_auth_response(raw.status, &raw.bytes, true, false)
     }
 
     pub async fn verify_session(&self, token: &str) -> CoreResult<VerifySessionResponse> {

@@ -2,37 +2,79 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::{de_null_default, first_non_empty, first_non_empty_opt, pick_non_empty_vec};
+
 pub const VIEW_ONCE_CONSUMED_TEXT: &str = "🔥 Одноразовое сообщение просмотрено";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "NexusAttachmentWire")]
 pub struct NexusAttachment {
-    #[serde(default, alias = "fileUrl")]
     pub url: String,
-    #[serde(default)]
     pub thumb_url: Option<String>,
-    #[serde(default)]
     pub mp4_url: Option<String>,
-    #[serde(default)]
     pub blur_data_url: Option<String>,
-    #[serde(default)]
     pub spoiler: Option<bool>,
-    #[serde(default)]
     pub encrypted: Option<bool>,
-    #[serde(default)]
     pub view_once: Option<bool>,
-    #[serde(default)]
     pub uncompressed: Option<bool>,
-    #[serde(default)]
     pub file_name: Option<String>,
-    #[serde(default)]
     pub file_type: Option<String>,
-    #[serde(default)]
     pub size: Option<u64>,
-    #[serde(default)]
     pub width: Option<u32>,
-    #[serde(default)]
     pub height: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NexusAttachmentWire {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    file_url: Option<String>,
+    #[serde(default)]
+    thumb_url: Option<String>,
+    #[serde(default)]
+    mp4_url: Option<String>,
+    #[serde(default)]
+    blur_data_url: Option<String>,
+    #[serde(default)]
+    spoiler: Option<bool>,
+    #[serde(default)]
+    encrypted: Option<bool>,
+    #[serde(default)]
+    view_once: Option<bool>,
+    #[serde(default)]
+    uncompressed: Option<bool>,
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    file_type: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+}
+
+impl From<NexusAttachmentWire> for NexusAttachment {
+    fn from(w: NexusAttachmentWire) -> Self {
+        Self {
+            url: first_non_empty([w.url, w.file_url]),
+            thumb_url: w.thumb_url,
+            mp4_url: w.mp4_url,
+            blur_data_url: w.blur_data_url,
+            spoiler: w.spoiler,
+            encrypted: w.encrypted,
+            view_once: w.view_once,
+            uncompressed: w.uncompressed,
+            file_name: w.file_name,
+            file_type: w.file_type,
+            size: w.size,
+            width: w.width,
+            height: w.height,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,66 +132,134 @@ fn default_e2ee_alg() -> String {
 
 /// Defensive poll option supporting both `count` and legacy `votes` / `voterIds` aliases.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "PollOptionWire")]
 pub struct PollOption {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub text: String,
-    #[serde(default, alias = "voters")]
     pub voter_ids: Vec<String>,
-    #[serde(default, alias = "votes")]
     pub count: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PollOptionWire {
+    #[serde(default, deserialize_with = "de_null_default")]
+    id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    voter_ids: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    voters: Vec<String>,
+    #[serde(default)]
+    count: Option<u32>,
+    #[serde(default)]
+    votes: Option<u32>,
+}
+
+impl From<PollOptionWire> for PollOption {
+    fn from(w: PollOptionWire) -> Self {
+        Self {
+            id: w.id,
+            text: w.text,
+            voter_ids: pick_non_empty_vec(w.voter_ids, w.voters),
+            count: w.count.or(w.votes).unwrap_or(0),
+        }
+    }
 }
 
 /// Defensive poll DTO supporting legacy/cross-client aliases (`multiple`/`multipleChoice`/`allowMultiple`,
 /// `anonymous`/`isAnonymous`, `closed`/`isClosed`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "NexusPollWire")]
 pub struct NexusPoll {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub question: String,
-    #[serde(default)]
     pub options: Vec<PollOption>,
-    #[serde(default, alias = "multipleChoice", alias = "allowMultiple")]
     pub multiple: bool,
-    #[serde(default, alias = "isAnonymous")]
     pub anonymous: bool,
-    #[serde(default, alias = "isClosed")]
     pub closed: bool,
-    #[serde(default)]
     pub closed_at: Option<i64>,
-    #[serde(default)]
     pub created_by: Option<String>,
-    #[serde(default)]
     pub total_votes: u32,
-    #[serde(default)]
     pub my_option_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NexusPollWire {
+    #[serde(default, deserialize_with = "de_null_default")]
+    id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    question: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    options: Vec<PollOption>,
+    #[serde(default)]
+    multiple: Option<bool>,
+    #[serde(default)]
+    multiple_choice: Option<bool>,
+    #[serde(default)]
+    allow_multiple: Option<bool>,
+    #[serde(default)]
+    anonymous: Option<bool>,
+    #[serde(default)]
+    is_anonymous: Option<bool>,
+    #[serde(default)]
+    closed: Option<bool>,
+    #[serde(default)]
+    is_closed: Option<bool>,
+    #[serde(default)]
+    closed_at: Option<i64>,
+    #[serde(default)]
+    created_by: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    total_votes: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    my_option_ids: Vec<String>,
+}
+
+impl From<NexusPollWire> for NexusPoll {
+    fn from(w: NexusPollWire) -> Self {
+        Self {
+            id: w.id,
+            question: w.question,
+            options: w.options,
+            multiple: w
+                .multiple
+                .or(w.multiple_choice)
+                .or(w.allow_multiple)
+                .unwrap_or(false),
+            anonymous: w.anonymous.or(w.is_anonymous).unwrap_or(false),
+            closed: w.closed.or(w.is_closed).unwrap_or(false),
+            closed_at: w.closed_at,
+            created_by: w.created_by,
+            total_votes: w.total_votes,
+            my_option_ids: w.my_option_ids,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallInfoData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub status: String,
     #[serde(default)]
     pub failed_connect: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub with_video: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub duration_sec: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub caller_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub caller_name: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForwardedFromInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub author_name: String,
     #[serde(default)]
     pub channel_name: Option<String>,
@@ -160,20 +270,20 @@ pub struct ForwardedFromInfo {
 pub struct ReplyToInfo {
     #[serde(default)]
     pub id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub author_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub snippet: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub reply_count: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub last_reply_at: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub participant_ids: Vec<String>,
     #[serde(default)]
     pub last_snippet: Option<String>,
@@ -182,11 +292,11 @@ pub struct ThreadInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TicTacToeGame {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub board: Vec<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub x_user_id: String,
     #[serde(default)]
     pub x_name: Option<String>,
@@ -194,28 +304,52 @@ pub struct TicTacToeGame {
     pub o_user_id: Option<String>,
     #[serde(default)]
     pub o_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub turn: String,
     #[serde(default)]
     pub winner: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub winning_line: Vec<u8>,
 }
 
 /// Optional nested `user` block sent by certain older backend / webhook payloads.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "EmbeddedMessageAuthorWire")]
 pub struct EmbeddedMessageAuthor {
-    #[serde(default)]
     pub id: Option<String>,
-    #[serde(default)]
     pub username: Option<String>,
-    #[serde(default, alias = "name")]
     pub display_name: Option<String>,
-    #[serde(default)]
     pub avatar: Option<String>,
-    #[serde(default)]
     pub role: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EmbeddedMessageAuthorWire {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    avatar: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+impl From<EmbeddedMessageAuthorWire> for EmbeddedMessageAuthor {
+    fn from(w: EmbeddedMessageAuthorWire) -> Self {
+        Self {
+            id: w.id,
+            username: w.username,
+            display_name: first_non_empty_opt([w.display_name, w.name]),
+            avatar: w.avatar,
+            role: w.role,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,102 +361,187 @@ pub enum DeliveryState {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "NexusMessageWire")]
 pub struct NexusMessage {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub channel_id: String,
-    #[serde(default)]
     pub user_id: String,
-    #[serde(default)]
     pub username: Option<String>,
-    #[serde(default, alias = "name")]
     pub display_name: String,
-    #[serde(default)]
     pub avatar: String,
-    #[serde(default)]
     pub role: String,
-    #[serde(default)]
     pub custom_title: Option<String>,
-    #[serde(default)]
     pub custom_title_color: Option<String>,
-    #[serde(default)]
     pub hide_role_badge: Option<bool>,
-    #[serde(default)]
     pub text: String,
-    #[serde(default)]
     pub timestamp: i64,
-    #[serde(default)]
     pub attachment: Option<NexusAttachment>,
-    #[serde(default)]
     pub attachments: Option<Vec<NexusAttachment>>,
-    #[serde(default)]
     pub client_temp_id: Option<String>,
-    #[serde(default)]
     pub edited_text: Option<String>,
-    #[serde(default)]
     pub edited_at: Option<i64>,
-    #[serde(default)]
     pub reactions: Option<HashMap<String, Vec<String>>>,
-    #[serde(default)]
     pub call_info: Option<CallInfoData>,
-    #[serde(default)]
     pub forwarded_from: Option<ForwardedFromInfo>,
-    #[serde(default)]
     pub reply_to: Option<ReplyToInfo>,
-    #[serde(default)]
     pub e2ee: Option<E2eeEnvelope>,
-    #[serde(default)]
     pub ttl_seconds: Option<u32>,
-    #[serde(default)]
     pub expires_at: Option<i64>,
-    #[serde(default)]
     pub transcript: Option<String>,
-    #[serde(default)]
     pub mentions: Option<Vec<String>>,
-    #[serde(default)]
     pub silent: Option<bool>,
-    #[serde(default)]
     pub poll: Option<NexusPoll>,
-    #[serde(default)]
     pub thread_info: Option<ThreadInfo>,
-    #[serde(default)]
     pub thread_root_id: Option<String>,
-    #[serde(default)]
     pub view_once: Option<bool>,
-    #[serde(default)]
     pub view_once_consumed: Option<bool>,
-    #[serde(default)]
     pub view_once_consumed_by: Option<Vec<String>>,
-    #[serde(default)]
     pub game: Option<TicTacToeGame>,
 
     /// Nested legacy author object (normalized into top-level fields via `normalize()`).
-    #[serde(default, skip_serializing)]
+    #[serde(skip_serializing)]
     pub user: Option<EmbeddedMessageAuthor>,
 
     /// RAM-only decrypted plaintext & E2EE attachment metadata — NEVER persisted to disk.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub decrypted_text: Option<String>,
-    #[serde(
-        default,
-        rename = "_deliveryState",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "_deliveryState", skip_serializing_if = "Option::is_none")]
     pub delivery_state: Option<DeliveryState>,
-    #[serde(
-        default,
-        rename = "_deliveryError",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "_deliveryError", skip_serializing_if = "Option::is_none")]
     pub delivery_error: Option<String>,
-    #[serde(
-        default,
-        rename = "_e2eeAttMeta",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "_e2eeAttMeta", skip_serializing_if = "Option::is_none")]
     pub e2ee_att_meta: Option<Vec<E2eeAttachmentMetaItem>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NexusMessageWire {
+    #[serde(default, deserialize_with = "de_null_default")]
+    id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    channel_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    user_id: String,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    avatar: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    role: String,
+    #[serde(default)]
+    custom_title: Option<String>,
+    #[serde(default)]
+    custom_title_color: Option<String>,
+    #[serde(default)]
+    hide_role_badge: Option<bool>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    timestamp: i64,
+    #[serde(default)]
+    attachment: Option<NexusAttachment>,
+    #[serde(default)]
+    attachments: Option<Vec<NexusAttachment>>,
+    #[serde(default)]
+    client_temp_id: Option<String>,
+    #[serde(default)]
+    edited_text: Option<String>,
+    #[serde(default)]
+    edited_at: Option<i64>,
+    #[serde(default)]
+    reactions: Option<HashMap<String, Vec<String>>>,
+    #[serde(default)]
+    call_info: Option<CallInfoData>,
+    #[serde(default)]
+    forwarded_from: Option<ForwardedFromInfo>,
+    #[serde(default)]
+    reply_to: Option<ReplyToInfo>,
+    #[serde(default)]
+    e2ee: Option<E2eeEnvelope>,
+    #[serde(default)]
+    ttl_seconds: Option<u32>,
+    #[serde(default)]
+    expires_at: Option<i64>,
+    #[serde(default)]
+    transcript: Option<String>,
+    #[serde(default)]
+    mentions: Option<Vec<String>>,
+    #[serde(default)]
+    silent: Option<bool>,
+    #[serde(default)]
+    poll: Option<NexusPoll>,
+    #[serde(default)]
+    thread_info: Option<ThreadInfo>,
+    #[serde(default)]
+    thread_root_id: Option<String>,
+    #[serde(default)]
+    view_once: Option<bool>,
+    #[serde(default)]
+    view_once_consumed: Option<bool>,
+    #[serde(default)]
+    view_once_consumed_by: Option<Vec<String>>,
+    #[serde(default)]
+    game: Option<TicTacToeGame>,
+    #[serde(default)]
+    user: Option<EmbeddedMessageAuthor>,
+    #[serde(default)]
+    decrypted_text: Option<String>,
+    #[serde(default, rename = "_deliveryState")]
+    delivery_state: Option<DeliveryState>,
+    #[serde(default, rename = "_deliveryError")]
+    delivery_error: Option<String>,
+    #[serde(default, rename = "_e2eeAttMeta")]
+    e2ee_att_meta: Option<Vec<E2eeAttachmentMetaItem>>,
+}
+
+impl From<NexusMessageWire> for NexusMessage {
+    fn from(w: NexusMessageWire) -> Self {
+        Self {
+            id: w.id,
+            channel_id: w.channel_id,
+            user_id: w.user_id,
+            username: w.username,
+            display_name: first_non_empty([w.display_name, w.name]),
+            avatar: w.avatar,
+            role: w.role,
+            custom_title: w.custom_title,
+            custom_title_color: w.custom_title_color,
+            hide_role_badge: w.hide_role_badge,
+            text: w.text,
+            timestamp: w.timestamp,
+            attachment: w.attachment,
+            attachments: w.attachments,
+            client_temp_id: w.client_temp_id,
+            edited_text: w.edited_text,
+            edited_at: w.edited_at,
+            reactions: w.reactions,
+            call_info: w.call_info,
+            forwarded_from: w.forwarded_from,
+            reply_to: w.reply_to,
+            e2ee: w.e2ee,
+            ttl_seconds: w.ttl_seconds,
+            expires_at: w.expires_at,
+            transcript: w.transcript,
+            mentions: w.mentions,
+            silent: w.silent,
+            poll: w.poll,
+            thread_info: w.thread_info,
+            thread_root_id: w.thread_root_id,
+            view_once: w.view_once,
+            view_once_consumed: w.view_once_consumed,
+            view_once_consumed_by: w.view_once_consumed_by,
+            game: w.game,
+            user: w.user,
+            decrypted_text: w.decrypted_text,
+            delivery_state: w.delivery_state,
+            delivery_error: w.delivery_error,
+            e2ee_att_meta: w.e2ee_att_meta,
+        }
+    }
 }
 
 impl NexusMessage {

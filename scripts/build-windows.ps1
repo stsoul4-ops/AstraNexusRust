@@ -33,11 +33,14 @@ try {
     if (-not $SkipTests) {
         Write-Host ">>> Running workspace clippy & unit tests..." -ForegroundColor Yellow
         cargo clippy --workspace --all-targets -- -D warnings
+        if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
         cargo test --workspace
+        if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
     }
 
     Write-Host ">>> Building astra-desktop.exe (--release --target $Target)..." -ForegroundColor Yellow
     cargo build --release -p astra-desktop --target $Target
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 
     $BuiltExe = Join-Path $RepoRoot "target\$Target\release\astra-desktop.exe"
     if (-not (Test-Path $BuiltExe)) {

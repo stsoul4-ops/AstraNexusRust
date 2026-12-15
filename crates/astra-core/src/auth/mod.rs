@@ -1017,4 +1017,159 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn login_accepts_real_server_payload_with_dual_display_name_and_extra_fields() {
+        let user_json = r##"{
+            "id": "usr_arlekin_01",
+            "username": "arlekin",
+            "displayName": "Arlekin",
+            "name": "Arlekin",
+            "avatar": "/uploads/avatars/avatar_test.jpg",
+            "role": "developer",
+            "isBanned": false,
+            "createdAt": 1794136457519,
+            "bannerPresetId": "aurora",
+            "statusEmoji": "💻 ",
+            "statusText": "Работаю",
+            "customAvatarUrl": "/uploads/avatars/avatar_test.jpg",
+            "customTitle": "Основатель 🍷 ",
+            "customTitleColor": "#EC4899",
+            "hideRoleBadge": true,
+            "lastSeen": 1797325010929,
+            "activity": null,
+            "e2eePublicKey": "BFakeKey1",
+            "e2eePublicKeys": ["BFakeKey1", "BFakeKey2"],
+            "unknownFutureField": { "v": 1 }
+        }"##;
+        let login_body = format!(
+            r#"{{"success":true,"token":"tok_anonymized_test_token_000000","user":{user_json},"extraServerMeta":"ignored"}}"#
+        );
+        let verify_body = format!(r#"{{"success":true,"user":{user_json}}}"#);
+        let init_body = format!(
+            r##"{{
+                "serverName": "Astra Nexus",
+                "channels": [{{"id": "general", "name": "Основной", "type": "text"}}],
+                "messages": [{{
+                    "id": "msg_1",
+                    "channelId": "general",
+                    "text": "Привет!",
+                    "timestamp": 1797325011000,
+                    "user": {user_json}
+                }}],
+                "onlineUsers": [{user_json}],
+                "userMeta": {{
+                    "usr_arlekin_01": {{
+                        "bannerPresetId": "aurora",
+                        "statusEmoji": "💻 ",
+                        "statusText": "Работаю",
+                        "customAvatarUrl": "/uploads/avatars/avatar_test.jpg",
+                        "customTitle": "Основатель 🍷 ",
+                        "customTitleColor": "#EC4899",
+                        "hideRoleBadge": true,
+                        "lastSeen": 1797325010929,
+                        "activity": null,
+                        "e2eePublicKey": "BFakeKey1",
+                        "e2eePublicKeys": ["BFakeKey1", "BFakeKey2"]
+                    }}
+                }},
+                "pins": {{
+                    "general": [{{
+                        "id": "msg_1",
+                        "authorName": "Arlekin",
+                        "previewText": "Привет!",
+                        "timestamp": 1797325011000
+                    }}]
+                }}
+            }}"##
+        );
+        let contacts_body = format!(r#"{{"contacts":[{user_json}]}}"#);
+
+        let origin = spawn_auth_mock(move |_method, path, _body| {
+            let lb = login_body.clone();
+            let vb = verify_body.clone();
+            let ib = init_body.clone();
+            let cb = contacts_body.clone();
+            async move {
+                match path.as_str() {
+                    "/api/auth/login" => (200, lb.into_bytes()),
+                    "/api/auth/verify-session" => (200, vb.into_bytes()),
+                    "/api/user/e2ee-key" => (200, br#"{"ok":true}"#.to_vec()),
+                    "/api/initial-data" => (200, ib.into_bytes()),
+                    "/api/contacts" => (200, cb.into_bytes()),
+                    _ => (404, br#"{"error":"not found"}"#.to_vec()),
+                }
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        let secrets = Arc::new(MemorySecretStore::default());
+        let auth = AuthManager::new(http, store, secrets);
+
+        let outcome = auth.login_password("arlekin", "pw", None).await.unwrap();
+        let bundle = match outcome {
+            PasswordLoginOutcome::Authenticated(b) => b,
+            other => panic!("expected Authenticated, got {other:?}"),
+        };
+        assert_eq!(bundle.token, "tok_anonymized_test_token_000000");
+        assert_eq!(bundle.user.display_name, "Arlekin");
+        assert_eq!(bundle.user.role, "developer");
+        assert!(bundle.user.activity.is_none());
+        assert_eq!(
+            bundle.user.e2ee_public_keys,
+            vec!["BFakeKey1".to_string(), "BFakeKey2".to_string()]
+        );
+        assert_eq!(bundle.user.hide_role_badge, Some(true));
+        assert_eq!(bundle.user.custom_title_color.as_deref(), Some("#EC4899"));
+        assert_eq!(bundle.initial_data.messages.len(), 1);
+        assert_eq!(bundle.initial_data.messages[0].display_name, "Arlekin");
+
+        let restored = auth.restore_session().await.unwrap();
+        assert!(matches!(restored, SessionRestoreOutcome::Restored(_)));
+    }
+
+    #[tokio::test]
+    async fn login_http_200_parse_error_never_returns_http_status_or_leaks_token() {
+        let origin = spawn_auth_mock(|_method, path, _body| async move {
+            if path == "/api/auth/login" {
+                return (
+                    200,
+                    br#"{"success":true,"token":"tok_must_not_leak_in_err","user":12345}"#.to_vec(),
+                );
+            }
+            (404, br#"{}"#.to_vec())
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let req = AuthLoginRequest {
+            username: "arlekin".to_string(),
+            password: "pw".to_string(),
+            totp_code: None,
+            totp: None,
+            code: None,
+            backup_code: None,
+            temp_token: None,
+            device_info: None,
+        };
+        let err = http.login(&req).await.unwrap_err();
+        match err {
+            CoreError::Serialization(msg) => {
+                assert!(!msg.contains("tok_must_not_leak_in_err"));
+            }
+            other => panic!("expected CoreError::Serialization, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn qr_init_accepts_dual_qr_id_and_qr_token_from_server() {
+        let raw = r#"{"ok":true,"qrId":"qr_123","secret":"sec_456","qrToken":"astra-qr:qr_123:sec_456","expiresAt":1797325999000}"#;
+        let parsed: QrInitResponse = serde_json::from_str(raw).expect("qr init");
+        assert_eq!(parsed.qr_id, "qr_123");
+        assert_eq!(parsed.secret, "sec_456");
+        assert_eq!(parsed.payload, "astra-qr:qr_123:sec_456");
+        assert_eq!(parsed.expires_at, Some(1797325999000));
+    }
 }

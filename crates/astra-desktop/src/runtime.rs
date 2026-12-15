@@ -88,12 +88,14 @@ pub enum DesktopCoreEvent {
 /// Global bridge owning the multi-threaded `tokio` runtime and the `async_channel` pipe into GPUI.
 /// Guarantees GPUI's main rendering thread NEVER blocks on HTTP, TLS, DNS, SQLite, audio, or file dialogs,
 /// and coalesces 30 FPS video frames into a latest-frame slot so paused/minimized UI never accumulates RAM.
+pub type LatestVideoFramesMap = Arc<Mutex<HashMap<(String, VideoTrackKind), Arc<RenderImage>>>>;
+
 pub struct TokioBridge {
     _runtime: Runtime,
     handle: Handle,
     event_tx: Sender<DesktopCoreEvent>,
     event_rx: Mutex<Option<Receiver<DesktopCoreEvent>>>,
-    latest_video_frames: Arc<Mutex<HashMap<(String, VideoTrackKind), Arc<RenderImage>>>>,
+    latest_video_frames: LatestVideoFramesMap,
     video_wake_pending: Arc<AtomicBool>,
 }
 
@@ -134,12 +136,7 @@ impl TokioBridge {
         self.event_rx.lock().take()
     }
 
-    pub fn latest_video_slot(
-        &self,
-    ) -> (
-        Arc<Mutex<HashMap<(String, VideoTrackKind), Arc<RenderImage>>>>,
-        Arc<AtomicBool>,
-    ) {
+    pub fn latest_video_slot(&self) -> (LatestVideoFramesMap, Arc<AtomicBool>) {
         (
             self.latest_video_frames.clone(),
             self.video_wake_pending.clone(),

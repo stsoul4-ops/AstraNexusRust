@@ -21,8 +21,8 @@ static PTT_DOWN: AtomicBool = AtomicBool::new(false);
 static MUTE_DOWN: AtomicBool = AtomicBool::new(false);
 static DEAFEN_DOWN: AtomicBool = AtomicBool::new(false);
 static HOOK_GEN: AtomicU64 = AtomicU64::new(0);
-static HOOK_EVENT_TX: OnceLock<std::sync::Mutex<Option<(u64, Sender<GlobalHotkeyEvent>)>>> =
-    OnceLock::new();
+type HookEventSlot = std::sync::Mutex<Option<(u64, Sender<GlobalHotkeyEvent>)>>;
+static HOOK_EVENT_TX: OnceLock<HookEventSlot> = OnceLock::new();
 
 /// Low-level `WH_KEYBOARD_LL` global hotkey engine running on a dedicated Win32 message-pump thread.
 /// Works reliably over fullscreen DirectX / Vulkan games for Push-to-Talk, Mute, and Deafen

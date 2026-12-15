@@ -124,12 +124,13 @@ pub async fn reassemble_sliced_response(
     let encoded_slice_id = encode_uri_component(&envelope.slice_id);
     let token_owned = bearer_token.map(ToOwned::to_owned);
 
-    let mut join_set: JoinSet<CoreResult<(usize, usize, usize, Vec<u8>)>> = JoinSet::new();
+    type SliceChunkJoinSet = JoinSet<CoreResult<(usize, usize, usize, Vec<u8>)>>;
+    let mut join_set: SliceChunkJoinSet = JoinSet::new();
     let mut next_idx = 0usize;
     let mut total_written = first_chunk.len();
 
     // Prime up to `SLICE_WORKERS` tasks and dynamically feed the JoinSet so fatal 4xx aborts immediately!
-    let spawn_one = |join_set: &mut JoinSet<CoreResult<(usize, usize, usize, Vec<u8>)>>,
+    let spawn_one = |join_set: &mut SliceChunkJoinSet,
                      off: usize,
                      expected_len: usize| {
         let sem_c = sem.clone();
