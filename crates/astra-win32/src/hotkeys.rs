@@ -1,14 +1,15 @@
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE,
+    PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
 };
 
 use crate::{GlobalHotkeyEvent, HotkeyBindings};
@@ -19,13 +20,15 @@ static DEAFEN_VK: AtomicU32 = AtomicU32::new(0);
 static PTT_DOWN: AtomicBool = AtomicBool::new(false);
 static MUTE_DOWN: AtomicBool = AtomicBool::new(false);
 static DEAFEN_DOWN: AtomicBool = AtomicBool::new(false);
-static HOOK_EVENT_TX: OnceLock<std::sync::Mutex<Option<Sender<GlobalHotkeyEvent>>>> =
+static HOOK_GEN: AtomicU64 = AtomicU64::new(0);
+static HOOK_EVENT_TX: OnceLock<std::sync::Mutex<Option<(u64, Sender<GlobalHotkeyEvent>)>>> =
     OnceLock::new();
 
 /// Low-level `WH_KEYBOARD_LL` global hotkey engine running on a dedicated Win32 message-pump thread.
 /// Works reliably over fullscreen DirectX / Vulkan games for Push-to-Talk, Mute, and Deafen
 /// without ever blocking the OS keyboard hook callback.
 pub struct WindowsGlobalHotkeyHook {
+    hook_gen: u64,
     thread_id: u32,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -35,15 +38,17 @@ impl WindowsGlobalHotkeyHook {
         update_bindings(bindings);
 
         let (ev_tx, ev_rx) = mpsc::channel();
-        let tx_cell = HOOK_EVENT_TX.get_or_init(|| std::sync::Mutex::new(None));
-        *tx_cell.lock().unwrap() = Some(ev_tx);
-
         let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
 
         let join_handle = std::thread::Builder::new()
             .name("astra-wh-keyboard-ll".into())
             .spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
+                // Force creation of this thread's Win32 message queue BEFORE signaling readiness so
+                // an immediate `stop()` -> `PostThreadMessageW(tid, WM_QUIT)` can NEVER be lost!
+                let mut msg: MSG = std::mem::zeroed();
+                PeekMessageW(&mut msg, std::ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
+
                 let hook: HHOOK = SetWindowsHookExW(
                     WH_KEYBOARD_LL,
                     Some(low_level_keyboard_proc),
@@ -56,7 +61,6 @@ impl WindowsGlobalHotkeyHook {
                 }
                 let _ = ready_tx.send(Ok(tid));
 
-                let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -70,8 +74,13 @@ impl WindowsGlobalHotkeyHook {
             .recv()
             .map_err(|_| "WH_KEYBOARD_LL thread exited before init".to_string())??;
 
+        let hook_gen = HOOK_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let tx_cell = HOOK_EVENT_TX.get_or_init(|| std::sync::Mutex::new(None));
+        *tx_cell.lock().unwrap() = Some((hook_gen, ev_tx));
+
         Ok((
             Self {
+                hook_gen,
                 thread_id,
                 join_handle: Some(join_handle),
             },
@@ -85,8 +94,12 @@ impl WindowsGlobalHotkeyHook {
 
     pub fn stop(&mut self) {
         if self.thread_id != 0 {
-            unsafe {
-                PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+            for _ in 0..10 {
+                let ok = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
+                if ok != 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
             self.thread_id = 0;
         }
@@ -94,7 +107,10 @@ impl WindowsGlobalHotkeyHook {
             let _ = handle.join();
         }
         if let Some(cell) = HOOK_EVENT_TX.get() {
-            *cell.lock().unwrap() = None;
+            let mut guard = cell.lock().unwrap();
+            if guard.as_ref().is_some_and(|(g, _)| *g == self.hook_gen) {
+                *guard = None;
+            }
         }
     }
 }
@@ -117,7 +133,7 @@ fn update_bindings(bindings: HotkeyBindings) {
 fn emit_hook_event(ev: GlobalHotkeyEvent) {
     if let Some(cell) = HOOK_EVENT_TX.get()
         && let Ok(guard) = cell.try_lock()
-        && let Some(ref tx) = *guard
+        && let Some((_, ref tx)) = *guard
     {
         let _ = tx.send(ev);
     }

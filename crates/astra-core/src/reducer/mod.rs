@@ -309,6 +309,11 @@ pub enum CoreEffect {
         message_id: String,
     },
     EnqueueOutbox(OutboxItem),
+    MarkOutboxFailedInStore {
+        client_temp_id: String,
+        error: String,
+        now_ms: i64,
+    },
     RemoveOutbox {
         client_temp_id: String,
     },
@@ -793,6 +798,14 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                 item.last_error = Some(error);
                 item.updated_at = now_ms;
                 effects.push(CoreEffect::EnqueueOutbox(item.clone()));
+            } else {
+                // Even if the item is no longer in RAM `state.outbox`, persist failure/retry_count in SQLite
+                // so a stale SQLite row can never spin in an infinite 4s retry storm!
+                effects.push(CoreEffect::MarkOutboxFailedInStore {
+                    client_temp_id,
+                    error,
+                    now_ms,
+                });
             }
         }
 
@@ -1258,15 +1271,25 @@ fn merge_message_into_state(
     }
 
     list.sort_by_key(|m| m.timestamp);
+    // Bound RAM growth on inactive channels while keeping active channel pagination intact.
+    let is_active = state.active_channel_id.as_deref() == Some(canon.as_str());
+    if !is_active && list.len() > 250 {
+        let drop_n = list.len() - 200;
+        list.drain(0..drop_n);
+    }
     bump_channel_activity(state, &canon, incoming.timestamp);
 
     if let Some(ref tid) = incoming.client_temp_id {
         state.outbox.retain(|o| o.client_temp_id != *tid);
+        if !incoming.id.starts_with("tmp_") {
+            effects.push(CoreEffect::RemoveOutbox {
+                client_temp_id: tid.clone(),
+            });
+        }
     }
 
     // Update unread & mention counters if message is new, from another user, and not in active channel
     let is_from_me = state.current_user_id.as_deref() == Some(incoming.user_id.as_str());
-    let is_active = state.active_channel_id.as_deref() == Some(canon.as_str());
     if count_unread && is_brand_new && !is_from_me && !is_active {
         *state.unread_counts.entry(canon.clone()).or_insert(0) += 1;
         if let Some(ref me_id) = state.current_user_id

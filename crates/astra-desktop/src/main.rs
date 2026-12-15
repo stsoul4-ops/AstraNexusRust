@@ -25,6 +25,15 @@ fn main() {
     application().run(|cx: &mut App| {
         cx.set_global(TokioBridge::new());
 
+        // Quit cleanly when the last desktop window closes so macOS never leaves background
+        // session/realtime tasks running after the UI view drops.
+        cx.on_window_closed(|cx, _window_id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         let bounds = Bounds::centered(None, size(px(1160.0), px(740.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

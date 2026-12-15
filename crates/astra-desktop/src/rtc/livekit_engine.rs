@@ -51,9 +51,20 @@ struct ActiveSession {
     stop_signal: Arc<AtomicBool>,
 }
 
-/// Wrapper keeping a `cpal::Stream` alive on a dedicated owner thread so `ActiveSession` stays `Send + Sync`.
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        if let Some(flag) = self.screen_capture_stop.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.stop_signal.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Wrapper keeping a `cpal::Stream` or Win32 capture pump alive on a dedicated owner thread
+/// and joining cleanly on drop so `ActiveSession` stays `Send + Sync` without leaking threads.
 struct SendStreamGuard {
     stop_tx: Option<std::sync::mpsc::Sender<()>>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for SendStreamGuard {
@@ -61,20 +72,25 @@ impl Drop for SendStreamGuard {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
+        if let Some(handle) = self.join_handle.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
     }
 }
 
 /// Production LiveKit Rust SDK (`livekit 0.13` + `webrtc-sys` + `cpal` + `nnnoiseless` RNNoise/VAD)
 /// voice and video/screen engine.
 pub struct LiveKitVoiceEngine {
-    state: RwLock<VoiceConnectionState>,
+    state: Arc<RwLock<VoiceConnectionState>>,
     participants: Arc<RwLock<HashMap<String, VoiceParticipantView>>>,
     mixer: ParticipantAudioMixer,
     muted: Arc<AtomicBool>,
     denoise_enabled: Arc<AtomicBool>,
     selected_input: RwLock<Option<String>>,
     selected_output: RwLock<Option<String>>,
-    session: tokio::sync::Mutex<Option<ActiveSession>>,
+    session: Arc<tokio::sync::Mutex<Option<ActiveSession>>>,
     events_tx: broadcast::Sender<VoiceEngineEvent>,
 }
 
@@ -82,14 +98,14 @@ impl LiveKitVoiceEngine {
     pub fn new() -> Self {
         let (events_tx, _) = broadcast::channel(128);
         Self {
-            state: RwLock::new(VoiceConnectionState::Disconnected),
+            state: Arc::new(RwLock::new(VoiceConnectionState::Disconnected)),
             participants: Arc::new(RwLock::new(HashMap::new())),
             mixer: ParticipantAudioMixer::new(),
             muted: Arc::new(AtomicBool::new(false)),
             denoise_enabled: Arc::new(AtomicBool::new(true)),
             selected_input: RwLock::new(None),
             selected_output: RwLock::new(None),
-            session: tokio::sync::Mutex::new(None),
+            session: Arc::new(tokio::sync::Mutex::new(None)),
             events_tx,
         }
     }
@@ -121,12 +137,12 @@ impl LiveKitVoiceEngine {
                     }
                 },
             );
-        if spawned.is_ok() {
-            Some(SendStreamGuard {
+        match spawned {
+            Ok(handle) => Some(SendStreamGuard {
                 stop_tx: Some(stop_tx),
-            })
-        } else {
-            None
+                join_handle: Some(handle),
+            }),
+            Err(_) => None,
         }
     }
 
@@ -158,12 +174,12 @@ impl LiveKitVoiceEngine {
                     }
                 }
             });
-        if spawned.is_ok() {
-            Some(SendStreamGuard {
+        match spawned {
+            Ok(handle) => Some(SendStreamGuard {
                 stop_tx: Some(stop_tx),
-            })
-        } else {
-            None
+                join_handle: Some(handle),
+            }),
+            Err(_) => None,
         }
     }
 }
@@ -381,11 +397,14 @@ impl VoiceEngine for LiveKitVoiceEngine {
         let stop_ev = stop_signal.clone();
         let parts_ref = self.participants.clone();
         let mixer_ref = self.mixer.clone();
+        let state_ref = self.state.clone();
+        let session_ref = self.session.clone();
         let ev_tx = self.events_tx.clone();
-        let active_video_stoppers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+        let active_video_stoppers: Arc<Mutex<HashMap<(String, VideoTrackKind), Arc<AtomicBool>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
         tokio::spawn(async move {
+            let mut unexpected_disconnect = false;
             while let Some(event) = room_events.recv().await {
                 if stop_ev.load(Ordering::Relaxed) {
                     break;
@@ -417,6 +436,25 @@ impl VoiceEngine for LiveKitVoiceEngine {
                         let id = p.identity().to_string();
                         parts_ref.write().remove(&id);
                         mixer_ref.remove_participant(&id);
+                        // Stop & clean any active video/screen renderers for the departing peer.
+                        let removed: Vec<(String, VideoTrackKind, Arc<AtomicBool>)> = {
+                            let mut map = active_video_stoppers.lock();
+                            let keys: Vec<(String, VideoTrackKind)> = map
+                                .keys()
+                                .filter(|(pid, _)| pid == &id)
+                                .cloned()
+                                .collect();
+                            keys.into_iter()
+                                .filter_map(|k| map.remove(&k).map(|f| (k.0, k.1, f)))
+                                .collect()
+                        };
+                        for (pid, kind, flag) in removed {
+                            flag.store(true, Ordering::SeqCst);
+                            let _ = ev_tx.send(VoiceEngineEvent::VideoTrackClosed {
+                                identity: pid,
+                                kind,
+                            });
+                        }
                         let list: Vec<_> = parts_ref.read().values().cloned().collect();
                         let _ = ev_tx.send(VoiceEngineEvent::ParticipantsChanged(list));
                     }
@@ -481,11 +519,10 @@ impl VoiceEngine for LiveKitVoiceEngine {
                                         }
                                     }
                                 }
-                                let key = format!("{identity}:{kind:?}");
                                 let tile_stop = Arc::new(AtomicBool::new(false));
                                 if let Some(old) = active_video_stoppers
                                     .lock()
-                                    .insert(key.clone(), tile_stop.clone())
+                                    .insert((identity.clone(), kind), tile_stop.clone())
                                 {
                                     old.store(true, Ordering::SeqCst);
                                 }
@@ -542,25 +579,86 @@ impl VoiceEngine for LiveKitVoiceEngine {
                         }
                     }
                     RoomEvent::TrackUnsubscribed {
+                        track,
                         publication,
                         participant,
-                        ..
                     } => {
-                        let identity = participant.identity().to_string();
-                        let kind = match publication.source() {
-                            TrackSource::Screenshare => VideoTrackKind::ScreenShare,
-                            _ => VideoTrackKind::Camera,
-                        };
-                        let key = format!("{identity}:{kind:?}");
-                        if let Some(flag) = active_video_stoppers.lock().remove(&key) {
-                            flag.store(true, Ordering::SeqCst);
+                        // Only close video tiles when a VIDEO track unsubscribes (never on audio unsubscribe!).
+                        if matches!(track, RemoteTrack::Video(_)) {
+                            let identity = participant.identity().to_string();
+                            let kind = match publication.source() {
+                                TrackSource::Screenshare => VideoTrackKind::ScreenShare,
+                                _ => VideoTrackKind::Camera,
+                            };
+                            if let Some(flag) =
+                                active_video_stoppers.lock().remove(&(identity.clone(), kind))
+                            {
+                                flag.store(true, Ordering::SeqCst);
+                            }
+                            {
+                                let mut map = parts_ref.write();
+                                if let Some(entry) = map.get_mut(&identity) {
+                                    if kind == VideoTrackKind::ScreenShare {
+                                        entry.has_screen = false;
+                                    } else {
+                                        entry.has_video = false;
+                                    }
+                                }
+                            }
+                            let _ =
+                                ev_tx.send(VoiceEngineEvent::VideoTrackClosed { identity, kind });
                         }
-                        let _ = ev_tx.send(VoiceEngineEvent::VideoTrackClosed { identity, kind });
                     }
                     RoomEvent::Disconnected { .. } => {
+                        unexpected_disconnect = true;
                         break;
                     }
                     _ => {}
+                }
+            }
+
+            // Full cleanup on unexpected LiveKit room disconnect or event stream EOF (prevents leaking
+            // cpal mic/speaker streams, WGC capture + yellow border, WASAPI Loopback, and JWT refresh!).
+            if unexpected_disconnect || !stop_ev.load(Ordering::Relaxed) {
+                stop_ev.store(true, Ordering::SeqCst);
+                let leftover: Vec<(String, VideoTrackKind, Arc<AtomicBool>)> = active_video_stoppers
+                    .lock()
+                    .drain()
+                    .map(|((id, k), f)| (id, k, f))
+                    .collect();
+                for (id, kind, flag) in leftover {
+                    flag.store(true, Ordering::SeqCst);
+                    let _ = ev_tx.send(VoiceEngineEvent::VideoTrackClosed { identity: id, kind });
+                }
+
+                // Only tear down `session` if it is still THIS session (`Arc::ptr_eq` on `stop_signal`)
+                let maybe_sess = {
+                    let mut guard = session_ref.lock().await;
+                    if guard
+                        .as_ref()
+                        .is_some_and(|s| Arc::ptr_eq(&s.stop_signal, &stop_ev))
+                    {
+                        guard.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(mut sess) = maybe_sess {
+                    if let Some(flag) = sess.screen_capture_stop.take() {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    sess.screen_wgc_guard = None;
+                    sess.screen_audio_guard = None;
+                    sess.input_stream_handle = None;
+                    sess.output_stream_handle = None;
+                    let _ = sess.room.close().await;
+                    parts_ref.write().clear();
+                    mixer_ref.clear();
+                    *state_ref.write() = VoiceConnectionState::Disconnected;
+                    let _ = ev_tx.send(VoiceEngineEvent::StateChanged(
+                        VoiceConnectionState::Disconnected,
+                    ));
+                    let _ = ev_tx.send(VoiceEngineEvent::ParticipantsChanged(Vec::new()));
                 }
             }
         });
@@ -831,8 +929,10 @@ fn spawn_windows_wgc_pump(
 
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let local_stop = Arc::new(AtomicBool::new(false));
+    let local_stop_t = local_stop.clone();
 
-    std::thread::Builder::new()
+    let join_handle = std::thread::Builder::new()
         .name("astra-wgc-livekit-pump".into())
         .spawn(move || {
             let started = if is_monitor {
@@ -844,7 +944,10 @@ fn spawn_windows_wgc_pump(
                 Ok((capture, frame_rx)) => {
                     let _ = init_tx.send(Ok(()));
                     let mut last_sent = Instant::now() - Duration::from_millis(40);
-                    while !stop_flag.load(Ordering::Relaxed) && stop_rx.try_recv().is_err() {
+                    while !stop_flag.load(Ordering::Relaxed)
+                        && !local_stop_t.load(Ordering::Relaxed)
+                        && matches!(stop_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+                    {
                         match frame_rx.recv_timeout(Duration::from_millis(25)) {
                             Ok(mut frame) => {
                                 // Drain queued frames so we always encode the freshest screen frame (low latency!)
@@ -899,12 +1002,23 @@ fn spawn_windows_wgc_pump(
         })
         .map_err(|e| format!("failed to spawn WGC pump thread: {e}"))?;
 
-    init_rx
-        .recv_timeout(Duration::from_secs(5))
-        .map_err(|_| "WGC init timed out".to_string())??;
-    Ok(SendStreamGuard {
-        stop_tx: Some(stop_tx),
-    })
+    match init_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => Ok(SendStreamGuard {
+            stop_tx: Some(stop_tx),
+            join_handle: Some(join_handle),
+        }),
+        Ok(Err(err)) => {
+            local_stop.store(true, Ordering::SeqCst);
+            let _ = stop_tx.send(());
+            let _ = join_handle.join();
+            Err(err)
+        }
+        Err(_) => {
+            local_stop.store(true, Ordering::SeqCst);
+            let _ = stop_tx.send(());
+            Err("WGC init timed out".to_string())
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -918,11 +1032,13 @@ fn spawn_windows_wasapi_loopback_pump(
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let rt_handle = tokio::runtime::Handle::current();
 
-    std::thread::Builder::new()
+    let join_handle = std::thread::Builder::new()
         .name(format!("astra-wasapi-livekit-pump-{process_id}"))
         .spawn(move || {
             let mut accum: Vec<i16> = Vec::with_capacity(1920);
-            while !stop_flag.load(Ordering::Relaxed) && stop_rx.try_recv().is_err() {
+            while !stop_flag.load(Ordering::Relaxed)
+                && matches!(stop_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+            {
                 match audio_rx.recv_timeout(Duration::from_millis(15)) {
                     Ok(chunk) => {
                         let ch = usize::from(chunk.channels.max(1));
@@ -950,6 +1066,7 @@ fn spawn_windows_wasapi_loopback_pump(
 
     Ok(SendStreamGuard {
         stop_tx: Some(stop_tx),
+        join_handle: Some(join_handle),
     })
 }
 

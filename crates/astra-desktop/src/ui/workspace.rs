@@ -1,6 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
@@ -87,6 +88,8 @@ struct LiveWorkspaceState {
     uploading_attachment: bool,
     /// RAM-only cache of decoded/decrypted `gpui::Image` previews (NEVER written to disk for E2EE!).
     image_cache: HashMap<String, Arc<Image>>,
+    /// FIFO/LRU eviction order paired with `image_cache` (bounded to 60 images with `remove_asset(cx)`).
+    image_lru: VecDeque<String>,
     images_loading: HashSet<String>,
     images_failed: HashSet<String>,
     last_scroll_autoload_ms: i64,
@@ -103,6 +106,15 @@ struct LiveWorkspaceState {
     safety_modal: Option<DmSafetyInfo>,
 }
 
+impl Drop for LiveWorkspaceState {
+    fn drop(&mut self) {
+        if let Some(stop_tx) = self.voice_refresh_stop.take() {
+            let _ = stop_tx.send(());
+        }
+        self.engine.stop();
+    }
+}
+
 impl LiveWorkspaceState {
     fn new(engine: AstraSessionEngine) -> Self {
         let snapshot = engine.snapshot_state();
@@ -115,6 +127,7 @@ impl LiveWorkspaceState {
             pending_attachment: None,
             uploading_attachment: false,
             image_cache: HashMap::new(),
+            image_lru: VecDeque::new(),
             images_loading: HashSet::new(),
             images_failed: HashSet::new(),
             last_scroll_autoload_ms: 0,
@@ -196,23 +209,52 @@ impl AstraWorkspaceView {
         let secret_adapter = Arc::new(PlatformSecretStoreAdapter::new(platform.clone()));
         let auth = AuthManager::new(http.clone(), store.clone(), secret_adapter);
 
-        // Listen for background tokio events without ever blocking GPUI's UI thread
-        let rx = cx.global::<TokioBridge>().receiver();
-        cx.spawn(async move |this, cx| {
-            while let Ok(ev) = rx.recv().await {
-                let updated = this.update(cx, |view, cx| {
-                    view.handle_core_event(ev, cx);
-                });
-                if updated.is_err() {
-                    break;
+        // Register clean app-quit hook so LiveKit, WGC, WASAPI, and session tasks stop before exit.
+        let voice_on_quit = voice.clone();
+        let tokio_handle_on_quit = cx.global::<TokioBridge>().handle();
+        cx.on_app_quit(move |view, cx| {
+            view.clear_workspace_gpu_assets(cx);
+            if let AppScreen::Workspace(ref mut ws) = view.screen {
+                if let Some(stop_tx) = ws.voice_refresh_stop.take() {
+                    let _ = stop_tx.send(());
                 }
+                ws.engine.stop();
+            }
+            let voice_q = voice_on_quit.clone();
+            let rt_q = tokio_handle_on_quit.clone();
+            async move {
+                let _ = rt_q
+                    .spawn(async move {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(1_500),
+                            voice_q.leave_room(),
+                        )
+                        .await;
+                    })
+                    .await;
             }
         })
         .detach();
 
-        // Forward `VoiceEngine` events (connection state, participants, VAD, ping, live video frames) to GPUI
+        // Listen for background tokio events without ever blocking GPUI's UI thread
+        if let Some(rx) = cx.global::<TokioBridge>().take_receiver() {
+            cx.spawn(async move |this, cx| {
+                while let Ok(ev) = rx.recv().await {
+                    let updated = this.update(cx, |view, cx| {
+                        view.handle_core_event(ev, cx);
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        // Forward `VoiceEngine` events (connection state, participants, VAD, ping, coalesced video frames) to GPUI
         let mut voice_rx = voice.subscribe_events();
         let voice_tx = cx.global::<TokioBridge>().sender();
+        let (video_slot, video_wake) = cx.global::<TokioBridge>().latest_video_slot();
         cx.global::<TokioBridge>().spawn(async move {
             loop {
                 match voice_rx.recv().await {
@@ -238,15 +280,14 @@ impl AstraWorkspaceView {
                         kind,
                         frame,
                     }) => {
-                        let _ = voice_tx
-                            .send(DesktopCoreEvent::VoiceVideoFrameReady {
-                                identity,
-                                kind,
-                                frame,
-                            })
-                            .await;
+                        // Coalesce into latest-frame slot so paused/minimized UI never queues >1 frame/track!
+                        video_slot.lock().insert((identity, kind), frame);
+                        if !video_wake.swap(true, Ordering::AcqRel) {
+                            let _ = voice_tx.send(DesktopCoreEvent::VoiceVideoFramesPending).await;
+                        }
                     }
                     Ok(VoiceEngineEvent::VideoTrackClosed { identity, kind }) => {
+                        video_slot.lock().remove(&(identity.clone(), kind));
                         let _ = voice_tx
                             .send(DesktopCoreEvent::VoiceVideoTrackClosed { identity, kind })
                             .await;
@@ -409,6 +450,7 @@ impl AstraWorkspaceView {
             .into()
         };
         self.screen = AppScreen::Workspace(Box::new(LiveWorkspaceState::new(engine)));
+        self.schedule_image_previews(cx);
         cx.notify();
     }
 
@@ -448,6 +490,15 @@ impl AstraWorkspaceView {
                 Ok(SessionRestoreOutcome::Banned(reason)) => {
                     let login = LoginScreenState {
                         error_message: Some(reason),
+                        ..Default::default()
+                    };
+                    self.screen = AppScreen::Login(Box::new(login));
+                }
+                Ok(SessionRestoreOutcome::TransientSecretStoreError(msg)) => {
+                    let login = LoginScreenState {
+                        error_message: Some(format!(
+                            "Хранилище ключей временно недоступно ({msg}). Разблокируйте связку ключей и повторите попытку."
+                        )),
                         ..Default::default()
                     };
                     self.screen = AppScreen::Login(Box::new(login));
@@ -563,6 +614,7 @@ impl AstraWorkspaceView {
                 }
             }
             DesktopCoreEvent::SessionRevoked(reason) => {
+                self.clear_workspace_gpu_assets(cx);
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     if let Some(stop_tx) = ws.voice_refresh_stop.take() {
                         let _ = stop_tx.send(());
@@ -609,18 +661,30 @@ impl AstraWorkspaceView {
             DesktopCoreEvent::ImagePreviewReady { cache_key, image } => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.images_loading.remove(&cache_key);
-                    // Bound RAM LRU image preview map to 60 decoded images
-                    if ws.image_cache.len() >= 60
-                        && let Some(first_key) = ws.image_cache.keys().next().cloned()
-                    {
-                        ws.image_cache.remove(&first_key);
+                    ws.images_failed.remove(&cache_key);
+                    // True bounded LRU (60 images): explicitly remove evicted assets from GPUI `App.loading_assets`!
+                    while ws.image_cache.len() >= 60 {
+                        if let Some(oldest_key) = ws.image_lru.pop_front() {
+                            if let Some(evicted) = ws.image_cache.remove(&oldest_key) {
+                                evicted.remove_asset(cx);
+                            }
+                        } else {
+                            break;
+                        }
                     }
-                    ws.image_cache.insert(cache_key, image);
+                    ws.image_lru.retain(|k| k != &cache_key);
+                    ws.image_lru.push_back(cache_key.clone());
+                    if let Some(prev) = ws.image_cache.insert(cache_key, image) {
+                        prev.remove_asset(cx);
+                    }
                 }
             }
             DesktopCoreEvent::ImagePreviewFailed { cache_key } => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.images_loading.remove(&cache_key);
+                    if ws.images_failed.len() >= 200 {
+                        ws.images_failed.clear();
+                    }
                     ws.images_failed.insert(cache_key);
                 }
             }
@@ -647,12 +711,14 @@ impl AstraWorkspaceView {
                             self.status_banner = format!("Ошибка голоса: {err}").into();
                         }
                         VoiceConnectionState::Disconnected => {
-                            ws.voice_ui.clear_all_video_frames();
+                            ws.voice_ui.clear_all_video_frames(cx);
                             ws.voice_ui.participants.clear();
                             ws.voice_ui.local_speaking = false;
                             ws.voice_ui.ping_ms = 0;
                             ws.voice_ui.show_voice_stage = false;
                             ws.voice_ui.show_audio_picker = false;
+                            ws.voice_ui.show_screen_picker = false;
+                            ws.voice_ui.capture_sources.clear();
                             if let Some(stop_tx) = ws.voice_refresh_stop.take() {
                                 let _ = stop_tx.send(());
                             }
@@ -684,18 +750,21 @@ impl AstraWorkspaceView {
                     ws.voice_ui.ping_ms = ping_ms;
                 }
             }
-            DesktopCoreEvent::VoiceVideoFrameReady {
-                identity,
-                kind,
-                frame,
-            } => {
+            DesktopCoreEvent::VoiceVideoFramesPending => {
+                let pending = cx.global::<TokioBridge>().take_pending_video_frames();
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
-                    ws.voice_ui.push_video_frame(identity, kind, frame);
+                    for (identity, kind, frame) in pending {
+                        ws.voice_ui.push_video_frame(identity, kind, frame, cx);
+                    }
+                } else {
+                    for (_, _, frame) in pending {
+                        cx.drop_image(frame, None);
+                    }
                 }
             }
             DesktopCoreEvent::VoiceVideoTrackClosed { identity, kind } => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
-                    ws.voice_ui.remove_video_frame(&identity, kind);
+                    ws.voice_ui.remove_video_frame(&identity, kind, cx);
                 }
             }
             DesktopCoreEvent::VoiceAudioDevicesLoaded(snap) => {
@@ -761,16 +830,13 @@ impl AstraWorkspaceView {
                     self.handle_push_to_talk(down, cx);
                 }
                 PlatformEvent::TrayQuit => {
+                    self.clear_workspace_gpu_assets(cx);
                     if let AppScreen::Workspace(ref mut ws) = self.screen {
                         if let Some(stop_tx) = ws.voice_refresh_stop.take() {
                             let _ = stop_tx.send(());
                         }
                         ws.engine.stop();
                     }
-                    let voice = self.voice.clone();
-                    cx.global::<TokioBridge>().spawn(async move {
-                        let _ = voice.leave_room().await;
-                    });
                     cx.quit();
                 }
             },
@@ -821,6 +887,7 @@ impl AstraWorkspaceView {
                 }
             },
             DesktopCoreEvent::LoggedOut => {
+                self.clear_workspace_gpu_assets(cx);
                 self.screen = AppScreen::Login(Box::new(LoginScreenState {
                     info_message: Some("Вы вышли из аккаунта".into()),
                     ..Default::default()
@@ -923,7 +990,26 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
+    /// Releases all decoded E2EE/attachment `gpui::Image` assets from `App.loading_assets`
+    /// and all LiveKit video `RenderImage` GPU textures on logout, revocation, or app quit.
+    fn clear_workspace_gpu_assets(&mut self, cx: &mut Context<Self>) {
+        let pending = cx.global::<TokioBridge>().take_pending_video_frames();
+        for (_, _, frame) in pending {
+            cx.drop_image(frame, None);
+        }
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            for (_, img) in ws.image_cache.drain() {
+                img.remove_asset(cx);
+            }
+            ws.image_lru.clear();
+            ws.images_loading.clear();
+            ws.images_failed.clear();
+            ws.voice_ui.clear_all_video_frames(cx);
+        }
+    }
+
     fn trigger_logout(&mut self, cx: &mut Context<Self>) {
+        self.clear_workspace_gpu_assets(cx);
         if let AppScreen::Workspace(ref mut ws) = self.screen {
             if let Some(stop_tx) = ws.voice_refresh_stop.take() {
                 let _ = stop_tx.send(());
@@ -958,7 +1044,7 @@ impl AstraWorkspaceView {
         if let Some(stop_tx) = ws.voice_refresh_stop.take() {
             let _ = stop_tx.send(());
         }
-        ws.voice_ui.clear_all_video_frames();
+        ws.voice_ui.clear_all_video_frames(cx);
         ws.voice_ui.connection = VoiceConnectionState::Connecting {
             room_id: channel_id.clone(),
         };
@@ -1060,9 +1146,11 @@ impl AstraWorkspaceView {
             .filter(|id| id.starts_with("dm:"))
             .and_then(|id| ws.snapshot.dm_peer_id_for_channel(id));
 
-        ws.voice_ui.clear_all_video_frames();
+        ws.voice_ui.clear_all_video_frames(cx);
         ws.voice_ui.show_voice_stage = false;
         ws.voice_ui.show_audio_picker = false;
+        ws.voice_ui.show_screen_picker = false;
+        ws.voice_ui.capture_sources.clear();
 
         let engine = ws.engine.clone();
         let voice = self.voice.clone();
@@ -1695,13 +1783,19 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
-    /// Automatically loads and decrypts (in RAM!) image attachments visible in the active channel.
+    /// Automatically loads and decrypts (in RAM!) the most recent `<= 45` image attachments in the
+    /// active channel (strictly below the 60-entry LRU ceiling so >60-image channels never thrash!).
     fn schedule_image_previews(&mut self, cx: &mut Context<Self>) {
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
+        const MAX_SCHEDULED_IMAGES_PER_CHANNEL: usize = 45;
         let mut to_fetch = Vec::new();
-        for msg in ws.snapshot.active_messages() {
+        let mut eligible_seen = 0usize;
+        for msg in ws.snapshot.active_messages().iter().rev() {
+            if eligible_seen >= MAX_SCHEDULED_IMAGES_PER_CHANNEL {
+                break;
+            }
             if msg.is_view_once() {
                 continue;
             }
@@ -1725,6 +1819,7 @@ impl AstraWorkspaceView {
             ) else {
                 continue;
             };
+            eligible_seen += 1;
             let cache_key = attachment_cache_key(&msg.id, &att.url);
             if ws.image_cache.contains_key(&cache_key)
                 || ws.images_loading.contains(&cache_key)
@@ -2320,17 +2415,11 @@ impl AstraWorkspaceView {
             )
     }
 
-    fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
-        // Trigger image preview loading & scroll-top auto-pagination check cleanly
-        self.schedule_image_previews(cx);
-
+    fn render_workspace(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let now_ms = unix_now_ms();
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return div();
         };
-
-        // Release replaced GPU video textures every frame so LiveKit 30 FPS streams never leak VRAM
-        ws.voice_ui.drop_stale_textures(window);
 
         // Auto-load older messages when user scrolls to top of an already-scrollable timeline
         let scroll_off = ws.timeline_scroll.offset();

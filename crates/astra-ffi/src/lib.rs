@@ -6,7 +6,8 @@ use parking_lot::Mutex;
 use thiserror::Error;
 
 use astra_core::auth::{
-    AuthManager, PasswordLoginOutcome, SECRET_KEY_AUTH_TOKEN, SecretStore, SessionRestoreOutcome,
+    AuthManager, PasswordLoginOutcome, SECRET_KEY_AUTH_TOKEN, SecretReadResult, SecretStore,
+    SessionRestoreOutcome,
 };
 use astra_core::config::is_trusted_static_backend_host;
 use astra_core::crypto::{
@@ -18,7 +19,7 @@ use astra_core::models::{
     AuthLoginRequest, E2eeAttachmentMetaItem, E2eeEnvelope, NexusChannel, NexusMessage, NexusUser,
     OutboxItem, OutboxState, QrPollStatus, canonicalize_channel_id,
 };
-use astra_core::net::{AstraHttpClient, ChunkedUploadRequest};
+use astra_core::net::{AstraHttpClient, ChunkedUploadRequest, VerifySessionStrictResult};
 use astra_core::store::LocalStore;
 
 uniffi::setup_scaffolding!();
@@ -27,6 +28,17 @@ uniffi::setup_scaffolding!();
 pub enum FfiError {
     #[error("network error: {msg}")]
     Network { msg: String },
+    #[error("HTTP {status}: {body}")]
+    HttpStatus { status: u16, body: String },
+    #[error("slice reassembly error: {msg}")]
+    SliceReassembly { msg: String },
+    #[error("rate limited (HTTP 429): {body}")]
+    RateLimited {
+        retry_after_secs: Option<u64>,
+        body: String,
+    },
+    #[error("transient secret store error: {msg}")]
+    TransientSecretStore { msg: String },
     #[error("crypto error: {msg}")]
     Crypto { msg: String },
     #[error("storage error: {msg}")]
@@ -46,6 +58,16 @@ impl From<CoreError> for FfiError {
         match err {
             CoreError::Unauthorized => Self::Unauthorized,
             CoreError::Banned(msg) => Self::Banned { msg },
+            CoreError::HttpStatus { status, body } => Self::HttpStatus { status, body },
+            CoreError::SlicedEnvelope(msg) => Self::SliceReassembly { msg },
+            CoreError::RateLimited {
+                retry_after_secs,
+                body,
+            } => Self::RateLimited {
+                retry_after_secs,
+                body,
+            },
+            CoreError::TransientSecretStore(msg) => Self::TransientSecretStore { msg },
             CoreError::Crypto(msg)
             | CoreError::InvalidBase64(msg)
             | CoreError::InvalidPublicKey(msg)
@@ -74,6 +96,8 @@ pub struct FfiHttpResponse {
     pub body: String,
     pub active_origin: String,
     pub via_slice: bool,
+    pub retry_after: Option<String>,
+    pub content_type: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -157,6 +181,7 @@ pub enum FfiVerifySessionOutcome {
     InvalidToken,
     Banned { reason: String },
     NetworkError { message: String },
+    TransientSecretStoreError { message: String },
 }
 
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -172,6 +197,9 @@ pub enum FfiSessionRestoreOutcome {
     NeedsLogin,
     Banned {
         reason: String,
+    },
+    TransientSecretStoreError {
+        message: String,
     },
 }
 
@@ -257,10 +285,19 @@ pub enum FfiCoreEvent {
     },
 }
 
+/// Tri-state secret read outcome across UniFFI so transient Keystore/Keychain errors
+/// (locked device, `errSecInteractionNotAllowed`, CDHash re-sign) are NEVER treated as missing keys.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum FfiSecretReadResult {
+    Found { bytes: Vec<u8> },
+    NotFound,
+    TransientError { message: String },
+}
+
 /// Implemented on Android (Android Keystore AES-256-GCM) and iOS/macOS (Keychain Services).
 #[uniffi::export(callback_interface)]
 pub trait PlatformSecretStore: Send + Sync {
-    fn get_secret(&self, key: String) -> Option<Vec<u8>>;
+    fn get_secret(&self, key: String) -> FfiSecretReadResult;
     fn set_secret(&self, key: String, value: Vec<u8>) -> bool;
     fn delete_secret(&self, key: String);
 }
@@ -282,8 +319,14 @@ struct FfiSecretStoreAdapter {
 }
 
 impl SecretStore for FfiSecretStoreAdapter {
-    fn get_secret(&self, key: &str) -> Option<Vec<u8>> {
-        self.inner.get_secret(key.to_string())
+    fn get_secret_status(&self, key: &str) -> SecretReadResult {
+        match self.inner.get_secret(key.to_string()) {
+            FfiSecretReadResult::Found { bytes } => SecretReadResult::Found(bytes),
+            FfiSecretReadResult::NotFound => SecretReadResult::NotFound,
+            FfiSecretReadResult::TransientError { message } => {
+                SecretReadResult::TransientError(message)
+            }
+        }
     }
 
     fn set_secret(&self, key: &str, value: &[u8]) -> CoreResult<()> {
@@ -449,7 +492,7 @@ pub struct AstraCoreHandle {
     secrets: Arc<FfiSecretStoreAdapter>,
     auth: AuthManager,
     clock: Box<dyn PlatformClock>,
-    listener: Mutex<Option<Box<dyn CoreEventListener>>>,
+    listener: Mutex<Option<Arc<dyn CoreEventListener>>>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -480,7 +523,24 @@ impl AstraCoreHandle {
     }
 
     pub fn set_event_listener(&self, listener: Option<Box<dyn CoreEventListener>>) {
-        *self.listener.lock() = listener;
+        let next: Option<Arc<dyn CoreEventListener>> = listener.map(Arc::from);
+        let old = std::mem::replace(&mut *self.listener.lock(), next);
+        // Drop previous foreign listener strictly OUTSIDE `self.listener` lock to prevent re-entrant FFI deadlock!
+        drop(old);
+    }
+
+    pub fn on_network_changed(&self, vpn_active: bool) -> Result<(), FfiError> {
+        self.http.on_network_changed(vpn_active)?;
+        let origin = self.http.active_origin();
+        let capped = self.http.is_route_16k_capped();
+        let _ = self
+            .store
+            .set_meta("route_16k_capped", if capped { "1" } else { "0" });
+        self.emit_event(FfiCoreEvent::TransportUpdated {
+            origin,
+            route_16k_capped: capped,
+        });
+        Ok(())
     }
 
     pub fn set_bearer_token(&self, token: Option<String>) {
@@ -515,9 +575,19 @@ impl AstraCoreHandle {
         if clean.is_empty() {
             return;
         }
+        let prev_origin = self.http.active_origin();
+        let prev_capped = self.http.is_route_16k_capped();
+        if prev_origin == clean {
+            return;
+        }
         self.http.set_active_origin(&clean);
         let capped = self.http.is_route_16k_capped();
         let _ = self.store.set_meta("active_origin", &clean);
+        if capped != prev_capped {
+            let _ = self
+                .store
+                .set_meta("route_16k_capped", if capped { "1" } else { "0" });
+        }
         self.emit_event(FfiCoreEvent::TransportUpdated {
             origin: clean,
             route_16k_capped: capped,
@@ -525,10 +595,19 @@ impl AstraCoreHandle {
     }
 
     pub fn set_route_16k_capped(&self, capped: bool) {
+        let prev_capped = self.http.is_route_16k_capped();
         self.http.set_route_16k_capped(capped);
+        let new_capped = self.http.is_route_16k_capped();
+        if prev_capped == new_capped {
+            return;
+        }
         let _ = self
             .store
-            .set_meta("route_16k_capped", if capped { "1" } else { "0" });
+            .set_meta("route_16k_capped", if new_capped { "1" } else { "0" });
+        self.emit_event(FfiCoreEvent::TransportUpdated {
+            origin: self.http.active_origin(),
+            route_16k_capped: new_capped,
+        });
     }
 
     pub fn active_origin(&self) -> String {
@@ -562,11 +641,17 @@ impl AstraCoreHandle {
             .http
             .discover_and_select_mirror_with_preferred(preferred_origin.as_deref())
             .await?;
-        let _ = self.store.set_meta("active_origin", &res.origin);
-        let _ = self.store.set_meta(
-            "route_16k_capped",
-            if res.route_16k_capped { "1" } else { "0" },
-        );
+        let store = self.store.clone();
+        let origin_for_meta = res.origin.clone();
+        let capped_for_meta = res.route_16k_capped;
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store.set_meta("active_origin", &origin_for_meta);
+            let _ = store.set_meta(
+                "route_16k_capped",
+                if capped_for_meta { "1" } else { "0" },
+            );
+        })
+        .await;
         self.emit_event(FfiCoreEvent::TransportUpdated {
             origin: res.origin.clone(),
             route_16k_capped: res.route_16k_capped,
@@ -592,47 +677,63 @@ impl AstraCoreHandle {
             .into_iter()
             .map(|h| (h.name, h.value))
             .collect();
-        let (status, bytes, active_origin, via_slice) = self
+        let raw = self
             .http
             .request_raw_str(&method, &path, body_json.as_deref(), include_auth, &headers)
             .await?;
-        let body = String::from_utf8_lossy(&bytes).to_string();
+        let body = String::from_utf8_lossy(&raw.bytes).to_string();
         Ok(FfiHttpResponse {
-            status,
+            status: raw.status,
             body,
-            active_origin,
-            via_slice,
+            active_origin: raw.active_origin,
+            via_slice: raw.via_slice,
+            retry_after: raw.retry_after,
+            content_type: raw.content_type,
         })
     }
 
     pub async fn background_sync_json(&self, since_ms: i64) -> Result<String, FfiError> {
         let payload = self.http.background_sync(since_ms).await?;
-        if let Some(ref channels) = payload.channels
-            && !channels.is_empty()
-        {
-            let _ = self.store.upsert_channels(channels);
+        let serialized = serde_json::to_string(&payload)
+            .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+
+        // Coalesce MessageUpserted notifications to at most 1 per channel so bursts cannot flood FFI event buffers.
+        let mut latest_msg_by_channel: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for m in &payload.messages {
+            latest_msg_by_channel.insert(canonicalize_channel_id(&m.channel_id), m.id.clone());
         }
-        if !payload.messages.is_empty() {
-            let _ = self.store.upsert_messages(&payload.messages);
-            for m in &payload.messages {
-                self.emit_event(FfiCoreEvent::MessageUpserted {
-                    channel_id: canonicalize_channel_id(&m.channel_id),
-                    message_id: m.id.clone(),
-                });
+
+        let store = self.store.clone();
+        let channels = payload.channels;
+        let messages = payload.messages;
+        let deleted_ids = payload.deleted_message_ids;
+        let cleared_channels = payload.cleared_channel_ids;
+        let server_time = payload.server_time;
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(ref chs) = channels
+                && !chs.is_empty()
+            {
+                let _ = store.upsert_channels(chs);
             }
+            if !messages.is_empty() {
+                let _ = store.upsert_messages(&messages);
+            }
+            let _ = store.delete_messages_batch(&deleted_ids);
+            let _ = store.clear_channels_batch(&cleared_channels);
+            if server_time > 0 {
+                let _ = store.set_meta("last_sync_ms", &server_time.to_string());
+            }
+        })
+        .await;
+
+        for (channel_id, message_id) in latest_msg_by_channel {
+            self.emit_event(FfiCoreEvent::MessageUpserted {
+                channel_id,
+                message_id,
+            });
         }
-        for del_id in &payload.deleted_message_ids {
-            let _ = self.store.delete_message(del_id);
-        }
-        for cleared_ch in &payload.cleared_channel_ids {
-            let _ = self.store.clear_channel_messages(cleared_ch);
-        }
-        if payload.server_time > 0 {
-            let _ = self
-                .store
-                .set_meta("last_sync_ms", &payload.server_time.to_string());
-        }
-        serde_json::to_string(&payload).map_err(|e| FfiError::Serialization { msg: e.to_string() })
+        Ok(serialized)
     }
 
     // --- Authentication (Password + 2FA + Register + QR + Session Restore/Logout) ---
@@ -701,12 +802,33 @@ impl AstraCoreHandle {
 
         let user_json = serde_json::to_string(&user)
             .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
-        let _ = self.store.set_meta("current_user_json", &user_json);
-        let _ = self.store.upsert_users(std::slice::from_ref(&user));
-        self.set_bearer_token(Some(token.clone()));
+        let user_id = user.id.clone();
+        // Keep token in memory only here; mobile hosts commit OS Keystore/Keychain after host validation
+        // so Keystore rollback / double Keychain writes never occur.
+        self.set_bearer_token_in_memory(Some(token.clone()));
+        let store = self.store.clone();
+        let user_json_clone = user_json.clone();
+        let user_for_db = user;
+        let _ = tokio::task::spawn_blocking(move || {
+            let prev_uid = store
+                .get_meta("current_user_json")
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<NexusUser>(&raw).ok())
+                .map(|u| u.id);
+            if prev_uid
+                .as_deref()
+                .is_some_and(|prev| !prev.is_empty() && prev != user_for_db.id)
+            {
+                let _ = store.wipe_sensitive_session_data();
+            }
+            let _ = store.set_meta("current_user_json", &user_json_clone);
+            let _ = store.upsert_users(std::slice::from_ref(&user_for_db));
+        })
+        .await;
         self.emit_event(FfiCoreEvent::AuthStateChanged {
             authenticated: true,
-            user_id: Some(user.id),
+            user_id: Some(user_id),
             reason: None,
         });
 
@@ -739,12 +861,31 @@ impl AstraCoreHandle {
         })?;
         let user_json = serde_json::to_string(&user)
             .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
-        let _ = self.store.set_meta("current_user_json", &user_json);
-        let _ = self.store.upsert_users(std::slice::from_ref(&user));
-        self.set_bearer_token(Some(token.clone()));
+        let user_id = user.id.clone();
+        self.set_bearer_token_in_memory(Some(token.clone()));
+        let store = self.store.clone();
+        let user_json_clone = user_json.clone();
+        let user_for_db = user;
+        let _ = tokio::task::spawn_blocking(move || {
+            let prev_uid = store
+                .get_meta("current_user_json")
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<NexusUser>(&raw).ok())
+                .map(|u| u.id);
+            if prev_uid
+                .as_deref()
+                .is_some_and(|prev| !prev.is_empty() && prev != user_for_db.id)
+            {
+                let _ = store.wipe_sensitive_session_data();
+            }
+            let _ = store.set_meta("current_user_json", &user_json_clone);
+            let _ = store.upsert_users(std::slice::from_ref(&user_for_db));
+        })
+        .await;
         self.emit_event(FfiCoreEvent::AuthStateChanged {
             authenticated: true,
-            user_id: Some(user.id),
+            user_id: Some(user_id),
             reason: None,
         });
         Ok(FfiAuthResult {
@@ -795,111 +936,69 @@ impl AstraCoreHandle {
         &self,
         explicit_token: Option<String>,
     ) -> Result<FfiVerifySessionOutcome, FfiError> {
-        let tok = explicit_token
+        let token = if let Some(t) = explicit_token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .or_else(|| self.http.bearer_token())
-            .or_else(|| {
-                self.secrets
-                    .get_secret(SECRET_KEY_AUTH_TOKEN)
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
-        let Some(token) = tok else {
-            return Ok(FfiVerifySessionOutcome::InvalidToken);
-        };
-
-        let body = serde_json::json!({ "token": token }).to_string();
-        let headers = vec![("Authorization".to_string(), format!("Bearer {token}"))];
-        let (status, bytes, _, _) = match self
-            .http
-            .request_raw_str(
-                "POST",
-                "/api/auth/verify-session",
-                Some(&body),
-                false,
-                &headers,
-            )
-            .await
         {
-            Ok(res) => res,
-            Err(err) => {
-                return Ok(FfiVerifySessionOutcome::NetworkError {
-                    message: err.to_string(),
-                });
+            t
+        } else {
+            let secrets = self.secrets.clone();
+            let read_res = tokio::task::spawn_blocking(move || {
+                secrets.get_secret_status(SECRET_KEY_AUTH_TOKEN)
+            })
+            .await
+            .map_err(|e| FfiError::Storage {
+                msg: format!("secret read join error: {e}"),
+            })?;
+            match read_res {
+                SecretReadResult::Found(bytes) => {
+                    match String::from_utf8(bytes)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(t) => t,
+                        None => return Ok(FfiVerifySessionOutcome::InvalidToken),
+                    }
+                }
+                SecretReadResult::NotFound => return Ok(FfiVerifySessionOutcome::InvalidToken),
+                SecretReadResult::TransientError(message) => {
+                    return Ok(FfiVerifySessionOutcome::TransientSecretStoreError { message });
+                }
             }
         };
 
-        let parsed_val: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
-        if status == 401 || status == 403 {
-            // Captive-portal / middlebox safety: only treat 401/403 as invalid token if JSON body
-            // came from Astra backend (`error` or `success` present).
-            let Some(obj) = parsed_val.as_ref().and_then(|v| v.as_object()) else {
-                return Ok(FfiVerifySessionOutcome::NetworkError {
-                    message: format!("non-JSON HTTP {status} from middlebox/captive portal"),
-                });
-            };
-            if obj.get("banned").and_then(|v| v.as_bool()).unwrap_or(false)
-                || obj
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|e| e.contains("заблокирован"))
-            {
-                let reason = obj
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Ваш аккаунт заблокирован")
-                    .to_string();
-                return Ok(FfiVerifySessionOutcome::Banned { reason });
+        match self.http.verify_session_strict(&token).await {
+            VerifySessionStrictResult::Valid { user_json, .. } => {
+                self.http.set_bearer_token(Some(token));
+                let store = self.store.clone();
+                let u_clone = user_json.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = store.set_meta("current_user_json", &u_clone);
+                })
+                .await;
+                Ok(FfiVerifySessionOutcome::Valid { user_json })
             }
-            if obj.contains_key("error") || obj.contains_key("success") {
-                return Ok(FfiVerifySessionOutcome::InvalidToken);
+            VerifySessionStrictResult::InvalidToken => Ok(FfiVerifySessionOutcome::InvalidToken),
+            VerifySessionStrictResult::Banned(reason) => {
+                Ok(FfiVerifySessionOutcome::Banned { reason })
             }
-            return Ok(FfiVerifySessionOutcome::NetworkError {
-                message: format!("unexpected HTTP {status} response"),
-            });
+            VerifySessionStrictResult::TransientNetwork(message) => {
+                Ok(FfiVerifySessionOutcome::NetworkError { message })
+            }
         }
-        if !(200..300).contains(&status) {
-            return Ok(FfiVerifySessionOutcome::NetworkError {
-                message: format!("HTTP {status}"),
-            });
-        }
-        let Some(obj) = parsed_val.as_ref().and_then(|v| v.as_object()) else {
-            return Ok(FfiVerifySessionOutcome::NetworkError {
-                message: "invalid JSON from verify-session".to_string(),
-            });
-        };
-        let success = obj
-            .get("success")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if success && let Some(user_val) = obj.get("user") {
-            let user_json = serde_json::to_string(user_val)
-                .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
-            self.http.set_bearer_token(Some(token));
-            let _ = self.store.set_meta("current_user_json", &user_json);
-            return Ok(FfiVerifySessionOutcome::Valid { user_json });
-        }
-        if obj.contains_key("success") {
-            return Ok(FfiVerifySessionOutcome::InvalidToken);
-        }
-        Ok(FfiVerifySessionOutcome::NetworkError {
-            message: "incomplete verify-session payload".to_string(),
-        })
     }
 
     pub async fn restore_session(
         &self,
         preferred_origin: Option<String>,
     ) -> Result<FfiSessionRestoreOutcome, FfiError> {
-        if let Some(pref) = preferred_origin
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        match self
+            .auth
+            .restore_session_with_preferred(preferred_origin.as_deref())
+            .await?
         {
-            self.http.set_active_origin(pref);
-        }
-        match self.auth.restore_session().await? {
             SessionRestoreOutcome::NeedsLogin => {
                 self.emit_event(FfiCoreEvent::AuthStateChanged {
                     authenticated: false,
@@ -915,6 +1014,9 @@ impl AstraCoreHandle {
                     reason: Some(reason.clone()),
                 });
                 Ok(FfiSessionRestoreOutcome::Banned { reason })
+            }
+            SessionRestoreOutcome::TransientSecretStoreError(message) => {
+                Ok(FfiSessionRestoreOutcome::TransientSecretStoreError { message })
             }
             SessionRestoreOutcome::Restored(bundle) => {
                 let user_json = serde_json::to_string(&bundle.user)
@@ -941,7 +1043,14 @@ impl AstraCoreHandle {
     }
 
     pub async fn logout_session(&self) -> Result<(), FfiError> {
-        self.auth.logout().await?;
+        let _ = self.http.logout().await;
+        let secrets = self.secrets.clone();
+        let store = self.store.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = secrets.delete_secret(SECRET_KEY_AUTH_TOKEN);
+            let _ = store.wipe_sensitive_session_data();
+        })
+        .await;
         self.emit_event(FfiCoreEvent::AuthStateChanged {
             authenticated: false,
             user_id: None,
@@ -1266,8 +1375,10 @@ impl AstraCoreHandle {
         text: String,
         payload_json: String,
         is_e2ee: bool,
+        created_at_ms: Option<i64>,
     ) -> Result<(), FfiError> {
         let now = self.clock.now_unix_ms();
+        let created_at = created_at_ms.filter(|&t| t > 0).unwrap_or(now);
         let safe_text = if is_e2ee {
             "🔒 Зашифрованное сообщение".to_string()
         } else {
@@ -1282,7 +1393,7 @@ impl AstraCoreHandle {
             state: OutboxState::Queued,
             retry_count: 0,
             last_error: None,
-            created_at: now,
+            created_at,
             updated_at: now,
         })?;
         self.emit_event(FfiCoreEvent::OutboxStatusChanged {
@@ -1365,7 +1476,9 @@ impl AstraCoreHandle {
 
 impl AstraCoreHandle {
     fn emit_event(&self, ev: FfiCoreEvent) {
-        if let Some(ref listener) = *self.listener.lock() {
+        // Clone Arc under lock and release immediately before crossing FFI boundary!
+        let listener = self.listener.lock().clone();
+        if let Some(listener) = listener {
             listener.on_core_event(ev);
         }
     }
@@ -1418,8 +1531,11 @@ mod tests {
 
     struct MemSecrets(Mutex<HashMap<String, Vec<u8>>>);
     impl PlatformSecretStore for MemSecrets {
-        fn get_secret(&self, key: String) -> Option<Vec<u8>> {
-            self.0.lock().get(&key).cloned()
+        fn get_secret(&self, key: String) -> FfiSecretReadResult {
+            match self.0.lock().get(&key).cloned() {
+                Some(bytes) => FfiSecretReadResult::Found { bytes },
+                None => FfiSecretReadResult::NotFound,
+            }
         }
         fn set_secret(&self, key: String, value: Vec<u8>) -> bool {
             self.0.lock().insert(key, value);
@@ -1580,6 +1696,7 @@ mod tests {
                 "Secret plaintext".into(),
                 r#"{"clientTempId":"tmp_ffi_1"}"#.into(),
                 true,
+                None,
             )
             .unwrap();
         let outbox = handle.list_outbox_fifo().unwrap();
@@ -1599,5 +1716,90 @@ mod tests {
                 .as_deref(),
             Some("1")
         );
+    }
+
+    #[test]
+    fn reentrant_event_listener_never_deadlocks_and_deduplicates_origin_writes() {
+        use std::sync::Weak;
+
+        struct ReentrantListener {
+            handle_slot: Mutex<Weak<AstraCoreHandle>>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl CoreEventListener for ReentrantListener {
+            fn on_core_event(&self, _event: FfiCoreEvent) {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0
+                    && let Some(h) = self.handle_slot.lock().upgrade()
+                {
+                    // Re-enter AstraCoreHandle synchronously from inside on_core_event!
+                    // Previously deadlocked permanently on non-reentrant parking_lot::Mutex!
+                    h.set_active_origin("https://arlekin.com.ru:2053".into());
+                    h.set_event_listener(None);
+                }
+            }
+        }
+
+        let handle = AstraCoreHandle::new(
+            ":memory:".into(),
+            "https://arlekin.com.ru:8443".into(),
+            Box::new(MemSecrets(Mutex::new(HashMap::new()))),
+            Box::new(FixedClock(1_730_000_000_000)),
+        )
+        .expect("handle");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = ReentrantListener {
+            handle_slot: Mutex::new(Arc::downgrade(&handle)),
+            calls: calls.clone(),
+        };
+        handle.set_event_listener(Some(Box::new(listener)));
+
+        // Identical origin -> must be a no-op (zero events!)
+        handle.set_active_origin("https://arlekin.com.ru:8443".into());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Changing origin triggers callback which synchronously re-enters set_active_origin + set_event_listener(None)
+        handle.set_active_origin("https://arlekin.com.ru:9443".into());
+        assert!(calls.load(Ordering::SeqCst) >= 1);
+        assert_eq!(handle.active_origin(), "https://arlekin.com.ru:2053");
+    }
+
+    #[tokio::test]
+    async fn transient_secret_store_error_preserves_session_and_never_triggers_invalid_token() {
+        struct FlakySecrets;
+        impl PlatformSecretStore for FlakySecrets {
+            fn get_secret(&self, _key: String) -> FfiSecretReadResult {
+                FfiSecretReadResult::TransientError {
+                    message: "errSecInteractionNotAllowed".into(),
+                }
+            }
+            fn set_secret(&self, _key: String, _value: Vec<u8>) -> bool {
+                panic!("must never overwrite secret during transient read error!");
+            }
+            fn delete_secret(&self, _key: String) {
+                panic!("must never delete secret during transient read error!");
+            }
+        }
+
+        let handle = AstraCoreHandle::new(
+            ":memory:".into(),
+            "https://arlekin.com.ru:8443".into(),
+            Box::new(FlakySecrets),
+            Box::new(FixedClock(1_730_000_000_000)),
+        )
+        .expect("handle");
+
+        let ver = handle.verify_session(None).await.expect("verify");
+        assert!(matches!(
+            ver,
+            FfiVerifySessionOutcome::TransientSecretStoreError { .. }
+        ));
+
+        let res = handle.restore_session(None).await.expect("restore");
+        assert!(matches!(
+            res,
+            FfiSessionRestoreOutcome::TransientSecretStoreError { .. }
+        ));
     }
 }

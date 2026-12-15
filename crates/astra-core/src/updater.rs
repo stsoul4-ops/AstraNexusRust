@@ -235,25 +235,40 @@ pub fn parse_version_json_manifest(raw: &str) -> Option<ParsedUpdateManifest> {
         }
     };
 
-    let setup_sha256 = clean_hex64(src.get("sha256").or_else(|| obj.get("sha256")));
-    let setup_sha512 = clean_sha512(src.get("sha512").or_else(|| obj.get("sha512")));
-    let portable_sha256 = clean_hex64(
+    // Never inherit top-level Android APK sha256/sha512 when a dedicated `windows` block exists!
+    let setup_sha256 = clean_hex64(if win.is_some() {
+        src.get("sha256")
+    } else {
+        src.get("sha256").or_else(|| obj.get("sha256"))
+    });
+    let setup_sha512 = clean_sha512(if win.is_some() {
+        src.get("sha512")
+    } else {
+        src.get("sha512").or_else(|| obj.get("sha512"))
+    });
+    let portable_sha256 = clean_hex64(if win.is_some() {
         src.get("portableSha256")
-            .or_else(|| obj.get("portableSha256")),
-    );
+    } else {
+        src.get("portableSha256")
+            .or_else(|| obj.get("portableSha256"))
+    });
     let file_name = src
         .get("fileName")
+        .or_else(|| src.get("setupUrl"))
         .or_else(|| src.get("url"))
         .and_then(|v| v.as_str())
         .and_then(|s| s.rsplit('/').next())
         .filter(|s| s.ends_with(".exe"))
         .map(ToOwned::to_owned);
     let size = src
-        .get("size")
-        .or_else(|| obj.get("size"))
+        .get("sizeBytes")
+        .or_else(|| src.get("size"))
+        .or_else(|| if win.is_none() { obj.get("sizeBytes").or_else(|| obj.get("size")) } else { None })
         .and_then(|v| v.as_u64());
     let notes = src
-        .get("notes")
+        .get("changelog")
+        .or_else(|| src.get("notes"))
+        .or_else(|| obj.get("changelog"))
         .or_else(|| obj.get("notes"))
         .and_then(|v| v.as_str())
         .map(ToOwned::to_owned);
@@ -468,6 +483,7 @@ impl AntiTspuUpdater {
     ) -> CoreResult<Option<ParsedUpdateManifest>> {
         let ts = unix_now_ms();
         let client = self.http.ephemeral_client();
+        let manifest_timeout = Duration::from_secs(10);
 
         // 1. JSON endpoints: /api/app-versions and /uploads/astra-nexus-version.json
         for path in ["/api/app-versions", "/uploads/astra-nexus-version.json"] {
@@ -476,7 +492,7 @@ impl AntiTspuUpdater {
                 .get(&url)
                 .header("Accept", "application/json")
                 .header("Connection", "close")
-                .timeout(Duration::from_secs(4))
+                .timeout(manifest_timeout)
                 .send()
                 .await
                 && resp.status().is_success()
@@ -488,19 +504,58 @@ impl AntiTspuUpdater {
             }
         }
 
-        // 2. Anti-TSPU <= 9.8 KB chunk fallback for /uploads/astra-nexus-version.json
-        let chunk_url = format!(
-            "{origin}/api/media/chunk?path=%2Fuploads%2Fastra-nexus-version.json&offset=0&len={MEDIA_CHUNK_SIZE_ANTI_TSPU}&close=1&t={ts}"
-        );
-        if let Ok(resp) = client
-            .get(&chunk_url)
-            .header("Accept", "application/octet-stream")
-            .header("Connection", "close")
-            .timeout(Duration::from_secs(4))
-            .send()
-            .await
-            && resp.status().is_success()
-            && let Ok(text) = resp.text().await
+        // 2. Anti-TSPU <= 9.8 KB multi-chunk fallback for /uploads/astra-nexus-version.json
+        //    (handles manifests larger than 9.8 KB via X-Total-Size up to 256 KB).
+        let mut manifest_bytes = Vec::new();
+        let mut offset = 0usize;
+        let mut expected_total: Option<usize> = None;
+        for _ in 0..28 {
+            let chunk_url = format!(
+                "{origin}/api/media/chunk?path=%2Fuploads%2Fastra-nexus-version.json&offset={offset}&len={MEDIA_CHUNK_SIZE_ANTI_TSPU}&close=1&t={ts}"
+            );
+            let Ok(resp) = client
+                .get(&chunk_url)
+                .header("Accept", "application/octet-stream")
+                .header("Connection", "close")
+                .timeout(manifest_timeout)
+                .send()
+                .await
+            else {
+                manifest_bytes.clear();
+                break;
+            };
+            if !resp.status().is_success() {
+                manifest_bytes.clear();
+                break;
+            }
+            if expected_total.is_none() {
+                expected_total = resp
+                    .headers()
+                    .get("x-total-size")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&n| n > 0 && n <= 256 * 1024);
+            }
+            let Ok(chunk) = resp.bytes().await else {
+                manifest_bytes.clear();
+                break;
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            manifest_bytes.extend_from_slice(&chunk);
+            offset += chunk.len();
+            if let Some(tot) = expected_total {
+                if offset >= tot {
+                    manifest_bytes.truncate(tot);
+                    break;
+                }
+            } else if chunk.len() < MEDIA_CHUNK_SIZE_ANTI_TSPU {
+                break;
+            }
+        }
+        if !manifest_bytes.is_empty()
+            && let Ok(text) = String::from_utf8(manifest_bytes)
             && let Some(mf) = parse_version_json_manifest(&text)
             && manifest_has_hash(&mf, self.is_portable)
         {
@@ -512,7 +567,7 @@ impl AntiTspuUpdater {
         if let Ok(resp) = client
             .get(&yml_url)
             .header("Connection", "close")
-            .timeout(Duration::from_secs(4))
+            .timeout(manifest_timeout)
             .send()
             .await
             && resp.status().is_success()
@@ -779,6 +834,8 @@ impl AntiTspuUpdater {
 
         let file = Arc::new(Mutex::new(file));
         let done = Arc::new(Mutex::new(done_set.clone()));
+        let meta_save_lock = Arc::new(Mutex::new(()));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let workers = if use_media_chunk_api {
             SMALL_CHUNK_WORKERS
         } else {
@@ -791,22 +848,21 @@ impl AntiTspuUpdater {
             "Этап 2/3: Быстрая загрузка 128 КБ чанками..."
         };
 
-        let mut handles = Vec::new();
-        for idx in 0..total_chunks {
-            if done_set.contains(&idx) {
-                continue;
-            }
-            let permit = sem
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|e| CoreError::Network(e.to_string()))?;
+        let pending_indices: Vec<usize> = (0..total_chunks)
+            .filter(|idx| !done_set.contains(idx))
+            .collect();
+        let mut next_pos = 0usize;
+        let mut join_set: tokio::task::JoinSet<CoreResult<()>> = tokio::task::JoinSet::new();
+
+        let spawn_chunk = |join_set: &mut tokio::task::JoinSet<CoreResult<()>>, idx: usize| {
+            let sem_c = sem.clone();
+            let cancel_c = cancel.clone();
             let offset = (idx as u64) * (step_len as u64);
             let expected_len = ((total_bytes - offset) as usize).min(step_len);
             let client = if use_media_chunk_api {
                 self.http.ephemeral_client().clone()
             } else {
-                self.http.pooled_client().clone()
+                self.http.pooled_client()
             };
             let url = if use_media_chunk_api {
                 format!(
@@ -818,6 +874,7 @@ impl AntiTspuUpdater {
             };
             let file_ref = file.clone();
             let done_ref = done.clone();
+            let meta_lock_ref = meta_save_lock.clone();
             let meta_path_buf = meta_path.to_path_buf();
             let installer_path = artifact.installer_path.clone();
             let sha256_c = artifact.sha256.clone();
@@ -825,15 +882,24 @@ impl AntiTspuUpdater {
             let cb = progress_cb.clone();
             let stage_str = stage_label.to_string();
 
-            handles.push(tokio::spawn(async move {
-                let _permit = permit;
+            join_set.spawn(async move {
+                let _permit = sem_c
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| CoreError::Network(e.to_string()))?;
+                if cancel_c.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(CoreError::Network("update download cancelled".into()));
+                }
                 let mut last_err = String::new();
                 for attempt in 0..4u32 {
+                    if cancel_c.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(CoreError::Network("update download cancelled".into()));
+                    }
                     let req = if use_media_chunk_api {
                         client
                             .get(&url)
                             .header("Connection", "close")
-                            .timeout(Duration::from_secs(8))
+                            .timeout(Duration::from_secs(10))
                     } else {
                         client
                             .get(&url)
@@ -842,81 +908,117 @@ impl AntiTspuUpdater {
                                 format!("bytes={offset}-{}", offset + (expected_len as u64) - 1),
                             )
                             .header("Accept-Encoding", "identity")
-                            .timeout(Duration::from_secs(10))
+                            .timeout(Duration::from_secs(12))
                     };
                     match req.send().await {
-                        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                            Ok(bytes) if bytes.len() == expected_len => {
-                                {
-                                    let mut f = file_ref.lock();
-                                    f.seek(SeekFrom::Start(offset))?;
-                                    f.write_all(&bytes)?;
-                                }
-                                let (done_count, should_save) = {
-                                    let mut d = done_ref.lock();
-                                    d.insert(idx);
-                                    (
-                                        d.len(),
-                                        d.len().is_multiple_of(8) || d.len() == total_chunks,
-                                    )
-                                };
-                                if should_save {
-                                    let snapshot: Vec<usize> = {
-                                        let d = done_ref.lock();
-                                        let mut v: Vec<usize> = d.iter().copied().collect();
-                                        v.sort_unstable();
-                                        v
-                                    };
-                                    save_resume_meta(
-                                        &meta_path_buf,
-                                        &ResumeMeta {
-                                            installer_path,
-                                            total_bytes,
-                                            step_len,
-                                            sha256: sha256_c,
-                                            sha512: sha512_c,
-                                            done: snapshot,
-                                        },
-                                    );
-                                }
-                                let dl_bytes =
-                                    ((done_count as u64) * (step_len as u64)).min(total_bytes);
-                                let pct =
-                                    (((dl_bytes * 98) / total_bytes.max(1)) as u8).clamp(1, 98);
-                                cb(UpdateDownloadProgress {
-                                    percent: pct,
-                                    downloaded_bytes: dl_bytes,
-                                    total_bytes,
-                                    stage_label: stage_str,
-                                });
-                                return Ok::<(), CoreError>(());
-                            }
-                            Ok(bytes) => {
-                                last_err = format!(
-                                    "short chunk {idx}: got {} expected {expected_len}",
-                                    bytes.len()
-                                );
-                            }
-                            Err(e) => last_err = e.to_string(),
-                        },
                         Ok(resp) => {
-                            last_err = format!("HTTP {} on chunk {idx}", resp.status().as_u16());
+                            let status = resp.status();
+                            // In Range mode require strictly HTTP 206 Partial Content so a proxy/server
+                            // ignoring Range never streams the entire 100 MB installer into RAM!
+                            let status_ok = if use_media_chunk_api {
+                                status.is_success()
+                            } else {
+                                status == reqwest::StatusCode::PARTIAL_CONTENT
+                            };
+                            if !status_ok {
+                                let code = status.as_u16();
+                                if matches!(code, 401 | 403 | 404 | 410) {
+                                    return Err(CoreError::HttpStatus {
+                                        status: code,
+                                        body: format!("fatal HTTP {code} on chunk {idx}"),
+                                    });
+                                }
+                                last_err = format!("HTTP {code} on chunk {idx}");
+                            } else {
+                                match resp.bytes().await {
+                                    Ok(bytes) if bytes.len() == expected_len => {
+                                        {
+                                            let mut f = file_ref.lock();
+                                            f.seek(SeekFrom::Start(offset))?;
+                                            f.write_all(&bytes)?;
+                                        }
+                                        let (done_count, should_save) = {
+                                            let mut d = done_ref.lock();
+                                            d.insert(idx);
+                                            (
+                                                d.len(),
+                                                d.len().is_multiple_of(8) || d.len() == total_chunks,
+                                            )
+                                        };
+                                        if should_save {
+                                            let _meta_guard = meta_lock_ref.lock();
+                                            let snapshot: Vec<usize> = {
+                                                let d = done_ref.lock();
+                                                let mut v: Vec<usize> = d.iter().copied().collect();
+                                                v.sort_unstable();
+                                                v
+                                            };
+                                            save_resume_meta(
+                                                &meta_path_buf,
+                                                &ResumeMeta {
+                                                    installer_path,
+                                                    total_bytes,
+                                                    step_len,
+                                                    sha256: sha256_c,
+                                                    sha512: sha512_c,
+                                                    done: snapshot,
+                                                },
+                                            );
+                                        }
+                                        let dl_bytes = ((done_count as u64) * (step_len as u64))
+                                            .min(total_bytes);
+                                        let pct = (((dl_bytes * 98) / total_bytes.max(1)) as u8)
+                                            .clamp(1, 98);
+                                        cb(UpdateDownloadProgress {
+                                            percent: pct,
+                                            downloaded_bytes: dl_bytes,
+                                            total_bytes,
+                                            stage_label: stage_str,
+                                        });
+                                        return Ok::<(), CoreError>(());
+                                    }
+                                    Ok(bytes) => {
+                                        last_err = format!(
+                                            "short chunk {idx}: got {} expected {expected_len}",
+                                            bytes.len()
+                                        );
+                                    }
+                                    Err(e) => last_err = e.to_string(),
+                                }
+                            }
                         }
                         Err(e) => last_err = e.to_string(),
                     }
-                    tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt + 1))).await;
+                    if attempt < 3 && !cancel_c.load(std::sync::atomic::Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt + 1)))
+                            .await;
+                    }
                 }
                 Err(CoreError::Network(format!(
                     "chunk {idx} failed after retries: {last_err}"
                 )))
-            }));
+            });
+        };
+
+        while next_pos < pending_indices.len() && join_set.len() < workers * 2 {
+            spawn_chunk(&mut join_set, pending_indices[next_pos]);
+            next_pos += 1;
         }
 
-        for h in handles {
-            let res = h
-                .await
-                .map_err(|e| CoreError::Network(format!("updater worker join error: {e}")))?;
-            res?;
+        while let Some(joined) = join_set.join_next().await {
+            let res = match joined {
+                Ok(r) => r,
+                Err(e) => Err(CoreError::Network(format!("updater worker join error: {e}"))),
+            };
+            if let Err(err) = res {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                join_set.abort_all();
+                return Err(err);
+            }
+            if next_pos < pending_indices.len() {
+                spawn_chunk(&mut join_set, pending_indices[next_pos]);
+                next_pos += 1;
+            }
         }
         file.lock().flush()?;
         Ok(())
@@ -1261,5 +1363,40 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_dir);
         srv.abort();
+    }
+
+    #[test]
+    fn parses_v2_manifest_size_bytes_and_never_inherits_android_sha256() {
+        let android_sha = "1".repeat(64);
+        let win_sha = "2".repeat(64);
+        let raw = format!(
+            r#"{{
+              "versionName": "2.0.1",
+              "sha256": "{android_sha}",
+              "windows": {{
+                "versionName": "1.4.19",
+                "setupUrl": "/uploads/win/AstraNexus-Setup-1.4.19.exe",
+                "sizeBytes": 99414933,
+                "changelog": "Windows 1.4.19"
+              }}
+            }}"#
+        );
+        let mf = parse_version_json_manifest(&raw).expect("manifest");
+        assert_eq!(mf.version, "1.4.19");
+        assert_eq!(mf.size, Some(99_414_933));
+        assert_eq!(mf.notes.as_deref(), Some("Windows 1.4.19"));
+        assert_eq!(
+            mf.file_name.as_deref(),
+            Some("AstraNexus-Setup-1.4.19.exe")
+        );
+        // MUST NOT fall back to root Android sha256!
+        assert_eq!(mf.setup_sha256, None);
+
+        let raw_with_win_sha = raw.replace(
+            r#""sizeBytes": 99414933,"#,
+            &format!(r#""sha256": "{win_sha}", "sizeBytes": 99414933,"#),
+        );
+        let mf2 = parse_version_json_manifest(&raw_with_win_sha).expect("manifest 2");
+        assert_eq!(mf2.setup_sha256.as_deref(), Some(win_sha.as_str()));
     }
 }

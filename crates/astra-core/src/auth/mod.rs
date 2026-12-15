@@ -12,7 +12,7 @@ use crate::models::{
     AuthLoginRequest, InitialDataResponse, NexusChannel, NexusUser, QrInitResponse, QrPollStatus,
     make_dm_channel_id, make_saved_channel_id,
 };
-use crate::net::AstraHttpClient;
+use crate::net::{AstraHttpClient, VerifySessionStrictResult};
 use crate::realtime::{
     ClientEvent, RealtimeClient, RealtimeNotification, RealtimeStatus, RealtimeTransportMode,
     ServerEvent,
@@ -30,10 +30,27 @@ pub fn e2ee_private_key_secret_name(user_id: &str) -> String {
     format!("astra_e2ee_priv_{}", user_id.trim())
 }
 
+/// Tri-state result for secret lookups so transient Keystore/Keychain errors (locked screen,
+/// `errSecInteractionNotAllowed`, CDHash re-sign) are NEVER conflated with a missing E2EE key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretReadResult {
+    Found(Vec<u8>),
+    NotFound,
+    TransientError(String),
+}
+
 /// Platform-agnostic secret storage abstraction (implemented via Windows DPAPI, macOS Keychain,
 /// Android Keystore, iOS Keychain, or in-memory map in tests).
 pub trait SecretStore: Send + Sync {
-    fn get_secret(&self, key: &str) -> Option<Vec<u8>>;
+    fn get_secret_status(&self, key: &str) -> SecretReadResult;
+
+    fn get_secret(&self, key: &str) -> Option<Vec<u8>> {
+        match self.get_secret_status(key) {
+            SecretReadResult::Found(bytes) => Some(bytes),
+            SecretReadResult::NotFound | SecretReadResult::TransientError(_) => None,
+        }
+    }
+
     fn set_secret(&self, key: &str, value: &[u8]) -> CoreResult<()>;
     fn delete_secret(&self, key: &str) -> CoreResult<()>;
 }
@@ -45,8 +62,11 @@ pub struct MemorySecretStore {
 }
 
 impl SecretStore for MemorySecretStore {
-    fn get_secret(&self, key: &str) -> Option<Vec<u8>> {
-        self.inner.lock().get(key).cloned()
+    fn get_secret_status(&self, key: &str) -> SecretReadResult {
+        match self.inner.lock().get(key).cloned() {
+            Some(bytes) => SecretReadResult::Found(bytes),
+            None => SecretReadResult::NotFound,
+        }
     }
 
     fn set_secret(&self, key: &str, value: &[u8]) -> CoreResult<()> {
@@ -82,6 +102,7 @@ pub enum SessionRestoreOutcome {
     Restored(Box<BootstrapBundle>),
     NeedsLogin,
     Banned(String),
+    TransientSecretStoreError(String),
 }
 
 #[derive(Debug, Clone)]
@@ -155,18 +176,30 @@ impl AuthManager {
     }
 
     /// Loads existing P-256 identity for `user_id` from OS `SecretStore`, or generates and persists
-    /// a brand-new identity once. Never writes private key material into SQLite!
+    /// a brand-new identity ONLY when the key is genuinely absent (`SecretReadResult::NotFound`).
+    /// Never overwrites an existing key on transient Keystore/Keychain errors!
     pub fn load_or_create_e2ee_identity(&self, user_id: &str) -> CoreResult<Arc<E2eeIdentity>> {
         let secret_key = e2ee_private_key_secret_name(user_id);
-        if let Some(raw_bytes) = self.secrets.get_secret(&secret_key) {
-            if raw_bytes.len() == 32
-                && let Ok(id) = E2eeIdentity::from_raw_private_bytes(&raw_bytes)
-            {
-                return Ok(Arc::new(id));
+        match self.secrets.get_secret_status(&secret_key) {
+            SecretReadResult::Found(raw_bytes) if !raw_bytes.is_empty() => {
+                if raw_bytes.len() == 32
+                    && let Ok(id) = E2eeIdentity::from_raw_private_bytes(&raw_bytes)
+                {
+                    return Ok(Arc::new(id));
+                }
+                if let Ok(id) = E2eeIdentity::from_pkcs8_der(&raw_bytes) {
+                    return Ok(Arc::new(id));
+                }
+                return Err(CoreError::Crypto(format!(
+                    "existing E2EE private key for '{user_id}' could not be decoded; refusing to overwrite"
+                )));
             }
-            if let Ok(id) = E2eeIdentity::from_pkcs8_der(&raw_bytes) {
-                return Ok(Arc::new(id));
+            SecretReadResult::TransientError(msg) => {
+                return Err(CoreError::TransientSecretStore(format!(
+                    "secret store temporarily unavailable while loading E2EE key: {msg}"
+                )));
             }
+            SecretReadResult::NotFound | SecretReadResult::Found(_) => {}
         }
 
         let fresh = E2eeIdentity::generate()?;
@@ -176,23 +209,43 @@ impl AuthManager {
     }
 
     /// Attempts to restore a previously saved session token from `SecretStore`:
-    /// - Restores saved mirror origin from `LocalStore` if present.
-    /// - Calls `POST /api/auth/verify-session`.
-    /// - On 401/403(banned): wipes token & local session tables and returns `NeedsLogin` / `Banned`.
+    /// - Preserves any explicit `preferred_origin`; otherwise falls back to saved SQLite origin.
+    /// - Calls `verify_session_strict` (captive-portal safe: never wipes on HTML 401/403 or `200 {}`).
+    /// - On transient `SecretStore` failure: returns `TransientSecretStoreError` without logging out.
     /// - On transient offline network error: if SQLite holds a cached user + channels, returns
-    ///   `Restored` with `offline_cached = true` so the user can still view cached chats!
+    ///   `Restored` with `offline_cached = true`.
     pub async fn restore_session(&self) -> CoreResult<SessionRestoreOutcome> {
-        if let Ok(Some(saved_origin)) = self.store.get_meta(META_KEY_ACTIVE_ORIGIN)
+        self.restore_session_with_preferred(None).await
+    }
+
+    pub async fn restore_session_with_preferred(
+        &self,
+        preferred_origin: Option<&str>,
+    ) -> CoreResult<SessionRestoreOutcome> {
+        if let Some(pref) = preferred_origin
+            .map(str::trim)
+            .map(|s| s.trim_end_matches('/'))
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        {
+            self.http.set_active_origin(pref);
+        } else if let Ok(Some(saved_origin)) = self.store.get_meta(META_KEY_ACTIVE_ORIGIN)
             && !saved_origin.trim().is_empty()
         {
             self.http.set_active_origin(saved_origin);
         }
-        if let Ok(Some(capped)) = self.store.get_meta(META_KEY_ROUTE_16K_CAPPED) {
-            self.http.set_route_16k_capped(capped == "1");
+        // Only apply a stored "1" cap; never trust stale "0" from a prior uncapped network.
+        if let Ok(Some(capped)) = self.store.get_meta(META_KEY_ROUTE_16K_CAPPED)
+            && capped == "1"
+        {
+            self.http.set_route_16k_capped(true);
         }
 
-        let Some(token_bytes) = self.secrets.get_secret(SECRET_KEY_AUTH_TOKEN) else {
-            return Ok(SessionRestoreOutcome::NeedsLogin);
+        let token_bytes = match self.secrets.get_secret_status(SECRET_KEY_AUTH_TOKEN) {
+            SecretReadResult::Found(bytes) => bytes,
+            SecretReadResult::NotFound => return Ok(SessionRestoreOutcome::NeedsLogin),
+            SecretReadResult::TransientError(msg) => {
+                return Ok(SessionRestoreOutcome::TransientSecretStoreError(msg));
+            }
         };
         let Ok(token) = String::from_utf8(token_bytes) else {
             let _ = self.secrets.delete_secret(SECRET_KEY_AUTH_TOKEN);
@@ -203,48 +256,32 @@ impl AuthManager {
             return Ok(SessionRestoreOutcome::NeedsLogin);
         }
 
-        match self.http.verify_session(&clean_token).await {
-            Ok(resp) if resp.success => {
-                if let Some(user) = resp.user {
-                    let bundle = self.complete_login_bootstrap(clean_token, user).await?;
-                    Ok(SessionRestoreOutcome::Restored(Box::new(bundle)))
-                } else {
-                    let _ = self.secrets.delete_secret(SECRET_KEY_AUTH_TOKEN);
-                    Ok(SessionRestoreOutcome::NeedsLogin)
-                }
+        match self.http.verify_session_strict(&clean_token).await {
+            VerifySessionStrictResult::Valid { user, .. } => {
+                let bundle = self.complete_login_bootstrap(clean_token, *user).await?;
+                Ok(SessionRestoreOutcome::Restored(Box::new(bundle)))
             }
-            Ok(resp) if resp.banned.unwrap_or(false) => {
+            VerifySessionStrictResult::Banned(reason) => {
                 self.wipe_local_session_keep_e2ee_key();
-                Ok(SessionRestoreOutcome::Banned(
-                    resp.error
-                        .unwrap_or_else(|| "Ваш аккаунт заблокирован".to_string()),
-                ))
+                Ok(SessionRestoreOutcome::Banned(reason))
             }
-            Ok(_) | Err(CoreError::Unauthorized) => {
+            VerifySessionStrictResult::InvalidToken => {
                 self.wipe_local_session_keep_e2ee_key();
                 Ok(SessionRestoreOutcome::NeedsLogin)
             }
-            Err(CoreError::Banned(msg)) => {
-                self.wipe_local_session_keep_e2ee_key();
-                Ok(SessionRestoreOutcome::Banned(msg))
-            }
-            Err(CoreError::HttpStatus { status: 401, .. }) => {
-                self.wipe_local_session_keep_e2ee_key();
-                Ok(SessionRestoreOutcome::NeedsLogin)
-            }
-            Err(CoreError::HttpStatus {
-                status: 403, body, ..
-            }) => {
-                self.wipe_local_session_keep_e2ee_key();
-                Ok(SessionRestoreOutcome::Banned(body))
-            }
-            Err(_network_err) => {
+            VerifySessionStrictResult::TransientNetwork(_err) => {
                 // Offline fallback: open cached SQLite workspace if we have a cached user profile
                 if let Ok(Some(user_json)) = self.store.get_meta(META_KEY_CURRENT_USER_JSON)
                     && let Ok(cached_user) = serde_json::from_str::<NexusUser>(&user_json)
                 {
                     self.http.set_bearer_token(Some(clean_token.clone()));
-                    let e2ee_identity = self.load_or_create_e2ee_identity(&cached_user.id)?;
+                    let e2ee_identity = match self.load_or_create_e2ee_identity(&cached_user.id) {
+                        Ok(id) => id,
+                        Err(CoreError::TransientSecretStore(msg)) => {
+                            return Ok(SessionRestoreOutcome::TransientSecretStoreError(msg));
+                        }
+                        Err(err) => return Err(err),
+                    };
                     let cached_channels: Vec<NexusChannel> = self
                         .store
                         .list_channels()
@@ -456,6 +493,28 @@ impl AuthManager {
             initial_data.user = Some(user.clone());
         }
 
+        // Account / server isolation: wipe prior SQLite rows if switching user or origin
+        let prev_user_id = self
+            .store
+            .get_meta(META_KEY_CURRENT_USER_JSON)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<NexusUser>(&raw).ok())
+            .map(|u| u.id);
+        let prev_origin = self
+            .store
+            .get_meta(META_KEY_ACTIVE_ORIGIN)
+            .ok()
+            .flatten();
+        let cur_origin = self.http.active_origin();
+        if prev_user_id.as_deref().is_some_and(|prev| !prev.is_empty() && prev != user.id)
+            || prev_origin
+                .as_deref()
+                .is_some_and(|prev| !prev.is_empty() && !prev.eq_ignore_ascii_case(&cur_origin))
+        {
+            let _ = self.store.wipe_sensitive_session_data();
+        }
+
         // Persist bootstrap snapshot into SQLite WAL
         self.persist_bootstrap_to_store(&user, &initial_data, &contacts)?;
 
@@ -598,9 +657,10 @@ impl AuthManager {
         }
         self.store.upsert_channels(&channels)?;
 
-        // Persist lastMessageAtByChannel & contact last_message_at timestamps
+        // Persist lastMessageAtByChannel & contact last_message_at timestamps in one transaction
+        let mut activity_batch: Vec<(String, i64)> = Vec::new();
         for (ch_id, ts) in &init.last_message_at_by_channel {
-            let _ = self.store.update_channel_activity(ch_id, *ts, None, None);
+            activity_batch.push((ch_id.clone(), *ts));
         }
         for peer in contacts {
             if let Some(ts) = peer.last_message_at
@@ -608,21 +668,24 @@ impl AuthManager {
                 && peer.id != me.id
             {
                 let dm_id = make_dm_channel_id(&me.id, &peer.id);
-                let _ = self.store.update_channel_activity(&dm_id, ts, None, None);
+                activity_batch.push((dm_id, ts));
             }
         }
+        let _ = self.store.update_channels_activity_batch(&activity_batch);
 
         // Persist messages (automatically scrubbed for E2EE / View-Once inside LocalStore!)
         if !init.messages.is_empty() {
             self.store.upsert_messages(&init.messages)?;
         }
 
-        // Persist read receipts
+        // Persist read receipts in one transaction
+        let mut receipt_batch: Vec<(String, String, i64)> = Vec::new();
         for (ch_id, by_user) in &init.read_receipts {
             for (uid, ts) in by_user {
-                let _ = self.store.upsert_read_receipt(ch_id, uid, *ts);
+                receipt_batch.push((ch_id.clone(), uid.clone(), *ts));
             }
         }
+        let _ = self.store.upsert_read_receipts_batch(&receipt_batch);
 
         Ok(())
     }
@@ -878,6 +941,80 @@ mod tests {
                 assert_eq!(user.username, "neo");
             }
             other => panic!("expected Approved, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn transient_secret_error_refuses_to_overwrite_e2ee_key() {
+        struct LockedSecretStore;
+        impl SecretStore for LockedSecretStore {
+            fn get_secret_status(&self, _key: &str) -> SecretReadResult {
+                SecretReadResult::TransientError("keystore locked".into())
+            }
+            fn set_secret(&self, _key: &str, _value: &[u8]) -> CoreResult<()> {
+                panic!("set_secret MUST NOT be called when E2EE key read fails transiently!");
+            }
+            fn delete_secret(&self, _key: &str) -> CoreResult<()> {
+                Ok(())
+            }
+        }
+
+        let http = AstraHttpClient::new("http://127.0.0.1:1").unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        let auth = AuthManager::new(http, store, Arc::new(LockedSecretStore));
+        let err = auth.load_or_create_e2ee_identity("usr_1").unwrap_err();
+        assert!(matches!(err, CoreError::TransientSecretStore(_)));
+    }
+
+    #[tokio::test]
+    async fn restore_session_preserves_token_and_cache_on_captive_portal_html_401_403_and_empty_200()
+    {
+        for (status, body) in [
+            (401u16, b"<html><body>Captive Portal Login</body></html>".to_vec()),
+            (403u16, b"<html><body>WAF Blocked</body></html>".to_vec()),
+            (200u16, b"{}".to_vec()),
+        ] {
+            let body_c = body.clone();
+            let origin = spawn_auth_mock(move |_m, _p, _b| {
+                let b = body_c.clone();
+                async move { (status, b) }
+            })
+            .await;
+
+            let http = AstraHttpClient::new(&origin).unwrap();
+            let store = LocalStore::open_in_memory().unwrap();
+            let cached_user = NexusUser {
+                id: "usr_1".into(),
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            };
+            store
+                .set_meta(
+                    META_KEY_CURRENT_USER_JSON,
+                    &serde_json::to_string(&cached_user).unwrap(),
+                )
+                .unwrap();
+            let secrets = Arc::new(MemorySecretStore::default());
+            secrets
+                .set_secret(SECRET_KEY_AUTH_TOKEN, b"tok_keep_me")
+                .unwrap();
+
+            let auth = AuthManager::new(http, store.clone(), secrets.clone());
+            let outcome = auth.restore_session().await.unwrap();
+            match outcome {
+                SessionRestoreOutcome::Restored(b) => {
+                    assert!(b.offline_cached);
+                    assert_eq!(b.token, "tok_keep_me");
+                }
+                other => panic!(
+                    "expected offline Restored for captive status {status}, got {other:?}"
+                ),
+            }
+            assert_eq!(
+                secrets.get_secret(SECRET_KEY_AUTH_TOKEN).as_deref(),
+                Some(b"tok_keep_me".as_slice())
+            );
         }
     }
 }

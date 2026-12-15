@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_channel::{Receiver, Sender};
 use gpui::{Global, Image, RenderImage};
@@ -53,11 +55,8 @@ pub enum DesktopCoreEvent {
     VoiceParticipantsChanged(Vec<VoiceParticipantView>),
     VoiceLocalSpeakingChanged(bool),
     VoicePingUpdated(u32),
-    VoiceVideoFrameReady {
-        identity: String,
-        kind: VideoTrackKind,
-        frame: Arc<RenderImage>,
-    },
+    /// Coalesced wake signal indicating 1+ tracks have a newer `RenderImage` waiting in `TokioBridge`.
+    VoiceVideoFramesPending,
     VoiceVideoTrackClosed {
         identity: String,
         kind: VideoTrackKind,
@@ -87,12 +86,15 @@ pub enum DesktopCoreEvent {
 }
 
 /// Global bridge owning the multi-threaded `tokio` runtime and the `async_channel` pipe into GPUI.
-/// Guarantees GPUI's main rendering thread NEVER blocks on HTTP, TLS, DNS, SQLite, audio, or file dialogs.
+/// Guarantees GPUI's main rendering thread NEVER blocks on HTTP, TLS, DNS, SQLite, audio, or file dialogs,
+/// and coalesces 30 FPS video frames into a latest-frame slot so paused/minimized UI never accumulates RAM.
 pub struct TokioBridge {
     _runtime: Runtime,
     handle: Handle,
     event_tx: Sender<DesktopCoreEvent>,
-    event_rx: Receiver<DesktopCoreEvent>,
+    event_rx: Mutex<Option<Receiver<DesktopCoreEvent>>>,
+    latest_video_frames: Arc<Mutex<HashMap<(String, VideoTrackKind), Arc<RenderImage>>>>,
+    video_wake_pending: Arc<AtomicBool>,
 }
 
 impl Global for TokioBridge {}
@@ -111,7 +113,9 @@ impl TokioBridge {
             _runtime: runtime,
             handle,
             event_tx,
-            event_rx,
+            event_rx: Mutex::new(Some(event_rx)),
+            latest_video_frames: Arc::new(Mutex::new(HashMap::new())),
+            video_wake_pending: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -124,8 +128,31 @@ impl TokioBridge {
         self.event_tx.clone()
     }
 
-    pub fn receiver(&self) -> Receiver<DesktopCoreEvent> {
-        self.event_rx.clone()
+    /// Takes ownership of the single UI receiver so dropping the workspace view closes the channel
+    /// cleanly instead of accumulating events forever inside the global bridge.
+    pub fn take_receiver(&self) -> Option<Receiver<DesktopCoreEvent>> {
+        self.event_rx.lock().take()
+    }
+
+    pub fn latest_video_slot(
+        &self,
+    ) -> (
+        Arc<Mutex<HashMap<(String, VideoTrackKind), Arc<RenderImage>>>>,
+        Arc<AtomicBool>,
+    ) {
+        (
+            self.latest_video_frames.clone(),
+            self.video_wake_pending.clone(),
+        )
+    }
+
+    pub fn take_pending_video_frames(&self) -> Vec<(String, VideoTrackKind, Arc<RenderImage>)> {
+        self.video_wake_pending.store(false, Ordering::Release);
+        let mut guard = self.latest_video_frames.lock();
+        guard
+            .drain()
+            .map(|((id, kind), frame)| (id, kind, frame))
+            .collect()
     }
 
     pub fn spawn<F>(&self, fut: F)

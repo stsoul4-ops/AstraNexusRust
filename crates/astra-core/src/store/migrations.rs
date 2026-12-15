@@ -114,6 +114,7 @@ pub fn apply_migrations(conn: &Connection) -> CoreResult<()> {
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
+         PRAGMA secure_delete = ON;
          PRAGMA busy_timeout = 5000;",
     )?;
 

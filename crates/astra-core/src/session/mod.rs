@@ -17,8 +17,8 @@ use crate::crypto::{
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
     DmCallBanner, E2eeAttachmentMetaItem, LivekitTokenResponse, NexusAttachment, NexusChannel,
-    NexusMessage, NexusPoll, NexusUser, PinnedMessageRecord, ReplyToInfo, SendMessageRequest,
-    UserCustomMeta, VoicePeerState, canonicalize_channel_id,
+    NexusMessage, NexusPoll, NexusUser, OutboxState, PinnedMessageRecord, ReplyToInfo,
+    SendMessageRequest, UserCustomMeta, VoicePeerState, canonicalize_channel_id,
 };
 use crate::net::{AstraHttpClient, ChunkedUploadRequest};
 use crate::realtime::{
@@ -85,6 +85,8 @@ pub struct AstraSessionEngine {
     token: String,
     state: Arc<RwLock<AppState>>,
     ram_e2ee_outbox: Arc<Mutex<HashMap<String, PendingE2eePayload>>>,
+    outbox_flush_lock: Arc<tokio::sync::Mutex<()>>,
+    outbox_retry_not_before_ms: Arc<Mutex<HashMap<String, i64>>>,
     outbox_notify: Arc<Notify>,
     ui_tx: broadcast::Sender<SessionUiEvent>,
     running: Arc<AtomicBool>,
@@ -174,6 +176,8 @@ impl AstraSessionEngine {
             token: bundle.token,
             state: Arc::new(RwLock::new(app_state)),
             ram_e2ee_outbox: Arc::new(Mutex::new(HashMap::new())),
+            outbox_flush_lock: Arc::new(tokio::sync::Mutex::new(())),
+            outbox_retry_not_before_ms: Arc::new(Mutex::new(HashMap::new())),
             outbox_notify: Arc::new(Notify::new()),
             ui_tx,
             running: Arc::new(AtomicBool::new(false)),
@@ -407,6 +411,7 @@ impl AstraSessionEngine {
             text: wire_preview,
             client_temp_id: Some(temp_id.clone()),
             reply_to: reply_to.clone(),
+            internal_requires_e2ee: if is_e2ee { Some(true) } else { None },
             ..Default::default()
         })?;
 
@@ -541,6 +546,7 @@ impl AstraSessionEngine {
             client_temp_id: Some(temp_id.clone()),
             attachment: Some(uploaded_att),
             reply_to: reply_to.clone(),
+            internal_requires_e2ee: if is_e2ee { Some(true) } else { None },
             ..Default::default()
         };
         let payload_json = serde_json::to_string(&wire_req)?;
@@ -1949,7 +1955,9 @@ impl AstraSessionEngine {
     }
 
     /// Processes all pending SQLite `outbox` items in FIFO order (encrypting E2EE payloads in RAM).
+    /// Serialized via `outbox_flush_lock` so concurrent callers can never double-send the same row.
     pub async fn flush_outbox_once(&self) {
+        let _flush_guard = self.outbox_flush_lock.lock().await;
         let items = match self.store.list_outbox_fifo() {
             Ok(v) => v,
             Err(_) => return,
@@ -1958,6 +1966,18 @@ impl AstraSessionEngine {
 
         for item in items {
             if item.retry_count >= 8 {
+                self.ram_e2ee_outbox.lock().remove(&item.client_temp_id);
+                self.outbox_retry_not_before_ms
+                    .lock()
+                    .remove(&item.client_temp_id);
+                continue;
+            }
+            if let Some(&not_before) = self
+                .outbox_retry_not_before_ms
+                .lock()
+                .get(&item.client_temp_id)
+                && now < not_before
+            {
                 continue;
             }
             // Exponential backoff for previously failed items: 1s, 2s, 4s, 8s, 15s
@@ -1969,10 +1989,21 @@ impl AstraSessionEngine {
             }
 
             let Ok(mut req) = serde_json::from_str::<SendMessageRequest>(&item.payload_json) else {
+                self.ram_e2ee_outbox.lock().remove(&item.client_temp_id);
+                self.outbox_retry_not_before_ms
+                    .lock()
+                    .remove(&item.client_temp_id);
                 let _ = self.store.remove_outbox(&item.client_temp_id);
                 continue;
             };
             req.client_temp_id = Some(item.client_temp_id.clone());
+
+            let must_encrypt = req.internal_requires_e2ee.unwrap_or(false)
+                || (req.e2ee.is_none()
+                    && (req.text == "🔒 Зашифрованное сообщение"
+                        || req.text == "🔒 Зашифрованное медиа"));
+            // Never transmit internal outbox metadata over the wire.
+            req.internal_requires_e2ee = None;
 
             // If RAM E2EE plaintext exists for this temp ID, encrypt freshly against peer's current keys!
             let ram_pending = self
@@ -1980,36 +2011,55 @@ impl AstraSessionEngine {
                 .lock()
                 .get(&item.client_temp_id)
                 .cloned();
-            if let Some(ref pending) = ram_pending {
+            if must_encrypt {
+                let Some(pending) = ram_pending else {
+                    // App restarted before E2EE outbox item was sent; plaintext was never written to disk.
+                    // Fail permanently and remove from SQLite so we NEVER transmit an unencrypted placeholder!
+                    self.mark_outbox_failed_terminal(
+                        &item,
+                        "E2EE-сообщение не было отправлено до перезапуска и требует повторной отправки",
+                    )
+                    .await;
+                    continue;
+                };
                 let (peer_pub, extra_pubs) = self.collect_e2ee_target_keys(&item.channel_id);
-                if let Some(peer_key) = peer_pub {
-                    match self.e2ee.encrypt_dm_text(
-                        &pending.plaintext,
-                        &peer_key,
-                        &item.channel_id,
-                        &extra_pubs,
-                    ) {
-                        Ok(env) => {
-                            req.e2ee = Some(env);
-                            req.text = if pending.attachment.is_some() {
-                                "🔒 Зашифрованное медиа".to_string()
-                            } else {
-                                "🔒 Зашифрованное сообщение".to_string()
-                            };
-                            if let Some(ref att) = pending.attachment {
-                                req.attachment = Some(att.clone());
-                            }
+                let Some(peer_key) = peer_pub else {
+                    self.mark_outbox_failed(
+                        &item,
+                        "Публичный ключ E2EE собеседника временно недоступен",
+                    )
+                    .await;
+                    continue;
+                };
+                match self.e2ee.encrypt_dm_text(
+                    &pending.plaintext,
+                    &peer_key,
+                    &item.channel_id,
+                    &extra_pubs,
+                ) {
+                    Ok(env) => {
+                        req.e2ee = Some(env);
+                        req.text = if pending.attachment.is_some() {
+                            "🔒 Зашифрованное медиа".to_string()
+                        } else {
+                            "🔒 Зашифрованное сообщение".to_string()
+                        };
+                        if let Some(ref att) = pending.attachment {
+                            req.attachment = Some(att.clone());
                         }
-                        Err(err) => {
-                            self.mark_outbox_failed(&item, &err.to_string()).await;
-                            continue;
-                        }
+                    }
+                    Err(err) => {
+                        self.mark_outbox_failed(&item, &err.to_string()).await;
+                        continue;
                     }
                 }
             }
 
             match self.http.send_message_http(&req).await {
                 Ok(mut server_msg) => {
+                    self.outbox_retry_not_before_ms
+                        .lock()
+                        .remove(&item.client_temp_id);
                     if let Some(pending) = self.ram_e2ee_outbox.lock().remove(&item.client_temp_id)
                     {
                         server_msg = crate::crypto::apply_decoded_plaintext_to_message(
@@ -2030,13 +2080,38 @@ impl AstraSessionEngine {
                     self.apply_effects(effs).await;
                     self.notify_ui();
                 }
+                Err(CoreError::RateLimited {
+                    retry_after_secs,
+                    body,
+                }) => {
+                    // Honor slowmode / rate-limit Retry-After without burning fatal retry budget!
+                    let delay_ms = (retry_after_secs.unwrap_or(5).clamp(1, 300) as i64) * 1_000;
+                    self.outbox_retry_not_before_ms
+                        .lock()
+                        .insert(item.client_temp_id.clone(), unix_now_ms() + delay_ms);
+                    let _ = self.store.update_outbox_state(
+                        &item.client_temp_id,
+                        OutboxState::Queued,
+                        item.retry_count,
+                        Some(&format!("Ограничение скорости (429): {body}")),
+                        unix_now_ms(),
+                    );
+                }
                 Err(CoreError::Unauthorized) => {
+                    self.mark_outbox_failed(&item, "Сессия истекла (401)").await;
                     let _ = self.ui_tx.send(SessionUiEvent::SessionRevoked);
                     return;
                 }
                 Err(CoreError::Banned(reason)) => {
+                    self.mark_outbox_failed(&item, &reason).await;
                     let _ = self.ui_tx.send(SessionUiEvent::AccountBanned(reason));
                     return;
+                }
+                Err(CoreError::HttpStatus { status, body })
+                    if matches!(status, 400 | 403 | 404 | 413 | 422) =>
+                {
+                    self.mark_outbox_failed_terminal(&item, &format!("HTTP {status}: {body}"))
+                        .await;
                 }
                 Err(err) => {
                     self.mark_outbox_failed(&item, &err.to_string()).await;
@@ -2060,6 +2135,31 @@ impl AstraSessionEngine {
             )
         };
         self.apply_effects(effs).await;
+        self.notify_ui();
+    }
+
+    async fn mark_outbox_failed_terminal(&self, item: &crate::models::OutboxItem, err: &str) {
+        self.ram_e2ee_outbox.lock().remove(&item.client_temp_id);
+        self.outbox_retry_not_before_ms
+            .lock()
+            .remove(&item.client_temp_id);
+        let now = unix_now_ms();
+        let effs = {
+            let mut st = self.state.write();
+            let effs = reduce(
+                &mut st,
+                CoreAction::OutgoingMessageFailed {
+                    client_temp_id: item.client_temp_id.clone(),
+                    channel_id: item.channel_id.clone(),
+                    error: err.to_string(),
+                    now_ms: now,
+                },
+            );
+            st.outbox.retain(|o| o.client_temp_id != item.client_temp_id);
+            effs
+        };
+        self.apply_effects(effs).await;
+        let _ = self.store.remove_outbox(&item.client_temp_id);
         self.notify_ui();
     }
 
@@ -2101,7 +2201,30 @@ impl AstraSessionEngine {
                 CoreEffect::EnqueueOutbox(item) => {
                     let _ = self.store.enqueue_outbox(&item);
                 }
+                CoreEffect::MarkOutboxFailedInStore {
+                    client_temp_id,
+                    error,
+                    now_ms,
+                } => {
+                    if let Ok(items) = self.store.list_outbox_fifo()
+                        && let Some(row) = items
+                            .into_iter()
+                            .find(|o| o.client_temp_id == client_temp_id)
+                    {
+                        let _ = self.store.update_outbox_state(
+                            &client_temp_id,
+                            OutboxState::Failed,
+                            row.retry_count.saturating_add(1),
+                            Some(&error),
+                            now_ms,
+                        );
+                    }
+                }
                 CoreEffect::RemoveOutbox { client_temp_id } => {
+                    self.ram_e2ee_outbox.lock().remove(&client_temp_id);
+                    self.outbox_retry_not_before_ms
+                        .lock()
+                        .remove(&client_temp_id);
                     let _ = self.store.remove_outbox(&client_temp_id);
                 }
                 CoreEffect::PersistReadReceipt {
@@ -2714,5 +2837,127 @@ mod tests {
 
         let verified = engine.verify_dm_peer_key("dm:usr_a_usr_b").unwrap();
         assert!(verified.pin_status.verified);
+    }
+
+    #[tokio::test]
+    async fn outbox_blocks_unencrypted_e2ee_placeholder_after_restart_and_removes_reconciled_rows()
+    {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let send_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = send_hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let h = hits_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = AstraHttpClient::new(format!("http://{addr}")).unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        let now = unix_now_ms();
+
+        // Simulate persisted E2EE outbox row after app restart (ram_e2ee_outbox is EMPTY!)
+        let persisted_req = SendMessageRequest {
+            channel_id: "dm:usr_a_usr_b".into(),
+            text: "🔒 Зашифрованное сообщение".into(),
+            client_temp_id: Some("tmp_restart_e2ee".into()),
+            internal_requires_e2ee: Some(true),
+            ..Default::default()
+        };
+        store
+            .enqueue_outbox(&crate::models::OutboxItem {
+                client_temp_id: "tmp_restart_e2ee".into(),
+                channel_id: "dm:usr_a_usr_b".into(),
+                text: "🔒 Зашифрованное сообщение".into(),
+                payload_json: serde_json::to_string(&persisted_req).unwrap(),
+                state: OutboxState::Queued,
+                retry_count: 0,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Also seed a normal outbox row that will be reconciled via incoming Socket.IO message
+        let reconciled_req = SendMessageRequest {
+            channel_id: "general".into(),
+            text: "Already on server".into(),
+            client_temp_id: Some("tmp_reconciled_1".into()),
+            ..Default::default()
+        };
+        store
+            .enqueue_outbox(&crate::models::OutboxItem {
+                client_temp_id: "tmp_reconciled_1".into(),
+                channel_id: "general".into(),
+                text: "Already on server".into(),
+                payload_json: serde_json::to_string(&reconciled_req).unwrap(),
+                state: OutboxState::Queued,
+                retry_count: 0,
+                last_error: None,
+                created_at: now + 1,
+                updated_at: now + 1,
+            })
+            .unwrap();
+
+        let bundle = BootstrapBundle {
+            token: "tok_outbox".into(),
+            user: NexusUser {
+                id: "usr_a".into(),
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            },
+            e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+            initial_data: crate::models::InitialDataResponse::default(),
+            contacts: vec![],
+            offline_cached: false,
+        };
+        let engine = AstraSessionEngine::from_bootstrap(http, store.clone(), bundle);
+
+        // 1. Incoming real server message with matching clientTempId MUST delete SQLite outbox row!
+        engine
+            .handle_server_event(ServerEvent::ChatMessage(json!({
+                "id": "srv_msg_99",
+                "clientTempId": "tmp_reconciled_1",
+                "channelId": "general",
+                "userId": "usr_a",
+                "displayName": "Alice",
+                "text": "Already on server",
+                "timestamp": now + 100
+            })))
+            .await;
+        assert!(
+            !store
+                .list_outbox_fifo()
+                .unwrap()
+                .iter()
+                .any(|o| o.client_temp_id == "tmp_reconciled_1"),
+            "reconciled message must be removed from SQLite outbox"
+        );
+
+        // 2. Flushing outbox MUST NOT send unencrypted E2EE placeholder over HTTP!
+        engine.flush_outbox_once().await;
+        assert_eq!(
+            send_hits.load(Ordering::SeqCst),
+            0,
+            "E2EE placeholder MUST NEVER be transmitted unencrypted after restart"
+        );
+        assert!(
+            store.list_outbox_fifo().unwrap().is_empty(),
+            "orphaned post-restart E2EE outbox row must be removed"
+        );
+
+        srv.abort();
     }
 }

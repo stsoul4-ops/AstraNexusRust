@@ -555,6 +555,8 @@ impl LocalStore {
                 retry_count, last_error, created_at, updated_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(client_temp_id) DO UPDATE SET
+                text = excluded.text,
+                payload_json = excluded.payload_json,
                 state = excluded.state,
                 retry_count = excluded.retry_count,
                 last_error = excluded.last_error,
@@ -580,7 +582,7 @@ impl LocalStore {
             "SELECT client_temp_id, channel_id, text, payload_json, state,
                     retry_count, last_error, created_at, updated_at
              FROM outbox
-             ORDER BY created_at ASC",
+             ORDER BY created_at ASC, rowid ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             let state_str: String = r.get(4)?;
@@ -824,7 +826,91 @@ impl LocalStore {
         Ok(())
     }
 
+    pub fn delete_messages_batch(&self, message_ids: &[String]) -> CoreResult<()> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut del_msg = tx.prepare("DELETE FROM messages WHERE id = ?1")?;
+            let mut del_fts = tx.prepare("DELETE FROM messages_fts WHERE message_id = ?1")?;
+            for id in message_ids {
+                del_msg.execute(params![id])?;
+                del_fts.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_channels_batch(&self, channel_ids: &[String]) -> CoreResult<()> {
+        if channel_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut del_msg = tx.prepare("DELETE FROM messages WHERE channel_id = ?1")?;
+            let mut del_fts = tx.prepare("DELETE FROM messages_fts WHERE channel_id = ?1")?;
+            for ch in channel_ids {
+                let canon = canonicalize_channel_id(ch);
+                del_msg.execute(params![canon])?;
+                del_fts.execute(params![canon])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_channels_activity_batch(&self, entries: &[(String, i64)]) -> CoreResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE channels
+                 SET last_activity_ms = MAX(last_activity_ms, ?2)
+                 WHERE id = ?1",
+            )?;
+            for (ch, ts) in entries {
+                let canon = canonicalize_channel_id(ch);
+                stmt.execute(params![canon, ts])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_read_receipts_batch(
+        &self,
+        entries: &[(String, String, i64)],
+    ) -> CoreResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO read_receipts(channel_id, user_id, timestamp) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(channel_id, user_id) DO UPDATE SET
+                    timestamp = MAX(read_receipts.timestamp, excluded.timestamp)",
+            )?;
+            for (ch, uid, ts) in entries {
+                let canon = canonicalize_channel_id(ch);
+                stmt.execute(params![canon, uid, ts])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Logout hygiene: removes user messages, FTS index, outbox, drafts, receipts, and session metadata.
+    /// Keeps `e2ee_peer_pins` (scoped by `my_user_id`) and its migration marker flags in sync, and
+    /// truncates the WAL file so deleted plaintext messages do not linger on disk.
     pub fn wipe_sensitive_session_data(&self) -> CoreResult<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -836,9 +922,10 @@ impl LocalStore {
              DELETE FROM read_receipts;
              DELETE FROM channels;
              DELETE FROM users;
-             DELETE FROM schema_meta;",
+             DELETE FROM schema_meta WHERE key NOT LIKE 'migrated_%_tofu_pins_%';",
         )?;
         tx.commit()?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
 }

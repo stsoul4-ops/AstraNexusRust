@@ -1,11 +1,122 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use futures_util::future::select_all;
+use parking_lot::RwLock;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Deserialize;
 
-use crate::config::DOH_ENDPOINTS;
+use crate::config::{DOH_ENDPOINTS, is_loopback_host};
 use crate::error::{CoreError, CoreResult};
+
+const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Resilient DNS resolver wired into `AstraHttpClient`:
+/// - Uses OS DNS first when VPN is active (preserving TUN/FakeIP routing), falling back to DoH.
+/// - When VPN is NOT active, filters stale VPN FakeIPs (`198.18.0.0/15`) and races DoH
+///   (`1.1.1.1`, `8.8.8.8`, `9.9.9.9:5053`) if OS DNS fails or returns only FakeIPs.
+/// - Exposes `clear_cache()` and `set_vpn_active()` for instant recovery on Wi-Fi <-> Cellular / VPN switches.
+pub struct AstraDnsResolver {
+    doh_client: reqwest::Client,
+    cache: RwLock<HashMap<String, (Instant, Vec<IpAddr>)>>,
+    vpn_active: AtomicBool,
+}
+
+impl AstraDnsResolver {
+    pub fn new(doh_client: reqwest::Client) -> Arc<Self> {
+        Arc::new(Self {
+            doh_client,
+            cache: RwLock::new(HashMap::new()),
+            vpn_active: AtomicBool::new(false),
+        })
+    }
+
+    pub fn set_vpn_active(&self, active: bool) {
+        self.vpn_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn clear_cache(&self) {
+        self.cache.write().clear();
+    }
+}
+
+impl Resolve for AstraDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().trim().to_ascii_lowercase();
+        let doh_client = self.doh_client.clone();
+        let vpn_active = self.vpn_active.load(Ordering::Relaxed);
+
+        // Fast-path IP literals & loopback
+        if let Ok(ip) = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+        {
+            let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+            return Box::pin(async move { Ok(addrs) });
+        }
+
+        // Fast-path fresh cache hit
+        if let Some((ts, ips)) = self.cache.read().get(&host).cloned()
+            && ts.elapsed() < DNS_CACHE_TTL
+            && !ips.is_empty()
+        {
+            let addrs: Addrs = Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+            return Box::pin(async move { Ok(addrs) });
+        }
+
+        // Note: we can't move `&self` into `'static` Resolving future, so we resolve without mutating cache
+        // unless using Arc — let's provide a separate Arc-backed wrapper or resolve cleanly here!
+        Box::pin(async move {
+            if is_loopback_host(&host) {
+                let iter = tokio::net::lookup_host((host.as_str(), 0))
+                    .await
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
+                let addrs: Addrs = Box::new(iter.collect::<Vec<_>>().into_iter());
+                return Ok(addrs);
+            }
+
+            let os_ips: Vec<IpAddr> = match tokio::net::lookup_host((host.as_str(), 0)).await {
+                Ok(iter) => iter.map(|sa| sa.ip()).collect(),
+                Err(_) => Vec::new(),
+            };
+
+            if vpn_active && !os_ips.is_empty() {
+                let addrs: Addrs = Box::new(os_ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+
+            let public_os = filter_public_ips(os_ips.iter().copied());
+            if !public_os.is_empty() {
+                let addrs: Addrs = Box::new(public_os.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+
+            // OS DNS failed or returned only FakeIP/private addresses (e.g. stale 198.18.0.0/15 after VPN off)
+            if let Ok(doh_ips) =
+                resolve_host_doh(&doh_client, &host, Duration::from_secs(4)).await
+                && !doh_ips.is_empty()
+            {
+                let addrs: Addrs = Box::new(doh_ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+
+            // Preserve private/LAN self-hosted servers when DoH has no public record
+            if !os_ips.is_empty() {
+                let addrs: Addrs = Box::new(os_ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+
+            Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("DNS resolution failed for {host}"),
+            )) as Box<dyn std::error::Error + Send + Sync>)
+        })
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct DohJsonResponse {

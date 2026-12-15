@@ -19,11 +19,20 @@ pub enum CoreError {
     #[error("HTTP {status}: {body}")]
     HttpStatus { status: u16, body: String },
 
+    #[error("rate limited (HTTP 429, retry_after={retry_after_secs:?}): {body}")]
+    RateLimited {
+        retry_after_secs: Option<u64>,
+        body: String,
+    },
+
     #[error("unauthorized (HTTP 401)")]
     Unauthorized,
 
     #[error("account banned: {0}")]
     Banned(String),
+
+    #[error("transient secret store error: {0}")]
+    TransientSecretStore(String),
 
     #[error("invalid sliced response: {0}")]
     SlicedEnvelope(String),

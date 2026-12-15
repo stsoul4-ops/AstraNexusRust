@@ -41,22 +41,29 @@ pub struct MirrorCandidate {
 
 pub fn default_mirror_candidates(dynamic_tunnel_origin: Option<&str>) -> Vec<MirrorCandidate> {
     let mut list = Vec::new();
-    for &o in ALT_TLS_ORIGINS {
+    for (idx, &o) in ALT_TLS_ORIGINS.iter().enumerate() {
+        // Stagger alt-TLS pairs (:8443 -> :2053 -> :9443) so high-RTT/VPN links do not choke on
+        // 12 simultaneous TLS handshakes while still racing rapidly.
+        let stagger_ms = match idx {
+            0 | 1 => 0,
+            2 | 3 => 180,
+            _ => 340,
+        };
         list.push(MirrorCandidate {
             origin: o.to_string(),
-            stagger_ms: 0,
+            stagger_ms,
         });
     }
     for &o in DIRECT_443_ORIGINS {
         list.push(MirrorCandidate {
             origin: o.to_string(),
-            stagger_ms: 220,
+            stagger_ms: 520,
         });
     }
     for &o in CLOUDFLARE_ORIGINS {
         list.push(MirrorCandidate {
             origin: o.to_string(),
-            stagger_ms: 320,
+            stagger_ms: 700,
         });
     }
     if let Some(dyn_origin) = dynamic_tunnel_origin
@@ -64,14 +71,14 @@ pub fn default_mirror_candidates(dynamic_tunnel_origin: Option<&str>) -> Vec<Mir
     {
         list.push(MirrorCandidate {
             origin: dyn_origin.trim().trim_end_matches('/').to_string(),
-            stagger_ms: 320,
+            stagger_ms: 700,
         });
     }
     let fallback = format!("https://{FALLBACK_TUNNEL_HOST}");
     if !list.iter().any(|c| c.origin == fallback) {
         list.push(MirrorCandidate {
             origin: fallback,
-            stagger_ms: 380,
+            stagger_ms: 820,
         });
     }
     list
@@ -127,6 +134,7 @@ async fn race_probe(
             };
             let resp = cli
                 .get(&path)
+                .header("Accept-Encoding", "identity")
                 .header("Connection", "close")
                 .header("Cache-Control", "no-store")
                 .timeout(timeout)

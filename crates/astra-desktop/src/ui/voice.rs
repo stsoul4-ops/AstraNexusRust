@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gpui::{RenderImage, Window};
+use gpui::{App, RenderImage};
 
 use crate::platform::ScreenCaptureSource;
 use crate::rtc::audio::AudioDevicesSnapshot;
@@ -23,8 +23,6 @@ pub struct VoiceUiState {
     pub capture_process_audio: bool,
     pub audio_devices: AudioDevicesSnapshot,
     pub video_frames: HashMap<(String, VideoTrackKind), Arc<RenderImage>>,
-    /// Previous video frames queued for `window.drop_image(...)` on the next GPUI frame so VRAM never leaks.
-    stale_frames: Vec<Arc<RenderImage>>,
 }
 
 impl Default for VoiceUiState {
@@ -44,7 +42,6 @@ impl Default for VoiceUiState {
             capture_process_audio: true,
             audio_devices: AudioDevicesSnapshot::default(),
             video_frames: HashMap::new(),
-            stale_frames: Vec::new(),
         }
     }
 }
@@ -62,33 +59,30 @@ impl VoiceUiState {
         }
     }
 
+    /// Replaces the frame for `(identity, kind)` and immediately frees the previous `RenderImage`
+    /// via `cx.drop_image(old, None)` — works even when the window is minimized/hidden/cloaked so
+    /// VRAM/RAM never leaks at 30 FPS!
     pub fn push_video_frame(
         &mut self,
         identity: String,
         kind: VideoTrackKind,
         frame: Arc<RenderImage>,
+        cx: &mut App,
     ) {
         if let Some(old) = self.video_frames.insert((identity, kind), frame) {
-            self.stale_frames.push(old);
+            cx.drop_image(old, None);
         }
     }
 
-    pub fn remove_video_frame(&mut self, identity: &str, kind: VideoTrackKind) {
+    pub fn remove_video_frame(&mut self, identity: &str, kind: VideoTrackKind, cx: &mut App) {
         if let Some(old) = self.video_frames.remove(&(identity.to_string(), kind)) {
-            self.stale_frames.push(old);
+            cx.drop_image(old, None);
         }
     }
 
-    pub fn clear_all_video_frames(&mut self) {
+    pub fn clear_all_video_frames(&mut self, cx: &mut App) {
         for (_, old) in self.video_frames.drain() {
-            self.stale_frames.push(old);
-        }
-    }
-
-    /// Releases replaced GPU video textures via `window.drop_image(...)` to keep VRAM bounded at 30 FPS.
-    pub fn drop_stale_textures(&mut self, window: &mut Window) {
-        for frame in self.stale_frames.drain(..) {
-            let _ = window.drop_image(frame);
+            cx.drop_image(old, None);
         }
     }
 }

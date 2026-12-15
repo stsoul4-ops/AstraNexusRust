@@ -5,7 +5,7 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
-use astra_core::auth::SecretStore;
+use astra_core::auth::{SecretReadResult, SecretStore};
 use astra_core::error::{CoreError, CoreResult};
 
 #[cfg(target_os = "macos")]
@@ -65,6 +65,12 @@ pub trait DesktopPlatformHooks: Send + Sync {
 
     /// Named OS secret storage for session tokens and P-256 E2EE private scalars.
     fn get_named_secret(&self, key: &str) -> Option<Vec<u8>>;
+    fn get_named_secret_status(&self, key: &str) -> SecretReadResult {
+        match self.get_named_secret(key) {
+            Some(bytes) => SecretReadResult::Found(bytes),
+            None => SecretReadResult::NotFound,
+        }
+    }
     fn set_named_secret(&self, key: &str, value: &[u8]) -> Result<(), String>;
     fn delete_named_secret(&self, key: &str) -> Result<(), String>;
 
@@ -108,8 +114,8 @@ impl PlatformSecretStoreAdapter {
 }
 
 impl SecretStore for PlatformSecretStoreAdapter {
-    fn get_secret(&self, key: &str) -> Option<Vec<u8>> {
-        self.hooks.get_named_secret(key)
+    fn get_secret_status(&self, key: &str) -> SecretReadResult {
+        self.hooks.get_named_secret_status(key)
     }
 
     fn set_secret(&self, key: &str, value: &[u8]) -> CoreResult<()> {

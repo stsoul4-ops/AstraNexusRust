@@ -26,7 +26,26 @@ pub struct WindowsPlatformHooks {
     dev_fallback_path: PathBuf,
     tray: Mutex<Option<WindowsTrayController>>,
     hotkey_hook: Mutex<Option<WindowsGlobalHotkeyHook>>,
+    tray_bridge: Mutex<Option<std::thread::JoinHandle<()>>>,
+    hotkey_bridge: Mutex<Option<std::thread::JoinHandle<()>>>,
     events_tx: broadcast::Sender<PlatformEvent>,
+}
+
+impl Drop for WindowsPlatformHooks {
+    fn drop(&mut self) {
+        if let Some(mut tray) = self.tray.lock().take() {
+            tray.stop();
+        }
+        if let Some(mut hook) = self.hotkey_hook.lock().take() {
+            hook.stop();
+        }
+        if let Some(h) = self.tray_bridge.lock().take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.hotkey_bridge.lock().take() {
+            let _ = h.join();
+        }
+    }
 }
 
 impl WindowsPlatformHooks {
@@ -37,10 +56,11 @@ impl WindowsPlatformHooks {
         let data_dir = base.join("AstraNexusRust");
         let (events_tx, _) = broadcast::channel(64);
 
+        let mut tray_bridge = None;
         let tray = match WindowsTrayController::create() {
             Ok((ctrl, rx)) => {
                 let tx = events_tx.clone();
-                let _ = std::thread::Builder::new()
+                tray_bridge = std::thread::Builder::new()
                     .name("astra-tray-bridge".into())
                     .spawn(move || {
                         while let Ok(cmd) = rx.recv() {
@@ -52,7 +72,8 @@ impl WindowsPlatformHooks {
                             };
                             let _ = tx.send(ev);
                         }
-                    });
+                    })
+                    .ok();
                 Some(ctrl)
             }
             Err(err) => {
@@ -61,10 +82,11 @@ impl WindowsPlatformHooks {
             }
         };
 
+        let mut hotkey_bridge = None;
         let hotkey_hook = match WindowsGlobalHotkeyHook::start(HotkeyBindings::default()) {
             Ok((hook, rx)) => {
                 let tx = events_tx.clone();
-                let _ = std::thread::Builder::new()
+                hotkey_bridge = std::thread::Builder::new()
                     .name("astra-hotkey-bridge".into())
                     .spawn(move || {
                         while let Ok(hk) = rx.recv() {
@@ -79,7 +101,8 @@ impl WindowsPlatformHooks {
                             };
                             let _ = tx.send(ev);
                         }
-                    });
+                    })
+                    .ok();
                 Some(hook)
             }
             Err(err) => {
@@ -94,6 +117,8 @@ impl WindowsPlatformHooks {
             data_dir,
             tray: Mutex::new(tray),
             hotkey_hook: Mutex::new(hotkey_hook),
+            tray_bridge: Mutex::new(tray_bridge),
+            hotkey_bridge: Mutex::new(hotkey_bridge),
             events_tx,
         }
     }

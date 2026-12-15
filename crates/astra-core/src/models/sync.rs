@@ -218,6 +218,14 @@ pub struct SendMessageRequest {
     pub ttl_seconds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_once: Option<bool>,
+    /// Internal outbox-only marker ensuring E2EE messages are never sent unencrypted after restart.
+    /// Always cleared to `None` before HTTP serialization.
+    #[serde(
+        default,
+        rename = "_astraRequiresE2ee",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub internal_requires_e2ee: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

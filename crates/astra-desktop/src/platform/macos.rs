@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use astra_core::auth::SecretReadResult;
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
@@ -90,10 +91,33 @@ impl DesktopPlatformHooks for MacOsPlatformHooks {
     }
 
     fn get_named_secret(&self, key: &str) -> Option<Vec<u8>> {
+        match self.get_named_secret_status(key) {
+            SecretReadResult::Found(bytes) => Some(bytes),
+            SecretReadResult::NotFound | SecretReadResult::TransientError(_) => None,
+        }
+    }
+
+    fn get_named_secret_status(&self, key: &str) -> SecretReadResult {
         match get_generic_password(KEYCHAIN_SERVICE, key) {
-            Ok(bytes) if !bytes.is_empty() => Some(bytes),
-            Ok(_) => read_dev_secret_file(&self.dev_fallback_path, key),
-            Err(_) => read_dev_secret_file(&self.dev_fallback_path, key),
+            Ok(bytes) if !bytes.is_empty() => SecretReadResult::Found(bytes),
+            Ok(_) => match read_dev_secret_file(&self.dev_fallback_path, key) {
+                Some(bytes) => SecretReadResult::Found(bytes),
+                None => SecretReadResult::NotFound,
+            },
+            Err(err) => {
+                // errSecItemNotFound (-25300) is genuine absence; locked keychain (-25308) / auth failure (-25293) is transient!
+                if let Some(bytes) = read_dev_secret_file(&self.dev_fallback_path, key) {
+                    return SecretReadResult::Found(bytes);
+                }
+                if err.code() == -25300 {
+                    SecretReadResult::NotFound
+                } else {
+                    SecretReadResult::TransientError(format!(
+                        "macOS Keychain error ({}): {err}",
+                        err.code()
+                    ))
+                }
+            }
         }
     }
 

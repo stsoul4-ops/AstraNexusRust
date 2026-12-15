@@ -9,7 +9,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.0",
+    [string]$Version = "2.0.1",
     [string]$Target = "x86_64-pc-windows-msvc",
     [switch]$SkipTests
 )

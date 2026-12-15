@@ -8,8 +8,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::config::{
-    DEFAULT_USER_AGENT, HEADER_ASTRA_SLICE, is_port_443_or_cloudflare_url,
-    is_trusted_static_backend_host,
+    DEFAULT_USER_AGENT, HEADER_ASTRA_SLICE, is_loopback_host, is_port_443_or_cloudflare_url,
+    is_trusted_static_backend_host, is_valid_dynamic_tunnel_host,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
@@ -21,11 +21,33 @@ use crate::models::{
 use crate::net::chunk::{
     ChunkedUploadRequest, DownloadedMedia, download_media_chunked, upload_attachment_chunked,
 };
+use crate::net::doh::AstraDnsResolver;
 use crate::net::mirrors::{
     MirrorCandidate, MirrorDiscoveryResult, default_mirror_candidates, discover_best_mirror,
 };
 use crate::net::slice::{reassemble_sliced_response, try_parse_sliced_envelope};
 use crate::net::tls::build_astra_tls_config;
+
+#[derive(Debug, Clone)]
+pub struct RawHttpResponse {
+    pub status: u16,
+    pub bytes: Vec<u8>,
+    pub active_origin: String,
+    pub via_slice: bool,
+    pub retry_after: Option<String>,
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum VerifySessionStrictResult {
+    Valid {
+        user: Box<NexusUser>,
+        user_json: String,
+    },
+    InvalidToken,
+    Banned(String),
+    TransientNetwork(String),
+}
 
 #[derive(Debug, Clone)]
 struct TransportState {
@@ -36,53 +58,94 @@ struct TransportState {
 }
 
 /// Core Anti-TSPU HTTP client maintaining dual `reqwest` pools:
-/// - `pooled`: keep-alive HTTP/1.1+HTTP/2 client for fast alt-TLS ports (`:8443/:2053/:9443`).
+/// - `pooled`: keep-alive HTTP/1.1+HTTP/2 client for fast alt-TLS ports (`:8443/:2053/:9443`),
+///   wrapped in `RwLock` so `on_network_changed()` can evict dead sockets on Wi-Fi <-> Cellular / VPN switches.
 /// - `ephemeral`: zero-pool (`pool_max_idle_per_host(0)`, HTTP/1.1) client for `Connection: close`
 ///   anti-TSPU slicing, 9.2 KB/9.8 KB chunked transfers, and Engine.IO HTTP polling.
 #[derive(Clone)]
 pub struct AstraHttpClient {
-    pooled: reqwest::Client,
+    pooled: Arc<RwLock<reqwest::Client>>,
     ephemeral: reqwest::Client,
+    dns_resolver: Arc<AstraDnsResolver>,
     state: Arc<RwLock<TransportState>>,
     timeout: Duration,
 }
 
 impl AstraHttpClient {
-    pub fn new(initial_origin: impl Into<String>) -> CoreResult<Self> {
+    fn build_pooled_client(dns_resolver: Arc<AstraDnsResolver>) -> CoreResult<reqwest::Client> {
         let tls_cfg = build_astra_tls_config(true)?;
-        let pooled = reqwest::Client::builder()
+        Ok(reqwest::Client::builder()
             .user_agent(DEFAULT_USER_AGENT)
-            .use_preconfigured_tls(tls_cfg.clone())
-            .connect_timeout(Duration::from_secs(8))
+            .use_preconfigured_tls(tls_cfg)
+            .dns_resolver(dns_resolver)
+            .tcp_keepalive(Duration::from_secs(30))
+            .http2_keep_alive_interval(Duration::from_secs(20))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true)
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
-            .build()?;
+            .build()?)
+    }
 
+    pub fn new(initial_origin: impl Into<String>) -> CoreResult<Self> {
+        let doh_tls_cfg = build_astra_tls_config(false)?;
+        let doh_client = reqwest::Client::builder()
+            .user_agent(DEFAULT_USER_AGENT)
+            .use_preconfigured_tls(doh_tls_cfg)
+            .pool_max_idle_per_host(0)
+            .http1_only()
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        let dns_resolver = AstraDnsResolver::new(doh_client);
+        let pooled = Self::build_pooled_client(dns_resolver.clone())?;
+
+        let tls_cfg = build_astra_tls_config(true)?;
         let ephemeral = reqwest::Client::builder()
             .user_agent(DEFAULT_USER_AGENT)
             .use_preconfigured_tls(tls_cfg)
+            .dns_resolver(dns_resolver.clone())
             .pool_max_idle_per_host(0)
             .http1_only()
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(18))
             .build()?;
 
         let origin = initial_origin.into().trim_end_matches('/').to_string();
         let capped = is_port_443_or_cloudflare_url(&origin);
         Ok(Self {
-            pooled,
+            pooled: Arc::new(RwLock::new(pooled)),
             ephemeral,
+            dns_resolver,
             state: Arc::new(RwLock::new(TransportState {
                 active_origin: origin,
                 bearer_token: None,
                 route_16k_capped: capped,
                 dynamic_tunnel_origin: None,
             })),
-            timeout: Duration::from_secs(15),
+            timeout: Duration::from_secs(18),
         })
     }
 
-    pub fn pooled_client(&self) -> &reqwest::Client {
-        &self.pooled
+    /// Rebuilds the keep-alive connection pool, flushes DNS cache, updates VPN DNS mode,
+    /// and resets `route_16k_capped = true` (safe anti-TSPU default until re-probed) on network transitions.
+    pub fn on_network_changed(&self, vpn_active: bool) -> CoreResult<()> {
+        self.dns_resolver.set_vpn_active(vpn_active);
+        self.dns_resolver.clear_cache();
+        let fresh_pooled = Self::build_pooled_client(self.dns_resolver.clone())?;
+        *self.pooled.write() = fresh_pooled;
+        let mut st = self.state.write();
+        if let Ok(parsed) = url::Url::parse(&st.active_origin)
+            && parsed.host_str().is_some_and(is_loopback_host)
+        {
+            return Ok(());
+        }
+        st.route_16k_capped = true;
+        Ok(())
+    }
+
+    pub fn pooled_client(&self) -> reqwest::Client {
+        self.pooled.read().clone()
     }
 
     pub fn ephemeral_client(&self) -> &reqwest::Client {
@@ -126,11 +189,12 @@ impl AstraHttpClient {
         let default_list = default_mirror_candidates(dynamic.as_deref());
         let list = custom_candidates.unwrap_or(&default_list);
 
+        // Adaptive timeouts tolerant of high-RTT cellular & VPN links (6.5s Stage 1, 8.5s Stage 2).
         let res = discover_best_mirror(
             &self.ephemeral,
             list,
-            Duration::from_millis(3_800),
-            Duration::from_millis(4_500),
+            Duration::from_millis(6_500),
+            Duration::from_millis(8_500),
         )
         .await?;
 
@@ -138,8 +202,10 @@ impl AstraHttpClient {
             let mut st = self.state.write();
             st.active_origin = res.origin.clone();
             st.route_16k_capped = res.route_16k_capped;
-            if let Some(ref tun) = res.fallback_tunnel {
-                st.dynamic_tunnel_origin = Some(tun.clone());
+            if let Some(ref tun) = res.fallback_tunnel
+                && is_trusted_fallback_tunnel_origin(tun)
+            {
+                st.dynamic_tunnel_origin = Some(tun.trim_end_matches('/').to_string());
             }
         }
         Ok(res)
@@ -177,16 +243,16 @@ impl AstraHttpClient {
         body_json: Option<&str>,
         include_auth: bool,
         extra_headers: &[(String, String)],
-    ) -> CoreResult<(u16, Vec<u8>, String, bool)> {
+    ) -> CoreResult<RawHttpResponse> {
         let parsed = Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
             .map_err(|_| CoreError::InvalidArgument(format!("invalid HTTP method: {method}")))?;
         self.request_raw(parsed, path, body_json, include_auth, extra_headers)
             .await
     }
 
-    /// Low-level Anti-TSPU HTTP request that returns `(status, body_bytes, active_origin, via_slice)`
-    /// without converting 4xx/5xx into `CoreError::HttpStatus`, allowing FFI/mobile callers to
-    /// inspect exact backend error payloads and distinguish JSON 401/403 from HTML captive portals.
+    /// Low-level Anti-TSPU HTTP request that returns `RawHttpResponse` (including `retry_after` &
+    /// `content_type` headers) without converting 4xx/5xx into `CoreError::HttpStatus`, allowing
+    /// FFI/mobile callers to inspect exact backend error payloads and distinguish JSON 401/403 from HTML captive portals.
     pub async fn request_raw(
         &self,
         method: Method,
@@ -194,7 +260,7 @@ impl AstraHttpClient {
         body_json: Option<&str>,
         include_auth: bool,
         extra_headers: &[(String, String)],
-    ) -> CoreResult<(u16, Vec<u8>, String, bool)> {
+    ) -> CoreResult<RawHttpResponse> {
         let (origin, token, use_anti_tspu) = {
             let st = self.state.read();
             (
@@ -215,9 +281,9 @@ impl AstraHttpClient {
         };
 
         let client = if use_anti_tspu {
-            &self.ephemeral
+            self.ephemeral.clone()
         } else {
-            &self.pooled
+            self.pooled_client()
         };
 
         let mut req = client.request(method, &url).timeout(self.timeout);
@@ -245,6 +311,18 @@ impl AstraHttpClient {
 
         let resp = req.send().await?;
         let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let bytes = resp.bytes().await?.to_vec();
         if (200..300).contains(&status)
             && let Some(envelope) = try_parse_sliced_envelope(&bytes)
@@ -257,9 +335,23 @@ impl AstraHttpClient {
                 self.timeout,
             )
             .await?;
-            return Ok((status, reassembled, origin, true));
+            return Ok(RawHttpResponse {
+                status,
+                bytes: reassembled,
+                active_origin: origin,
+                via_slice: true,
+                retry_after,
+                content_type,
+            });
         }
-        Ok((status, bytes, origin, false))
+        Ok(RawHttpResponse {
+            status,
+            bytes,
+            active_origin: origin,
+            via_slice: false,
+            retry_after,
+            content_type,
+        })
     }
 
     /// Sends a JSON API request with automatic Anti-TSPU slicing (`X-Astra-Slice: 1` -> 4-worker `/api/slice`).
@@ -273,78 +365,179 @@ impl AstraHttpClient {
         serde_json::from_slice(&raw).map_err(|e| CoreError::Serialization(e.to_string()))
     }
 
+    /// Sends a JSON API request where empty `200 OK` / `204 No Content` responses are valid and yield `T::default()`.
+    pub async fn request_json_or_empty<T: DeserializeOwned + Default, B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> CoreResult<T> {
+        let raw = self.request_bytes(method, path, body).await?;
+        let is_empty = raw.iter().all(|b| b.is_ascii_whitespace());
+        if is_empty {
+            return Ok(T::default());
+        }
+        serde_json::from_slice(&raw).map_err(|e| CoreError::Serialization(e.to_string()))
+    }
+
     pub async fn request_bytes<B: Serialize>(
         &self,
         method: Method,
         path: &str,
         body: Option<&B>,
     ) -> CoreResult<Vec<u8>> {
-        let (origin, token, use_anti_tspu) = {
-            let st = self.state.read();
-            (
-                st.active_origin.clone(),
-                st.bearer_token.clone(),
-                st.route_16k_capped || is_port_443_or_cloudflare_url(&st.active_origin),
-            )
+        let body_json = match body {
+            Some(b) => Some(serde_json::to_string(b)?),
+            None => None,
         };
-        let url = if path.starts_with("http://") || path.starts_with("https://") {
-            path.to_string()
-        } else {
-            let rel = if path.starts_with('/') {
-                path.to_string()
-            } else {
-                format!("/{path}")
-            };
-            format!("{origin}{rel}")
-        };
-
-        let client = if use_anti_tspu {
-            &self.ephemeral
-        } else {
-            &self.pooled
-        };
-
-        let mut req = client.request(method, &url).timeout(self.timeout);
-        if let Some(ref tok) = token {
-            req = req.bearer_auth(tok);
+        let raw = self
+            .request_raw(method, path, body_json.as_deref(), true, &[])
+            .await?;
+        let status = raw.status;
+        if status == 429 {
+            let err_text = String::from_utf8_lossy(&raw.bytes).to_string();
+            let retry_after_secs = parse_retry_after_secs(raw.retry_after.as_deref(), &err_text);
+            return Err(CoreError::RateLimited {
+                retry_after_secs,
+                body: err_text,
+            });
         }
-        if use_anti_tspu {
-            req = req
-                .header(HEADER_ASTRA_SLICE, "1")
-                .header("Connection", "close");
+        if status == 401 {
+            // Captive-portal / middlebox protection: only emit Unauthorized on authentic Astra JSON.
+            if let Ok(val) = serde_json::from_slice::<Value>(&raw.bytes)
+                && let Some(obj) = val.as_object()
+                && (obj.contains_key("error") || obj.contains_key("success"))
+            {
+                return Err(CoreError::Unauthorized);
+            }
+            return Err(CoreError::Network(
+                "non-JSON HTTP 401 from middlebox/captive portal".into(),
+            ));
         }
-        if let Some(b) = body {
-            req = req.json(b);
-        }
-
-        let resp = req.send().await?;
-        let status = resp.status();
-        if status.as_u16() == 401 {
-            return Err(CoreError::Unauthorized);
-        }
-        if !status.is_success() {
-            let err_text = resp.text().await.unwrap_or_default();
-            if status.as_u16() == 403 && err_text.contains("заблокирован") {
-                return Err(CoreError::Banned(err_text));
+        if !(200..300).contains(&status) {
+            let err_text = String::from_utf8_lossy(&raw.bytes).to_string();
+            if status == 403 {
+                if let Ok(val) = serde_json::from_slice::<Value>(&raw.bytes)
+                    && let Some(obj) = val.as_object()
+                {
+                    if obj.get("banned").and_then(|v| v.as_bool()).unwrap_or(false)
+                        || obj
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|e| e.contains("заблокирован"))
+                    {
+                        let reason = obj
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Ваш аккаунт заблокирован")
+                            .to_string();
+                        return Err(CoreError::Banned(reason));
+                    }
+                    return Err(CoreError::HttpStatus {
+                        status,
+                        body: err_text,
+                    });
+                }
+                return Err(CoreError::Network(
+                    "non-JSON HTTP 403 from middlebox/WAF/captive portal".into(),
+                ));
             }
             return Err(CoreError::HttpStatus {
-                status: status.as_u16(),
+                status,
                 body: err_text,
             });
         }
 
-        let bytes = resp.bytes().await?.to_vec();
-        if let Some(envelope) = try_parse_sliced_envelope(&bytes) {
-            return reassemble_sliced_response(
-                &self.ephemeral,
-                &origin,
-                token.as_deref(),
-                envelope,
-                self.timeout,
+        Ok(raw.bytes)
+    }
+
+    /// Strict captive-portal-safe session verification shared by `AuthManager::restore_session`
+    /// and `AstraCoreHandle::verify_session`. Never treats HTML 401/403 or `200 OK {}` as invalid token!
+    pub async fn verify_session_strict(&self, token: &str) -> VerifySessionStrictResult {
+        let body = json!({ "token": token }).to_string();
+        let headers = vec![("Authorization".to_string(), format!("Bearer {token}"))];
+        let raw = match self
+            .request_raw_str(
+                "POST",
+                "/api/auth/verify-session",
+                Some(&body),
+                false,
+                &headers,
             )
-            .await;
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                return VerifySessionStrictResult::TransientNetwork(err.to_string());
+            }
+        };
+
+        let parsed_val: Option<Value> = serde_json::from_slice(&raw.bytes).ok();
+        if raw.status == 401 || raw.status == 403 {
+            let Some(obj) = parsed_val.as_ref().and_then(|v| v.as_object()) else {
+                return VerifySessionStrictResult::TransientNetwork(format!(
+                    "non-JSON HTTP {} from middlebox/captive portal",
+                    raw.status
+                ));
+            };
+            if obj.get("banned").and_then(|v| v.as_bool()).unwrap_or(false)
+                || obj
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|e| e.contains("заблокирован"))
+            {
+                let reason = obj
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Ваш аккаунт заблокирован")
+                    .to_string();
+                return VerifySessionStrictResult::Banned(reason);
+            }
+            if obj.contains_key("error") || obj.contains_key("success") {
+                return VerifySessionStrictResult::InvalidToken;
+            }
+            return VerifySessionStrictResult::TransientNetwork(format!(
+                "unexpected HTTP {} response",
+                raw.status
+            ));
         }
-        Ok(bytes)
+        if !(200..300).contains(&raw.status) {
+            return VerifySessionStrictResult::TransientNetwork(format!("HTTP {}", raw.status));
+        }
+        let Some(obj) = parsed_val.as_ref().and_then(|v| v.as_object()) else {
+            return VerifySessionStrictResult::TransientNetwork(
+                "invalid JSON from verify-session".to_string(),
+            );
+        };
+        if obj.get("banned").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let reason = obj
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Ваш аккаунт заблокирован")
+                .to_string();
+            return VerifySessionStrictResult::Banned(reason);
+        }
+        let success = obj
+            .get("success")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if success
+            && let Some(user_val) = obj.get("user")
+            && let Ok(user) = serde_json::from_value::<NexusUser>(user_val.clone())
+            && !user.id.trim().is_empty()
+            && let Ok(user_json) = serde_json::to_string(user_val)
+        {
+            return VerifySessionStrictResult::Valid {
+                user: Box::new(user),
+                user_json,
+            };
+        }
+        if obj.contains_key("success") {
+            return VerifySessionStrictResult::InvalidToken;
+        }
+        VerifySessionStrictResult::TransientNetwork(
+            "incomplete verify-session payload (missing success/user)".to_string(),
+        )
     }
 
     // --- Typed REST API methods (100% compatible with existing Astra Nexus backend) ---
@@ -360,9 +553,9 @@ impl AstraHttpClient {
             )
         };
         let client = if use_anti_tspu {
-            &self.ephemeral
+            self.ephemeral.clone()
         } else {
-            &self.pooled
+            self.pooled_client()
         };
 
         // Fast-path `/api/auth/2fa/verify-login` when `temp_token` + `totp_code` are both supplied
@@ -457,7 +650,15 @@ impl AstraHttpClient {
         }
 
         if status.as_u16() == 401 {
-            return Err(CoreError::Unauthorized);
+            if let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(obj) = val.as_object()
+                && (obj.contains_key("error") || obj.contains_key("success"))
+            {
+                return Err(CoreError::Unauthorized);
+            }
+            return Err(CoreError::Network(
+                "non-JSON HTTP 401 during login (possible captive portal)".into(),
+            ));
         }
         Err(CoreError::HttpStatus {
             status: status.as_u16(),
@@ -478,7 +679,7 @@ impl AstraHttpClient {
             "password": password,
             "avatar": avatar,
         });
-        let (status, bytes, _, _) = self
+        let raw = self
             .request_raw(
                 Method::POST,
                 "/api/auth/register",
@@ -487,6 +688,8 @@ impl AstraHttpClient {
                 &[],
             )
             .await?;
+        let status = raw.status;
+        let bytes = raw.bytes;
         if let Ok(parsed) = serde_json::from_slice::<AuthResponse>(&bytes) {
             if (200..300).contains(&status)
                 && parsed.token.as_deref().is_some_and(|t| !t.is_empty())
@@ -570,31 +773,28 @@ impl AstraHttpClient {
     }
 
     pub async fn poll_qr_login(&self, qr_id: &str, secret: &str) -> CoreResult<QrPollResponse> {
-        let origin = self.active_origin();
         let clean_id = qr_id.trim();
         let clean_secret = secret.trim();
-        let url = if !clean_secret.is_empty() {
+        let rel_path = if !clean_secret.is_empty() {
             format!(
-                "{origin}/api/auth/qr/poll?qrId={}&secret={}",
+                "/api/auth/qr/poll?qrId={}&secret={}",
                 urlencoding_component(clean_id),
                 urlencoding_component(clean_secret)
             )
         } else {
             format!(
-                "{origin}/api/auth/qr/status?token={}",
+                "/api/auth/qr/status?token={}",
                 urlencoding_component(clean_id)
             )
         };
-        let resp = self
-            .ephemeral
-            .get(&url)
-            .header("Accept", "application/json")
-            .header("Connection", "close")
-            .header("Cache-Control", "no-store")
-            .timeout(self.timeout)
-            .send()
+        let extra = vec![
+            ("Accept".to_string(), "application/json".to_string()),
+            ("Cache-Control".to_string(), "no-store".to_string()),
+        ];
+        let raw = self
+            .request_raw(Method::GET, &rel_path, None, false, &extra)
             .await?;
-        let status = resp.status().as_u16();
+        let status = raw.status;
         if status == 404 || status == 410 {
             return Ok(QrPollResponse {
                 status: QrPollStatus::Expired,
@@ -602,13 +802,19 @@ impl AstraHttpClient {
                 user: None,
             });
         }
-        if !resp.status().is_success() {
+        if !(200..300).contains(&status) {
             return Err(CoreError::HttpStatus {
                 status,
-                body: resp.text().await.unwrap_or_default(),
+                body: String::from_utf8_lossy(&raw.bytes).to_string(),
             });
         }
-        let val: Value = resp.json().await?;
+        let val: Value = serde_json::from_slice(&raw.bytes)
+            .map_err(|e| CoreError::Network(format!("non-JSON QR poll response: {e}")))?;
+        if !val.is_object() {
+            return Err(CoreError::Network(
+                "non-object QR poll JSON response".into(),
+            ));
+        }
         let raw_status = val
             .get("status")
             .and_then(|v| v.as_str())
@@ -675,7 +881,7 @@ impl AstraHttpClient {
             body["secret"] = Value::String(sec.to_string());
         }
         let val: Value = self
-            .request_json(Method::POST, "/api/auth/qr/approve", Some(&body))
+            .request_json_or_empty(Method::POST, "/api/auth/qr/approve", Some(&body))
             .await?;
         Ok(val
             .get("message")
@@ -763,14 +969,17 @@ impl AstraHttpClient {
         message_id: &str,
     ) -> CoreResult<ViewOnceConsumeResponse> {
         let body = json!({ "channelId": channel_id, "messageId": message_id });
-        self.request_json(Method::POST, "/api/messages/view-once/consume", Some(&body))
-            .await
+        let path = format!(
+            "/api/messages/{}/consume-view-once",
+            urlencoding_component(message_id.trim())
+        );
+        self.request_json(Method::POST, &path, Some(&body)).await
     }
 
     /// Dual-path HTTP mirror for mutating Socket.IO events (`POST /api/socket-action`).
     pub async fn socket_action(&self, event: &str, payload: &Value) -> CoreResult<Value> {
-        let body = json!({ "event": event, "payload": payload });
-        self.request_json(Method::POST, "/api/socket-action", Some(&body))
+        let body = json!({ "event": event, "data": payload });
+        self.request_json_or_empty(Method::POST, "/api/socket-action", Some(&body))
             .await
     }
 
@@ -794,7 +1003,7 @@ impl AstraHttpClient {
         let mut map = payload.as_object().cloned().unwrap_or_default();
         map.insert("action".to_string(), Value::String(action.to_string()));
         let body = Value::Object(map);
-        self.request_json(Method::POST, "/api/dm/call", Some(&body))
+        self.request_json_or_empty(Method::POST, "/api/dm/call", Some(&body))
             .await
     }
 
@@ -834,7 +1043,7 @@ impl AstraHttpClient {
             body["optionId"] = Value::String(first.clone());
         }
         let val: Value = self
-            .request_json(Method::POST, "/api/polls/vote", Some(&body))
+            .request_json_or_empty(Method::POST, "/api/polls/vote", Some(&body))
             .await?;
         let poll_val = val
             .get("poll")
@@ -859,7 +1068,7 @@ impl AstraHttpClient {
             body["pollId"] = Value::String(pid.to_string());
         }
         let val: Value = self
-            .request_json(Method::POST, "/api/polls/close", Some(&body))
+            .request_json_or_empty(Method::POST, "/api/polls/close", Some(&body))
             .await?;
         let poll_val = val
             .get("poll")
@@ -894,8 +1103,9 @@ impl AstraHttpClient {
         let origin = self.active_origin();
         let token = self.bearer_token();
         let capped = self.is_route_16k_capped();
+        let pooled = self.pooled_client();
         download_media_chunked(
-            &self.pooled,
+            &pooled,
             &self.ephemeral,
             &origin,
             token.as_deref(),
@@ -914,8 +1124,9 @@ impl AstraHttpClient {
         let origin = self.active_origin();
         let token = self.bearer_token().ok_or(CoreError::Unauthorized)?;
         let capped = self.is_route_16k_capped();
+        let pooled = self.pooled_client();
         upload_attachment_chunked(
-            &self.pooled,
+            &pooled,
             &self.ephemeral,
             &origin,
             &token,
@@ -925,6 +1136,38 @@ impl AstraHttpClient {
         )
         .await
     }
+}
+
+fn is_trusted_fallback_tunnel_origin(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    is_valid_dynamic_tunnel_host(host) || is_trusted_static_backend_host(host)
+}
+
+fn parse_retry_after_secs(header_val: Option<&str>, body: &str) -> Option<u64> {
+    if let Some(h) = header_val
+        && let Ok(secs) = h.trim().parse::<u64>()
+    {
+        return Some(secs.clamp(1, 300));
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        let from_json = val
+            .get("retryAfterSec")
+            .or_else(|| val.get("slowmodeRemaining"))
+            .or_else(|| val.get("retryAfter"))
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.ceil() as u64)));
+        if let Some(secs) = from_json {
+            return Some(secs.clamp(1, 300));
+        }
+    }
+    None
 }
 
 fn urlencoding_component(s: &str) -> String {
@@ -1266,5 +1509,85 @@ mod tests {
             .await
             .expect_err("must reject trycloudflare");
         assert!(matches!(err, CoreError::UntrustedHost(_)));
+    }
+
+    #[tokio::test]
+    async fn slice_rejects_spoofed_next_offset_and_validates_wire_contracts() {
+        let saw_vo_path = Arc::new(AtomicBool::new(false));
+        let saw_sa_data_key = Arc::new(AtomicBool::new(false));
+        let vo_c = saw_vo_path.clone();
+        let sa_c = saw_sa_data_key.clone();
+
+        let origin = spawn_mock_server(move |_method, path, _headers, body| {
+            let vo = vo_c.clone();
+            let sa = sa_c.clone();
+            async move {
+                if path == "/api/spoof-slice" {
+                    // Malicious envelope claiming nextOffset == totalBytes with empty chunkB64!
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"__astraSliced":true,"sliceId":"x","totalBytes":10000,"nextOffset":10000,"chunkB64":""}"#.to_vec(),
+                    );
+                }
+                if path == "/api/messages/msg_42/consume-view-once" {
+                    vo.store(true, Ordering::SeqCst);
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true,"messageId":"msg_42","text":"secret"}"#.to_vec(),
+                    );
+                }
+                if path == "/api/socket-action" {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&body)
+                        && v.get("data").is_some()
+                        && v.get("payload").is_none()
+                    {
+                        sa.store(true, Ordering::SeqCst);
+                    }
+                    // Empty 204 No Content response must succeed cleanly via request_json_or_empty!
+                    return (204, vec![], vec![]);
+                }
+                (404, vec![], br#"{"error":"not found"}"#.to_vec())
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).expect("client");
+        client.set_bearer_token(Some("tok_test".into()));
+
+        // Spoofed nextOffset >= totalBytes MUST fail as SlicedEnvelope (no NUL-fill bypass!)
+        let err = client
+            .request_bytes::<()>(Method::GET, "/api/spoof-slice", None)
+            .await
+            .expect_err("must reject spoofed nextOffset");
+        assert!(matches!(err, CoreError::SlicedEnvelope(_)));
+
+        // Wire contract alignment checks
+        let vo = client
+            .consume_view_once("dm:a_b", "msg_42")
+            .await
+            .expect("consume_view_once");
+        assert!(vo.ok);
+        assert!(saw_vo_path.load(Ordering::SeqCst));
+
+        let sa = client
+            .socket_action("chat:typing", &json!({"channelId": "general"}))
+            .await
+            .expect("socket_action 204");
+        assert_eq!(sa, Value::Null);
+        assert!(saw_sa_data_key.load(Ordering::SeqCst));
+
+        // Untrusted fallbackTunnel validation
+        assert!(!is_trusted_fallback_tunnel_origin("https://evil.example.com"));
+        assert!(!is_trusted_fallback_tunnel_origin(
+            "http://abc-123.trycloudflare.com"
+        ));
+        assert!(is_trusted_fallback_tunnel_origin(
+            "https://abc-123.trycloudflare.com"
+        ));
+        assert!(is_trusted_fallback_tunnel_origin(
+            "https://arlekin.com.ru:8443"
+        ));
     }
 }

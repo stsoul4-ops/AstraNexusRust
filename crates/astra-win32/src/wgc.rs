@@ -1,6 +1,6 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TrySendError};
+use std::sync::{Arc, Mutex};
 
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
@@ -134,9 +135,19 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 /// Hardware-accelerated Windows Graphics Capture (WGC) session streaming BGRA frames
 /// directly from a target game or application window (`HWND`) into a bounded Rust channel.
 pub struct WgcWindowCapture {
+    item: GraphicsCaptureItem,
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    frame_token: i64,
+    closed_token: i64,
     running: Arc<AtomicBool>,
+}
+
+struct CachedStagingTexture {
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    texture: ID3D11Texture2D,
 }
 
 impl WgcWindowCapture {
@@ -196,11 +207,14 @@ impl WgcWindowCapture {
             .CreateCaptureSession(&item)
             .map_err(|e| format!("CreateCaptureSession failed: {e}"))?;
 
-        let (tx, rx) = mpsc::channel();
+        // Bounded sync_channel(2) prevents 1080p/4K BGRA frames from piling up under consumer backpressure!
+        let (tx, rx) = mpsc::sync_channel(2);
         let running = Arc::new(AtomicBool::new(true));
         let running_cb = running.clone();
+        let staging_cache: Arc<Mutex<Option<CachedStagingTexture>>> = Arc::new(Mutex::new(None));
+        let session_for_cb = session.clone();
 
-        frame_pool
+        let frame_token = frame_pool
             .FrameArrived(&TypedEventHandler::new(
                 move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
                     if !running_cb.load(Ordering::Relaxed) {
@@ -213,23 +227,56 @@ impl WgcWindowCapture {
                         && let Ok(surface) = frame.Surface()
                         && let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>()
                         && let Ok(tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() }
-                        && let Ok(captured) = copy_texture_to_bgra(&d3d_device, &d3d_ctx, &tex)
+                        && let Ok(captured) =
+                            copy_texture_to_bgra(&d3d_device, &d3d_ctx, &tex, &staging_cache)
                     {
-                        let _ = tx.send(captured);
+                        match tx.try_send(captured) {
+                            Ok(()) | Err(TrySendError::Full(_)) => {}
+                            Err(TrySendError::Disconnected(_)) => {
+                                running_cb.store(false, Ordering::SeqCst);
+                                let _ = session_for_cb.Close();
+                                let _ = pool.Close();
+                            }
+                        }
                     }
                     Ok(())
                 },
             ))
             .map_err(|e| format!("FrameArrived subscribe failed: {e}"))?;
 
-        session
-            .StartCapture()
-            .map_err(|e| format!("WGC StartCapture failed: {e}"))?;
+        let running_closed = running.clone();
+        let session_closed = session.clone();
+        let pool_closed = frame_pool.clone();
+        let closed_token = item
+            .Closed(&TypedEventHandler::new(move |_, _| {
+                running_closed.store(false, Ordering::SeqCst);
+                let _ = session_closed.Close();
+                let _ = pool_closed.Close();
+                Ok(())
+            }))
+            .map_err(|e| {
+                let _ = frame_pool.RemoveFrameArrived(frame_token);
+                let _ = session.Close();
+                let _ = frame_pool.Close();
+                format!("item.Closed subscribe failed: {e}")
+            })?;
+
+        if let Err(e) = session.StartCapture() {
+            running.store(false, Ordering::SeqCst);
+            let _ = item.RemoveClosed(closed_token);
+            let _ = frame_pool.RemoveFrameArrived(frame_token);
+            let _ = session.Close();
+            let _ = frame_pool.Close();
+            return Err(format!("WGC StartCapture failed: {e}"));
+        }
 
         Ok((
             Self {
+                item,
                 frame_pool,
                 session,
+                frame_token,
+                closed_token,
                 running,
             },
             rx,
@@ -238,6 +285,8 @@ impl WgcWindowCapture {
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        let _ = self.item.RemoveClosed(self.closed_token);
+        let _ = self.frame_pool.RemoveFrameArrived(self.frame_token);
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
     }
@@ -276,6 +325,7 @@ fn copy_texture_to_bgra(
     device: &ID3D11Device,
     ctx: &ID3D11DeviceContext,
     src: &ID3D11Texture2D,
+    staging_cache: &Mutex<Option<CachedStagingTexture>>,
 ) -> Result<CapturedVideoFrame, String> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe {
@@ -287,24 +337,39 @@ fn copy_texture_to_bgra(
         return Err("empty WGC frame".into());
     }
 
-    let mut staging_desc = desc;
-    staging_desc.Usage = D3D11_USAGE_STAGING;
-    staging_desc.BindFlags = 0;
-    staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-    staging_desc.MiscFlags = 0;
+    let mut cache_guard = staging_cache
+        .lock()
+        .map_err(|_| "staging texture lock poisoned".to_string())?;
+    let reuse = cache_guard
+        .as_ref()
+        .is_some_and(|c| c.width == width && c.height == height && c.format == desc.Format);
+    if !reuse {
+        let mut staging_desc = desc;
+        staging_desc.Usage = D3D11_USAGE_STAGING;
+        staging_desc.BindFlags = 0;
+        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        staging_desc.MiscFlags = 0;
 
-    let mut staging: Option<ID3D11Texture2D> = None;
-    unsafe {
-        device
-            .CreateTexture2D(&staging_desc, None, Some(&mut staging))
-            .map_err(|e| format!("CreateTexture2D staging failed: {e}"))?;
+        let mut staging: Option<ID3D11Texture2D> = None;
+        unsafe {
+            device
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .map_err(|e| format!("CreateTexture2D staging failed: {e}"))?;
+        }
+        let texture = staging.ok_or_else(|| "null staging texture".to_string())?;
+        *cache_guard = Some(CachedStagingTexture {
+            width,
+            height,
+            format: desc.Format,
+            texture,
+        });
     }
-    let staging = staging.ok_or_else(|| "null staging texture".to_string())?;
+    let staging = &cache_guard.as_ref().unwrap().texture;
 
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe {
-        ctx.CopyResource(&staging, src);
-        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        ctx.CopyResource(staging, src);
+        ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             .map_err(|e| format!("D3D11 Map failed: {e}"))?;
     }
 
@@ -317,7 +382,7 @@ fn copy_texture_to_bgra(
             let src_row = std::slice::from_raw_parts(src_ptr.add(y * pitch), row_bytes);
             bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
         }
-        ctx.Unmap(&staging, 0);
+        ctx.Unmap(staging, 0);
     }
 
     Ok(CapturedVideoFrame {

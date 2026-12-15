@@ -1,6 +1,7 @@
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -76,7 +77,7 @@ impl WasapiProcessLoopbackCapture {
         }
         let running = Arc::new(AtomicBool::new(true));
         let run_flag = running.clone();
-        let (frame_tx, frame_rx) = mpsc::channel();
+        let (frame_tx, frame_rx) = mpsc::sync_channel(32);
         let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
 
         let join_handle = std::thread::Builder::new()
@@ -99,9 +100,18 @@ impl WasapiProcessLoopbackCapture {
             })
             .map_err(|e| format!("failed to spawn WASAPI loopback thread: {e}"))?;
 
-        init_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "WASAPI Process Loopback init timed out".to_string())??;
+        match init_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                running.store(false, Ordering::SeqCst);
+                let _ = join_handle.join();
+                return Err(err);
+            }
+            Err(_) => {
+                running.store(false, Ordering::SeqCst);
+                return Err("WASAPI Process Loopback init timed out".to_string());
+            }
+        }
 
         Ok((
             Self {
@@ -129,7 +139,7 @@ impl Drop for WasapiProcessLoopbackCapture {
 fn run_process_loopback_thread(
     target_process_id: u32,
     running: Arc<AtomicBool>,
-    frame_tx: mpsc::Sender<CapturedAudioFrame>,
+    frame_tx: SyncSender<CapturedAudioFrame>,
     init_tx: mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let mut activation_params = AUDIOCLIENT_ACTIVATION_PARAMS {
@@ -143,7 +153,9 @@ fn run_process_loopback_thread(
     };
 
     // Pack AUDIOCLIENT_ACTIVATION_PARAMS into a VT_BLOB PROPVARIANT per Microsoft WASAPI docs.
-    let mut prop = PROPVARIANT::default();
+    // Wrapped in `ManuallyDrop` BEFORE writing `pBlobData` so an early `?` error from
+    // `ActivateAudioInterfaceAsync` NEVER runs `PropVariantClear` -> `CoTaskMemFree` on stack memory!
+    let mut prop = ManuallyDrop::new(PROPVARIANT::default());
     unsafe {
         let inner = &mut prop.Anonymous.Anonymous;
         inner.vt = VT_BLOB;
@@ -161,7 +173,7 @@ fn run_process_loopback_thread(
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&prop),
+            Some(&*prop),
             &handler,
         )
         .map_err(|e| {
@@ -170,9 +182,6 @@ fn run_process_loopback_thread(
             msg
         })?
     };
-
-    // Prevent PROPVARIANT Drop from freeing our stack-owned activation_params pointer!
-    std::mem::forget(prop);
 
     let audio_client = match act_rx.recv_timeout(Duration::from_secs(4)) {
         Ok(Ok(cli)) => cli,
@@ -233,7 +242,13 @@ fn run_process_loopback_thread(
     let _ = init_tx.send(Ok(()));
 
     while running.load(Ordering::Relaxed) {
-        let mut packet_len = unsafe { capture_client.GetNextPacketSize().unwrap_or(0) };
+        let mut packet_len = match unsafe { capture_client.GetNextPacketSize() } {
+            Ok(n) => n,
+            Err(_) => {
+                // Endpoint invalidated / target process terminated — exit loop cleanly so COM uninitializes.
+                break;
+            }
+        };
         if packet_len == 0 {
             std::thread::sleep(Duration::from_millis(5));
             continue;
@@ -253,25 +268,31 @@ fn run_process_loopback_thread(
                 let pcm_i16 =
                     unsafe { std::slice::from_raw_parts(data_ptr as *const i16, sample_count) }
                         .to_vec();
-                if frame_tx
-                    .send(CapturedAudioFrame {
-                        sample_rate: TARGET_SAMPLE_RATE,
-                        channels: TARGET_CHANNELS,
-                        pcm_i16,
-                    })
-                    .is_err()
-                {
-                    unsafe {
-                        let _ = capture_client.ReleaseBuffer(num_frames);
+                match frame_tx.try_send(CapturedAudioFrame {
+                    sample_rate: TARGET_SAMPLE_RATE,
+                    channels: TARGET_CHANNELS,
+                    pcm_i16,
+                }) {
+                    Ok(()) | Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Disconnected(_)) => {
+                        unsafe {
+                            let _ = capture_client.ReleaseBuffer(num_frames);
+                        }
+                        running.store(false, Ordering::SeqCst);
+                        break;
                     }
-                    running.store(false, Ordering::SeqCst);
-                    break;
                 }
             }
             unsafe {
                 let _ = capture_client.ReleaseBuffer(num_frames);
             }
-            packet_len = unsafe { capture_client.GetNextPacketSize().unwrap_or(0) };
+            packet_len = match unsafe { capture_client.GetNextPacketSize() } {
+                Ok(n) => n,
+                Err(_) => {
+                    running.store(false, Ordering::SeqCst);
+                    break;
+                }
+            };
         }
     }
 

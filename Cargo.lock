@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "astra-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "astra-desktop"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "astra-core",
  "astra-win32",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "astra-ffi"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "astra-core",
  "parking_lot",
@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "astra-win32"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.22.1",
  "serde_json",

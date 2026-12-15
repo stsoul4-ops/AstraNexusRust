@@ -1,14 +1,16 @@
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SetForegroundWindow, ShowWindow, TranslateMessage, WM_QUIT, WM_USER,
+    DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, TranslateMessage, WM_QUIT, WM_USER,
 };
 
 use crate::TrayCommand;
@@ -18,9 +20,13 @@ const WM_ASTRA_UPDATE_UNREAD: u32 = WM_USER + 101;
 /// Thread-safe (`Send + Sync`) native Windows System Tray controller running `tray-icon`
 /// on a dedicated Win32 message-pump thread (`GetMessageW`) so context menu clicks and
 /// unread badge updates work reliably alongside GPUI's window thread.
+///
+/// Uses `MenuEvent::set_event_handler` & `TrayIconEvent::set_event_handler` (zero leaked threads,
+/// zero unbounded static `TRAY_CHANNEL` accumulation) and drops its `Sender<TrayCommand>` cleanly on `stop()`.
 pub struct WindowsTrayController {
     thread_id: u32,
-    unread_count: std::sync::Arc<AtomicU32>,
+    unread_count: Arc<AtomicU32>,
+    cmd_tx_slot: Arc<Mutex<Option<Sender<TrayCommand>>>>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -29,14 +35,23 @@ impl WindowsTrayController {
     /// and returns a channel delivering `TrayCommand` menu activations.
     pub fn create() -> Result<(Self, Receiver<TrayCommand>), String> {
         let (ev_tx, ev_rx) = mpsc::channel();
+        let cmd_tx_slot = Arc::new(Mutex::new(Some(ev_tx)));
+        let cmd_tx_for_menu = cmd_tx_slot.clone();
+        let cmd_tx_for_tray = cmd_tx_slot.clone();
+
         let (init_tx, init_rx) = mpsc::channel::<Result<u32, String>>();
-        let unread_count = std::sync::Arc::new(AtomicU32::new(0));
+        let unread_count = Arc::new(AtomicU32::new(0));
         let unread_for_thread = unread_count.clone();
 
         let join_handle = std::thread::Builder::new()
             .name("astra-win32-tray".into())
             .spawn(move || {
                 let tid = unsafe { GetCurrentThreadId() };
+                // Force creation of Win32 message queue before signaling ready.
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                unsafe {
+                    PeekMessageW(&mut msg, std::ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
+                }
 
                 let menu = Menu::new();
                 let item_show = MenuItem::new("Открыть Astra Nexus", true, None);
@@ -81,35 +96,45 @@ impl WindowsTrayController {
                     }
                 };
 
-                // Forward menu activations cleanly from muda's crossbeam receiver
-                let _ = std::thread::Builder::new()
-                    .name("astra-win32-tray-menu".into())
-                    .spawn(move || {
-                        let menu_rx = MenuEvent::receiver();
-                        while let Ok(ev) = menu_rx.recv() {
-                            let cmd = if ev.id == id_show {
-                                Some(TrayCommand::ShowOrRestoreWindow)
-                            } else if ev.id == id_mute {
-                                Some(TrayCommand::ToggleMute)
-                            } else if ev.id == id_deafen {
-                                Some(TrayCommand::ToggleDeafen)
-                            } else if ev.id == id_quit {
-                                Some(TrayCommand::Quit)
-                            } else {
-                                None
-                            };
-                            if let Some(c) = cmd
-                                && ev_tx.send(c).is_err()
-                            {
-                                break;
-                            }
-                        }
-                    });
+                // Direct non-blocking callbacks eliminate the leaked detached menu thread
+                // and stop `TRAY_CHANNEL` from accumulating unbounded mouse-hover events.
+                MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+                    let cmd = if ev.id == id_show {
+                        Some(TrayCommand::ShowOrRestoreWindow)
+                    } else if ev.id == id_mute {
+                        Some(TrayCommand::ToggleMute)
+                    } else if ev.id == id_deafen {
+                        Some(TrayCommand::ToggleDeafen)
+                    } else if ev.id == id_quit {
+                        Some(TrayCommand::Quit)
+                    } else {
+                        None
+                    };
+                    if let Some(c) = cmd
+                        && let Ok(guard) = cmd_tx_for_menu.lock()
+                        && let Some(ref tx) = *guard
+                    {
+                        let _ = tx.send(c);
+                    }
+                }));
+
+                TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = ev
+                        && let Ok(guard) = cmd_tx_for_tray.lock()
+                        && let Some(ref tx) = *guard
+                    {
+                        let _ = tx.send(TrayCommand::ShowOrRestoreWindow);
+                    }
+                }));
 
                 let _ = init_tx.send(Ok(tid));
+                let mut last_has_unread = false;
 
                 unsafe {
-                    let mut msg: MSG = std::mem::zeroed();
                     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                         if msg.message == WM_ASTRA_UPDATE_UNREAD {
                             let unread = unread_for_thread.load(Ordering::Relaxed);
@@ -119,8 +144,12 @@ impl WindowsTrayController {
                                 format!("Astra Nexus ({unread} непрочит.)")
                             };
                             let _ = tray.set_tooltip(Some(tip));
-                            if let Ok(ic) = build_astra_tray_icon(unread > 0) {
-                                let _ = tray.set_icon(Some(ic));
+                            let has_unread = unread > 0;
+                            if has_unread != last_has_unread {
+                                last_has_unread = has_unread;
+                                if let Ok(ic) = build_astra_tray_icon(has_unread) {
+                                    let _ = tray.set_icon(Some(ic));
+                                }
                             }
                             continue;
                         }
@@ -128,6 +157,8 @@ impl WindowsTrayController {
                         DispatchMessageW(&msg);
                     }
                 }
+                MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+                TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
                 drop(tray);
             })
             .map_err(|e| format!("failed to spawn tray thread: {e}"))?;
@@ -140,6 +171,7 @@ impl WindowsTrayController {
             Self {
                 thread_id,
                 unread_count,
+                cmd_tx_slot,
                 join_handle: Some(join_handle),
             },
             ev_rx,
@@ -147,7 +179,10 @@ impl WindowsTrayController {
     }
 
     pub fn set_unread_count(&self, unread: u32) {
-        self.unread_count.store(unread, Ordering::Relaxed);
+        let prev = self.unread_count.swap(unread, Ordering::Relaxed);
+        if prev == unread {
+            return;
+        }
         if self.thread_id != 0 {
             unsafe {
                 PostThreadMessageW(self.thread_id, WM_ASTRA_UPDATE_UNREAD, 0, 0);
@@ -156,9 +191,19 @@ impl WindowsTrayController {
     }
 
     pub fn stop(&mut self) {
+        // Release cmd_tx immediately so downstream tray bridge thread & tokio forwarder exit cleanly.
+        if let Ok(mut guard) = self.cmd_tx_slot.lock() {
+            *guard = None;
+        }
+        MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+        TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
         if self.thread_id != 0 {
-            unsafe {
-                PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+            for _ in 0..10 {
+                let ok = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
+                if ok != 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
             self.thread_id = 0;
         }
