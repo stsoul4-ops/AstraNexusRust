@@ -211,6 +211,8 @@ impl AstraSessionEngine {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Subscribe BEFORE spawning the realtime connection loop so early Connected events are never missed.
+        let rt_rx = self.realtime.subscribe();
         self.realtime.start();
 
         let (rt_stop_tx, rt_stop_rx) = oneshot::channel();
@@ -224,7 +226,7 @@ impl AstraSessionEngine {
         }
 
         let me_rt = self.clone();
-        tokio::spawn(async move { me_rt.run_realtime_consumer(rt_stop_rx).await });
+        tokio::spawn(async move { me_rt.run_realtime_consumer(rt_rx, rt_stop_rx).await });
 
         let me_hb = self.clone();
         tokio::spawn(async move { me_hb.run_heartbeat_and_sync_loop(hb_stop_rx).await });
@@ -1129,8 +1131,11 @@ impl AstraSessionEngine {
             .is_some_and(|k| !k.trim().is_empty())
     }
 
-    async fn run_realtime_consumer(self, mut stop_rx: oneshot::Receiver<()>) {
-        let mut rx = self.realtime.subscribe();
+    async fn run_realtime_consumer(
+        self,
+        mut rx: broadcast::Receiver<RealtimeNotification>,
+        mut stop_rx: oneshot::Receiver<()>,
+    ) {
         let mut has_connected_once = false;
 
         loop {
@@ -2961,5 +2966,77 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn start_subscribes_realtime_before_starting_and_delivers_user_login() {
+        let user_login_hits = Arc::new(AtomicUsize::new(0));
+        let login_c = user_login_hits.clone();
+
+        let origin = spawn_session_mock(move |method, path, body| {
+            let hits = login_c.clone();
+            async move {
+                if path.starts_with("/socket.io/") {
+                    if method == "GET" && !path.contains("sid=") {
+                        return (
+                            200,
+                            vec![],
+                            br#"0{"sid":"sess_sub_1","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#.to_vec(),
+                        );
+                    }
+                    if method == "POST" {
+                        let text = String::from_utf8_lossy(&body);
+                        if text.contains("user:login") {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                        }
+                        return (200, vec![], b"ok".to_vec());
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    return (200, vec![], b"6".to_vec());
+                }
+                (404, vec![], Vec::new())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_sub_race".into()));
+        http.set_route_16k_capped(true);
+        let store = LocalStore::open_in_memory().unwrap();
+        let bundle = BootstrapBundle {
+            token: "tok_sub_race".into(),
+            user: NexusUser {
+                id: "usr_a".into(),
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            },
+            e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+            initial_data: Default::default(),
+            contacts: vec![],
+            offline_cached: false,
+        };
+        let engine = AstraSessionEngine::from_bootstrap(http, store, bundle);
+        engine.start();
+
+        // Consumer MUST already be subscribed before realtime connection task can emit Connected.
+        assert!(
+            engine.realtime.subscriber_count() >= 1,
+            "realtime consumer must be subscribed synchronously before realtime.start()"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if engine.snapshot_state().realtime_connected
+                && user_login_hits.load(Ordering::SeqCst) >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert!(engine.snapshot_state().realtime_connected);
+        assert!(user_login_hits.load(Ordering::SeqCst) >= 1);
+        engine.stop();
     }
 }

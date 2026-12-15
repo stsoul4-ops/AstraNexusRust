@@ -89,6 +89,11 @@ impl RealtimeClient {
         self.events_tx.subscribe()
     }
 
+    #[cfg(test)]
+    pub(crate) fn subscriber_count(&self) -> usize {
+        self.events_tx.receiver_count()
+    }
+
     pub fn status(&self) -> RealtimeStatus {
         self.status.read().clone()
     }
@@ -96,7 +101,7 @@ impl RealtimeClient {
     pub fn set_transport_mode(&self, mode: RealtimeTransportMode) {
         *self.mode.write() = mode;
         self.prefer_polling_after_ws_fail
-            .store(false, Ordering::Relaxed);
+            .store(false, Ordering::Release);
     }
 
     /// Resolves effective transport mode, forcing `PollingOnly` on 16 KB TSPU-capped / `:443` / Cloudflare routes
@@ -107,7 +112,7 @@ impl RealtimeClient {
             RealtimeTransportMode::WebSocket => RealtimeTransportMode::WebSocket,
             RealtimeTransportMode::Auto => {
                 if self.http.is_route_16k_capped()
-                    || self.prefer_polling_after_ws_fail.load(Ordering::Relaxed)
+                    || self.prefer_polling_after_ws_fail.load(Ordering::Acquire)
                 {
                     RealtimeTransportMode::PollingOnly
                 } else {
@@ -264,9 +269,9 @@ impl RealtimeClient {
                 break;
             }
             self.set_status(RealtimeStatus::Connecting);
-            let mode = self.effective_transport_mode();
+            let configured_mode = *self.mode.read();
             let started_at = Instant::now();
-            let res = match mode {
+            let res = match configured_mode {
                 RealtimeTransportMode::PollingOnly => {
                     self.run_polling_session(&mut stop_rx, my_gen).await
                 }
@@ -274,13 +279,22 @@ impl RealtimeClient {
                     self.run_websocket_session(&mut stop_rx, my_gen).await
                 }
                 RealtimeTransportMode::Auto => {
-                    match self.run_websocket_session(&mut stop_rx, my_gen).await {
-                        Ok(()) => Ok(()),
-                        Err(err) => {
-                            tracing::warn!(%err, "WS realtime failed; locking Auto to polling-only");
-                            self.prefer_polling_after_ws_fail
-                                .store(true, Ordering::Relaxed);
-                            self.run_polling_session(&mut stop_rx, my_gen).await
+                    if self.http.is_route_16k_capped()
+                        || self.prefer_polling_after_ws_fail.load(Ordering::Acquire)
+                    {
+                        self.run_polling_session(&mut stop_rx, my_gen).await
+                    } else {
+                        match self.run_websocket_session(&mut stop_rx, my_gen).await {
+                            Ok(()) => Ok(()),
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    "WS realtime failed; locking Auto to polling-only"
+                                );
+                                self.prefer_polling_after_ws_fail
+                                    .store(true, Ordering::Release);
+                                self.run_polling_session(&mut stop_rx, my_gen).await
+                            }
                         }
                     }
                 }
@@ -408,40 +422,45 @@ impl RealtimeClient {
                     to_send.push(more.packet);
                 }
                 for batch in encode_default_polling_batches(&to_send) {
-                    if post_cancel_c.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let resp = match post_cli
-                        .post(&post_url_owned)
-                        .header("Content-Type", "text/plain;charset=UTF-8")
-                        .header("Connection", "close")
-                        .body(batch)
-                        .timeout(Duration::from_secs(12))
-                        .send()
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let _ = post_err_tx.send(CoreError::Network(e.to_string()));
+                    let mut retries_429 = 0u8;
+                    loop {
+                        if post_cancel_c.load(Ordering::Acquire) {
                             return;
                         }
-                    };
-                    let status = resp.status().as_u16();
-                    if status == 429 {
-                        let ra = resp
-                            .headers()
-                            .get(reqwest::header::RETRY_AFTER)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.trim().parse::<u64>().ok())
-                            .unwrap_or(2)
-                            .clamp(1, 15);
-                        tokio::time::sleep(Duration::from_secs(ra)).await;
-                        continue;
-                    }
-                    if !(200..300).contains(&status) {
-                        let body = resp.text().await.unwrap_or_default();
-                        let _ = post_err_tx.send(CoreError::HttpStatus { status, body });
-                        return;
+                        let resp = match post_cli
+                            .post(&post_url_owned)
+                            .header("Content-Type", "text/plain;charset=UTF-8")
+                            .header("Connection", "close")
+                            .body(batch.clone())
+                            .timeout(Duration::from_secs(12))
+                            .send()
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = post_err_tx.send(CoreError::Network(e.to_string()));
+                                return;
+                            }
+                        };
+                        let status = resp.status().as_u16();
+                        if status == 429 && retries_429 < 3 {
+                            retries_429 += 1;
+                            let ra = resp
+                                .headers()
+                                .get(reqwest::header::RETRY_AFTER)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                                .unwrap_or(2)
+                                .clamp(1, 15);
+                            tokio::time::sleep(Duration::from_secs(ra)).await;
+                            continue;
+                        }
+                        if !(200..300).contains(&status) {
+                            let body = resp.text().await.unwrap_or_default();
+                            let _ = post_err_tx.send(CoreError::HttpStatus { status, body });
+                            return;
+                        }
+                        break;
                     }
                 }
             }
@@ -667,5 +686,231 @@ impl RealtimeClient {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_realtime_mock<F, Fut>(handler: F) -> String
+    where
+        F: Fn(String, String, Vec<u8>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (u16, Vec<(String, String)>, Vec<u8>)> + Send,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let h = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                    };
+                    let hdr = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = hdr.lines();
+                    let mut first = lines.next().unwrap_or_default().split_whitespace();
+                    let method = first.next().unwrap_or("GET").to_string();
+                    let path = first.next().unwrap_or("/").to_string();
+                    let mut content_len = 0usize;
+                    for l in lines {
+                        if let Some((k, v)) = l.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = buf[header_end + 4..].to_vec();
+                    while body.len() < content_len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(content_len);
+
+                    let (status, headers, resp_body) = h(method, path, body).await;
+                    let mut head = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        resp_body.len()
+                    );
+                    for (k, v) in headers {
+                        head.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn auto_mode_falls_back_to_polling_when_websocket_upgrade_fails() {
+        let ws_attempts = Arc::new(AtomicUsize::new(0));
+        let ws_c = ws_attempts.clone();
+
+        let origin = spawn_realtime_mock(move |method, path, _body| {
+            let ws_ref = ws_c.clone();
+            async move {
+                if path.contains("transport=websocket") {
+                    ws_ref.fetch_add(1, Ordering::SeqCst);
+                    return (502, vec![], b"ws blocked".to_vec());
+                }
+                if path.starts_with("/socket.io/") && path.contains("transport=polling") {
+                    if method == "GET" && !path.contains("sid=") {
+                        return (
+                            200,
+                            vec![],
+                            br#"0{"sid":"poll_sid_1","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#.to_vec(),
+                        );
+                    }
+                    if method == "POST" {
+                        return (200, vec![], b"ok".to_vec());
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    return (200, vec![], b"6".to_vec());
+                }
+                (404, vec![], Vec::new())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        assert!(!http.is_route_16k_capped());
+        let rt = RealtimeClient::new(http, RealtimeTransportMode::Auto);
+        let mut rx = rt.subscribe();
+        rt.start();
+
+        let connected_transport = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match rx.recv().await {
+                    Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Connected {
+                        transport,
+                        ..
+                    })) => break transport,
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        panic!("realtime channel closed before connecting")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("Auto mode must fall back to polling after WS failure");
+
+        assert_eq!(connected_transport, "polling");
+        assert!(ws_attempts.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            rt.effective_transport_mode(),
+            RealtimeTransportMode::PollingOnly
+        );
+        rt.stop();
+    }
+
+    #[tokio::test]
+    async fn polling_post_retries_same_batch_after_http_429() {
+        let event_posts = Arc::new(AtomicUsize::new(0));
+        let event_posts_c = event_posts.clone();
+        let (push_tx, push_rx) = mpsc::unbounded_channel::<String>();
+        let push_rx = Arc::new(tokio::sync::Mutex::new(push_rx));
+        let push_tx_c = push_tx.clone();
+        let push_rx_c = push_rx.clone();
+
+        let origin = spawn_realtime_mock(move |method, path, body| {
+            let posts = event_posts_c.clone();
+            let ptx = push_tx_c.clone();
+            let prx = push_rx_c.clone();
+            async move {
+                if !path.starts_with("/socket.io/") {
+                    return (404, vec![], Vec::new());
+                }
+                if method == "GET" && !path.contains("sid=") {
+                    return (
+                        200,
+                        vec![],
+                        br#"0{"sid":"poll_429","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#.to_vec(),
+                    );
+                }
+                if method == "POST" {
+                    let text = String::from_utf8_lossy(&body).to_string();
+                    if text.contains("chat:consume_view_once") {
+                        let attempt = posts.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            return (
+                                429,
+                                vec![("Retry-After".into(), "1".into())],
+                                b"rate limited".to_vec(),
+                            );
+                        }
+                        if let Ok(pkts) = decode_polling_payload(&text) {
+                            for p in pkts {
+                                if let EngineIoPacket::Message(SocketIoPacket::Event {
+                                    ack_id: Some(id),
+                                    ..
+                                }) = p
+                                {
+                                    let _ = ptx.send(format!(r#"43{id}[{{"ok":true}}]"#));
+                                }
+                            }
+                        }
+                    }
+                    return (200, vec![], b"ok".to_vec());
+                }
+                let mut rx = prx.lock().await;
+                match tokio::time::timeout(Duration::from_millis(150), rx.recv()).await {
+                    Ok(Some(frame)) => (200, vec![], frame.into_bytes()),
+                    _ => (200, vec![], b"6".to_vec()),
+                }
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let rt = RealtimeClient::new(http, RealtimeTransportMode::PollingOnly);
+        let mut rx = rt.subscribe();
+        rt.start();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Connected {
+                    ..
+                })) = rx.recv().await
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("polling client must connect");
+
+        let ack = rt
+            .emit_with_ack(
+                ClientEvent::ChatConsumeViewOnce(json!({ "messageId": "m429" })),
+                Duration::from_secs(4),
+            )
+            .await
+            .expect("polling POST must retry the same batch after HTTP 429");
+
+        assert_eq!(ack, vec![json!({ "ok": true })]);
+        assert_eq!(event_posts.load(Ordering::SeqCst), 2);
+        rt.stop();
     }
 }
