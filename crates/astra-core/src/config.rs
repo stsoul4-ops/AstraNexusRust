@@ -1,8 +1,8 @@
 use url::Url;
 
-pub const APP_VERSION_NAME: &str = "1.4.19";
-pub const APP_VERSION_CODE: u32 = 44;
-pub const DEFAULT_USER_AGENT: &str = "AstraNexus-Rust/0.1.0";
+pub const APP_VERSION_NAME: &str = "2.0.0";
+pub const APP_VERSION_CODE: u32 = 45;
+pub const DEFAULT_USER_AGENT: &str = "AstraNexus-Rust/2.0.0";
 
 pub const FALLBACK_TUNNEL_HOST: &str = "species-council-scholar-slip.trycloudflare.com";
 

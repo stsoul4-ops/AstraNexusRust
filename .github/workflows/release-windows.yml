@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (semver, e.g. 1.4.19)"
+        description: "Release version (semver, e.g. 2.0.0)"
         required: true
-        default: "1.4.19"
+        default: "2.0.0"
   push:
     tags:
       - "v*.*.*"
