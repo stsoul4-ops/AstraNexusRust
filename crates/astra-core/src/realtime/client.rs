@@ -451,7 +451,9 @@ impl RealtimeClient {
         let mut consecutive_empty_polls = 0u32;
         let result: CoreResult<()> = loop {
             if !alive {
-                break Err(CoreError::Network("polling session closed by server".into()));
+                break Err(CoreError::Network(
+                    "polling session closed by server".into(),
+                ));
             }
             let get_fut = cli
                 .get(&poll_url)

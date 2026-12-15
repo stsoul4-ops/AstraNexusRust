@@ -1,4 +1,6 @@
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use astra_win32::dpapi;
 use astra_win32::hotkeys::WindowsGlobalHotkeyHook;
@@ -11,8 +13,13 @@ use tokio::sync::broadcast;
 
 use crate::platform::{
     DesktopPlatformHooks, PlatformEvent, ScreenCaptureCapability, ScreenCaptureSource,
-    delete_dev_secret_file, read_dev_secret_file, write_dev_secret_file,
+    WINDOWS_PORTABLE_UPDATE_SCRIPT, build_windows_self_update_raw_arg, delete_dev_secret_file,
+    is_windows_setup_installer, read_dev_secret_file, verify_windows_pe_executable,
+    write_dev_secret_file,
 };
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 /// Native Windows desktop integration powered by `crates/astra-win32`:
 /// - DPAPI (`CryptProtectData` / `CryptUnprotectData`) + Mark-of-the-Web (`:Zone.Identifier`)
@@ -159,10 +166,56 @@ impl DesktopPlatformHooks for WindowsPlatformHooks {
     }
 
     fn launch_verified_update(&self, installer_path: &Path) -> Result<(), String> {
-        std::process::Command::new(installer_path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Не удалось запустить установщик: {e}"))
+        verify_windows_pe_executable(installer_path)?;
+
+        // Dedicated Setup installers handle replacing installed files on their own.
+        if is_windows_setup_installer(installer_path) {
+            Command::new(installer_path)
+                .spawn()
+                .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
+            return Ok(());
+        }
+
+        // Portable build self-replacement: spawn a hidden temporary `.cmd` script that waits for
+        // our PID to exit, swaps the verified `.exe` over `current_exe()`, relaunches it, and
+        // deletes itself.
+        let pid = std::process::id();
+        let current_exe = std::env::current_exe()
+            .map_err(|e| format!("Не удалось определить путь текущего .exe: {e}"))?;
+        let script_path = std::env::temp_dir().join(format!(
+            "astra_update_{pid}_{}.cmd",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let raw_arg =
+            build_windows_self_update_raw_arg(&script_path, pid, &current_exe, installer_path)?;
+
+        std::fs::write(&script_path, WINDOWS_PORTABLE_UPDATE_SCRIPT.as_bytes())
+            .map_err(|e| format!("Не удалось создать временный скрипт обновления: {e}"))?;
+
+        let comspec = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+        let mut cmd = Command::new(comspec);
+        cmd.arg("/D")
+            .arg("/S")
+            .arg("/C")
+            .raw_arg(&raw_arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+
+        if let Err(err) = cmd.spawn() {
+            let _ = std::fs::remove_file(&script_path);
+            return Err(format!("Не удалось запустить скрипт самообновления: {err}"));
+        }
+
+        // Release tray icon and global keyboard hook cleanly before exiting the process.
+        if let Some(mut tray) = self.tray.lock().take() {
+            tray.stop();
+        }
+        if let Some(mut hook) = self.hotkey_hook.lock().take() {
+            hook.stop();
+        }
+        std::process::exit(0)
     }
 
     fn protect_secret(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {

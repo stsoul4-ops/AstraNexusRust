@@ -1574,7 +1574,9 @@ mod tests {
         assert!(saw_sa_data_key.load(Ordering::SeqCst));
 
         // Untrusted fallbackTunnel validation
-        assert!(!is_trusted_fallback_tunnel_origin("https://evil.example.com"));
+        assert!(!is_trusted_fallback_tunnel_origin(
+            "https://evil.example.com"
+        ));
         assert!(!is_trusted_fallback_tunnel_origin(
             "http://abc-123.trycloudflare.com"
         ));

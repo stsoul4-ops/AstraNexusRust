@@ -884,10 +884,7 @@ impl LocalStore {
         Ok(())
     }
 
-    pub fn upsert_read_receipts_batch(
-        &self,
-        entries: &[(String, String, i64)],
-    ) -> CoreResult<()> {
+    pub fn upsert_read_receipts_batch(&self, entries: &[(String, String, i64)]) -> CoreResult<()> {
         if entries.is_empty() {
             return Ok(());
         }

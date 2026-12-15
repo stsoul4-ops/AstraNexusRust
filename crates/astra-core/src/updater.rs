@@ -263,7 +263,13 @@ pub fn parse_version_json_manifest(raw: &str) -> Option<ParsedUpdateManifest> {
     let size = src
         .get("sizeBytes")
         .or_else(|| src.get("size"))
-        .or_else(|| if win.is_none() { obj.get("sizeBytes").or_else(|| obj.get("size")) } else { None })
+        .or_else(|| {
+            if win.is_none() {
+                obj.get("sizeBytes").or_else(|| obj.get("size"))
+            } else {
+                None
+            }
+        })
         .and_then(|v| v.as_u64());
     let notes = src
         .get("changelog")
@@ -942,7 +948,8 @@ impl AntiTspuUpdater {
                                             d.insert(idx);
                                             (
                                                 d.len(),
-                                                d.len().is_multiple_of(8) || d.len() == total_chunks,
+                                                d.len().is_multiple_of(8)
+                                                    || d.len() == total_chunks,
                                             )
                                         };
                                         if should_save {
@@ -1008,7 +1015,9 @@ impl AntiTspuUpdater {
         while let Some(joined) = join_set.join_next().await {
             let res = match joined {
                 Ok(r) => r,
-                Err(e) => Err(CoreError::Network(format!("updater worker join error: {e}"))),
+                Err(e) => Err(CoreError::Network(format!(
+                    "updater worker join error: {e}"
+                ))),
             };
             if let Err(err) = res {
                 cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -1385,10 +1394,7 @@ mod tests {
         assert_eq!(mf.version, "1.4.19");
         assert_eq!(mf.size, Some(99_414_933));
         assert_eq!(mf.notes.as_deref(), Some("Windows 1.4.19"));
-        assert_eq!(
-            mf.file_name.as_deref(),
-            Some("AstraNexus-Setup-1.4.19.exe")
-        );
+        assert_eq!(mf.file_name.as_deref(), Some("AstraNexus-Setup-1.4.19.exe"));
         // MUST NOT fall back to root Android sha256!
         assert_eq!(mf.setup_sha256, None);
 

@@ -2155,7 +2155,8 @@ impl AstraSessionEngine {
                     now_ms: now,
                 },
             );
-            st.outbox.retain(|o| o.client_temp_id != item.client_temp_id);
+            st.outbox
+                .retain(|o| o.client_temp_id != item.client_temp_id);
             effs
         };
         self.apply_effects(effs).await;
@@ -2857,7 +2858,8 @@ mod tests {
                     let mut buf = [0u8; 2048];
                     let _ = sock.read(&mut buf).await;
                     h.fetch_add(1, Ordering::SeqCst);
-                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                     let _ = sock.write_all(resp.as_bytes()).await;
                 });
             }

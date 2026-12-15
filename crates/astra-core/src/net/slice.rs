@@ -130,9 +130,7 @@ pub async fn reassemble_sliced_response(
     let mut total_written = first_chunk.len();
 
     // Prime up to `SLICE_WORKERS` tasks and dynamically feed the JoinSet so fatal 4xx aborts immediately!
-    let spawn_one = |join_set: &mut SliceChunkJoinSet,
-                     off: usize,
-                     expected_len: usize| {
+    let spawn_one = |join_set: &mut SliceChunkJoinSet, off: usize, expected_len: usize| {
         let sem_c = sem.clone();
         let cancel_c = cancel.clone();
         let cli = ephemeral_client.clone();

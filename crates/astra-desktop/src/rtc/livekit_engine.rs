@@ -439,11 +439,8 @@ impl VoiceEngine for LiveKitVoiceEngine {
                         // Stop & clean any active video/screen renderers for the departing peer.
                         let removed: Vec<(String, VideoTrackKind, Arc<AtomicBool>)> = {
                             let mut map = active_video_stoppers.lock();
-                            let keys: Vec<(String, VideoTrackKind)> = map
-                                .keys()
-                                .filter(|(pid, _)| pid == &id)
-                                .cloned()
-                                .collect();
+                            let keys: Vec<(String, VideoTrackKind)> =
+                                map.keys().filter(|(pid, _)| pid == &id).cloned().collect();
                             keys.into_iter()
                                 .filter_map(|k| map.remove(&k).map(|f| (k.0, k.1, f)))
                                 .collect()
@@ -590,8 +587,9 @@ impl VoiceEngine for LiveKitVoiceEngine {
                                 TrackSource::Screenshare => VideoTrackKind::ScreenShare,
                                 _ => VideoTrackKind::Camera,
                             };
-                            if let Some(flag) =
-                                active_video_stoppers.lock().remove(&(identity.clone(), kind))
+                            if let Some(flag) = active_video_stoppers
+                                .lock()
+                                .remove(&(identity.clone(), kind))
                             {
                                 flag.store(true, Ordering::SeqCst);
                             }
@@ -621,11 +619,12 @@ impl VoiceEngine for LiveKitVoiceEngine {
             // cpal mic/speaker streams, WGC capture + yellow border, WASAPI Loopback, and JWT refresh!).
             if unexpected_disconnect || !stop_ev.load(Ordering::Relaxed) {
                 stop_ev.store(true, Ordering::SeqCst);
-                let leftover: Vec<(String, VideoTrackKind, Arc<AtomicBool>)> = active_video_stoppers
-                    .lock()
-                    .drain()
-                    .map(|((id, k), f)| (id, k, f))
-                    .collect();
+                let leftover: Vec<(String, VideoTrackKind, Arc<AtomicBool>)> =
+                    active_video_stoppers
+                        .lock()
+                        .drain()
+                        .map(|((id, k), f)| (id, k, f))
+                        .collect();
                 for (id, kind, flag) in leftover {
                     flag.store(true, Ordering::SeqCst);
                     let _ = ev_tx.send(VoiceEngineEvent::VideoTrackClosed { identity: id, kind });
@@ -946,7 +945,10 @@ fn spawn_windows_wgc_pump(
                     let mut last_sent = Instant::now() - Duration::from_millis(40);
                     while !stop_flag.load(Ordering::Relaxed)
                         && !local_stop_t.load(Ordering::Relaxed)
-                        && matches!(stop_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+                        && matches!(
+                            stop_rx.try_recv(),
+                            Err(std::sync::mpsc::TryRecvError::Empty)
+                        )
                     {
                         match frame_rx.recv_timeout(Duration::from_millis(25)) {
                             Ok(mut frame) => {
@@ -1037,7 +1039,10 @@ fn spawn_windows_wasapi_loopback_pump(
         .spawn(move || {
             let mut accum: Vec<i16> = Vec::with_capacity(1920);
             while !stop_flag.load(Ordering::Relaxed)
-                && matches!(stop_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+                && matches!(
+                    stop_rx.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                )
             {
                 match audio_rx.recv_timeout(Duration::from_millis(15)) {
                     Ok(chunk) => {

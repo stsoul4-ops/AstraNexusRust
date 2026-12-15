@@ -1,8 +1,10 @@
 use url::Url;
 
-pub const APP_VERSION_NAME: &str = "2.0.1";
+/// Semantic version synchronized automatically with `[workspace.package].version` in `Cargo.toml`.
+pub const APP_VERSION_NAME: &str = env!("CARGO_PKG_VERSION");
+/// Monotonic integer version code — bump alongside `[workspace.package].version` in `Cargo.toml` on each release.
 pub const APP_VERSION_CODE: u32 = 46;
-pub const DEFAULT_USER_AGENT: &str = "AstraNexus-Rust/2.0.1";
+pub const DEFAULT_USER_AGENT: &str = concat!("AstraNexus-Rust/", env!("CARGO_PKG_VERSION"));
 
 pub const FALLBACK_TUNNEL_HOST: &str = "species-council-scholar-slip.trycloudflare.com";
 

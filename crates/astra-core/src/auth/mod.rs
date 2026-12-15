@@ -501,13 +501,11 @@ impl AuthManager {
             .flatten()
             .and_then(|raw| serde_json::from_str::<NexusUser>(&raw).ok())
             .map(|u| u.id);
-        let prev_origin = self
-            .store
-            .get_meta(META_KEY_ACTIVE_ORIGIN)
-            .ok()
-            .flatten();
+        let prev_origin = self.store.get_meta(META_KEY_ACTIVE_ORIGIN).ok().flatten();
         let cur_origin = self.http.active_origin();
-        if prev_user_id.as_deref().is_some_and(|prev| !prev.is_empty() && prev != user.id)
+        if prev_user_id
+            .as_deref()
+            .is_some_and(|prev| !prev.is_empty() && prev != user.id)
             || prev_origin
                 .as_deref()
                 .is_some_and(|prev| !prev.is_empty() && !prev.eq_ignore_ascii_case(&cur_origin))
@@ -968,9 +966,12 @@ mod tests {
 
     #[tokio::test]
     async fn restore_session_preserves_token_and_cache_on_captive_portal_html_401_403_and_empty_200()
-    {
+     {
         for (status, body) in [
-            (401u16, b"<html><body>Captive Portal Login</body></html>".to_vec()),
+            (
+                401u16,
+                b"<html><body>Captive Portal Login</body></html>".to_vec(),
+            ),
             (403u16, b"<html><body>WAF Blocked</body></html>".to_vec()),
             (200u16, b"{}".to_vec()),
         ] {
@@ -1007,9 +1008,9 @@ mod tests {
                     assert!(b.offline_cached);
                     assert_eq!(b.token, "tok_keep_me");
                 }
-                other => panic!(
-                    "expected offline Restored for captive status {status}, got {other:?}"
-                ),
+                other => {
+                    panic!("expected offline Restored for captive status {status}, got {other:?}")
+                }
             }
             assert_eq!(
                 secrets.get_secret(SECRET_KEY_AUTH_TOKEN).as_deref(),

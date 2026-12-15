@@ -47,7 +47,13 @@ impl WindowsGlobalHotkeyHook {
                 // Force creation of this thread's Win32 message queue BEFORE signaling readiness so
                 // an immediate `stop()` -> `PostThreadMessageW(tid, WM_QUIT)` can NEVER be lost!
                 let mut msg: MSG = std::mem::zeroed();
-                PeekMessageW(&mut msg, std::ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
+                PeekMessageW(
+                    &mut msg,
+                    std::ptr::null_mut(),
+                    WM_USER,
+                    WM_USER,
+                    PM_NOREMOVE,
+                );
 
                 let hook: HHOOK = SetWindowsHookExW(
                     WH_KEYBOARD_LL,

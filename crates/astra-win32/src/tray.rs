@@ -50,7 +50,13 @@ impl WindowsTrayController {
                 // Force creation of Win32 message queue before signaling ready.
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
                 unsafe {
-                    PeekMessageW(&mut msg, std::ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
+                    PeekMessageW(
+                        &mut msg,
+                        std::ptr::null_mut(),
+                        WM_USER,
+                        WM_USER,
+                        PM_NOREMOVE,
+                    );
                 }
 
                 let menu = Menu::new();

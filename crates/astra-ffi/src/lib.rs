@@ -646,10 +646,7 @@ impl AstraCoreHandle {
         let capped_for_meta = res.route_16k_capped;
         let _ = tokio::task::spawn_blocking(move || {
             let _ = store.set_meta("active_origin", &origin_for_meta);
-            let _ = store.set_meta(
-                "route_16k_capped",
-                if capped_for_meta { "1" } else { "0" },
-            );
+            let _ = store.set_meta("route_16k_capped", if capped_for_meta { "1" } else { "0" });
         })
         .await;
         self.emit_event(FfiCoreEvent::TransportUpdated {

@@ -283,7 +283,9 @@ impl AstraWorkspaceView {
                         // Coalesce into latest-frame slot so paused/minimized UI never queues >1 frame/track!
                         video_slot.lock().insert((identity, kind), frame);
                         if !video_wake.swap(true, Ordering::AcqRel) {
-                            let _ = voice_tx.send(DesktopCoreEvent::VoiceVideoFramesPending).await;
+                            let _ = voice_tx
+                                .send(DesktopCoreEvent::VoiceVideoFramesPending)
+                                .await;
                         }
                     }
                     Ok(VoiceEngineEvent::VideoTrackClosed { identity, kind }) => {

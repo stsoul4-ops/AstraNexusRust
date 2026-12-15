@@ -96,8 +96,7 @@ impl Resolve for AstraDnsResolver {
             }
 
             // OS DNS failed or returned only FakeIP/private addresses (e.g. stale 198.18.0.0/15 after VPN off)
-            if let Ok(doh_ips) =
-                resolve_host_doh(&doh_client, &host, Duration::from_secs(4)).await
+            if let Ok(doh_ips) = resolve_host_doh(&doh_client, &host, Duration::from_secs(4)).await
                 && !doh_ips.is_empty()
             {
                 let addrs: Addrs = Box::new(doh_ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));

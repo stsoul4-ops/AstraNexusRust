@@ -174,6 +174,136 @@ fn atomic_write_private_json(path: &Path, map: &HashMap<String, String>) -> Resu
     Ok(())
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WINDOWS_PORTABLE_UPDATE_SCRIPT: &str = concat!(
+    "@echo off\r\n",
+    "setlocal DisableDelayedExpansion\r\n",
+    "chcp 65001 >nul 2>&1\r\n",
+    "\r\n",
+    "set \"OLD_PID=%~1\"\r\n",
+    "set \"TARGET=%~2\"\r\n",
+    "set \"SOURCE=%~3\"\r\n",
+    "set \"BACKUP=%~2.bak\"\r\n",
+    "\r\n",
+    "if \"%OLD_PID%\"==\"\" goto :cleanup\r\n",
+    "if \"%TARGET%\"==\"\" goto :cleanup\r\n",
+    "if \"%SOURCE%\"==\"\" goto :cleanup\r\n",
+    "if not exist \"%SOURCE%\" goto :cleanup\r\n",
+    "\r\n",
+    "set /a WAIT_TRIES=0\r\n",
+    ":wait_pid\r\n",
+    "tasklist /FI \"PID eq %OLD_PID%\" /FO CSV /NH 2>nul | find \",\"\"%OLD_PID%\"\",\" >nul\r\n",
+    "if errorlevel 1 goto :replace_init\r\n",
+    "set /a WAIT_TRIES+=1\r\n",
+    "if %WAIT_TRIES% GEQ 30 goto :replace_init\r\n",
+    "ping -n 2 127.0.0.1 >nul 2>&1\r\n",
+    "goto :wait_pid\r\n",
+    "\r\n",
+    ":replace_init\r\n",
+    "set /a COPY_TRIES=0\r\n",
+    ":try_replace\r\n",
+    "if exist \"%BACKUP%\" del /F /Q \"%BACKUP%\" >nul 2>&1\r\n",
+    "if exist \"%TARGET%\" move /Y \"%TARGET%\" \"%BACKUP%\" >nul 2>&1\r\n",
+    "if exist \"%TARGET%\" goto :retry_replace\r\n",
+    "copy /B /Y \"%SOURCE%\" \"%TARGET%\" >nul 2>&1\r\n",
+    "if errorlevel 1 goto :restore_and_retry\r\n",
+    "if not exist \"%TARGET%\" goto :restore_and_retry\r\n",
+    "del /F /Q \"%SOURCE%\" >nul 2>&1\r\n",
+    "del /F /Q \"%BACKUP%\" >nul 2>&1\r\n",
+    "cd /D \"%~dp2\" >nul 2>&1\r\n",
+    "start \"\" \"%TARGET%\"\r\n",
+    "goto :cleanup\r\n",
+    "\r\n",
+    ":restore_and_retry\r\n",
+    "if exist \"%BACKUP%\" if not exist \"%TARGET%\" move /Y \"%BACKUP%\" \"%TARGET%\" >nul 2>&1\r\n",
+    ":retry_replace\r\n",
+    "set /a COPY_TRIES+=1\r\n",
+    "if %COPY_TRIES% GEQ 20 goto :fallback_launch\r\n",
+    "ping -n 2 127.0.0.1 >nul 2>&1\r\n",
+    "goto :try_replace\r\n",
+    "\r\n",
+    ":fallback_launch\r\n",
+    "if exist \"%BACKUP%\" if not exist \"%TARGET%\" move /Y \"%BACKUP%\" \"%TARGET%\" >nul 2>&1\r\n",
+    "if exist \"%SOURCE%\" start \"\" \"%SOURCE%\"\r\n",
+    ":cleanup\r\n",
+    "(goto) 2>nul & del /F /Q \"%~f0\" >nul 2>&1\r\n",
+);
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_windows_setup_installer(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().starts_with("astranexus-setup-"))
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn verify_windows_pe_executable(path: &Path) -> Result<(), String> {
+    use std::io::Read;
+
+    if !path.is_file() {
+        return Err(format!("Файл обновления не найден: {}", path.display()));
+    }
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return Err(format!(
+            "Файл обновления не является .exe: {}",
+            path.display()
+        ));
+    }
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("Не удалось открыть файл обновления: {e}"))?;
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic)
+        .map_err(|e| format!("Не удалось прочитать заголовок PE: {e}"))?;
+    if &magic != b"MZ" {
+        return Err("Файл обновления не имеет валидного заголовка PE (MZ)".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn sanitize_windows_cmd_path(path: &Path) -> Result<String, String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| "Путь к файлу обновления содержит недопустимый UTF-8".to_string())?;
+    let clean = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+    };
+    if clean.is_empty()
+        || clean.contains('"')
+        || clean.contains('%')
+        || clean.contains('\r')
+        || clean.contains('\n')
+        || clean.contains('\0')
+    {
+        return Err("Путь к файлу обновления содержит недопустимые символы".to_string());
+    }
+    Ok(clean)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn build_windows_self_update_raw_arg(
+    script_path: &Path,
+    pid: u32,
+    current_exe: &Path,
+    installer_path: &Path,
+) -> Result<String, String> {
+    let script = sanitize_windows_cmd_path(script_path)?;
+    let target = sanitize_windows_cmd_path(current_exe)?;
+    let source = sanitize_windows_cmd_path(installer_path)?;
+    if target.eq_ignore_ascii_case(&source) {
+        return Err("Файл обновления совпадает с текущим исполняемым файлом".to_string());
+    }
+    Ok(format!(
+        "\"\"{script}\" \"{pid}\" \"{target}\" \"{source}\"\""
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,5 +328,63 @@ mod tests {
         delete_dev_secret_file(&tmp_file, "tok").unwrap();
         assert!(read_dev_secret_file(&tmp_file, "tok").is_none());
         let _ = std::fs::remove_file(&tmp_file);
+    }
+
+    #[test]
+    fn builds_safe_windows_portable_self_update_command_and_checks_pe() {
+        assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains("\r\n"));
+        assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains("chcp 65001"));
+        assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains("tasklist /FI \"PID eq %OLD_PID%\""));
+        assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains("copy /B /Y \"%SOURCE%\" \"%TARGET%\""));
+        assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains("del /F /Q \"%~f0\""));
+
+        assert!(is_windows_setup_installer(Path::new(
+            "AstraNexus-Setup-2.0.2.exe"
+        )));
+        assert!(!is_windows_setup_installer(Path::new(
+            "AstraNexus-Portable-2.0.2.exe"
+        )));
+
+        assert_eq!(
+            sanitize_windows_cmd_path(Path::new(r"\\?\C:\Apps\Astra Nexus\Astra.exe")).unwrap(),
+            r"C:\Apps\Astra Nexus\Astra.exe"
+        );
+        assert_eq!(
+            sanitize_windows_cmd_path(Path::new(r"\\?\UNC\files\share\Astra.exe")).unwrap(),
+            r"\\files\share\Astra.exe"
+        );
+        assert!(sanitize_windows_cmd_path(Path::new(r"C:\bad%path\a.exe")).is_err());
+        assert!(sanitize_windows_cmd_path(Path::new("C:\\bad\"path\\a.exe")).is_err());
+
+        let raw = build_windows_self_update_raw_arg(
+            Path::new(r"C:\Temp\astra_update.cmd"),
+            4242,
+            Path::new(r"\\?\C:\Users\Иван\AstraNexus-Portable-2.0.1.exe"),
+            Path::new(r"C:\Users\Иван\AppData\Roaming\AstraNexusRust\updates\AstraNexus-Portable-2.0.2.exe"),
+        )
+        .unwrap();
+        assert_eq!(
+            raw,
+            "\"\"C:\\Temp\\astra_update.cmd\" \"4242\" \"C:\\Users\\Иван\\AstraNexus-Portable-2.0.1.exe\" \"C:\\Users\\Иван\\AppData\\Roaming\\AstraNexusRust\\updates\\AstraNexus-Portable-2.0.2.exe\"\""
+        );
+        assert!(
+            build_windows_self_update_raw_arg(
+                Path::new(r"C:\Temp\astra_update.cmd"),
+                4242,
+                Path::new(r"C:\Apps\Astra.exe"),
+                Path::new(r"c:\apps\astra.exe"),
+            )
+            .is_err()
+        );
+
+        let tmp_pe = std::env::temp_dir().join(format!(
+            "astra_pe_test_{}.exe",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&tmp_pe, b"MZ\x90\x00test").unwrap();
+        assert!(verify_windows_pe_executable(&tmp_pe).is_ok());
+        std::fs::write(&tmp_pe, b"NOPE").unwrap();
+        assert!(verify_windows_pe_executable(&tmp_pe).is_err());
+        let _ = std::fs::remove_file(&tmp_pe);
     }
 }
