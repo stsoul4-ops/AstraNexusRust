@@ -65,9 +65,25 @@ pub enum CoreError {
     InvalidArgument(String),
 }
 
+fn sanitize_reqwest_error(err: reqwest::Error) -> String {
+    let sanitized_url = err.url().map(|u| {
+        let mut clean = u.clone();
+        clean.set_query(None);
+        clean.set_fragment(None);
+        let _ = clean.set_password(None);
+        let _ = clean.set_username("");
+        clean.to_string()
+    });
+    let base = err.without_url().to_string();
+    match sanitized_url {
+        Some(u) => format!("{base} for url ({u})"),
+        None => base,
+    }
+}
+
 impl From<reqwest::Error> for CoreError {
     fn from(err: reqwest::Error) -> Self {
-        Self::Network(err.to_string())
+        Self::Network(sanitize_reqwest_error(err))
     }
 }
 

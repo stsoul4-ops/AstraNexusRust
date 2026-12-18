@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::config::{
     HEADER_ASTRA_VIEW_ONCE, HEADER_MIME_TYPE, HEADER_TOTAL_SIZE, MAX_UPLOAD_BYTES,
@@ -150,7 +151,8 @@ pub async fn download_media_chunked(
     };
 
     let shared_buf = Arc::new(tokio::sync::Mutex::new(buffer));
-    let mut handles = Vec::with_capacity(workers);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut join_set: JoinSet<CoreResult<()>> = JoinSet::new();
 
     for _ in 0..workers {
         let p_cli = pooled_client.clone();
@@ -161,10 +163,14 @@ pub async fn download_media_chunked(
         let flag = step_down_flag.clone();
         let cursor = next_offset.clone();
         let out_buf = shared_buf.clone();
+        let cancel_c = cancel.clone();
 
-        handles.push(tokio::spawn(async move {
+        join_set.spawn(async move {
             loop {
-                let use_small = flag.load(Ordering::Relaxed);
+                if cancel_c.load(Ordering::Acquire) {
+                    break;
+                }
+                let use_small = flag.load(Ordering::Acquire);
                 let req_len = if use_small {
                     MEDIA_CHUNK_SIZE_ANTI_TSPU
                 } else {
@@ -178,20 +184,22 @@ pub async fn download_media_chunked(
                 let mut filled = 0usize;
 
                 while filled < expected {
-                    let cur_small = flag.load(Ordering::Relaxed);
-                    let sub_len = if cur_small {
-                        MEDIA_CHUNK_SIZE_ANTI_TSPU.min(expected - filled)
-                    } else {
-                        expected - filled
-                    };
+                    if cancel_c.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     let mut got = None;
                     let mut last_err = CoreError::Network("chunk retry exhausted".into());
                     for attempt in 0..5u32 {
-                        let c = if flag.load(Ordering::Relaxed) {
-                            &e_cli
+                        if cancel_c.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let cur_small = flag.load(Ordering::Acquire);
+                        let sub_len = if cur_small {
+                            MEDIA_CHUNK_SIZE_ANTI_TSPU.min(expected - filled)
                         } else {
-                            &p_cli
+                            expected - filled
                         };
+                        let c = if cur_small { &e_cli } else { &p_cli };
                         match fetch_single_media_chunk(
                             c,
                             &orig,
@@ -229,11 +237,11 @@ pub async fn download_media_chunked(
                                 continue;
                             }
                             Err(err) => {
-                                flag.store(true, Ordering::Relaxed);
+                                flag.store(true, Ordering::Release);
                                 last_err = err;
                             }
                         }
-                        if attempt < 4 {
+                        if attempt < 4 && !cancel_c.load(Ordering::Acquire) {
                             tokio::time::sleep(Duration::from_millis(120 * u64::from(attempt + 1)))
                                 .await;
                         }
@@ -249,12 +257,20 @@ pub async fn download_media_chunked(
                 }
             }
             Ok::<(), CoreError>(())
-        }));
+        });
     }
 
-    for h in handles {
-        h.await
-            .map_err(|e| CoreError::Network(format!("download worker panicked: {e}")))??;
+    while let Some(joined) = join_set.join_next().await {
+        let res = match joined {
+            Ok(inner) => inner,
+            Err(e) => Err(CoreError::Network(format!("download worker panicked: {e}"))),
+        };
+        if let Err(err) = res {
+            cancel.store(true, Ordering::Release);
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+            return Err(err);
+        }
     }
 
     let final_bytes = Arc::try_unwrap(shared_buf)
@@ -429,7 +445,8 @@ pub async fn upload_attachment_chunked(
     let data_arc: Arc<[u8]> = Arc::from(req.data);
     let cursor = Arc::new(AtomicUsize::new(0));
     let sem = Arc::new(Semaphore::new(UPLOAD_WORKERS));
-    let mut handles = Vec::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut join_set: JoinSet<CoreResult<()>> = JoinSet::new();
 
     for _ in 0..UPLOAD_WORKERS {
         let p_cli = pooled_client.clone();
@@ -441,15 +458,19 @@ pub async fn upload_attachment_chunked(
         let flag = step_down_flag.clone();
         let off_cursor = cursor.clone();
         let permit_sem = sem.clone();
+        let cancel_c = cancel.clone();
 
-        handles.push(tokio::spawn(async move {
+        join_set.spawn(async move {
             let _permit = permit_sem
                 .acquire_owned()
                 .await
                 .map_err(|e| CoreError::Network(e.to_string()))?;
 
             loop {
-                let use_small = flag.load(Ordering::Relaxed);
+                if cancel_c.load(Ordering::Acquire) {
+                    break;
+                }
+                let use_small = flag.load(Ordering::Acquire);
                 let chunk_len = if use_small {
                     UPLOAD_CHUNK_SIZE_ANTI_TSPU
                 } else {
@@ -463,38 +484,40 @@ pub async fn upload_attachment_chunked(
                 let mut pos = start;
 
                 while pos < end {
-                    let cur_small = flag.load(Ordering::Relaxed);
-                    let sub_len = if cur_small {
-                        UPLOAD_CHUNK_SIZE_ANTI_TSPU.min(end - pos)
-                    } else {
-                        end - pos
-                    };
-                    let slice = bytes_ref[pos..pos + sub_len].to_vec();
+                    if cancel_c.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     let encoded_upl = encode_query_component(&upl_id);
                     let url = format!(
                         "{base_owned}/api/chat/upload/chunk?uploadId={encoded_upl}&offset={pos}"
                     );
 
-                    let mut sent = false;
+                    let mut sent_len: Option<usize> = None;
                     let mut last_err = CoreError::Network("upload chunk failed".into());
                     for attempt in 0..5u32 {
-                        let cli = if flag.load(Ordering::Relaxed) {
-                            &e_cli
+                        if cancel_c.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let cur_small = flag.load(Ordering::Acquire);
+                        let sub_len = if cur_small {
+                            UPLOAD_CHUNK_SIZE_ANTI_TSPU.min(end - pos)
                         } else {
-                            &p_cli
+                            end - pos
                         };
+                        let cli = if cur_small { &e_cli } else { &p_cli };
+                        let slice = bytes_ref[pos..pos + sub_len].to_vec();
                         let send_res = cli
                             .post(&url)
                             .bearer_auth(&tok)
                             .header("Content-Type", "application/octet-stream")
                             .header("Connection", "close")
-                            .body(slice.clone())
+                            .body(slice)
                             .timeout(request_timeout)
                             .send()
                             .await;
                         match send_res {
                             Ok(resp) if resp.status().is_success() => {
-                                sent = true;
+                                sent_len = Some(sub_len);
                                 break;
                             }
                             Ok(resp) => {
@@ -518,33 +541,41 @@ pub async fn upload_attachment_chunked(
                                     };
                                     continue;
                                 }
-                                flag.store(true, Ordering::Relaxed);
+                                flag.store(true, Ordering::Release);
                                 last_err = CoreError::HttpStatus { status, body };
                             }
                             Err(err) => {
-                                flag.store(true, Ordering::Relaxed);
-                                last_err = CoreError::Network(err.to_string());
+                                flag.store(true, Ordering::Release);
+                                last_err = CoreError::from(err);
                             }
                         }
-                        if attempt < 4 {
+                        if attempt < 4 && !cancel_c.load(Ordering::Acquire) {
                             tokio::time::sleep(Duration::from_millis(120 * u64::from(attempt + 1)))
                                 .await;
                         }
                     }
 
-                    if !sent {
+                    let Some(advanced) = sent_len else {
                         return Err(last_err);
-                    }
-                    pos += sub_len;
+                    };
+                    pos += advanced;
                 }
             }
             Ok::<(), CoreError>(())
-        }));
+        });
     }
 
-    for h in handles {
-        h.await
-            .map_err(|e| CoreError::Network(format!("upload worker panicked: {e}")))??;
+    while let Some(joined) = join_set.join_next().await {
+        let res = match joined {
+            Ok(inner) => inner,
+            Err(e) => Err(CoreError::Network(format!("upload worker panicked: {e}"))),
+        };
+        if let Err(err) = res {
+            cancel.store(true, Ordering::Release);
+            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
+            return Err(err);
+        }
     }
 
     let complete_cli = if step_down_flag.load(Ordering::Relaxed) {

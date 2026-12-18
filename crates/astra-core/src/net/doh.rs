@@ -193,6 +193,9 @@ pub async fn resolve_host_doh(
     resolve_host_doh_with_endpoints(client, host, DOH_ENDPOINTS, timeout).await
 }
 
+const DOH_IPV4_GRACE_WINDOW: Duration = Duration::from_millis(800);
+const DOH_IPV6_GRACE_WINDOW: Duration = Duration::from_millis(150);
+
 pub async fn resolve_host_doh_with_endpoints(
     client: &reqwest::Client,
     host: &str,
@@ -207,49 +210,96 @@ pub async fn resolve_host_doh_with_endpoints(
         return Err(CoreError::Network("no DoH endpoints configured".into()));
     }
 
-    let mut futs = Vec::new();
+    let v4_fut = race_doh_qtype(client, clean_host, endpoints, "A", timeout);
+    let v6_fut = race_doh_qtype(client, clean_host, endpoints, "AAAA", timeout);
+    tokio::pin!(v4_fut);
+    tokio::pin!(v6_fut);
+
+    tokio::select! {
+        v4_res = &mut v4_fut => match v4_res {
+            Ok(v4) if !v4.is_empty() => {
+                let v6 = tokio::time::timeout(timeout.min(DOH_IPV6_GRACE_WINDOW), &mut v6_fut)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                Ok(merge_v4_first(v4, v6))
+            }
+            Ok(_) => v6_fut.await,
+            Err(v4_err) => match v6_fut.await {
+                Ok(v6) if !v6.is_empty() => Ok(v6),
+                _ => Err(v4_err),
+            },
+        },
+        v6_res = &mut v6_fut => match v6_res {
+            Ok(v6) if !v6.is_empty() => {
+                let v4 = tokio::time::timeout(timeout.min(DOH_IPV4_GRACE_WINDOW), &mut v4_fut)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                Ok(merge_v4_first(v4, v6))
+            }
+            Ok(_) => v4_fut.await,
+            Err(v6_err) => match v4_fut.await {
+                Ok(v4) if !v4.is_empty() => Ok(v4),
+                _ => Err(v6_err),
+            },
+        },
+    }
+}
+
+async fn race_doh_qtype(
+    client: &reqwest::Client,
+    clean_host: &str,
+    endpoints: &[&str],
+    qtype: &'static str,
+    timeout: Duration,
+) -> CoreResult<Vec<IpAddr>> {
+    let mut futs = Vec::with_capacity(endpoints.len());
     for &endpoint in endpoints {
-        for qtype in ["A", "AAAA"] {
-            let cli = client.clone();
-            let url = format!("{endpoint}?name={clean_host}&type={qtype}");
-            futs.push(Box::pin(async move {
-                let resp = cli
-                    .get(&url)
-                    .header("Accept", "application/dns-json")
-                    .timeout(timeout)
-                    .send()
-                    .await
-                    .map_err(|e| CoreError::Network(e.to_string()))?;
-                if !resp.status().is_success() {
-                    return Err(CoreError::HttpStatus {
-                        status: resp.status().as_u16(),
-                        body: String::new(),
-                    });
-                }
-                let parsed: DohJsonResponse = resp
-                    .json()
-                    .await
-                    .map_err(|e| CoreError::Serialization(e.to_string()))?;
-                if parsed.status != 0 {
-                    return Err(CoreError::Network(format!("DoH status {}", parsed.status)));
-                }
-                let ips: Vec<IpAddr> = parsed
-                    .answer
-                    .into_iter()
-                    .filter(|a| a.record_type == 1 || a.record_type == 28)
-                    .filter_map(|a| a.data.trim().parse::<IpAddr>().ok())
-                    .collect();
-                let public = filter_public_ips(ips);
-                if public.is_empty() {
-                    return Err(CoreError::Network("DoH returned no public IPs".into()));
-                }
-                Ok::<Vec<IpAddr>, CoreError>(public)
-            }));
-        }
+        let cli = client.clone();
+        let url = format!("{endpoint}?name={clean_host}&type={qtype}");
+        futs.push(Box::pin(async move {
+            let resp = cli
+                .get(&url)
+                .header("Accept", "application/dns-json")
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(CoreError::from)?;
+            if !resp.status().is_success() {
+                return Err(CoreError::HttpStatus {
+                    status: resp.status().as_u16(),
+                    body: String::new(),
+                });
+            }
+            let parsed: DohJsonResponse = resp
+                .json()
+                .await
+                .map_err(|e| CoreError::Serialization(e.to_string()))?;
+            if parsed.status != 0 {
+                return Err(CoreError::Network(format!("DoH status {}", parsed.status)));
+            }
+            let expected_type = if qtype == "A" { 1 } else { 28 };
+            let ips: Vec<IpAddr> = parsed
+                .answer
+                .into_iter()
+                .filter(|a| a.record_type == expected_type)
+                .filter_map(|a| a.data.trim().parse::<IpAddr>().ok())
+                .collect();
+            let public = filter_public_ips(ips);
+            if public.is_empty() {
+                return Err(CoreError::Network(format!(
+                    "DoH {qtype} returned no public IPs"
+                )));
+            }
+            Ok::<Vec<IpAddr>, CoreError>(public)
+        }));
     }
 
     let mut remaining = futs;
-    let mut last_err = CoreError::Network("all DoH queries failed".into());
+    let mut last_err = CoreError::Network(format!("all DoH {qtype} queries failed"));
     while !remaining.is_empty() {
         let (res, _idx, rest) = select_all(remaining).await;
         match res {
@@ -260,6 +310,16 @@ pub async fn resolve_host_doh_with_endpoints(
         remaining = rest;
     }
     Err(last_err)
+}
+
+fn merge_v4_first(v4: Vec<IpAddr>, v6: Vec<IpAddr>) -> Vec<IpAddr> {
+    let mut out = Vec::with_capacity(v4.len() + v6.len());
+    for ip in v4.into_iter().chain(v6) {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -288,5 +348,84 @@ mod tests {
                 "2a13:d201:3:8a::1".parse::<IpAddr>().unwrap(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn doh_prioritizes_ipv4_a_record_even_when_aaaa_responds_faster() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or_default();
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    let body = if path.contains("name=ipv6only.example") {
+                        if path.contains("type=AAAA") {
+                            r#"{"Status":0,"Answer":[{"type":28,"data":"2a13:d201:3:8a::1"}]}"#
+                        } else {
+                            r#"{"Status":0,"Answer":[]}"#
+                        }
+                    } else if path.contains("type=AAAA") {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        r#"{"Status":0,"Answer":[{"type":28,"data":"2a13:d201:3:8a::1"}]}"#
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        r#"{"Status":0,"Answer":[{"type":1,"data":"31.57.13.130"}]}"#
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let endpoint = format!("http://{addr}/dns-query");
+        let client = reqwest::Client::builder().http1_only().build().unwrap();
+
+        // Dual-stack host where AAAA arrives 40ms before A: must still include IPv4 and place it first!
+        let ips = resolve_host_doh_with_endpoints(
+            &client,
+            "arlekin.com.ru",
+            &[endpoint.as_str()],
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("dual-stack DoH must succeed");
+        let expected_v4: IpAddr = "31.57.13.130".parse().unwrap();
+        let expected_v6: IpAddr = "2a13:d201:3:8a::1".parse().unwrap();
+        assert!(
+            ips.contains(&expected_v4),
+            "DoH dropped IPv4 A record when AAAA arrived first: {ips:?}"
+        );
+        assert_eq!(
+            ips[0], expected_v4,
+            "IPv4 address must be ordered before IPv6: {ips:?}"
+        );
+        assert!(ips.contains(&expected_v6));
+
+        // IPv6-only host must still fall back to AAAA cleanly when A is empty
+        let v6_only = resolve_host_doh_with_endpoints(
+            &client,
+            "ipv6only.example",
+            &[endpoint.as_str()],
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("ipv6-only DoH must succeed");
+        assert_eq!(v6_only, vec![expected_v6]);
     }
 }

@@ -261,23 +261,53 @@ impl AstraHttpClient {
         include_auth: bool,
         extra_headers: &[(String, String)],
     ) -> CoreResult<RawHttpResponse> {
-        let (origin, token, use_anti_tspu) = {
+        let (state_origin, token, state_capped) = {
             let st = self.state.read();
             (
                 st.active_origin.clone(),
                 st.bearer_token.clone(),
-                st.route_16k_capped || is_port_443_or_cloudflare_url(&st.active_origin),
+                st.route_16k_capped,
             )
         };
-        let url = if path.starts_with("http://") || path.starts_with("https://") {
-            path.to_string()
-        } else {
-            let rel = if path.starts_with('/') {
-                path.to_string()
+        let (url, effective_origin, use_anti_tspu) =
+            if path.starts_with("http://") || path.starts_with("https://") {
+                let target_origin = url::Url::parse(path)
+                    .ok()
+                    .map(|u| u.origin().ascii_serialization())
+                    .filter(|o| o != "null")
+                    .unwrap_or_else(|| state_origin.clone());
+                let capped = state_capped || is_port_443_or_cloudflare_url(&target_origin);
+                (path.to_string(), target_origin, capped)
             } else {
-                format!("/{path}")
+                let rel = if path.starts_with('/') {
+                    path.to_string()
+                } else {
+                    format!("/{path}")
+                };
+                let capped = state_capped || is_port_443_or_cloudflare_url(&state_origin);
+                (format!("{state_origin}{rel}"), state_origin, capped)
             };
-            format!("{origin}{rel}")
+
+        let extra_bearer = extra_headers.iter().find_map(|(k, v)| {
+            if k.trim().eq_ignore_ascii_case("authorization") {
+                v.trim().split_once(' ').and_then(|(scheme, tok)| {
+                    scheme
+                        .eq_ignore_ascii_case("bearer")
+                        .then(|| tok.trim())
+                        .filter(|s| !s.is_empty())
+                })
+            } else {
+                None
+            }
+        });
+        let slice_bearer = if include_auth {
+            token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(extra_bearer)
+        } else {
+            extra_bearer
         };
 
         let client = if use_anti_tspu {
@@ -329,8 +359,8 @@ impl AstraHttpClient {
         {
             let reassembled = reassemble_sliced_response(
                 &self.ephemeral,
-                &origin,
-                if include_auth { token.as_deref() } else { None },
+                &effective_origin,
+                slice_bearer,
                 envelope,
                 self.timeout,
             )
@@ -338,7 +368,7 @@ impl AstraHttpClient {
             return Ok(RawHttpResponse {
                 status,
                 bytes: reassembled,
-                active_origin: origin,
+                active_origin: effective_origin,
                 via_slice: true,
                 retry_after,
                 content_type,
@@ -347,7 +377,7 @@ impl AstraHttpClient {
         Ok(RawHttpResponse {
             status,
             bytes,
-            active_origin: origin,
+            active_origin: effective_origin,
             via_slice: false,
             retry_after,
             content_type,
@@ -1586,5 +1616,484 @@ mod tests {
         assert!(is_trusted_fallback_tunnel_origin(
             "https://arlekin.com.ru:8443"
         ));
+    }
+
+    #[tokio::test]
+    async fn mid_transfer_anti_tspu_stepdown_recovers_download_and_uncapped_upload() {
+        // Media > 128 KB so chunk 0 succeeds at 128 KB and worker chunks must step down mid-transfer.
+        let media_bytes: Arc<Vec<u8>> = Arc::new(
+            (0..180_000usize)
+                .map(|i| ((i * 13 + 7) % 251) as u8)
+                .collect(),
+        );
+        let uploaded_buf = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+        let saw_large_upload_reject = Arc::new(AtomicBool::new(false));
+        let saw_large_dl_worker_reject = Arc::new(AtomicBool::new(false));
+
+        let mb = media_bytes.clone();
+        let ub = uploaded_buf.clone();
+        let up_rej = saw_large_upload_reject.clone();
+        let dl_rej = saw_large_dl_worker_reject.clone();
+
+        let origin = spawn_mock_server(move |_method, path, _hdrs, body| {
+            let mb = mb.clone();
+            let ub = ub.clone();
+            let up_rej = up_rej.clone();
+            let dl_rej = dl_rej.clone();
+            async move {
+                if path.starts_with("/api/media/chunk") {
+                    let u = url::Url::parse(&format!("http://localhost{path}")).unwrap();
+                    let off: usize = u
+                        .query_pairs()
+                        .find(|(k, _)| k == "offset")
+                        .unwrap()
+                        .1
+                        .parse()
+                        .unwrap();
+                    let len: usize = u
+                        .query_pairs()
+                        .find(|(k, _)| k == "len")
+                        .unwrap()
+                        .1
+                        .parse()
+                        .unwrap();
+                    // Allow probe chunk 0 (offset == 0) at 128 KB, then enforce 16 KB TSPU cap mid-transfer!
+                    if off > 0 && len > 16_000 {
+                        dl_rej.store(true, Ordering::SeqCst);
+                        return (502, vec![], b"mid-transfer tspu drop".to_vec());
+                    }
+                    let end = (off + len).min(mb.len());
+                    return (
+                        200,
+                        vec![
+                            ("X-Total-Size".into(), mb.len().to_string()),
+                            ("X-Mime-Type".into(), "application/octet-stream".into()),
+                        ],
+                        mb[off..end].to_vec(),
+                    );
+                }
+
+                if path == "/api/chat/upload/init" {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let total = v["totalSize"].as_u64().unwrap() as usize;
+                    *ub.lock().await = vec![0u8; total];
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true,"uploadId":"upl_stepdown","chunkSize":262144}"#.to_vec(),
+                    );
+                }
+
+                if path.starts_with("/api/chat/upload/chunk") {
+                    if body.len() > 16_000 {
+                        up_rej.store(true, Ordering::SeqCst);
+                        return (502, vec![], b"upload tspu drop".to_vec());
+                    }
+                    let u = url::Url::parse(&format!("http://localhost{path}")).unwrap();
+                    let off: usize = u
+                        .query_pairs()
+                        .find(|(k, _)| k == "offset")
+                        .unwrap()
+                        .1
+                        .parse()
+                        .unwrap();
+                    let mut guard = ub.lock().await;
+                    guard[off..off + body.len()].copy_from_slice(&body);
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true}"#.to_vec(),
+                    );
+                }
+
+                if path == "/api/chat/upload/complete" {
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"url":"/uploads/stepdown.bin"}"#.to_vec(),
+                    );
+                }
+                (404, vec![], b"404".to_vec())
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).expect("client");
+        client.set_bearer_token(Some("tok_stepdown".into()));
+        assert!(!client.is_route_16k_capped());
+
+        // 1. Download: probe chunk 0 succeeds at 128 KB, worker chunk must step down to 9.8 KB
+        let dl = client
+            .download_media("/uploads/big.bin", false)
+            .await
+            .expect("mid-transfer download step-down must succeed");
+        assert!(saw_large_dl_worker_reject.load(Ordering::SeqCst));
+        assert!(dl.used_anti_tspu_stepdown);
+        assert_eq!(dl.bytes, *media_bytes);
+
+        // 2. Upload: starts uncapped (route_16k_capped == false), first >16 KB chunk fails and must step down to 9.2 KB
+        let payload: Vec<u8> = (0..40_000usize)
+            .map(|i| ((i * 11 + 3) % 256) as u8)
+            .collect();
+        let att = client
+            .upload_attachment(ChunkedUploadRequest {
+                file_name: "big.bin",
+                mime_type: "application/octet-stream",
+                data: &payload,
+                view_once: false,
+            })
+            .await
+            .expect("uncapped upload must automatically step down to 9.2 KB");
+        assert!(saw_large_upload_reject.load(Ordering::SeqCst));
+        assert_eq!(att.url, "/uploads/stepdown.bin");
+        assert_eq!(*uploaded_buf.lock().await, payload);
+    }
+
+    #[tokio::test]
+    async fn chunked_download_and_upload_abort_remaining_workers_on_fatal_error() {
+        let dl_requests = Arc::new(AtomicUsize::new(0));
+        let up_requests = Arc::new(AtomicUsize::new(0));
+        let dl_total = 600_000usize; // ~62 anti-TSPU chunks
+
+        let dl_cnt = dl_requests.clone();
+        let up_cnt = up_requests.clone();
+
+        let origin = spawn_mock_server(move |_method, path, _hdrs, _body| {
+            let dl_cnt = dl_cnt.clone();
+            let up_cnt = up_cnt.clone();
+            async move {
+                if path.starts_with("/api/media/chunk") {
+                    let u = url::Url::parse(&format!("http://localhost{path}")).unwrap();
+                    let off: usize = u
+                        .query_pairs()
+                        .find(|(k, _)| k == "offset")
+                        .unwrap()
+                        .1
+                        .parse()
+                        .unwrap();
+                    let len: usize = u
+                        .query_pairs()
+                        .find(|(k, _)| k == "len")
+                        .unwrap()
+                        .1
+                        .parse()
+                        .unwrap();
+                    if off == 0 {
+                        let end = len.min(dl_total);
+                        return (
+                            200,
+                            vec![
+                                ("X-Total-Size".into(), dl_total.to_string()),
+                                ("X-Mime-Type".into(), "application/octet-stream".into()),
+                            ],
+                            vec![0xAA; end],
+                        );
+                    }
+                    dl_cnt.fetch_add(1, Ordering::SeqCst);
+                    if off == 9_800 {
+                        return (404, vec![], b"missing chunk".to_vec());
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let end = (off + len).min(dl_total);
+                    return (
+                        200,
+                        vec![("X-Total-Size".into(), dl_total.to_string())],
+                        vec![0xBB; end - off],
+                    );
+                }
+
+                if path == "/api/chat/upload/init" {
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true,"uploadId":"upl_abort","chunkSize":262144}"#.to_vec(),
+                    );
+                }
+
+                if path.starts_with("/api/chat/upload/chunk") {
+                    let u = url::Url::parse(&format!("http://localhost{path}")).unwrap();
+                    let off: usize = u
+                        .query_pairs()
+                        .find(|(k, _)| k == "offset")
+                        .unwrap()
+                        .1
+                        .parse()
+                        .unwrap();
+                    up_cnt.fetch_add(1, Ordering::SeqCst);
+                    if off == 0 {
+                        return (403, vec![], b"forbidden upload".to_vec());
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true}"#.to_vec(),
+                    );
+                }
+
+                (404, vec![], b"404".to_vec())
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).expect("client");
+        client.set_bearer_token(Some("tok_abort".into()));
+        client.set_route_16k_capped(true);
+
+        // 1. Download: fatal 404 on chunk 1 must abort sibling workers instead of fetching all ~62 chunks
+        let dl_err = client
+            .download_media("/uploads/abort_test.bin", false)
+            .await
+            .expect_err("download must fail with 404");
+        assert!(matches!(dl_err, CoreError::HttpStatus { status: 404, .. }));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let dl_settled = dl_requests.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        let dl_after = dl_requests.load(Ordering::SeqCst);
+        assert_eq!(
+            dl_settled, dl_after,
+            "detached download workers kept issuing requests after fatal error"
+        );
+        assert!(
+            dl_after <= 12,
+            "expected aborted download workers to stop early, got {dl_after} requests"
+        );
+
+        // 2. Upload: fatal 403 on chunk 0 must abort sibling workers instead of uploading all ~44 chunks
+        let payload = vec![0x55u8; 400_000];
+        let up_err = client
+            .upload_attachment(ChunkedUploadRequest {
+                file_name: "abort.bin",
+                mime_type: "application/octet-stream",
+                data: &payload,
+                view_once: false,
+            })
+            .await
+            .expect_err("upload must fail with 403");
+        assert!(matches!(up_err, CoreError::HttpStatus { status: 403, .. }));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let up_settled = up_requests.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        let up_after = up_requests.load(Ordering::SeqCst);
+        assert_eq!(
+            up_settled, up_after,
+            "detached upload workers kept issuing requests after fatal error"
+        );
+        assert!(
+            up_after <= 10,
+            "expected aborted upload workers to stop early, got {up_after} requests"
+        );
+    }
+
+    #[tokio::test]
+    async fn slice_reassembly_forwards_extra_bearer_and_uses_target_url_origin() {
+        // 1. Verify-session returns a SlicedEnvelope and requires the exact Authorization: Bearer header on /api/slice
+        let verify_full = serde_json::to_vec(&json!({
+            "success": true,
+            "user": {
+                "id": "usr_slice_auth",
+                "username": "alice",
+                "displayName": "Alice",
+                "avatar": "🦊",
+                "role": "user",
+                "pinnedChannelIds": (0..120).map(|i| format!("ch_{i:04}")).collect::<Vec<_>>()
+            }
+        }))
+        .unwrap();
+        let verify_full_arc = Arc::new(verify_full);
+
+        let verify_arc_c = verify_full_arc.clone();
+        let active_hit_for_manifest_slice = Arc::new(AtomicBool::new(false));
+        let active_hit_c = active_hit_for_manifest_slice.clone();
+
+        let active_origin = spawn_mock_server(move |_method, path, hdrs, _body| {
+            let full = verify_arc_c.clone();
+            let hit = active_hit_c.clone();
+            async move {
+                let auth = hdrs
+                    .iter()
+                    .find(|(k, _)| k == "authorization")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                if path == "/api/auth/verify-session" {
+                    if auth != "Bearer tok_verify_slice" {
+                        return (401, vec![], br#"{"error":"missing auth"}"#.to_vec());
+                    }
+                    let first = &full[..128];
+                    let env = json!({
+                        "__astraSliced": true,
+                        "sliceId": "slc_verify",
+                        "totalBytes": full.len(),
+                        "sliceLen": 512,
+                        "nextOffset": first.len(),
+                        "chunkB64": encode_base64(first),
+                    });
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&env).unwrap(),
+                    );
+                }
+                if path.starts_with("/api/slice") {
+                    if path.contains("slc_manifest") {
+                        hit.store(true, Ordering::SeqCst);
+                        return (404, vec![], br#"{"error":"wrong origin"}"#.to_vec());
+                    }
+                    if auth != "Bearer tok_verify_slice" {
+                        return (403, vec![], br#"{"error":"slice auth mismatch"}"#.to_vec());
+                    }
+                    let u = url::Url::parse(&format!("http://localhost{path}")).unwrap();
+                    let off: usize = u
+                        .query_pairs()
+                        .find(|(k, _)| k == "offset")
+                        .unwrap()
+                        .1
+                        .parse()
+                        .unwrap();
+                    let len: usize = u
+                        .query_pairs()
+                        .find(|(k, _)| k == "len")
+                        .unwrap()
+                        .1
+                        .parse()
+                        .unwrap();
+                    let end = (off + len).min(full.len());
+                    let resp = json!({
+                        "ok": true,
+                        "offset": off,
+                        "totalBytes": full.len(),
+                        "chunkB64": encode_base64(&full[off..end]),
+                    });
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&resp).unwrap(),
+                    );
+                }
+                (404, vec![], b"not found".to_vec())
+            }
+        })
+        .await;
+
+        // 2. Separate static origin serving /api/app-versions as a SlicedEnvelope
+        let manifest_full = serde_json::to_vec(&json!({
+            "windows": {
+                "version": "2.9.9",
+                "versionCode": 99,
+                "url": "/uploads/win/Astra.exe",
+                "sha256": "deadbeef",
+                "notes": "x".repeat(1200)
+            }
+        }))
+        .unwrap();
+        let manifest_arc = Arc::new(manifest_full);
+        let manifest_c = manifest_arc.clone();
+
+        let static_origin = spawn_mock_server(move |_method, path, _hdrs, _body| {
+            let full = manifest_c.clone();
+            async move {
+                if path == "/api/app-versions" {
+                    let first = &full[..128];
+                    let env = json!({
+                        "__astraSliced": true,
+                        "sliceId": "slc_manifest",
+                        "totalBytes": full.len(),
+                        "sliceLen": 512,
+                        "nextOffset": first.len(),
+                        "chunkB64": encode_base64(first),
+                    });
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&env).unwrap(),
+                    );
+                }
+                if path.starts_with("/api/slice") {
+                    let u = url::Url::parse(&format!("http://localhost{path}")).unwrap();
+                    let off: usize = u
+                        .query_pairs()
+                        .find(|(k, _)| k == "offset")
+                        .unwrap()
+                        .1
+                        .parse()
+                        .unwrap();
+                    let len: usize = u
+                        .query_pairs()
+                        .find(|(k, _)| k == "len")
+                        .unwrap()
+                        .1
+                        .parse()
+                        .unwrap();
+                    let end = (off + len).min(full.len());
+                    let resp = json!({
+                        "ok": true,
+                        "offset": off,
+                        "totalBytes": full.len(),
+                        "chunkB64": encode_base64(&full[off..end]),
+                    });
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&resp).unwrap(),
+                    );
+                }
+                (404, vec![], b"not found".to_vec())
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&active_origin).expect("client");
+        client.set_route_16k_capped(true);
+        // Note: client.bearer_token() is None (just like startup restore_session -> verify_session_strict)
+        match client.verify_session_strict("tok_verify_slice").await {
+            VerifySessionStrictResult::Valid { user, .. } => {
+                assert_eq!(user.id, "usr_slice_auth");
+            }
+            other => panic!("expected Valid on sliced verify-session, got {other:?}"),
+        }
+
+        let manifest = client
+            .fetch_app_versions_authoritative(&static_origin)
+            .await
+            .expect(
+                "sliced manifest from distinct static origin must reassemble from static_origin",
+            );
+        assert!(!active_hit_for_manifest_slice.load(Ordering::SeqCst));
+        assert_eq!(manifest.windows.unwrap().version, "2.9.9");
+    }
+
+    #[tokio::test]
+    async fn qr_poll_network_error_never_leaks_secret_or_token_query_params() {
+        // Bind and immediately drop a loopback listener to obtain a deterministically closed port.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed_addr = listener.local_addr().expect("addr");
+        drop(listener);
+
+        let origin = format!("http://{closed_addr}");
+        let client = AstraHttpClient::new(&origin).expect("client");
+
+        let err1 = client
+            .poll_qr_login("qr_public_id", "top_secret_qr_val_999")
+            .await
+            .expect_err("poll against closed port must fail");
+        let msg1 = err1.to_string();
+        assert!(
+            !msg1.contains("top_secret_qr_val_999"),
+            "QR secret leaked into error string: {msg1}"
+        );
+        assert!(
+            !msg1.contains("secret="),
+            "query string leaked into error string: {msg1}"
+        );
+
+        let err2 = client
+            .poll_qr_login("legacy_secret_qr_tok_888", "")
+            .await
+            .expect_err("legacy poll against closed port must fail");
+        let msg2 = err2.to_string();
+        assert!(
+            !msg2.contains("legacy_secret_qr_tok_888"),
+            "QR legacy token leaked into error string: {msg2}"
+        );
     }
 }
