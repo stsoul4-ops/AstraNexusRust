@@ -339,12 +339,18 @@ impl LocalStore {
                 ],
             )?;
 
-            // FTS5 index invariant: NEVER index E2EE or View-Once messages!
+            // FTS5 index invariant: NEVER index E2EE, View-Once, or unacked optimistic `tmp_` messages!
             tx.execute(
                 "DELETE FROM messages_fts WHERE message_id = ?1",
                 params![clean.id],
             )?;
-            if is_e2ee == 0 && is_view_once == 0 && !indexed_text.trim().is_empty() {
+            let is_unacked_optimistic =
+                clean.id.starts_with("tmp_") || clean.delivery_state.is_some();
+            if is_e2ee == 0
+                && is_view_once == 0
+                && !is_unacked_optimistic
+                && !indexed_text.trim().is_empty()
+            {
                 tx.execute(
                     "INSERT INTO messages_fts(message_id, channel_id, text) VALUES (?1, ?2, ?3)",
                     params![clean.id, canon_ch, indexed_text],
@@ -627,6 +633,16 @@ impl LocalStore {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn has_outbox_item(&self, client_temp_id: &str) -> CoreResult<bool> {
+        let conn = self.conn.lock();
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE client_temp_id = ?1)",
+            params![client_temp_id],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
     }
 
     pub fn remove_outbox(&self, client_temp_id: &str) -> CoreResult<()> {
@@ -938,7 +954,7 @@ fn sanitize_fts_query(raw: &str) -> String {
             if clean.is_empty() {
                 None
             } else {
-                Some(format!("{clean}*"))
+                Some(format!("\"{clean}\"*"))
             }
         })
         .collect();
@@ -1130,5 +1146,34 @@ mod tests {
             .unwrap();
         assert!(!st3.key_changed);
         assert!(st3.verified);
+    }
+
+    #[test]
+    fn fts5_search_handles_uppercase_boolean_keywords_safely() {
+        let store = LocalStore::open_in_memory().expect("open memory db");
+        store
+            .upsert_message(&NexusMessage {
+                id: "m_kw".into(),
+                channel_id: "general".into(),
+                user_id: "usr_1".into(),
+                text: "HTTP NOT FOUND OR AND NEAR test".into(),
+                timestamp: 1000,
+                ..Default::default()
+            })
+            .unwrap();
+
+        for q in ["NOT", "NOT FOUND", "OR", "AND", "HTTP OR", "NEAR"] {
+            let hits_global = store
+                .search_messages_fts(q, None, 10)
+                .unwrap_or_else(|e| panic!("global FTS5 query {q:?} failed: {e}"));
+            assert_eq!(hits_global.len(), 1, "global query {q:?} must match");
+            assert_eq!(hits_global[0].id, "m_kw");
+
+            let hits_ch = store
+                .search_messages_fts(q, Some("general"), 10)
+                .unwrap_or_else(|e| panic!("channel FTS5 query {q:?} failed: {e}"));
+            assert_eq!(hits_ch.len(), 1, "channel query {q:?} must match");
+            assert_eq!(hits_ch[0].id, "m_kw");
+        }
     }
 }

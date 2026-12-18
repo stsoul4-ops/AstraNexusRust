@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -403,6 +403,11 @@ impl AstraSessionEngine {
             );
         }
 
+        let safe_reply = if is_e2ee {
+            scrub_reply_for_e2ee(reply_to)
+        } else {
+            reply_to
+        };
         let wire_preview = if is_e2ee {
             "🔒 Зашифрованное сообщение".to_string()
         } else {
@@ -412,7 +417,7 @@ impl AstraSessionEngine {
             channel_id: canon.clone(),
             text: wire_preview,
             client_temp_id: Some(temp_id.clone()),
-            reply_to: reply_to.clone(),
+            reply_to: safe_reply.clone(),
             internal_requires_e2ee: if is_e2ee { Some(true) } else { None },
             ..Default::default()
         })?;
@@ -428,7 +433,7 @@ impl AstraSessionEngine {
                     payload_json,
                     timestamp_ms: now,
                     is_e2ee,
-                    reply_to,
+                    reply_to: safe_reply,
                 },
             )
         };
@@ -538,6 +543,11 @@ impl AstraSessionEngine {
             caption.trim().to_string()
         };
 
+        let safe_reply = if is_e2ee {
+            scrub_reply_for_e2ee(reply_to)
+        } else {
+            reply_to
+        };
         let wire_req = SendMessageRequest {
             channel_id: canon.clone(),
             text: if is_e2ee {
@@ -547,7 +557,7 @@ impl AstraSessionEngine {
             },
             client_temp_id: Some(temp_id.clone()),
             attachment: Some(uploaded_att),
-            reply_to: reply_to.clone(),
+            reply_to: safe_reply.clone(),
             internal_requires_e2ee: if is_e2ee { Some(true) } else { None },
             ..Default::default()
         };
@@ -564,7 +574,7 @@ impl AstraSessionEngine {
                     payload_json,
                     timestamp_ms: now,
                     is_e2ee,
-                    reply_to,
+                    reply_to: safe_reply,
                 },
             )
         };
@@ -1968,13 +1978,26 @@ impl AstraSessionEngine {
             Err(_) => return,
         };
         let now = unix_now_ms();
+        let mut blocked_channels: HashSet<String> = HashSet::new();
 
         for item in items {
-            if item.retry_count >= 8 {
+            if !self
+                .store
+                .has_outbox_item(&item.client_temp_id)
+                .unwrap_or(false)
+            {
                 self.ram_e2ee_outbox.lock().remove(&item.client_temp_id);
                 self.outbox_retry_not_before_ms
                     .lock()
                     .remove(&item.client_temp_id);
+                continue;
+            }
+            if item.retry_count >= 8 {
+                self.mark_outbox_failed_terminal(&item, "Превышен лимит попыток отправки")
+                    .await;
+                continue;
+            }
+            if blocked_channels.contains(&item.channel_id) {
                 continue;
             }
             if let Some(&not_before) = self
@@ -1983,22 +2006,21 @@ impl AstraSessionEngine {
                 .get(&item.client_temp_id)
                 && now < not_before
             {
+                blocked_channels.insert(item.channel_id.clone());
                 continue;
             }
             // Exponential backoff for previously failed items: 1s, 2s, 4s, 8s, 15s
             if item.retry_count > 0 {
                 let wait_ms = (1_000i64 << (item.retry_count - 1).min(4)).min(15_000);
                 if now - item.updated_at < wait_ms {
+                    blocked_channels.insert(item.channel_id.clone());
                     continue;
                 }
             }
 
             let Ok(mut req) = serde_json::from_str::<SendMessageRequest>(&item.payload_json) else {
-                self.ram_e2ee_outbox.lock().remove(&item.client_temp_id);
-                self.outbox_retry_not_before_ms
-                    .lock()
-                    .remove(&item.client_temp_id);
-                let _ = self.store.remove_outbox(&item.client_temp_id);
+                self.mark_outbox_failed_terminal(&item, "Некорректный формат элемента outbox")
+                    .await;
                 continue;
             };
             req.client_temp_id = Some(item.client_temp_id.clone());
@@ -2034,6 +2056,7 @@ impl AstraSessionEngine {
                         "Публичный ключ E2EE собеседника временно недоступен",
                     )
                     .await;
+                    blocked_channels.insert(item.channel_id.clone());
                     continue;
                 };
                 match self.e2ee.encrypt_dm_text(
@@ -2049,12 +2072,16 @@ impl AstraSessionEngine {
                         } else {
                             "🔒 Зашифрованное сообщение".to_string()
                         };
+                        if let Some(reply) = req.reply_to.as_mut() {
+                            reply.snippet = "🔒 Зашифрованное сообщение".to_string();
+                        }
                         if let Some(ref att) = pending.attachment {
                             req.attachment = Some(att.clone());
                         }
                     }
                     Err(err) => {
                         self.mark_outbox_failed(&item, &err.to_string()).await;
+                        blocked_channels.insert(item.channel_id.clone());
                         continue;
                     }
                 }
@@ -2101,6 +2128,7 @@ impl AstraSessionEngine {
                         Some(&format!("Ограничение скорости (429): {body}")),
                         unix_now_ms(),
                     );
+                    blocked_channels.insert(item.channel_id.clone());
                 }
                 Err(CoreError::Unauthorized) => {
                     self.mark_outbox_failed(&item, "Сессия истекла (401)").await;
@@ -2120,12 +2148,20 @@ impl AstraSessionEngine {
                 }
                 Err(err) => {
                     self.mark_outbox_failed(&item, &err.to_string()).await;
+                    blocked_channels.insert(item.channel_id.clone());
                 }
             }
         }
     }
 
     async fn mark_outbox_failed(&self, item: &crate::models::OutboxItem, err: &str) {
+        if !self
+            .store
+            .has_outbox_item(&item.client_temp_id)
+            .unwrap_or(false)
+        {
+            return;
+        }
         let now = unix_now_ms();
         let effs = {
             let mut st = self.state.write();
@@ -2144,6 +2180,13 @@ impl AstraSessionEngine {
     }
 
     async fn mark_outbox_failed_terminal(&self, item: &crate::models::OutboxItem, err: &str) {
+        if !self
+            .store
+            .has_outbox_item(&item.client_temp_id)
+            .unwrap_or(false)
+        {
+            return;
+        }
         self.ram_e2ee_outbox.lock().remove(&item.client_temp_id);
         self.outbox_retry_not_before_ms
             .lock()
@@ -2166,6 +2209,7 @@ impl AstraSessionEngine {
         };
         self.apply_effects(effs).await;
         let _ = self.store.remove_outbox(&item.client_temp_id);
+        let _ = self.store.delete_message(&item.client_temp_id);
         self.notify_ui();
     }
 
@@ -2262,6 +2306,13 @@ impl AstraSessionEngine {
     fn notify_ui(&self) {
         let _ = self.ui_tx.send(SessionUiEvent::StateChanged);
     }
+}
+
+fn scrub_reply_for_e2ee(reply: Option<ReplyToInfo>) -> Option<ReplyToInfo> {
+    reply.map(|mut r| {
+        r.snippet = "🔒 Зашифрованное сообщение".to_string();
+        r
+    })
 }
 
 fn decrypt_with_state_keys(
@@ -3038,5 +3089,635 @@ mod tests {
         assert!(engine.snapshot_state().realtime_connected);
         assert!(user_login_hits.load(Ordering::SeqCst) >= 1);
         engine.stop();
+    }
+
+    #[tokio::test]
+    async fn e2ee_reply_snippet_is_scrubbed_from_outbox_sqlite_and_wire() {
+        let captured_wire_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bodies_c = captured_wire_bodies.clone();
+
+        let origin = spawn_session_mock(move |method, path, body| {
+            let bodies = bodies_c.clone();
+            async move {
+                if method == "POST" && path == "/api/messages/send" {
+                    let body_str = String::from_utf8_lossy(&body).to_string();
+                    bodies.lock().push(body_str.clone());
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let resp = json!({
+                        "message": {
+                            "id": "srv_e2ee_reply_1",
+                            "channelId": v["channelId"],
+                            "userId": "usr_a",
+                            "displayName": "Alice",
+                            "text": v["text"],
+                            "timestamp": 2000,
+                            "clientTempId": v["clientTempId"],
+                            "e2ee": v["e2ee"],
+                            "replyTo": v["replyTo"],
+                        }
+                    });
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&resp).unwrap(),
+                    );
+                }
+                (404, vec![], b"{}".to_vec())
+            }
+        })
+        .await;
+
+        let my_id = Arc::new(E2eeIdentity::generate().unwrap());
+        let peer_id = Arc::new(E2eeIdentity::generate().unwrap());
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_e2ee_reply".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let me = NexusUser {
+            id: "usr_a".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            e2ee_public_key: Some(my_id.public_key_base64().to_string()),
+            ..Default::default()
+        };
+        let peer = NexusUser {
+            id: "usr_b".into(),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            e2ee_public_key: Some(peer_id.public_key_base64().to_string()),
+            ..Default::default()
+        };
+        let bundle = BootstrapBundle {
+            token: "tok_e2ee_reply".into(),
+            user: me.clone(),
+            e2ee_identity: my_id,
+            initial_data: crate::models::InitialDataResponse {
+                user: Some(me),
+                users: vec![peer.clone()],
+                ..Default::default()
+            },
+            contacts: vec![peer],
+            offline_cached: false,
+        };
+
+        let engine = AstraSessionEngine::from_bootstrap(http, store.clone(), bundle);
+        let secret_snippet = "UltraSecretReplyPlaintext42";
+
+        engine
+            .send_text_message_with_reply(
+                "dm:usr_a_usr_b",
+                "Secret follow-up".into(),
+                Some(ReplyToInfo {
+                    id: Some("msg_orig".into()),
+                    author_name: "Bob".into(),
+                    snippet: secret_snippet.into(),
+                }),
+            )
+            .await
+            .expect("queue e2ee reply");
+
+        // 1. SQLite outbox.payload_json MUST NOT contain plaintext reply snippet
+        let outbox = store.list_outbox_fifo().unwrap();
+        assert_eq!(outbox.len(), 1);
+        assert!(
+            !outbox[0].payload_json.contains(secret_snippet),
+            "E2EE reply snippet leaked into SQLite outbox.payload_json: {}",
+            outbox[0].payload_json
+        );
+
+        // 2. SQLite messages.raw_json (optimistic) MUST NOT contain plaintext reply snippet
+        let disk_before = store.list_messages_raw_json("dm:usr_a_usr_b", 10).unwrap();
+        assert!(
+            disk_before.iter().all(|raw| !raw.contains(secret_snippet)),
+            "E2EE reply snippet leaked into SQLite messages.raw_json: {disk_before:?}"
+        );
+
+        // 3. Wire body sent to POST /api/messages/send MUST NOT contain plaintext reply snippet
+        engine.flush_outbox_once().await;
+        let sent_bodies = captured_wire_bodies.lock().clone();
+        assert_eq!(sent_bodies.len(), 1);
+        assert!(
+            !sent_bodies[0].contains(secret_snippet),
+            "E2EE reply snippet leaked in plaintext over HTTP wire: {}",
+            sent_bodies[0]
+        );
+
+        // 4. Direct SQLite upsert of an E2EE or View-Once message with reply_to.snippet must scrub it
+        let raw_e2ee = NexusMessage {
+            id: "srv_direct_e2ee".into(),
+            channel_id: "dm:usr_a_usr_b".into(),
+            user_id: "usr_b".into(),
+            text: "🔒 Зашифрованное сообщение".into(),
+            timestamp: 3000,
+            e2ee: Some(crate::models::E2eeEnvelope {
+                alg: "P256-AES256GCM".into(),
+                iv: "aaaa".into(),
+                ct: "bbbb".into(),
+                sender_pub: None,
+                recipient_pub: None,
+                envelopes: None,
+            }),
+            reply_to: Some(ReplyToInfo {
+                id: Some("msg_orig".into()),
+                author_name: "Alice".into(),
+                snippet: "ServerEchoedSecret99".into(),
+            }),
+            ..Default::default()
+        };
+        store.upsert_message(&raw_e2ee).unwrap();
+        let disk_after = store.list_messages_raw_json("dm:usr_a_usr_b", 20).unwrap();
+        assert!(
+            disk_after
+                .iter()
+                .all(|raw| !raw.contains("ServerEchoedSecret99")),
+            "E2EE reply_to.snippet was not scrubbed by scrub_for_offline_storage: {disk_after:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_outbox_skips_reconciled_items_and_never_corrupts_delivered_messages() {
+        let sent_temp_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let m1_in_flight = Arc::new(Notify::new());
+        let release_m1 = Arc::new(Notify::new());
+        let m4_in_flight = Arc::new(Notify::new());
+        let release_m4 = Arc::new(Notify::new());
+
+        let sent_c = sent_temp_ids.clone();
+        let m1_in_c = m1_in_flight.clone();
+        let m1_rel_c = release_m1.clone();
+        let m4_in_c = m4_in_flight.clone();
+        let m4_rel_c = release_m4.clone();
+
+        let origin = spawn_session_mock(move |method, path, body| {
+            let sent = sent_c.clone();
+            let m1_in = m1_in_c.clone();
+            let m1_rel = m1_rel_c.clone();
+            let m4_in = m4_in_c.clone();
+            let m4_rel = m4_rel_c.clone();
+            async move {
+                if method == "POST" && path == "/api/messages/send" {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let tid = v["clientTempId"].as_str().unwrap_or("").to_string();
+                    let text = v["text"].as_str().unwrap_or("").to_string();
+                    sent.lock().push(tid.clone());
+
+                    if text == "first_msg" {
+                        m1_in.notify_one();
+                        m1_rel.notified().await;
+                    } else if text == "fourth_msg" {
+                        m4_in.notify_one();
+                        m4_rel.notified().await;
+                        return (502, vec![], b"gateway timeout after persist".to_vec());
+                    }
+
+                    let resp = json!({
+                        "message": {
+                            "id": format!("srv_{tid}"),
+                            "channelId": v["channelId"],
+                            "userId": "usr_a",
+                            "displayName": "Alice",
+                            "text": v["text"],
+                            "timestamp": 2000,
+                            "clientTempId": tid,
+                        }
+                    });
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&resp).unwrap(),
+                    );
+                }
+                (404, vec![], b"{}".to_vec())
+            }
+        })
+        .await;
+
+        let my_id = Arc::new(E2eeIdentity::generate().unwrap());
+        let peer_id = Arc::new(E2eeIdentity::generate().unwrap());
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_race".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let me = NexusUser {
+            id: "usr_a".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            e2ee_public_key: Some(my_id.public_key_base64().to_string()),
+            ..Default::default()
+        };
+        let peer = NexusUser {
+            id: "usr_b".into(),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            e2ee_public_key: Some(peer_id.public_key_base64().to_string()),
+            ..Default::default()
+        };
+        let bundle = BootstrapBundle {
+            token: "tok_race".into(),
+            user: me.clone(),
+            e2ee_identity: my_id,
+            initial_data: crate::models::InitialDataResponse {
+                user: Some(me),
+                users: vec![peer.clone()],
+                ..Default::default()
+            },
+            contacts: vec![peer],
+            offline_cached: false,
+        };
+        let engine = AstraSessionEngine::from_bootstrap(http, store.clone(), bundle);
+
+        // Part A: Queue M1 (plain), M2 (plain), M3 (E2EE)
+        let tid1 = engine
+            .send_text_message("general", "first_msg".into())
+            .await
+            .unwrap();
+        let tid2 = engine
+            .send_text_message("general", "second_msg".into())
+            .await
+            .unwrap();
+        let tid3 = engine
+            .send_text_message("dm:usr_a_usr_b", "secret_third".into())
+            .await
+            .unwrap();
+
+        let eng_flush = engine.clone();
+        let flush_task = tokio::spawn(async move {
+            eng_flush.flush_outbox_once().await;
+        });
+
+        // Wait until M1 is in-flight (items snapshot [M1, M2, M3] already loaded)
+        m1_in_flight.notified().await;
+
+        // Reconcile M2 and M3 via Socket.IO before M1 finishes
+        engine
+            .handle_server_event(ServerEvent::ChatMessage(json!({
+                "id": "srv_reconciled_m2",
+                "channelId": "general",
+                "userId": "usr_a",
+                "displayName": "Alice",
+                "text": "second_msg",
+                "timestamp": 2002,
+                "clientTempId": tid2,
+            })))
+            .await;
+        engine
+            .handle_server_event(ServerEvent::ChatMessage(json!({
+                "id": "srv_reconciled_m3",
+                "channelId": "dm:usr_a_usr_b",
+                "userId": "usr_a",
+                "displayName": "Alice",
+                "text": "🔒 Зашифрованное сообщение",
+                "timestamp": 2003,
+                "clientTempId": tid3,
+            })))
+            .await;
+
+        release_m1.notify_one();
+        flush_task.await.unwrap();
+
+        assert_eq!(
+            *sent_temp_ids.lock(),
+            vec![tid1.clone()],
+            "reconciled M2/M3 must not be re-sent from stale outbox snapshot"
+        );
+        let snap_a = engine.snapshot_state();
+        let m3_state = snap_a
+            .messages_by_channel
+            .get("dm:usr_a_usr_b")
+            .unwrap()
+            .iter()
+            .find(|m| m.id == "srv_reconciled_m3")
+            .unwrap();
+        assert!(
+            m3_state.delivery_state.is_none(),
+            "already-delivered E2EE message M3 was corrupted to {:?}",
+            m3_state.delivery_state
+        );
+
+        // Part B: Single message M4 reconciled via Socket.IO before HTTP returns 502
+        let tid4 = engine
+            .send_text_message("general", "fourth_msg".into())
+            .await
+            .unwrap();
+        let eng_flush2 = engine.clone();
+        let flush_task2 = tokio::spawn(async move {
+            eng_flush2.flush_outbox_once().await;
+        });
+        m4_in_flight.notified().await;
+
+        engine
+            .handle_server_event(ServerEvent::ChatMessage(json!({
+                "id": "srv_reconciled_m4",
+                "channelId": "general",
+                "userId": "usr_a",
+                "displayName": "Alice",
+                "text": "fourth_msg",
+                "timestamp": 2004,
+                "clientTempId": tid4,
+            })))
+            .await;
+        release_m4.notify_one();
+        flush_task2.await.unwrap();
+
+        assert!(
+            store.list_outbox_fifo().unwrap().is_empty(),
+            "reconciled outbox item M4 must stay removed after late HTTP 502"
+        );
+        let snap_b = engine.snapshot_state();
+        let m4_state = snap_b
+            .messages_by_channel
+            .get("general")
+            .unwrap()
+            .iter()
+            .find(|m| m.id == "srv_reconciled_m4")
+            .unwrap();
+        assert!(
+            m4_state.delivery_state.is_none(),
+            "already-delivered message M4 was corrupted to {:?}",
+            m4_state.delivery_state
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_outbox_preserves_per_channel_fifo_on_retry_without_blocking_other_channels() {
+        let delivered = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let m1_attempts = Arc::new(AtomicUsize::new(0));
+        let del_c = delivered.clone();
+        let m1_c = m1_attempts.clone();
+
+        let origin = spawn_session_mock(move |method, path, body| {
+            let del = del_c.clone();
+            let m1_att = m1_c.clone();
+            async move {
+                if method == "POST" && path == "/api/messages/send" {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    let ch = v["channelId"].as_str().unwrap_or("").to_string();
+                    let text = v["text"].as_str().unwrap_or("").to_string();
+                    let tid = v["clientTempId"].as_str().unwrap_or("").to_string();
+
+                    if text == "M1_first" && m1_att.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return (502, vec![], b"temporary 502".to_vec());
+                    }
+
+                    del.lock().push((ch.clone(), text.clone()));
+                    let resp = json!({
+                        "message": {
+                            "id": format!("srv_{tid}"),
+                            "channelId": ch,
+                            "userId": "usr_a",
+                            "displayName": "Alice",
+                            "text": text,
+                            "timestamp": 2000,
+                            "clientTempId": tid,
+                        }
+                    });
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&resp).unwrap(),
+                    );
+                }
+                (404, vec![], b"{}".to_vec())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_fifo".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let bundle = BootstrapBundle {
+            token: "tok_fifo".into(),
+            user: NexusUser {
+                id: "usr_a".into(),
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            },
+            e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+            initial_data: Default::default(),
+            contacts: vec![],
+            offline_cached: false,
+        };
+        let engine = AstraSessionEngine::from_bootstrap(http, store.clone(), bundle);
+
+        let tid1 = engine
+            .send_text_message("general", "M1_first".into())
+            .await
+            .unwrap();
+        let _tid2 = engine
+            .send_text_message("general", "M2_second".into())
+            .await
+            .unwrap();
+        let _tid3 = engine
+            .send_text_message("other", "M3_other".into())
+            .await
+            .unwrap();
+
+        // Flush 1: M1 gets 502 -> M2 in "general" MUST wait, M3 in "other" proceeds
+        engine.flush_outbox_once().await;
+        assert_eq!(
+            *delivered.lock(),
+            vec![("other".to_string(), "M3_other".to_string())],
+            "M2 in 'general' must not leapfrog transiently failed M1"
+        );
+
+        // Flush 2 immediately during M1's backoff window -> M2 STILL must not leapfrog M1
+        engine.flush_outbox_once().await;
+        assert_eq!(
+            *delivered.lock(),
+            vec![("other".to_string(), "M3_other".to_string())],
+            "M2 in 'general' must not leapfrog M1 while M1 is in backoff"
+        );
+
+        // Expire M1's backoff and flush again -> M1 then M2 strictly in FIFO order
+        store
+            .update_outbox_state(&tid1, OutboxState::Failed, 1, Some("502"), 0)
+            .unwrap();
+        engine.flush_outbox_once().await;
+        assert_eq!(
+            *delivered.lock(),
+            vec![
+                ("other".to_string(), "M3_other".to_string()),
+                ("general".to_string(), "M1_first".to_string()),
+                ("general".to_string(), "M2_second".to_string()),
+            ]
+        );
+        assert!(store.list_outbox_fifo().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn terminal_outbox_failures_clean_sqlite_tmp_rows_and_unacked_messages_skip_fts5() {
+        let origin = spawn_session_mock(|method, path, body| async move {
+            if method == "POST" && path == "/api/messages/send" {
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                if v["channelId"].as_str() == Some("general") {
+                    return (400, vec![], br#"{"error":"message rejected"}"#.to_vec());
+                }
+                let tid = v["clientTempId"].as_str().unwrap_or("");
+                let resp = json!({
+                    "message": {
+                        "id": format!("srv_{tid}"),
+                        "channelId": v["channelId"],
+                        "userId": "usr_a",
+                        "displayName": "Alice",
+                        "text": v["text"],
+                        "timestamp": 2000,
+                        "clientTempId": tid,
+                        "e2ee": v["e2ee"],
+                    }
+                });
+                return (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    serde_json::to_vec(&resp).unwrap(),
+                );
+            }
+            (404, vec![], b"{}".to_vec())
+        })
+        .await;
+
+        let my_id = Arc::new(E2eeIdentity::generate().unwrap());
+        let peer_id = Arc::new(E2eeIdentity::generate().unwrap());
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_clean".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let me = NexusUser {
+            id: "usr_a".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            e2ee_public_key: Some(my_id.public_key_base64().to_string()),
+            ..Default::default()
+        };
+        let peer = NexusUser {
+            id: "usr_b".into(),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            e2ee_public_key: Some(peer_id.public_key_base64().to_string()),
+            ..Default::default()
+        };
+        let bundle = BootstrapBundle {
+            token: "tok_clean".into(),
+            user: me.clone(),
+            e2ee_identity: my_id,
+            initial_data: crate::models::InitialDataResponse {
+                user: Some(me),
+                users: vec![peer.clone()],
+                ..Default::default()
+            },
+            contacts: vec![peer],
+            offline_cached: false,
+        };
+        let engine = AstraSessionEngine::from_bootstrap(http, store.clone(), bundle);
+
+        // 1. Unacked optimistic rows (both plain and E2EE) MUST NOT be indexed in FTS5
+        let plain_tid = engine
+            .send_text_message("general", "OptimisticUnackedToken777".into())
+            .await
+            .unwrap();
+        let _e2ee_tid = engine
+            .send_text_message("dm:usr_a_usr_b", "SecretPendingMsg".into())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .search_messages_fts("OptimisticUnackedToken777", None, 10)
+                .unwrap()
+                .is_empty(),
+            "unacked optimistic plaintext tmp_ row must not be indexed in FTS5"
+        );
+        assert!(
+            store
+                .search_messages_fts("Зашифрованное", None, 10)
+                .unwrap()
+                .is_empty(),
+            "unacked optimistic E2EE tmp_ row must not be indexed in FTS5"
+        );
+
+        // 2. Seed an exhausted retry_count=8 row and a post-restart orphaned E2EE row in SQLite
+        store
+            .upsert_message(&NexusMessage {
+                id: "tmp_exhausted_8".into(),
+                channel_id: "general".into(),
+                user_id: "usr_a".into(),
+                text: "ExhaustedRetryMsg".into(),
+                timestamp: 1500,
+                client_temp_id: Some("tmp_exhausted_8".into()),
+                delivery_state: Some(crate::models::DeliveryState::Sending),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .enqueue_outbox(&crate::models::OutboxItem {
+                client_temp_id: "tmp_exhausted_8".into(),
+                channel_id: "general".into(),
+                text: "ExhaustedRetryMsg".into(),
+                payload_json: serde_json::to_string(&SendMessageRequest {
+                    channel_id: "general".into(),
+                    text: "ExhaustedRetryMsg".into(),
+                    client_temp_id: Some("tmp_exhausted_8".into()),
+                    ..Default::default()
+                })
+                .unwrap(),
+                state: OutboxState::Failed,
+                retry_count: 8,
+                last_error: Some("network".into()),
+                created_at: 1500,
+                updated_at: 1500,
+            })
+            .unwrap();
+
+        store
+            .upsert_message(&NexusMessage {
+                id: "tmp_orphan_e2ee".into(),
+                channel_id: "dm:usr_a_usr_b".into(),
+                user_id: "usr_a".into(),
+                text: "🔒 Зашифрованное сообщение".into(),
+                timestamp: 1600,
+                client_temp_id: Some("tmp_orphan_e2ee".into()),
+                delivery_state: Some(crate::models::DeliveryState::Sending),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .enqueue_outbox(&crate::models::OutboxItem {
+                client_temp_id: "tmp_orphan_e2ee".into(),
+                channel_id: "dm:usr_a_usr_b".into(),
+                text: "🔒 Зашифрованное сообщение".into(),
+                payload_json: serde_json::to_string(&SendMessageRequest {
+                    channel_id: "dm:usr_a_usr_b".into(),
+                    text: "🔒 Зашифрованное сообщение".into(),
+                    client_temp_id: Some("tmp_orphan_e2ee".into()),
+                    internal_requires_e2ee: Some(true),
+                    ..Default::default()
+                })
+                .unwrap(),
+                state: OutboxState::Queued,
+                retry_count: 0,
+                last_error: None,
+                created_at: 1600,
+                updated_at: 1600,
+            })
+            .unwrap();
+
+        // Flush: plain_tid gets HTTP 400 (terminal), tmp_exhausted_8 has retry_count>=8, tmp_orphan_e2ee has no RAM plaintext
+        engine.flush_outbox_once().await;
+
+        assert!(
+            store.list_outbox_fifo().unwrap().is_empty(),
+            "all terminal/exhausted outbox rows must be removed from SQLite outbox"
+        );
+        let gen_msgs = store.list_messages("general", 20).unwrap();
+        assert!(
+            !gen_msgs.iter().any(|m| m.id == plain_tid),
+            "HTTP 400 terminally failed tmp_ row must be deleted from SQLite messages"
+        );
+        assert!(
+            !gen_msgs.iter().any(|m| m.id == "tmp_exhausted_8"),
+            "retry_count>=8 exhausted tmp_ row must be deleted from SQLite messages"
+        );
+        let dm_msgs = store.list_messages("dm:usr_a_usr_b", 20).unwrap();
+        assert!(
+            !dm_msgs.iter().any(|m| m.id == "tmp_orphan_e2ee"),
+            "orphaned post-restart E2EE tmp_ row must be deleted from SQLite messages"
+        );
     }
 }

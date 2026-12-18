@@ -782,7 +782,9 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             let canon = canonicalize_channel_id(&channel_id);
             if let Some(list) = state.messages_by_channel.get_mut(&canon)
                 && let Some(msg) = list.iter_mut().find(|m| {
-                    m.client_temp_id.as_deref() == Some(&client_temp_id) || m.id == client_temp_id
+                    m.id == client_temp_id
+                        || (m.client_temp_id.as_deref() == Some(&client_temp_id)
+                            && m.delivery_state.is_some())
                 })
             {
                 msg.delivery_state = Some(DeliveryState::Failed);
@@ -795,18 +797,16 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             {
                 item.state = OutboxState::Failed;
                 item.retry_count = item.retry_count.saturating_add(1);
-                item.last_error = Some(error);
+                item.last_error = Some(error.clone());
                 item.updated_at = now_ms;
-                effects.push(CoreEffect::EnqueueOutbox(item.clone()));
-            } else {
-                // Even if the item is no longer in RAM `state.outbox`, persist failure/retry_count in SQLite
-                // so a stale SQLite row can never spin in an infinite 4s retry storm!
-                effects.push(CoreEffect::MarkOutboxFailedInStore {
-                    client_temp_id,
-                    error,
-                    now_ms,
-                });
             }
+            // Always update via UPDATE-only `MarkOutboxFailedInStore` (never INSERT `EnqueueOutbox`),
+            // so a concurrent `RemoveOutbox` reconciliation can never be resurrected in SQLite.
+            effects.push(CoreEffect::MarkOutboxFailedInStore {
+                client_temp_id,
+                error,
+                now_ms,
+            });
         }
 
         CoreAction::DeleteMessage {

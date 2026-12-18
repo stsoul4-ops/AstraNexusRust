@@ -637,6 +637,9 @@ impl NexusMessage {
         scrubbed.decrypted_text = None;
         scrubbed.e2ee_att_meta = None;
         scrubbed.e2ee = None;
+        if let Some(reply) = scrubbed.reply_to.as_mut() {
+            reply.snippet = VIEW_ONCE_CONSUMED_TEXT.to_string();
+        }
         if let Some(att) = scrubbed.attachment.as_mut() {
             scrub_view_once_attachment(att);
         }
@@ -650,8 +653,8 @@ impl NexusMessage {
 
     /// Security invariant before writing ANY message into SQLite:
     /// - Always strips RAM-only `decrypted_text` and `_e2eeAttMeta`.
-    /// - For E2EE messages, scrubs decrypted filenames/mimes/previews back to encrypted placeholders.
-    /// - For View-Once messages (consumed OR unconsumed), strips caption text and direct media URLs.
+    /// - For E2EE messages, scrubs decrypted filenames/mimes/previews & `reply_to.snippet` back to encrypted placeholders.
+    /// - For View-Once messages (consumed OR unconsumed), strips caption text, `reply_to.snippet`, and direct media URLs.
     pub fn scrub_for_offline_storage(&self) -> Self {
         let mut clean = self.clone();
         clean.decrypted_text = None;
@@ -659,6 +662,9 @@ impl NexusMessage {
 
         if clean.is_e2ee() {
             clean.edited_text = None;
+            if let Some(reply) = clean.reply_to.as_mut() {
+                reply.snippet = "🔒 Зашифрованное сообщение".to_string();
+            }
             if let Some(att) = clean.attachment.as_mut() {
                 scrub_e2ee_attachment_meta(att);
             }
@@ -675,6 +681,9 @@ impl NexusMessage {
             }
             clean.text = "🔥 Одноразовое сообщение".to_string();
             clean.edited_text = None;
+            if let Some(reply) = clean.reply_to.as_mut() {
+                reply.snippet = "🔥 Одноразовое сообщение".to_string();
+            }
             if let Some(att) = clean.attachment.as_mut() {
                 scrub_view_once_attachment(att);
             }
