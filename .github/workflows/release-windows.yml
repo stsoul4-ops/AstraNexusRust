@@ -15,10 +15,10 @@ permissions:
   contents: read
 
 jobs:
-  build-windows:
-    name: Build & Package astra-desktop.exe (D3D11 + LiveKit + Win32)
+  checks-windows:
+    name: Format, Clippy & Unit Tests (Windows)
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
 
     steps:
       - name: Checkout AstraNexusRust
@@ -37,11 +37,51 @@ jobs:
 
       - name: Cache Cargo & build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-checks
+          save-if: "true"
+          cache-on-failure: "true"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Build, test, and package Windows portable release
+      - name: Run workspace clippy
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit tests
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo test --workspace
+
+  build-windows:
+    name: Build & Package astra-desktop.exe (D3D11 + LiveKit + Win32)
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout AstraNexusRust
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install protoc (required by livekit-protocol / webrtc-sys)
+        uses: arduino/setup-protoc@v3
+        with:
+          version: "29.3"
+
+      - name: Cache Cargo & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-release
+          save-if: "true"
+          cache-on-failure: "true"
+
+      - name: Build and package Windows portable release
         shell: pwsh
         env:
           RUST_BACKTRACE: "1"
@@ -50,7 +90,7 @@ jobs:
           if (-not $ver) {
             $ver = "${{ github.ref_name }}".TrimStart("v")
           }
-          .\scripts\build-windows.ps1 -Version $ver
+          .\scripts\build-windows.ps1 -Version $ver -SkipChecks
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4

@@ -11,7 +11,8 @@
 param(
     [string]$Version = "2.0.1",
     [string]$Target = "x86_64-pc-windows-msvc",
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$SkipChecks
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,7 +31,7 @@ try {
 
     rustup target add $Target | Out-Null
 
-    if (-not $SkipTests) {
+    if (-not $SkipTests -and -not $SkipChecks) {
         Write-Host ">>> Running workspace clippy & unit tests..." -ForegroundColor Yellow
         cargo clippy --workspace --all-targets -- -D warnings
         if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
