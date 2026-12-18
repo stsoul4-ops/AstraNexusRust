@@ -55,6 +55,7 @@ struct TransportState {
     bearer_token: Option<String>,
     route_16k_capped: bool,
     dynamic_tunnel_origin: Option<String>,
+    mirror_discovered: bool,
 }
 
 /// Core Anti-TSPU HTTP client maintaining dual `reqwest` pools:
@@ -122,6 +123,7 @@ impl AstraHttpClient {
                 bearer_token: None,
                 route_16k_capped: capped,
                 dynamic_tunnel_origin: None,
+                mirror_discovered: false,
             })),
             timeout: Duration::from_secs(18),
         })
@@ -179,6 +181,10 @@ impl AstraHttpClient {
         self.state.write().route_16k_capped = capped;
     }
 
+    pub fn has_discovered_mirror(&self) -> bool {
+        self.state.read().mirror_discovered
+    }
+
     /// Runs the 2-stage `?probe=18k` -> `/api/ping` mirror race and latches the winning origin
     /// and `route_16k_capped` flag into transport state.
     pub async fn discover_and_select_mirror(
@@ -202,6 +208,7 @@ impl AstraHttpClient {
             let mut st = self.state.write();
             st.active_origin = res.origin.clone();
             st.route_16k_capped = res.route_16k_capped;
+            st.mirror_discovered = true;
             if let Some(ref tun) = res.fallback_tunnel
                 && is_trusted_fallback_tunnel_origin(tun)
             {

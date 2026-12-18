@@ -228,13 +228,16 @@ impl AuthManager {
             .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
         {
             self.http.set_active_origin(pref);
-        } else if let Ok(Some(saved_origin)) = self.store.get_meta(META_KEY_ACTIVE_ORIGIN)
+        } else if !self.http.has_discovered_mirror()
+            && let Ok(Some(saved_origin)) = self.store.get_meta(META_KEY_ACTIVE_ORIGIN)
             && !saved_origin.trim().is_empty()
         {
             self.http.set_active_origin(saved_origin);
         }
-        // Only apply a stored "1" cap; never trust stale "0" from a prior uncapped network.
-        if let Ok(Some(capped)) = self.store.get_meta(META_KEY_ROUTE_16K_CAPPED)
+        // Only apply a stored "1" cap when no live probe has succeeded; never trust stale "0"
+        // from a prior uncapped network or clobber a freshly probed mirror.
+        if !self.http.has_discovered_mirror()
+            && let Ok(Some(capped)) = self.store.get_meta(META_KEY_ROUTE_16K_CAPPED)
             && capped == "1"
         {
             self.http.set_route_16k_capped(true);
@@ -341,6 +344,7 @@ impl AuthManager {
             device_info: Some("Astra Nexus Desktop (Rust GPUI)".to_string()),
         };
 
+        let prev_bearer = self.http.bearer_token();
         let resp = self.http.login(&req).await?;
         if resp.requires_2fa.unwrap_or(false) {
             let msg = resp
@@ -353,15 +357,24 @@ impl AuthManager {
             return Ok(PasswordLoginOutcome::Requires2FA { message: msg });
         }
 
-        let token = resp
-            .token
-            .filter(|t| !t.trim().is_empty())
-            .ok_or_else(|| CoreError::Protocol("Сервер не вернул токен сессии".into()))?;
-        let user = resp
-            .user
-            .ok_or_else(|| CoreError::Protocol("Сервер не вернул профиль пользователя".into()))?;
+        let Some(token) = resp.token.filter(|t| !t.trim().is_empty()) else {
+            self.http.set_bearer_token(prev_bearer);
+            return Err(CoreError::Protocol("Сервер не вернул токен сессии".into()));
+        };
+        let Some(user) = resp.user else {
+            self.http.set_bearer_token(prev_bearer);
+            return Err(CoreError::Protocol(
+                "Сервер не вернул профиль пользователя".into(),
+            ));
+        };
 
-        let bundle = self.complete_login_bootstrap(token, user).await?;
+        let bundle = match self.complete_login_bootstrap(token, user).await {
+            Ok(b) => b,
+            Err(err) => {
+                self.http.set_bearer_token(prev_bearer);
+                return Err(err);
+            }
+        };
         Ok(PasswordLoginOutcome::Authenticated(Box::new(bundle)))
     }
 
@@ -468,32 +481,57 @@ impl AuthManager {
         token: String,
         user: NexusUser,
     ) -> CoreResult<BootstrapBundle> {
+        let prev_bearer = self.http.bearer_token();
         self.http.set_bearer_token(Some(token.clone()));
-        self.secrets
-            .set_secret(SECRET_KEY_AUTH_TOKEN, token.as_bytes())?;
 
-        let e2ee_identity = self.load_or_create_e2ee_identity(&user.id)?;
+        let res = async {
+            let e2ee_identity = self.load_or_create_e2ee_identity(&user.id)?;
 
-        // Best-effort upload of our 65B uncompressed P-256 public key
-        if let Err(err) = self
-            .http
-            .upload_e2ee_public_key(e2ee_identity.public_key_base64())
-            .await
-        {
-            tracing::warn!(%err, "Deferred E2EE public key upload");
+            // Best-effort upload of our 65B uncompressed P-256 public key
+            if let Err(err) = self
+                .http
+                .upload_e2ee_public_key(e2ee_identity.public_key_base64())
+                .await
+            {
+                tracing::warn!(%err, "Deferred E2EE public key upload");
+            }
+
+            // Fetch initial-data and contacts concurrently
+            let (init_res, contacts_res) =
+                tokio::join!(self.http.fetch_initial_data(), self.http.fetch_contacts());
+            let mut initial_data = init_res?;
+            let contacts = contacts_res.unwrap_or_default();
+
+            if initial_data.user.is_none() {
+                initial_data.user = Some(user.clone());
+            }
+
+            // Account / server isolation: wipe prior SQLite rows if switching user or origin
+            self.wipe_store_if_account_or_server_changed(&user.id);
+
+            // Persist bootstrap snapshot into SQLite WAL BEFORE committing auth token into SecretStore
+            self.persist_bootstrap_to_store(&user, &initial_data, &contacts)?;
+            self.secrets
+                .set_secret(SECRET_KEY_AUTH_TOKEN, token.as_bytes())?;
+
+            Ok(BootstrapBundle {
+                token,
+                user,
+                e2ee_identity,
+                initial_data,
+                contacts,
+                offline_cached: false,
+            })
         }
+        .await;
 
-        // Fetch initial-data and contacts concurrently
-        let (init_res, contacts_res) =
-            tokio::join!(self.http.fetch_initial_data(), self.http.fetch_contacts());
-        let mut initial_data = init_res?;
-        let contacts = contacts_res.unwrap_or_default();
-
-        if initial_data.user.is_none() {
-            initial_data.user = Some(user.clone());
+        if res.is_err() {
+            self.http.set_bearer_token(prev_bearer);
         }
+        res
+    }
 
-        // Account / server isolation: wipe prior SQLite rows if switching user or origin
+    pub(crate) fn wipe_store_if_account_or_server_changed(&self, user_id: &str) {
         let prev_user_id = self
             .store
             .get_meta(META_KEY_CURRENT_USER_JSON)
@@ -503,27 +541,18 @@ impl AuthManager {
             .map(|u| u.id);
         let prev_origin = self.store.get_meta(META_KEY_ACTIVE_ORIGIN).ok().flatten();
         let cur_origin = self.http.active_origin();
-        if prev_user_id
+        let user_changed = prev_user_id
             .as_deref()
-            .is_some_and(|prev| !prev.is_empty() && prev != user.id)
-            || prev_origin
-                .as_deref()
-                .is_some_and(|prev| !prev.is_empty() && !prev.eq_ignore_ascii_case(&cur_origin))
-        {
+            .is_some_and(|prev| !prev.is_empty() && prev != user_id);
+        let server_changed = prev_origin.as_deref().is_some_and(|prev| {
+            !prev.is_empty()
+                && !prev.eq_ignore_ascii_case(&cur_origin)
+                && !(is_trusted_astra_cluster_origin(prev)
+                    && is_trusted_astra_cluster_origin(&cur_origin))
+        });
+        if user_changed || server_changed {
             let _ = self.store.wipe_sensitive_session_data();
         }
-
-        // Persist bootstrap snapshot into SQLite WAL
-        self.persist_bootstrap_to_store(&user, &initial_data, &contacts)?;
-
-        Ok(BootstrapBundle {
-            token,
-            user,
-            e2ee_identity,
-            initial_data,
-            contacts,
-            offline_cached: false,
-        })
     }
 
     /// Signs out on the server, deletes `astra_session_token` from OS `SecretStore`
@@ -687,6 +716,20 @@ impl AuthManager {
 
         Ok(())
     }
+}
+
+fn is_trusted_astra_cluster_origin(raw_origin: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_origin.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    crate::config::is_trusted_static_backend_host(host)
+        || crate::config::is_valid_dynamic_tunnel_host(host)
 }
 
 #[cfg(test)]
@@ -1172,5 +1215,263 @@ mod tests {
         assert_eq!(parsed.secret, "sec_456");
         assert_eq!(parsed.payload, "astra-qr:qr_123:sec_456");
         assert_eq!(parsed.expires_at, Some(1797325999000));
+    }
+
+    #[tokio::test]
+    async fn restore_session_preserves_freshly_discovered_mirror_over_stale_sqlite_origin() {
+        // Closed loopback port simulating a dead previously saved mirror (e.g. expired trycloudflare / blocked :8443)
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_origin = format!("http://{}", dead_listener.local_addr().unwrap());
+        drop(dead_listener);
+
+        let live_origin = spawn_auth_mock(|_method, path, _body| async move {
+            if path.starts_with("/api/ping") {
+                let pad = "x".repeat(18_500);
+                return (
+                    200,
+                    format!(r#"{{"ok":true,"serverName":"LiveMirror","pad":"{pad}"}}"#)
+                        .into_bytes(),
+                );
+            }
+            if path == "/api/auth/verify-session" {
+                return (
+                    200,
+                    r#"{"success":true,"user":{"id":"usr_1","username":"alice","displayName":"Alice","avatar":"🦊","role":"user"}}"#
+                        .as_bytes()
+                        .to_vec(),
+                );
+            }
+            if path == "/api/user/e2ee-key" {
+                return (200, br#"{"ok":true}"#.to_vec());
+            }
+            if path == "/api/initial-data" {
+                return (
+                    200,
+                    r#"{"serverName":"LiveMirror","channels":[{"id":"general","name":"General","type":"text"}]}"#
+                        .as_bytes()
+                        .to_vec(),
+                );
+            }
+            if path == "/api/contacts" {
+                return (200, br#"{"contacts":[]}"#.to_vec());
+            }
+            (404, br#"{"error":"not found"}"#.to_vec())
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&dead_origin).unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        store
+            .set_meta(META_KEY_ACTIVE_ORIGIN, &dead_origin)
+            .unwrap();
+        store.set_meta(META_KEY_ROUTE_16K_CAPPED, "1").unwrap();
+        let cached_user = NexusUser {
+            id: "usr_1".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            ..Default::default()
+        };
+        store
+            .set_meta(
+                META_KEY_CURRENT_USER_JSON,
+                &serde_json::to_string(&cached_user).unwrap(),
+            )
+            .unwrap();
+
+        let secrets = Arc::new(MemorySecretStore::default());
+        secrets
+            .set_secret(SECRET_KEY_AUTH_TOKEN, b"tok_live_session")
+            .unwrap();
+
+        // Simulate desktop startup sequence: discover_and_select_mirror -> restore_session
+        let cands = vec![crate::net::MirrorCandidate {
+            origin: live_origin.clone(),
+            stagger_ms: 0,
+        }];
+        let win = http.discover_and_select_mirror(Some(&cands)).await.unwrap();
+        assert_eq!(win.origin, live_origin);
+        assert!(!win.route_16k_capped);
+
+        let auth = AuthManager::new(http.clone(), store, secrets);
+        let outcome = auth.restore_session().await.unwrap();
+        match outcome {
+            SessionRestoreOutcome::Restored(bundle) => {
+                assert!(
+                    !bundle.offline_cached,
+                    "restore_session clobbered live mirror with dead SQLite origin and fell back to offline cache"
+                );
+                assert_eq!(
+                    bundle.initial_data.server_name.as_deref(),
+                    Some("LiveMirror")
+                );
+            }
+            other => panic!("expected online Restored on discovered live mirror, got {other:?}"),
+        }
+        assert_eq!(http.active_origin(), live_origin);
+        assert!(
+            !http.is_route_16k_capped(),
+            "stale SQLite route_16k_capped=1 must not overwrite freshly probed uncapped route"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_login_bootstrap_defers_token_commit_on_initial_data_failure() {
+        let origin = spawn_auth_mock(|_method, path, _body| async move {
+            if path == "/api/auth/login" {
+                return (
+                    200,
+                    r#"{"success":true,"token":"tok_user_b","user":{"id":"usr_b","username":"bob","displayName":"Bob","avatar":"🚀","role":"user"}}"#
+                        .as_bytes()
+                        .to_vec(),
+                );
+            }
+            if path == "/api/user/e2ee-key" {
+                return (200, br#"{"ok":true}"#.to_vec());
+            }
+            if path == "/api/initial-data" || path == "/api/auth/verify-session" {
+                return (503, br#"{"error":"upstream unavailable"}"#.to_vec());
+            }
+            if path == "/api/contacts" {
+                return (200, br#"{"contacts":[]}"#.to_vec());
+            }
+            (404, br#"{"error":"not found"}"#.to_vec())
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        let user_a = NexusUser {
+            id: "usr_a".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            ..Default::default()
+        };
+        store
+            .set_meta(
+                META_KEY_CURRENT_USER_JSON,
+                &serde_json::to_string(&user_a).unwrap(),
+            )
+            .unwrap();
+        store
+            .upsert_channels(&[NexusChannel {
+                id: "dm:usr_a_friend".into(),
+                name: "Alice Private DM".into(),
+                kind: "dm".into(),
+                ..Default::default()
+            }])
+            .unwrap();
+
+        let secrets = Arc::new(MemorySecretStore::default());
+        let auth = AuthManager::new(http.clone(), store, secrets.clone());
+
+        // User B login fails during /api/initial-data
+        let err = auth
+            .login_password("bob", "pw", None)
+            .await
+            .expect_err("login_password must fail when /api/initial-data returns 503");
+        assert!(matches!(err, CoreError::HttpStatus { status: 503, .. }));
+
+        // Token B MUST NOT be committed to SecretStore or left active in HTTP client
+        assert!(
+            secrets.get_secret(SECRET_KEY_AUTH_TOKEN).is_none(),
+            "token_B was prematurely persisted to SecretStore despite failed bootstrap"
+        );
+        assert!(
+            http.bearer_token().is_none(),
+            "in-memory bearer token was not rolled back on failed bootstrap"
+        );
+
+        // Subsequent offline restore MUST NOT open user_A's cached chats under token_B
+        let restore = auth.restore_session().await.unwrap();
+        assert!(
+            matches!(restore, SessionRestoreOutcome::NeedsLogin),
+            "expected NeedsLogin after failed bootstrap, got {restore:?}"
+        );
+    }
+
+    #[test]
+    fn mirror_switch_within_trusted_astra_cluster_preserves_outbox_and_drafts() {
+        use crate::models::{CloudDraftRecord, OutboxItem, OutboxState};
+
+        let http = AstraHttpClient::new("https://arlekin.com.ru:8443").unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        let secrets = Arc::new(MemorySecretStore::default());
+        let auth = AuthManager::new(http.clone(), store.clone(), secrets);
+
+        let user_1 = NexusUser {
+            id: "usr_1".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            ..Default::default()
+        };
+        let seed_local_state = |origin: &str| {
+            store.set_meta(META_KEY_ACTIVE_ORIGIN, origin).unwrap();
+            store
+                .set_meta(
+                    META_KEY_CURRENT_USER_JSON,
+                    &serde_json::to_string(&user_1).unwrap(),
+                )
+                .unwrap();
+            store
+                .enqueue_outbox(&OutboxItem {
+                    client_temp_id: "tmp_pending_1".into(),
+                    channel_id: "general".into(),
+                    text: "Offline message".into(),
+                    payload_json: r#"{"channelId":"general","text":"Offline message"}"#.into(),
+                    state: OutboxState::Queued,
+                    retry_count: 0,
+                    last_error: None,
+                    created_at: 1000,
+                    updated_at: 1000,
+                })
+                .unwrap();
+            store
+                .save_draft(
+                    "general",
+                    &CloudDraftRecord {
+                        text: "Unsent draft".into(),
+                        reply_to_id: None,
+                        updated_at: 1000,
+                    },
+                    false,
+                )
+                .unwrap();
+        };
+
+        // 1. Switching between trusted mirrors of the same Astra cluster for the same user must preserve outbox & drafts
+        seed_local_state("https://arlekin.com.ru:8443");
+        for mirror in [
+            "https://www.arlekin.com.ru",
+            "https://pampuganaramon.twilightparadox.com:2053",
+            "https://31.57.13.130",
+            "https://species-council-scholar-slip.trycloudflare.com",
+        ] {
+            http.set_active_origin(mirror);
+            auth.wipe_store_if_account_or_server_changed("usr_1");
+            assert_eq!(
+                store.list_outbox_fifo().unwrap().len(),
+                1,
+                "outbox wiped on trusted cluster mirror switch to {mirror}"
+            );
+            assert_eq!(
+                store.load_draft("general").unwrap().map(|d| d.text),
+                Some("Unsent draft".to_string()),
+                "draft wiped on trusted cluster mirror switch to {mirror}"
+            );
+            store.set_meta(META_KEY_ACTIVE_ORIGIN, mirror).unwrap();
+        }
+
+        // 2. Switching to an external non-cluster server MUST still wipe outbox & drafts
+        http.set_active_origin("https://other-selfhosted.example.com");
+        auth.wipe_store_if_account_or_server_changed("usr_1");
+        assert!(store.list_outbox_fifo().unwrap().is_empty());
+        assert!(store.load_draft("general").unwrap().is_none());
+
+        // 3. Switching user on the same trusted mirror MUST still wipe outbox & drafts
+        seed_local_state("https://www.arlekin.com.ru");
+        http.set_active_origin("https://www.arlekin.com.ru");
+        auth.wipe_store_if_account_or_server_changed("usr_2");
+        assert!(store.list_outbox_fifo().unwrap().is_empty());
+        assert!(store.load_draft("general").unwrap().is_none());
     }
 }
