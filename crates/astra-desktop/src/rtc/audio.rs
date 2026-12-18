@@ -164,8 +164,13 @@ pub struct ParticipantAudioMixer {
     deafened: Arc<AtomicBool>,
 }
 
+struct TrackQueue {
+    identity: String,
+    samples: VecDeque<f32>,
+}
+
 struct MixerInner {
-    queues: HashMap<String, VecDeque<f32>>,
+    queues: HashMap<String, TrackQueue>,
     volumes: HashMap<String, f32>,
 }
 
@@ -205,30 +210,53 @@ impl ParticipantAudioMixer {
             .unwrap_or(1.0)
     }
 
+    pub fn remove_track(&self, track_key: &str) {
+        self.inner.lock().queues.remove(track_key);
+    }
+
     pub fn remove_participant(&self, identity: &str) {
-        self.inner.lock().queues.remove(identity);
+        self.inner
+            .lock()
+            .queues
+            .retain(|_, tq| tq.identity != identity);
     }
 
     pub fn clear(&self) {
         self.inner.lock().queues.clear();
     }
 
-    /// Pushes decoded 48 kHz mono `i16` samples for `identity` into their bounded jitter queue.
-    pub fn push_mono_i16(&self, identity: &str, samples: &[i16]) {
+    /// Pushes decoded 48 kHz mono `i16` samples for a specific audio track owned by `identity`.
+    pub fn push_track_mono_i16(&self, track_key: &str, identity: &str, samples: &[i16]) {
         if self.deafened.load(Ordering::Relaxed) {
             return;
         }
         let mut guard = self.inner.lock();
-        let q = guard.queues.entry(identity.to_string()).or_default();
+        let tq = guard
+            .queues
+            .entry(track_key.to_string())
+            .or_insert_with(|| TrackQueue {
+                identity: identity.to_string(),
+                samples: VecDeque::new(),
+            });
+        if tq.identity != identity {
+            tq.identity.clear();
+            tq.identity.push_str(identity);
+        }
         for &s in samples {
-            if q.len() >= MAX_MIXER_BUFFER_SAMPLES {
-                q.pop_front();
+            if tq.samples.len() >= MAX_MIXER_BUFFER_SAMPLES {
+                tq.samples.pop_front();
             }
-            q.push_back(f32::from(s) / 32_768.0);
+            tq.samples.push_back(f32::from(s) / 32_768.0);
         }
     }
 
-    /// Mixes `out_frames` mono samples across all participants (applying individual gains + soft limiter)
+    /// Convenience wrapper pushing a single default track for `identity` in tests.
+    #[cfg(test)]
+    pub fn push_mono_i16(&self, identity: &str, samples: &[i16]) {
+        self.push_track_mono_i16(identity, identity, samples);
+    }
+
+    /// Mixes `out_frames` mono samples across all participants' tracks (applying per-participant gains + soft limiter)
     /// and writes them interleaved into `out_buf` (`channels` output channels).
     pub fn mix_into_interleaved(&self, out_buf: &mut [f32], channels: usize) {
         if self.deafened.load(Ordering::Relaxed) || channels == 0 {
@@ -241,9 +269,9 @@ impl ParticipantAudioMixer {
 
         for frame_idx in 0..frames {
             let mut sum = 0.0f32;
-            for (id, q) in queues.iter_mut() {
-                if let Some(sample) = q.pop_front() {
-                    let gain = volumes.get(id).copied().unwrap_or(1.0);
+            for tq in queues.values_mut() {
+                if let Some(sample) = tq.samples.pop_front() {
+                    let gain = volumes.get(&tq.identity).copied().unwrap_or(1.0);
                     sum += sample * gain;
                 }
             }
@@ -436,5 +464,46 @@ mod tests {
         let mut muted_out = [1.0f32; 4];
         mixer.mix_into_interleaved(&mut muted_out, 2);
         assert_eq!(muted_out, [0.0; 4]);
+    }
+
+    #[test]
+    fn mixer_sums_dual_tracks_for_same_identity_without_overflow() {
+        let mixer = ParticipantAudioMixer::new();
+        mixer.set_participant_volume("alice", 0.5);
+
+        let mic_chunk = [16_384i16; 480]; // 0.5
+        let screen_chunk = [8_192i16; 480]; // 0.25
+        mixer.push_track_mono_i16("TR_mic_alice", "alice", &mic_chunk);
+        mixer.push_track_mono_i16("TR_screen_alice", "alice", &screen_chunk);
+
+        let mut stereo = vec![0.0f32; 480 * 2];
+        mixer.mix_into_interleaved(&mut stereo, 2);
+        // Both tracks must be summed simultaneously: (0.5 + 0.25) * 0.5 = 0.375
+        for frame in stereo.as_chunks::<2>().0 {
+            assert!(
+                (frame[0] - 0.375).abs() < 0.01 && (frame[1] - 0.375).abs() < 0.01,
+                "expected summed dual-track output ~0.375, got {frame:?}"
+            );
+        }
+
+        // Queues must be drained cleanly after mixing 480 frames (not backed up sequentially).
+        let mut tail = [1.0f32; 4];
+        mixer.mix_into_interleaved(&mut tail, 2);
+        assert_eq!(tail, [0.0; 4]);
+
+        // Removing one track keeps the other track intact; removing participant drops all their tracks.
+        mixer.push_track_mono_i16("TR_mic_alice", "alice", &[16_384; 2]);
+        mixer.push_track_mono_i16("TR_screen_alice", "alice", &[8_192; 2]);
+        mixer.remove_track("TR_screen_alice");
+        let mut only_mic = [0.0f32; 4];
+        mixer.mix_into_interleaved(&mut only_mic, 2);
+        assert!((only_mic[0] - 0.25).abs() < 0.01);
+
+        mixer.push_track_mono_i16("TR_mic_alice", "alice", &[16_384; 2]);
+        mixer.push_track_mono_i16("TR_screen_alice", "alice", &[8_192; 2]);
+        mixer.remove_participant("alice");
+        let mut after_leave = [1.0f32; 4];
+        mixer.mix_into_interleaved(&mut after_leave, 2);
+        assert_eq!(after_leave, [0.0; 4]);
     }
 }

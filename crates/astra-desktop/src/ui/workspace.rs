@@ -1065,8 +1065,20 @@ impl AstraWorkspaceView {
                 .send(DesktopCoreEvent::VoiceAudioDevicesLoaded(snap))
                 .await;
 
-            match engine.fetch_livekit_token(&ch).await {
+            let token_res = tokio::select! {
+                biased;
+                _ = &mut stop_rx => return,
+                res = engine.fetch_livekit_token(&ch) => res,
+            };
+
+            match token_res {
                 Ok(resp) => {
+                    if !matches!(
+                        stop_rx.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    ) {
+                        return;
+                    }
                     if resp.enabled == Some(false) {
                         let _ = tx
                             .send(DesktopCoreEvent::VoiceStateChanged(
@@ -1094,6 +1106,13 @@ impl AstraWorkspaceView {
 
                     match voice.join_room(cfg).await {
                         Ok(()) => {
+                            if !matches!(
+                                stop_rx.try_recv(),
+                                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                            ) {
+                                let _ = voice.leave_room().await;
+                                return;
+                            }
                             // Never auto-enable camera on audio calls — only if explicitly requested
                             if enable_camera {
                                 let _ = voice.set_camera_enabled(true).await;
@@ -1115,20 +1134,30 @@ impl AstraWorkspaceView {
                             }
                         }
                         Err(err) => {
-                            let _ = tx
-                                .send(DesktopCoreEvent::VoiceStateChanged(
-                                    VoiceConnectionState::Failed(err),
-                                ))
-                                .await;
+                            if matches!(
+                                stop_rx.try_recv(),
+                                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                            ) {
+                                let _ = tx
+                                    .send(DesktopCoreEvent::VoiceStateChanged(
+                                        VoiceConnectionState::Failed(err),
+                                    ))
+                                    .await;
+                            }
                         }
                     }
                 }
                 Err(err) => {
-                    let _ = tx
-                        .send(DesktopCoreEvent::VoiceStateChanged(
-                            VoiceConnectionState::Failed(format!("Ошибка токена LiveKit: {err}")),
-                        ))
-                        .await;
+                    if matches!(
+                        stop_rx.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    ) {
+                        let _ = tx
+                            .send(DesktopCoreEvent::VoiceStateChanged(
+                                VoiceConnectionState::Failed(format!("Ошибка токена LiveKit: {err}")),
+                            ))
+                            .await;
+                    }
                 }
             }
         });
