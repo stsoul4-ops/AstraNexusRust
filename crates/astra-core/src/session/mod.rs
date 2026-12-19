@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, oneshot};
 use uuid::Uuid;
 
-use crate::auth::{BootstrapBundle, META_KEY_LAST_SYNC_MS};
+use crate::auth::{BootstrapBundle, META_KEY_CURRENT_USER_JSON, META_KEY_LAST_SYNC_MS};
 use crate::crypto::{
     AttachmentEncryptInput, E2EE_ATTACHMENT_FILENAME, E2EE_ATTACHMENT_MIME, E2eeIdentity,
     SafetyFingerprint, compute_safety_fingerprint, decrypt_attachment_bytes,
@@ -18,7 +18,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::models::{
     DmCallBanner, E2eeAttachmentMetaItem, LivekitTokenResponse, NexusAttachment, NexusChannel,
     NexusMessage, NexusPoll, NexusUser, OutboxState, PinnedMessageRecord, ReplyToInfo,
-    SendMessageRequest, UserCustomMeta, VoicePeerState, canonicalize_channel_id,
+    SendMessageRequest, TicTacToeGame, UserCustomMeta, VoicePeerState, canonicalize_channel_id,
 };
 use crate::net::{AstraHttpClient, ChunkedUploadRequest};
 use crate::realtime::{
@@ -745,6 +745,56 @@ impl AstraSessionEngine {
                         channel_id: Some(canon),
                         message_id: message_id.to_string(),
                         poll: poll.clone(),
+                    },
+                )
+            };
+            self.apply_effects(effs).await;
+            self.notify_ui();
+        }
+        Ok(updated)
+    }
+
+    pub async fn play_tic_tac_toe_move(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        cell_index: u8,
+    ) -> CoreResult<Option<TicTacToeGame>> {
+        let canon = canonicalize_channel_id(channel_id);
+        let http_res = self
+            .http
+            .move_tic_tac_toe(&canon, message_id, cell_index)
+            .await;
+        let updated = match http_res {
+            Ok(game) => game,
+            Err(err) => {
+                let payload = json!({
+                    "channelId": canon,
+                    "messageId": message_id,
+                    "cellIndex": cell_index,
+                    "index": cell_index,
+                    "cell": cell_index,
+                });
+                if self
+                    .realtime
+                    .emit(ClientEvent::GameTttMove(payload))
+                    .await
+                    .is_ok()
+                {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(ref game) = updated {
+            let effs = {
+                let mut st = self.state.write();
+                reduce(
+                    &mut st,
+                    CoreAction::ApplyGameUpdated {
+                        channel_id: Some(canon),
+                        message_id: message_id.to_string(),
+                        game: game.clone(),
                     },
                 )
             };
@@ -1502,6 +1552,31 @@ impl AstraSessionEngine {
                                 channel_id: ch,
                                 message_id: mid.to_string(),
                                 poll,
+                            },
+                        )
+                    };
+                    self.apply_effects(effs).await;
+                    self.notify_ui();
+                }
+            }
+            ServerEvent::ChatGameUpdated(val) => {
+                let ch = val
+                    .get("channelId")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let mid = val.get("messageId").and_then(|v| v.as_str()).unwrap_or("");
+                if !mid.is_empty()
+                    && let Some(g_val) = val.get("game").cloned()
+                    && let Ok(game) = serde_json::from_value::<TicTacToeGame>(g_val)
+                {
+                    let effs = {
+                        let mut st = self.state.write();
+                        reduce(
+                            &mut st,
+                            CoreAction::ApplyGameUpdated {
+                                channel_id: ch,
+                                message_id: mid.to_string(),
+                                game,
                             },
                         )
                     };
@@ -2312,6 +2387,247 @@ impl AstraSessionEngine {
         }
     }
 
+    /// Uploads an avatar file via chunked upload so the resulting URL can be passed to `update_profile`.
+    pub async fn upload_profile_avatar(
+        &self,
+        file_name: &str,
+        mime_type: &str,
+        data: &[u8],
+    ) -> CoreResult<crate::models::NexusAttachment> {
+        self.http
+            .upload_attachment(ChunkedUploadRequest {
+                file_name,
+                mime_type,
+                data,
+                view_once: false,
+            })
+            .await
+    }
+
+    fn persist_updated_user(&self, user: &NexusUser) {
+        let _ = self.store.upsert_users(std::slice::from_ref(user));
+        let is_me = self.state.read().current_user_id.as_deref() == Some(user.id.as_str());
+        if is_me && let Ok(user_json) = serde_json::to_string(user) {
+            let _ = self.store.set_meta(META_KEY_CURRENT_USER_JSON, &user_json);
+        }
+    }
+
+    /// Updates the signed-in user's profile (`POST /api/user/profile`) and updates local state.
+    pub async fn update_profile(
+        &self,
+        req: crate::models::UpdateProfileRequest,
+    ) -> CoreResult<crate::models::NexusUser> {
+        let user = self.http.update_profile(&req).await?;
+        let effs = {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::UpsertUser(user.clone()))
+        };
+        self.apply_effects(effs).await;
+        self.persist_updated_user(&user);
+        self.notify_ui();
+        Ok(user)
+    }
+
+    /// Fetches a user's profile card (`GET /api/user/info/:id`) and merges it into `users`.
+    pub async fn fetch_user_info(&self, user_id: &str) -> CoreResult<crate::models::NexusUser> {
+        let user = self.http.fetch_user_info(user_id).await?;
+        let effs = {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::UpsertUser(user.clone()))
+        };
+        self.apply_effects(effs).await;
+        self.persist_updated_user(&user);
+        self.notify_ui();
+        Ok(user)
+    }
+
+    /// Fetches admin user telemetry (`GET /api/admin/users`) and merges user profiles into state.
+    pub async fn fetch_admin_users(&self) -> CoreResult<Vec<crate::models::AdminUserRecord>> {
+        let users = self.http.fetch_admin_users().await?;
+        let effs = {
+            let mut st = self.state.write();
+            let mut all = Vec::new();
+            for rec in &users {
+                all.extend(reduce(
+                    &mut st,
+                    CoreAction::MergePartialUser(rec.user.clone()),
+                ));
+            }
+            all
+        };
+        self.apply_effects(effs).await;
+        self.notify_ui();
+        Ok(users)
+    }
+
+    /// Bans or unbans a user account (`POST /api/admin/toggle-ban`) and updates local state.
+    pub async fn admin_toggle_ban(
+        &self,
+        user_id: &str,
+        is_banned: bool,
+    ) -> CoreResult<crate::models::AdminToggleBanResponse> {
+        let resp = self.http.admin_toggle_ban(user_id, is_banned).await?;
+        let effs = {
+            let mut st = self.state.write();
+            reduce(
+                &mut st,
+                CoreAction::SetUserBanned {
+                    user_id: user_id.trim().to_string(),
+                    is_banned: resp.is_banned,
+                },
+            )
+        };
+        self.apply_effects(effs).await;
+        self.notify_ui();
+        Ok(resp)
+    }
+
+    /// Updates a user's role (`POST /api/admin/set-role`) and merges the returned user.
+    pub async fn admin_set_role(
+        &self,
+        user_id: &str,
+        role: &str,
+    ) -> CoreResult<crate::models::NexusUser> {
+        let user = self.http.admin_set_role(user_id, role).await?;
+        let effs = {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::UpsertUser(user.clone()))
+        };
+        self.apply_effects(effs).await;
+        self.persist_updated_user(&user);
+        self.notify_ui();
+        Ok(user)
+    }
+
+    /// Updates a user's custom title/color/badge flag (`POST /api/admin/set-title`) and updates state.
+    pub async fn admin_set_title(
+        &self,
+        user_id: &str,
+        custom_title: &str,
+        custom_title_color: Option<&str>,
+        hide_role_badge: Option<bool>,
+    ) -> CoreResult<crate::models::NexusUser> {
+        let user = self
+            .http
+            .admin_set_title(user_id, custom_title, custom_title_color, hide_role_badge)
+            .await?;
+        let effs = {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::UpsertUser(user.clone()))
+        };
+        self.apply_effects(effs).await;
+        self.persist_updated_user(&user);
+        self.notify_ui();
+        Ok(user)
+    }
+
+    /// Fetches server host/runtime metrics and backups (`GET /api/admin/server-health`).
+    pub async fn fetch_server_health(&self) -> CoreResult<crate::models::ServerHealthReport> {
+        self.http.fetch_server_health().await
+    }
+
+    /// Triggers an immediate server backup (`POST /api/admin/backup-now`).
+    pub async fn trigger_server_backup_now(
+        &self,
+    ) -> CoreResult<crate::models::TriggerBackupResponse> {
+        self.http.trigger_server_backup_now().await
+    }
+
+    /// Fetches feedback / bug tickets (`GET /api/feedback`).
+    pub async fn fetch_feedback(&self) -> CoreResult<crate::models::FeedbackListResponse> {
+        self.http.fetch_feedback().await
+    }
+
+    /// Creates a feedback / bug ticket (`POST /api/feedback`).
+    pub async fn create_feedback(
+        &self,
+        req: crate::models::CreateFeedbackRequest,
+    ) -> CoreResult<crate::models::FeedbackTicket> {
+        self.http.create_feedback(&req).await
+    }
+
+    /// Replies to a feedback ticket (`POST /api/feedback/:id/reply`).
+    pub async fn reply_feedback(
+        &self,
+        ticket_id: &str,
+        req: crate::models::ReplyFeedbackRequest,
+    ) -> CoreResult<crate::models::FeedbackTicket> {
+        self.http.reply_feedback(ticket_id, &req).await
+    }
+
+    /// Updates a feedback ticket's status (`POST /api/feedback/:id/status`).
+    pub async fn set_feedback_status(
+        &self,
+        ticket_id: &str,
+        status: crate::models::FeedbackStatus,
+    ) -> CoreResult<crate::models::FeedbackTicket> {
+        self.http.set_feedback_status(ticket_id, status).await
+    }
+
+    /// Marks a feedback ticket as read (`POST /api/feedback/:id/read`).
+    pub async fn mark_feedback_read(
+        &self,
+        ticket_id: &str,
+    ) -> CoreResult<crate::models::FeedbackTicket> {
+        self.http.mark_feedback_read(ticket_id).await
+    }
+
+    /// Deletes a feedback ticket (`DELETE /api/feedback/:id`).
+    pub async fn delete_feedback(&self, ticket_id: &str) -> CoreResult<()> {
+        self.http.delete_feedback(ticket_id).await
+    }
+
+    /// Changes the current user's password (`POST /api/user/change-password`).
+    pub async fn change_password(
+        &self,
+        current_password: &str,
+        new_password: &str,
+    ) -> CoreResult<()> {
+        self.http
+            .change_password(current_password, new_password)
+            .await
+    }
+
+    /// Lists the current user's active sessions (`GET /api/user/sessions`).
+    pub async fn fetch_user_sessions(&self) -> CoreResult<Vec<crate::models::ActiveSessionRecord>> {
+        self.http.fetch_user_sessions().await
+    }
+
+    /// Revokes one session or all other sessions (`POST /api/user/sessions/revoke`).
+    pub async fn revoke_user_session(
+        &self,
+        req: crate::models::RevokeSessionRequest,
+    ) -> CoreResult<crate::models::RevokeSessionsResponse> {
+        self.http.revoke_user_session(&req).await
+    }
+
+    /// Fetches TOTP 2FA status (`GET /api/user/2fa/status`).
+    pub async fn fetch_2fa_status(&self) -> CoreResult<crate::models::TwoFactorStatus> {
+        self.http.fetch_2fa_status().await
+    }
+
+    /// Initiates TOTP 2FA setup (`POST /api/user/2fa/setup`).
+    pub async fn setup_2fa(
+        &self,
+        password: &str,
+    ) -> CoreResult<crate::models::TwoFactorSetupPayload> {
+        self.http.setup_2fa(password).await
+    }
+
+    /// Enables TOTP 2FA with a verification code (`POST /api/user/2fa/enable`).
+    pub async fn enable_2fa(&self, code: &str) -> CoreResult<crate::models::TwoFactorStatus> {
+        self.http.enable_2fa(code).await
+    }
+
+    /// Disables TOTP 2FA using the account password and a verification/backup code (`POST /api/user/2fa/disable`).
+    pub async fn disable_2fa(
+        &self,
+        password: &str,
+        code: &str,
+    ) -> CoreResult<crate::models::TwoFactorStatus> {
+        self.http.disable_2fa(password, code).await
+    }
+
     fn notify_ui(&self) {
         let _ = self.ui_tx.send(SessionUiEvent::StateChanged);
     }
@@ -2884,6 +3200,32 @@ mod tests {
                 .total_votes,
             5
         );
+
+        // 3b. Tic-Tac-Toe game update
+        engine
+            .handle_server_event(ServerEvent::ChatGameUpdated(json!({
+                "channelId": "general",
+                "messageId": "msg_1",
+                "game": {
+                    "kind": "ttt",
+                    "board": ["X", null, "O", null, "X", null, null, null, null],
+                    "xUserId": "usr_a",
+                    "xName": "Alice",
+                    "oUserId": "usr_b",
+                    "oName": "Bob",
+                    "turn": "O",
+                    "winner": null,
+                    "winningLine": []
+                }
+            })))
+            .await;
+        let updated_game = engine.snapshot_state().messages_by_channel["general"][0]
+            .game
+            .clone()
+            .expect("game updated");
+        assert_eq!(updated_game.kind, "ttt");
+        assert_eq!(updated_game.turn, "O");
+        assert_eq!(updated_game.board[0].as_deref(), Some("X"));
 
         // 4. Local FTS5 search
         let hits = engine

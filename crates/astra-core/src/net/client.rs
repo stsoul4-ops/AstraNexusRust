@@ -16,7 +16,7 @@ use crate::models::{
     AppVersionsManifest, AuthLoginRequest, AuthResponse, BackgroundSyncPayload,
     InitialDataResponse, LivekitTokenResponse, MessagesPage, NexusAttachment, NexusMessage,
     NexusPoll, NexusUser, QrInitResponse, QrPollResponse, QrPollStatus, SendMessageRequest,
-    VerifySessionResponse, ViewOnceConsumeResponse,
+    TicTacToeGame, VerifySessionResponse, ViewOnceConsumeResponse,
 };
 use crate::net::chunk::{
     ChunkedUploadRequest, DownloadedMedia, download_media_chunked, upload_attachment_chunked,
@@ -1109,6 +1109,303 @@ impl AstraHttpClient {
         Ok(poll_val.and_then(|v| serde_json::from_value::<NexusPoll>(v).ok()))
     }
 
+    pub async fn move_tic_tac_toe(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        cell_index: u8,
+    ) -> CoreResult<Option<TicTacToeGame>> {
+        let body = json!({
+            "channelId": channel_id,
+            "messageId": message_id,
+            "cellIndex": cell_index,
+            "index": cell_index,
+            "cell": cell_index,
+        });
+        let path = format!("/api/games/ttt/{message_id}/move");
+        let val: Value = self
+            .request_json_or_empty(Method::POST, &path, Some(&body))
+            .await?;
+        let game_val = val
+            .get("game")
+            .cloned()
+            .or_else(|| val.get("message").and_then(|m| m.get("game")).cloned());
+        Ok(game_val.and_then(|v| serde_json::from_value::<TicTacToeGame>(v).ok()))
+    }
+
+    fn deserialize_wrapped_field<T: DeserializeOwned>(
+        val: serde_json::Value,
+        field: &str,
+    ) -> CoreResult<T> {
+        if let Some(inner) = val.get(field)
+            && !inner.is_null()
+        {
+            Ok(serde_json::from_value(inner.clone())?)
+        } else {
+            Ok(serde_json::from_value(val)?)
+        }
+    }
+
+    fn require_path_id<'a>(raw: &'a str, label: &str) -> CoreResult<&'a str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidUrl(format!("{label} cannot be empty")));
+        }
+        Ok(trimmed)
+    }
+
+    /// Updates the signed-in user's profile (`POST /api/user/profile`).
+    pub async fn update_profile(
+        &self,
+        req: &crate::models::UpdateProfileRequest,
+    ) -> CoreResult<NexusUser> {
+        let val: serde_json::Value = self
+            .request_json(Method::POST, "/api/user/profile", Some(req))
+            .await?;
+        Self::deserialize_wrapped_field(val, "user")
+    }
+
+    /// Fetches an arbitrary user's profile card (`GET /api/user/info/:id`).
+    pub async fn fetch_user_info(&self, user_id: &str) -> CoreResult<NexusUser> {
+        let id = Self::require_path_id(user_id, "user_id")?;
+        let path = format!("/api/user/info/{}", urlencoding_component(id));
+        let val: serde_json::Value = self
+            .request_json(Method::GET, &path, Option::<&()>::None)
+            .await?;
+        Self::deserialize_wrapped_field(val, "user")
+    }
+
+    /// Fetches admin user telemetry (`GET /api/admin/users`) and merges user profiles into state.
+    pub async fn fetch_admin_users(&self) -> CoreResult<Vec<crate::models::AdminUserRecord>> {
+        #[derive(serde::Deserialize)]
+        struct AdminUsersResp {
+            #[serde(default)]
+            users: Vec<crate::models::AdminUserRecord>,
+        }
+        let resp: AdminUsersResp = self
+            .request_json(Method::GET, "/api/admin/users", Option::<&()>::None)
+            .await?;
+        Ok(resp.users)
+    }
+
+    /// Bans or unbans a user account (`POST /api/admin/toggle-ban`).
+    pub async fn admin_toggle_ban(
+        &self,
+        user_id: &str,
+        is_banned: bool,
+    ) -> CoreResult<crate::models::AdminToggleBanResponse> {
+        let id = Self::require_path_id(user_id, "user_id")?;
+        let body = serde_json::json!({
+            "userId": id,
+            "isBanned": is_banned,
+        });
+        self.request_json(Method::POST, "/api/admin/toggle-ban", Some(&body))
+            .await
+    }
+
+    /// Changes a user's role (`POST /api/admin/set-role`).
+    pub async fn admin_set_role(&self, user_id: &str, role: &str) -> CoreResult<NexusUser> {
+        let id = Self::require_path_id(user_id, "user_id")?;
+        let role = Self::require_path_id(role, "role")?;
+        let body = serde_json::json!({
+            "userId": id,
+            "role": role,
+        });
+        let val: serde_json::Value = self
+            .request_json(Method::POST, "/api/admin/set-role", Some(&body))
+            .await?;
+        Self::deserialize_wrapped_field(val, "user")
+    }
+
+    /// Updates a user's custom title, color, and role badge visibility (`POST /api/admin/set-title`).
+    pub async fn admin_set_title(
+        &self,
+        user_id: &str,
+        custom_title: &str,
+        custom_title_color: Option<&str>,
+        hide_role_badge: Option<bool>,
+    ) -> CoreResult<NexusUser> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SetTitleBody<'a> {
+            user_id: &'a str,
+            custom_title: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            custom_title_color: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            hide_role_badge: Option<bool>,
+        }
+        let id = Self::require_path_id(user_id, "user_id")?;
+        let body = SetTitleBody {
+            user_id: id,
+            custom_title,
+            custom_title_color,
+            hide_role_badge,
+        };
+        let val: serde_json::Value = self
+            .request_json(Method::POST, "/api/admin/set-title", Some(&body))
+            .await?;
+        Self::deserialize_wrapped_field(val, "user")
+    }
+
+    /// Fetches server host/runtime metrics and backups (`GET /api/admin/server-health`).
+    pub async fn fetch_server_health(&self) -> CoreResult<crate::models::ServerHealthReport> {
+        self.request_json(Method::GET, "/api/admin/server-health", Option::<&()>::None)
+            .await
+    }
+
+    /// Triggers an immediate server database/uploads backup (`POST /api/admin/backup-now`).
+    pub async fn trigger_server_backup_now(
+        &self,
+    ) -> CoreResult<crate::models::TriggerBackupResponse> {
+        self.request_json(
+            Method::POST,
+            "/api/admin/backup-now",
+            Some(&serde_json::json!({})),
+        )
+        .await
+    }
+
+    /// Fetches feedback / bug tickets (`GET /api/feedback`).
+    pub async fn fetch_feedback(&self) -> CoreResult<crate::models::FeedbackListResponse> {
+        self.request_json(Method::GET, "/api/feedback", Option::<&()>::None)
+            .await
+    }
+
+    /// Creates a feedback / bug ticket (`POST /api/feedback`).
+    pub async fn create_feedback(
+        &self,
+        req: &crate::models::CreateFeedbackRequest,
+    ) -> CoreResult<crate::models::FeedbackTicket> {
+        let val: serde_json::Value = self
+            .request_json(Method::POST, "/api/feedback", Some(req))
+            .await?;
+        Self::deserialize_wrapped_field(val, "ticket")
+    }
+
+    /// Posts a reply to a feedback ticket (`POST /api/feedback/:id/reply`).
+    pub async fn reply_feedback(
+        &self,
+        ticket_id: &str,
+        req: &crate::models::ReplyFeedbackRequest,
+    ) -> CoreResult<crate::models::FeedbackTicket> {
+        let id = Self::require_path_id(ticket_id, "ticket_id")?;
+        let path = format!("/api/feedback/{}/reply", urlencoding_component(id));
+        let val: serde_json::Value = self.request_json(Method::POST, &path, Some(req)).await?;
+        Self::deserialize_wrapped_field(val, "ticket")
+    }
+
+    /// Updates a feedback ticket's status (`POST /api/feedback/:id/status`).
+    pub async fn set_feedback_status(
+        &self,
+        ticket_id: &str,
+        status: crate::models::FeedbackStatus,
+    ) -> CoreResult<crate::models::FeedbackTicket> {
+        let id = Self::require_path_id(ticket_id, "ticket_id")?;
+        let path = format!("/api/feedback/{}/status", urlencoding_component(id));
+        let body = serde_json::json!({ "status": status.as_wire_str() });
+        let val: serde_json::Value = self.request_json(Method::POST, &path, Some(&body)).await?;
+        Self::deserialize_wrapped_field(val, "ticket")
+    }
+
+    /// Marks a feedback ticket as read (`POST /api/feedback/:id/read`).
+    pub async fn mark_feedback_read(
+        &self,
+        ticket_id: &str,
+    ) -> CoreResult<crate::models::FeedbackTicket> {
+        let id = Self::require_path_id(ticket_id, "ticket_id")?;
+        let path = format!("/api/feedback/{}/read", urlencoding_component(id));
+        let val: serde_json::Value = self
+            .request_json(Method::POST, &path, Some(&serde_json::json!({})))
+            .await?;
+        Self::deserialize_wrapped_field(val, "ticket")
+    }
+
+    /// Deletes a feedback ticket (`DELETE /api/feedback/:id`).
+    pub async fn delete_feedback(&self, ticket_id: &str) -> CoreResult<()> {
+        let id = Self::require_path_id(ticket_id, "ticket_id")?;
+        let path = format!("/api/feedback/{}", urlencoding_component(id));
+        let _: serde_json::Value = self
+            .request_json_or_empty::<serde_json::Value, ()>(Method::DELETE, &path, None)
+            .await?;
+        Ok(())
+    }
+
+    /// Changes the current user's password (`POST /api/user/change-password`).
+    pub async fn change_password(
+        &self,
+        current_password: &str,
+        new_password: &str,
+    ) -> CoreResult<()> {
+        let body = serde_json::json!({
+            "currentPassword": current_password,
+            "newPassword": new_password,
+        });
+        let _: serde_json::Value = self
+            .request_json_or_empty(Method::POST, "/api/user/change-password", Some(&body))
+            .await?;
+        Ok(())
+    }
+
+    /// Fetches the current user's active sessions (`GET /api/user/sessions`).
+    pub async fn fetch_user_sessions(&self) -> CoreResult<Vec<crate::models::ActiveSessionRecord>> {
+        #[derive(serde::Deserialize)]
+        struct SessionsResp {
+            #[serde(default)]
+            sessions: Vec<crate::models::ActiveSessionRecord>,
+        }
+        let resp: SessionsResp = self
+            .request_json(Method::GET, "/api/user/sessions", Option::<&()>::None)
+            .await?;
+        Ok(resp.sessions)
+    }
+
+    /// Revokes one session or all other sessions (`POST /api/user/sessions/revoke`).
+    pub async fn revoke_user_session(
+        &self,
+        req: &crate::models::RevokeSessionRequest,
+    ) -> CoreResult<crate::models::RevokeSessionsResponse> {
+        self.request_json(Method::POST, "/api/user/sessions/revoke", Some(req))
+            .await
+    }
+
+    /// Fetches the current user's 2FA enrollment state (`GET /api/user/2fa/status`).
+    pub async fn fetch_2fa_status(&self) -> CoreResult<crate::models::TwoFactorStatus> {
+        self.request_json(Method::GET, "/api/user/2fa/status", Option::<&()>::None)
+            .await
+    }
+
+    /// Initiates 2FA setup after verifying the account password (`POST /api/user/2fa/setup`).
+    pub async fn setup_2fa(
+        &self,
+        password: &str,
+    ) -> CoreResult<crate::models::TwoFactorSetupPayload> {
+        let body = serde_json::json!({ "password": password });
+        self.request_json(Method::POST, "/api/user/2fa/setup", Some(&body))
+            .await
+    }
+
+    /// Confirms and enables TOTP 2FA with a 6-digit verification code (`POST /api/user/2fa/enable`).
+    pub async fn enable_2fa(&self, code: &str) -> CoreResult<crate::models::TwoFactorStatus> {
+        let body = serde_json::json!({ "code": code.trim() });
+        self.request_json(Method::POST, "/api/user/2fa/enable", Some(&body))
+            .await
+    }
+
+    /// Disables 2FA using the account password and a TOTP or backup code (`POST /api/user/2fa/disable`).
+    pub async fn disable_2fa(
+        &self,
+        password: &str,
+        code: &str,
+    ) -> CoreResult<crate::models::TwoFactorStatus> {
+        let body = serde_json::json!({
+            "password": password,
+            "code": code.trim(),
+        });
+        self.request_json(Method::POST, "/api/user/2fa/disable", Some(&body))
+            .await
+    }
+
     /// Fetches `/api/app-versions` ONLY from a static trusted origin (NEVER `*.trycloudflare.com`,
     /// preserving WIN-1 security hardening).
     pub async fn fetch_app_versions_authoritative(
@@ -2102,5 +2399,395 @@ mod tests {
             !msg2.contains("legacy_secret_qr_tok_888"),
             "QR legacy token leaked into error string: {msg2}"
         );
+    }
+
+    #[tokio::test]
+    async fn profile_and_user_info_http_contracts_work_and_handle_errors() {
+        use crate::models::UpdateProfileRequest;
+
+        let origin = spawn_mock_server(|method, path, _headers, body| async move {
+            let body_str = String::from_utf8_lossy(&body).to_string();
+            match (method.as_str(), path.as_str()) {
+                ("POST", "/api/user/profile") => {
+                    let parsed: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+                    assert_eq!(parsed["displayName"], "Arlekin Prime");
+                    assert_eq!(parsed["bannerPresetId"], "aurora");
+                    let resp = serde_json::json!({
+                        "success": true,
+                        "user": {
+                            "id": "usr_1",
+                            "username": "arlekin",
+                            "displayName": "Arlekin Prime",
+                            "bannerPresetId": "aurora",
+                            "statusEmoji": "🚀",
+                            "statusText": "Building",
+                            "hideRoleBadge": true
+                        }
+                    });
+                    (200, vec![], resp.to_string().into_bytes())
+                }
+                ("GET", "/api/user/info/usr%2042") => {
+                    let resp = serde_json::json!({
+                        "user": {
+                            "id": "usr 42",
+                            "username": "bob",
+                            "displayName": "Bob"
+                        }
+                    });
+                    (200, vec![], resp.to_string().into_bytes())
+                }
+                ("GET", "/api/user/info/missing") => (
+                    404,
+                    vec![],
+                    r#"{"error":"Пользователь не найден"}"#.as_bytes().to_vec(),
+                ),
+                _ => (404, vec![], br#"{"error":"not found"}"#.to_vec()),
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).unwrap();
+        client.set_bearer_token(Some("tok_test".to_string()));
+
+        let updated = client
+            .update_profile(&UpdateProfileRequest {
+                display_name: Some("Arlekin Prime".to_string()),
+                banner_preset_id: Some("aurora".to_string()),
+                status_emoji: Some("🚀".to_string()),
+                status_text: Some("Building".to_string()),
+                hide_role_badge: Some(true),
+                ..Default::default()
+            })
+            .await
+            .expect("update_profile succeeds");
+        assert_eq!(updated.display_name, "Arlekin Prime");
+        assert_eq!(updated.banner_preset_id.as_deref(), Some("aurora"));
+        assert_eq!(updated.hide_role_badge, Some(true));
+
+        let fetched = client
+            .fetch_user_info("usr 42")
+            .await
+            .expect("fetch_user_info escapes id");
+        assert_eq!(fetched.id, "usr 42");
+        assert_eq!(fetched.username, "bob");
+
+        let err = client
+            .fetch_user_info("missing")
+            .await
+            .expect_err("404 maps to CoreError");
+        assert_eq!(err.api_error_message(), "Пользователь не найден");
+    }
+
+    #[tokio::test]
+    async fn admin_endpoints_serialize_and_handle_forbidden_status() {
+        let origin = spawn_mock_server(|method, path, _headers, body| async move {
+            let body_json: serde_json::Value = if body.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null)
+            };
+            match (method.as_str(), path.as_str()) {
+                ("GET", "/api/admin/users") => (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "users": [{
+                            "id": "usr_2",
+                            "username": "mod",
+                            "displayName": "Moderator",
+                            "role": "moderator",
+                            "sessions": [{"deviceInfo": "Windows", "ip": "1.2.3.4", "lastSeen": 1000}]
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("POST", "/api/admin/toggle-ban") => {
+                    assert_eq!(body_json["userId"], "usr_2");
+                    assert_eq!(body_json["isBanned"], true);
+                    (200, vec![], br#"{"success":true,"isBanned":true}"#.to_vec())
+                }
+                ("POST", "/api/admin/set-role") => {
+                    assert_eq!(body_json["userId"], "usr_2");
+                    assert_eq!(body_json["role"], "user");
+                    (
+                        200,
+                        vec![],
+                        br#"{"user":{"id":"usr_2","username":"mod","role":"user"}}"#.to_vec(),
+                    )
+                }
+                ("POST", "/api/admin/set-title") => {
+                    assert_eq!(body_json["userId"], "usr_2");
+                    assert_eq!(body_json["customTitle"], "VIP");
+                    assert_eq!(body_json["customTitleColor"], "#10B981");
+                    assert_eq!(body_json["hideRoleBadge"], true);
+                    (
+                        200,
+                        vec![],
+                        br##"{"user":{"id":"usr_2","username":"mod","customTitle":"VIP","customTitleColor":"#10B981","hideRoleBadge":true}}"##
+                            .to_vec(),
+                    )
+                }
+                ("GET", "/api/admin/server-health") => (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "ok": true,
+                        "cpuCount": 8,
+                        "cpuPercent": 12.5,
+                        "memTotalMb": 16384,
+                        "memUsedMb": 4096,
+                        "memPercent": 25,
+                        "counts": {"users": 10, "onlineUsers": 3, "messages": 500},
+                        "services": {"astra": "active"}
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("POST", "/api/admin/backup-now") => (
+                    200,
+                    vec![],
+                    br#"{"success":true,"backups":[{"name":"b1.tar.gz","sizeBytes":2048,"createdAt":999}]}"#
+                        .to_vec(),
+                ),
+                _ => (403, vec![], br#"{"error":"Forbidden"}"#.to_vec()),
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).unwrap();
+        client.set_bearer_token(Some("tok_admin".to_string()));
+
+        let users = client.fetch_admin_users().await.unwrap();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].sessions[0].ip, "1.2.3.4");
+
+        let ban = client.admin_toggle_ban("usr_2", true).await.unwrap();
+        assert!(ban.success && ban.is_banned);
+
+        let role_user = client.admin_set_role("usr_2", "user").await.unwrap();
+        assert_eq!(role_user.role, "user");
+
+        let titled = client
+            .admin_set_title("usr_2", "VIP", Some("#10B981"), Some(true))
+            .await
+            .unwrap();
+        assert_eq!(titled.custom_title.as_deref(), Some("VIP"));
+        assert_eq!(titled.custom_title_color.as_deref(), Some("#10B981"));
+        assert_eq!(titled.hide_role_badge, Some(true));
+
+        let health = client.fetch_server_health().await.unwrap();
+        assert!(health.ok);
+        assert_eq!(health.counts.users, 10);
+
+        let backup = client.trigger_server_backup_now().await.unwrap();
+        assert!(backup.success);
+        assert_eq!(backup.backups.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn feedback_and_security_endpoints_roundtrip_and_handle_errors() {
+        use crate::models::{
+            CreateFeedbackRequest, FeedbackCategory, FeedbackStatus, ReplyFeedbackRequest,
+            RevokeSessionRequest,
+        };
+
+        let origin = spawn_mock_server(|method, path, _headers, body| async move {
+            let body_json: serde_json::Value = if body.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null)
+            };
+            let ticket = serde_json::json!({
+                "id": "fb_1",
+                "userId": "usr_1",
+                "username": "arlekin",
+                "category": "idea",
+                "status": "open",
+                "text": "Dark mode",
+                "createdAt": 100,
+                "updatedAt": 200
+            });
+            match (method.as_str(), path.as_str()) {
+                ("GET", "/api/feedback") => (
+                    200,
+                    vec![],
+                    serde_json::json!({"ok": true, "tickets": [ticket], "unreadCount": 1})
+                        .to_string()
+                        .into_bytes(),
+                ),
+                ("POST", "/api/feedback") => (
+                    200,
+                    vec![],
+                    serde_json::json!({"ticket": ticket})
+                        .to_string()
+                        .into_bytes(),
+                ),
+                ("POST", "/api/feedback/fb_1/reply") => (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "ticket": {
+                            "id": "fb_1",
+                            "status": "answered",
+                            "text": "Dark mode",
+                            "replies": [{"id": "rep_1", "text": "Done", "isDeveloper": true, "timestamp": 250}]
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("POST", "/api/feedback/fb_1/status") => {
+                    assert_eq!(body_json["status"], "resolved");
+                    (
+                        200,
+                        vec![],
+                        serde_json::json!({"ticket": {"id": "fb_1", "status": "resolved"}})
+                            .to_string()
+                            .into_bytes(),
+                    )
+                }
+                ("POST", "/api/feedback/fb_1/read") => (
+                    200,
+                    vec![],
+                    serde_json::json!({"ticket": {"id": "fb_1", "unreadByUser": false}})
+                        .to_string()
+                        .into_bytes(),
+                ),
+                ("DELETE", "/api/feedback/fb_1") => (200, vec![], Vec::new()),
+                ("POST", "/api/user/change-password") => {
+                    if body_json["currentPassword"] == "wrong" {
+                        (
+                            400,
+                            vec![],
+                            r#"{"error":"Неверный текущий пароль"}"#
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    } else if body_json["currentPassword"] == "expired" {
+                        (401, vec![], br#"{"error":"Unauthorized"}"#.to_vec())
+                    } else {
+                        (200, vec![], br#"{"success":true}"#.to_vec())
+                    }
+                }
+                ("GET", "/api/user/sessions") => (
+                    200,
+                    vec![],
+                    br#"{"sessions":[{"id":"ses_1","deviceInfo":"Windows","ip":"127.0.0.1","isCurrent":true,"lastSeen":500}]}"#
+                        .to_vec(),
+                ),
+                ("POST", "/api/user/sessions/revoke") => {
+                    assert_eq!(body_json["revokeAllOthers"], true);
+                    (
+                        200,
+                        vec![],
+                        br#"{"success":true,"revokedCount":2,"sessions":[{"id":"ses_1","isCurrent":true}]}"#
+                            .to_vec(),
+                    )
+                }
+                ("GET", "/api/user/2fa/status") => (
+                    200,
+                    vec![],
+                    br#"{"ok":true,"enabled":false,"backupCodesLeft":0}"#.to_vec(),
+                ),
+                ("POST", "/api/user/2fa/setup") => (
+                    200,
+                    vec![],
+                    br#"{"ok":true,"secretBase32":"JBSWY3DPEHPK3PXP","otpauthUrl":"otpauth://totp/Astra","backupCodes":["AAA-111"]}"#
+                        .to_vec(),
+                ),
+                ("POST", "/api/user/2fa/enable") => {
+                    assert_eq!(body_json["code"], "123456");
+                    (
+                        200,
+                        vec![],
+                        br#"{"ok":true,"enabled":true,"backupCodesLeft":1}"#.to_vec(),
+                    )
+                }
+                ("POST", "/api/user/2fa/disable") => (
+                    200,
+                    vec![],
+                    br#"{"ok":true,"enabled":false,"backupCodesLeft":0}"#.to_vec(),
+                ),
+                _ => (404, vec![], br#"{"error":"not found"}"#.to_vec()),
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).unwrap();
+        client.set_bearer_token(Some("tok_user".to_string()));
+
+        let list = client.fetch_feedback().await.unwrap();
+        assert_eq!(list.tickets.len(), 1);
+        assert_eq!(list.unread_count, 1);
+
+        let created = client
+            .create_feedback(&CreateFeedbackRequest {
+                text: "Dark mode".to_string(),
+                category: FeedbackCategory::Idea,
+                attachments: Vec::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.id, "fb_1");
+
+        let replied = client
+            .reply_feedback(
+                "fb_1",
+                &ReplyFeedbackRequest {
+                    text: "Done".to_string(),
+                    attachments: Vec::new(),
+                    status: Some(FeedbackStatus::Answered),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(replied.status, FeedbackStatus::Answered);
+
+        let resolved = client
+            .set_feedback_status("fb_1", FeedbackStatus::Resolved)
+            .await
+            .unwrap();
+        assert_eq!(resolved.status, FeedbackStatus::Resolved);
+
+        let read = client.mark_feedback_read("fb_1").await.unwrap();
+        assert!(!read.unread_by_user);
+
+        client.delete_feedback("fb_1").await.unwrap();
+
+        let pw_err = client
+            .change_password("wrong", "new_pass_123")
+            .await
+            .expect_err("wrong current password returns 400");
+        assert_eq!(pw_err.api_error_message(), "Неверный текущий пароль");
+        let unauth_err = client
+            .change_password("expired", "new_pass_123")
+            .await
+            .expect_err("401 maps to Unauthorized");
+        assert!(matches!(unauth_err, CoreError::Unauthorized));
+        client
+            .change_password("old_pass", "new_pass_123")
+            .await
+            .unwrap();
+
+        let sessions = client.fetch_user_sessions().await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        let revoked = client
+            .revoke_user_session(&RevokeSessionRequest {
+                session_id: None,
+                revoke_all_others: Some(true),
+            })
+            .await
+            .unwrap();
+        assert_eq!(revoked.revoked_count, 2);
+
+        let s0 = client.fetch_2fa_status().await.unwrap();
+        assert!(!s0.enabled);
+        let setup = client.setup_2fa("pw").await.unwrap();
+        assert_eq!(setup.secret_base32, "JBSWY3DPEHPK3PXP");
+        let s1 = client.enable_2fa("123456").await.unwrap();
+        assert!(s1.enabled);
+        let s2 = client.disable_2fa("pw", "123456").await.unwrap();
+        assert!(!s2.enabled);
     }
 }

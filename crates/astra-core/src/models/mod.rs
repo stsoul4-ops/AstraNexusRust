@@ -1,8 +1,10 @@
+pub mod account;
 pub mod channel;
 pub mod message;
 pub mod sync;
 pub mod user;
 
+pub use account::*;
 pub use channel::*;
 pub use message::*;
 pub use sync::*;

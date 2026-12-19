@@ -1,0 +1,3177 @@
+use gpui::{Context, FontWeight, KeyDownEvent, SharedString, div, prelude::*, px, rgb, rgba};
+
+use astra_core::models::{ActiveSessionRecord, NexusUser, TwoFactorSetupPayload, TwoFactorStatus};
+
+use crate::rtc::VoiceConnectionState;
+use crate::runtime::{DesktopCoreEvent, PickedAttachmentFile, TokioBridge};
+use crate::ui::admin_modal::{AdminTab, render_server_health_section};
+use crate::ui::avatar::{
+    RoleBadgeVariant, is_staff_role, render_custom_title_badge, render_nexus_avatar,
+    render_role_badge, resolve_avatar_url,
+};
+use crate::ui::login::{QrMatrixRender, copy_text_to_clipboard, render_qr_matrix_element};
+use crate::ui::prefs::{
+    AccentColorId, ChatWallpaperId, DesktopPrefsStore, EqPresetId, GlassPresetId, KEY_APPEARANCE,
+    KEY_VOICE_DSP, PROFILE_BANNERS, banner_gradient, edit_text_on_key_down, format_last_seen_label,
+};
+use crate::ui::theme::AstraTheme;
+use crate::ui::workspace::{
+    AppScreen, AstraWorkspaceView, LiveWorkspaceState, UpdaterUiState, compact_origin_display,
+    format_bytes, short_transport_badge, stabilized_realtime_status, unix_now_ms,
+};
+
+const AVATAR_EMOJIS: &[&str] = &[
+    "🦊", "⚡", "🐺", "🐲", "🦁", "🦉", "👾", "🦅", "🦇", "🔥", "🔮", "❄️",
+];
+
+const STATUS_PRESETS: &[(&str, &str)] = &[
+    ("⚡", "На связи"),
+    ("🎮", "В игре"),
+    ("💻", "Работаю"),
+    ("☕", "На чилле"),
+    ("🎧", "Слушаю музыку"),
+    ("🌙", "Не беспокоить"),
+];
+
+const TITLE_SWATCHES: &[&str] = &[
+    "#A855F7", "#38BDF8", "#10B981", "#F59E0B", "#EF4444", "#EC4899",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    VoiceVideo,
+    Appearance,
+    Profile,
+    SecurityUpdates,
+    ServerAudit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsInputField {
+    ProfileDisplayName,
+    ProfileStatusEmoji,
+    ProfileStatusText,
+    ProfileCustomTitle,
+    SecurityCurPass,
+    SecurityNewPass,
+    SecurityConfirmPass,
+    SecurityQrCode,
+    TwoFaSetupPassword,
+    TwoFaEnableCode,
+    TwoFaDisablePassword,
+    TwoFaDisableCode,
+}
+
+#[derive(Debug, Clone)]
+pub struct SettingsModalState {
+    pub open: bool,
+    pub active_tab: SettingsTab,
+    pub active_input: Option<SettingsInputField>,
+    // Profile drafts
+    pub display_name: String,
+    pub avatar_emoji: String,
+    pub custom_avatar_url: String,
+    pub banner_preset_id: String,
+    pub status_emoji: String,
+    pub status_text: String,
+    pub custom_title: String,
+    pub custom_title_color: String,
+    pub hide_role_badge: bool,
+    pub avatar_picking: bool,
+    pub pending_avatar_file: Option<PickedAttachmentFile>,
+    pub profile_saving: bool,
+    pub profile_notice: Option<(bool, String)>,
+    // Security / QR drafts
+    pub cur_pass: String,
+    pub new_pass: String,
+    pub confirm_pass: String,
+    pub pass_saving: bool,
+    pub pass_notice: Option<(bool, String)>,
+    pub qr_code_input: String,
+    pub qr_approving: bool,
+    pub qr_notice: Option<(bool, String)>,
+    // Active sessions & 2FA state
+    pub sessions: Vec<ActiveSessionRecord>,
+    pub sessions_loading: bool,
+    pub revoking_session_id: Option<String>,
+    pub sessions_notice: Option<(bool, String)>,
+    pub two_fa_status: Option<TwoFactorStatus>,
+    pub two_fa_loading: bool,
+    pub two_fa_busy: bool,
+    pub two_fa_setup: Option<TwoFactorSetupPayload>,
+    pub two_fa_qr: Option<QrMatrixRender>,
+    pub two_fa_setup_password: String,
+    pub two_fa_enable_code: String,
+    pub two_fa_disable_password: String,
+    pub two_fa_disable_code: String,
+    pub two_fa_notice: Option<(bool, String)>,
+}
+
+impl Default for SettingsModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            active_tab: SettingsTab::VoiceVideo,
+            active_input: None,
+            display_name: String::new(),
+            avatar_emoji: "🦊".to_string(),
+            custom_avatar_url: String::new(),
+            banner_preset_id: "monarch".to_string(),
+            status_emoji: "⚡".to_string(),
+            status_text: String::new(),
+            custom_title: String::new(),
+            custom_title_color: "#A855F7".to_string(),
+            hide_role_badge: false,
+            avatar_picking: false,
+            pending_avatar_file: None,
+            profile_saving: false,
+            profile_notice: None,
+            cur_pass: String::new(),
+            new_pass: String::new(),
+            confirm_pass: String::new(),
+            pass_saving: false,
+            pass_notice: None,
+            qr_code_input: String::new(),
+            qr_approving: false,
+            qr_notice: None,
+            sessions: Vec::new(),
+            sessions_loading: false,
+            revoking_session_id: None,
+            sessions_notice: None,
+            two_fa_status: None,
+            two_fa_loading: false,
+            two_fa_busy: false,
+            two_fa_setup: None,
+            two_fa_qr: None,
+            two_fa_setup_password: String::new(),
+            two_fa_enable_code: String::new(),
+            two_fa_disable_password: String::new(),
+            two_fa_disable_code: String::new(),
+            two_fa_notice: None,
+        }
+    }
+}
+
+impl SettingsModalState {
+    pub fn open_for(&mut self, me: Option<&NexusUser>, tab: SettingsTab) {
+        self.open = true;
+        self.active_tab = tab;
+        self.active_input = None;
+        self.pending_avatar_file = None;
+        self.profile_saving = false;
+        self.profile_notice = None;
+        self.pass_saving = false;
+        self.pass_notice = None;
+        self.qr_notice = None;
+        self.sessions_notice = None;
+        self.two_fa_notice = None;
+        self.two_fa_setup = None;
+        self.two_fa_qr = None;
+        self.cur_pass.clear();
+        self.new_pass.clear();
+        self.confirm_pass.clear();
+        self.two_fa_setup_password.clear();
+        self.two_fa_enable_code.clear();
+        self.two_fa_disable_password.clear();
+        self.two_fa_disable_code.clear();
+        if let Some(u) = me {
+            self.sync_from_user(u);
+        }
+    }
+
+    pub fn sync_from_user(&mut self, u: &NexusUser) {
+        self.display_name = u.display_name.clone();
+        let raw_av = u.avatar.trim();
+        self.avatar_emoji = if raw_av.is_empty() || raw_av.contains('/') || raw_av.len() > 12 {
+            "🦊".to_string()
+        } else {
+            raw_av.to_string()
+        };
+        self.custom_avatar_url = u.custom_avatar_url.clone().unwrap_or_default();
+        self.banner_preset_id = u
+            .banner_preset_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "monarch".to_string());
+        self.status_emoji = u
+            .status_emoji
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "⚡".to_string());
+        self.status_text = u.status_text.clone().unwrap_or_default();
+        self.custom_title = u.custom_title.clone().unwrap_or_default();
+        self.custom_title_color = u
+            .custom_title_color
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "#A855F7".to_string());
+        self.hide_role_badge = u.hide_role_badge.unwrap_or(false);
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.active_input = None;
+    }
+
+    fn active_buffer_mut(&mut self) -> Option<(&mut String, usize)> {
+        match self.active_input? {
+            SettingsInputField::ProfileDisplayName => Some((&mut self.display_name, 40)),
+            SettingsInputField::ProfileStatusEmoji => Some((&mut self.status_emoji, 8)),
+            SettingsInputField::ProfileStatusText => Some((&mut self.status_text, 64)),
+            SettingsInputField::ProfileCustomTitle => Some((&mut self.custom_title, 28)),
+            SettingsInputField::SecurityCurPass => Some((&mut self.cur_pass, 128)),
+            SettingsInputField::SecurityNewPass => Some((&mut self.new_pass, 128)),
+            SettingsInputField::SecurityConfirmPass => Some((&mut self.confirm_pass, 128)),
+            SettingsInputField::SecurityQrCode => Some((&mut self.qr_code_input, 512)),
+            SettingsInputField::TwoFaSetupPassword => Some((&mut self.two_fa_setup_password, 128)),
+            SettingsInputField::TwoFaEnableCode => Some((&mut self.two_fa_enable_code, 32)),
+            SettingsInputField::TwoFaDisablePassword => {
+                Some((&mut self.two_fa_disable_password, 128))
+            }
+            SettingsInputField::TwoFaDisableCode => Some((&mut self.two_fa_disable_code, 32)),
+        }
+    }
+
+    pub fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<AstraWorkspaceView>,
+    ) -> bool {
+        if !self.open {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.close();
+            return true;
+        }
+        if key == "tab" {
+            self.active_input = match self.active_tab {
+                SettingsTab::Profile => Some(match self.active_input {
+                    Some(SettingsInputField::ProfileDisplayName) => {
+                        SettingsInputField::ProfileStatusEmoji
+                    }
+                    Some(SettingsInputField::ProfileStatusEmoji) => {
+                        SettingsInputField::ProfileStatusText
+                    }
+                    Some(SettingsInputField::ProfileStatusText) => {
+                        SettingsInputField::ProfileCustomTitle
+                    }
+                    _ => SettingsInputField::ProfileDisplayName,
+                }),
+                SettingsTab::SecurityUpdates => Some(match self.active_input {
+                    Some(SettingsInputField::SecurityQrCode) => SettingsInputField::SecurityCurPass,
+                    Some(SettingsInputField::SecurityCurPass) => {
+                        SettingsInputField::SecurityNewPass
+                    }
+                    Some(SettingsInputField::SecurityNewPass) => {
+                        SettingsInputField::SecurityConfirmPass
+                    }
+                    Some(SettingsInputField::SecurityConfirmPass) => {
+                        SettingsInputField::TwoFaSetupPassword
+                    }
+                    Some(SettingsInputField::TwoFaSetupPassword) => {
+                        SettingsInputField::TwoFaEnableCode
+                    }
+                    Some(SettingsInputField::TwoFaEnableCode) => {
+                        SettingsInputField::TwoFaDisablePassword
+                    }
+                    Some(SettingsInputField::TwoFaDisablePassword) => {
+                        SettingsInputField::TwoFaDisableCode
+                    }
+                    _ => SettingsInputField::SecurityQrCode,
+                }),
+                _ => self.active_input,
+            };
+            return true;
+        }
+        if let Some((buf, max_len)) = self.active_buffer_mut() {
+            return edit_text_on_key_down(buf, event, max_len, false, cx);
+        }
+        true
+    }
+}
+
+fn masked_dots(len: usize) -> String {
+    "•".repeat(len.min(36))
+}
+
+fn render_todo_badge(text: &str) -> gpui::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .px_3()
+        .py(px(6.0))
+        .rounded(px(8.0))
+        .bg(AstraTheme::warn_soft_bg())
+        .border_1()
+        .border_color(rgba(0xf59e0b55))
+        .text_size(px(11.0))
+        .text_color(AstraTheme::warn_text())
+        .child(text.to_string())
+}
+
+fn render_section_card(title: &str) -> gpui::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .p_4()
+        .rounded(px(16.0))
+        .bg(AstraTheme::glass_side_bg())
+        .border_1()
+        .border_color(AstraTheme::card_border())
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .min_w_0()
+                .text_xs()
+                .font_weight(FontWeight::EXTRA_BOLD)
+                .text_color(AstraTheme::text_primary())
+                .child(title.to_string()),
+        )
+}
+
+fn render_toggle_pill(
+    id: impl Into<SharedString>,
+    label: &str,
+    checked: bool,
+    on_click: impl Fn(
+        &mut AstraWorkspaceView,
+        &gpui::ClickEvent,
+        &mut gpui::Window,
+        &mut Context<AstraWorkspaceView>,
+    ) + 'static,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id.into())
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .px_3()
+        .py(px(7.0))
+        .rounded(px(10.0))
+        .cursor_pointer()
+        .bg(if checked {
+            AstraTheme::emerald_soft_bg()
+        } else {
+            AstraTheme::input_recessed()
+        })
+        .border_1()
+        .border_color(if checked {
+            AstraTheme::accent_e2ee()
+        } else {
+            AstraTheme::divider()
+        })
+        .hover(|s| s.bg(AstraTheme::hover_row()))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .on_click(cx.listener(on_click))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(AstraTheme::text_primary())
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py(px(2.0))
+                .rounded_full()
+                .bg(if checked {
+                    AstraTheme::accent_e2ee()
+                } else {
+                    AstraTheme::pill_idle()
+                })
+                .text_size(px(10.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(if checked {
+                    AstraTheme::bg_void()
+                } else {
+                    AstraTheme::text_muted()
+                })
+                .child(if checked { "ВКЛ" } else { "ВЫКЛ" }),
+        )
+}
+
+fn render_stepper_row(
+    label: &str,
+    value_text: String,
+    dec_id: &'static str,
+    inc_id: &'static str,
+    on_dec: impl Fn(
+        &mut AstraWorkspaceView,
+        &gpui::ClickEvent,
+        &mut gpui::Window,
+        &mut Context<AstraWorkspaceView>,
+    ) + 'static,
+    on_inc: impl Fn(
+        &mut AstraWorkspaceView,
+        &gpui::ClickEvent,
+        &mut gpui::Window,
+        &mut Context<AstraWorkspaceView>,
+    ) + 'static,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .px_3()
+        .py(px(6.0))
+        .rounded(px(10.0))
+        .bg(AstraTheme::input_recessed())
+        .border_1()
+        .border_color(AstraTheme::divider())
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_xs()
+                .text_color(AstraTheme::text_light())
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id(dec_id)
+                        .size(px(24.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(AstraTheme::pill_idle())
+                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .on_click(cx.listener(on_dec))
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .w(px(58.0))
+                        .text_center()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(AstraTheme::accent_primary_light())
+                        .child(value_text),
+                )
+                .child(
+                    div()
+                        .id(inc_id)
+                        .size(px(24.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(AstraTheme::pill_idle())
+                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .on_click(cx.listener(on_inc))
+                        .child("+"),
+                ),
+        )
+}
+
+pub fn render_settings_modal(
+    view: &AstraWorkspaceView,
+    ws: &LiveWorkspaceState,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::AnyElement {
+    let state = &ws.settings_modal;
+    let me_opt = ws.snapshot.current_user.as_ref();
+    let me_role = me_opt.map(|u| u.role.as_str()).unwrap_or("user");
+    let me_username = me_opt.map(|u| u.username.as_str()).unwrap_or("user");
+    let is_admin = is_staff_role(me_role);
+
+    let tabs: Vec<(SettingsTab, &str)> = {
+        let mut t = vec![
+            (SettingsTab::VoiceVideo, "🎙️ Голос и видео"),
+            (SettingsTab::Appearance, "🎨 Внешний вид"),
+            (SettingsTab::Profile, "👤 Профиль"),
+            (SettingsTab::SecurityUpdates, "🛡️ Безопасность и обновления"),
+        ];
+        if is_admin {
+            t.push((SettingsTab::ServerAudit, "📊 Сервер и аудит"));
+        }
+        t
+    };
+
+    let active_tab = if state.active_tab == SettingsTab::ServerAudit && !is_admin {
+        SettingsTab::VoiceVideo
+    } else {
+        state.active_tab
+    };
+
+    let content_body: gpui::Div = match active_tab {
+        SettingsTab::VoiceVideo => render_voice_tab(view, ws, cx),
+        SettingsTab::Appearance => render_appearance_tab(ws, cx),
+        SettingsTab::Profile => render_profile_tab(ws, cx),
+        SettingsTab::SecurityUpdates => render_security_tab(view, ws, cx),
+        SettingsTab::ServerAudit => render_server_audit_tab(view, ws, cx),
+    };
+
+    div()
+        .id("settings-modal-root")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .id("settings-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(AstraTheme::modal_backdrop())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                        w.settings_modal.close();
+                        cx.notify();
+                    }
+                })),
+        )
+        .child(
+            div()
+                .id("settings-modal-card")
+                .relative()
+                .occlude()
+                .w(px(780.0))
+                .h(px(620.0))
+                .rounded(px(24.0))
+                .bg(AstraTheme::glass_modal_bg())
+                .border_1()
+                .border_color(AstraTheme::glass_contour())
+                .shadow(AstraTheme::center_island_shadows())
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                // Header
+                .child(
+                    div()
+                        .px_5()
+                        .py(px(14.0))
+                        .border_b_1()
+                        .border_color(AstraTheme::divider())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .size(px(32.0))
+                                        .rounded(px(10.0))
+                                        .bg(AstraTheme::brand_badge_bg())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_sm()
+                                        .child("⚙️"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::EXTRA_BOLD)
+                                                .text_color(AstraTheme::text_primary())
+                                                .child("Настройки Astra Nexus"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(AstraTheme::text_secondary())
+                                                .child(format!("@{me_username}")),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-close-settings")
+                                .size(px(30.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(AstraTheme::text_light())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.settings_modal.close();
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("✕"),
+                        ),
+                )
+                // Split body: Sidebar tabs (204px) + Scrollable Tab Content
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .child(
+                            div()
+                                .w(px(214.0))
+                                .flex_shrink_0()
+                                .border_r_1()
+                                .border_color(AstraTheme::divider())
+                                .p_3()
+                                .flex()
+                                .flex_col()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .children(tabs.into_iter().enumerate().map(|(i, (tab, title))| {
+                                            let is_sel = active_tab == tab;
+                                            div()
+                                                .id(SharedString::from(format!("settings-tab-{i}")))
+                                                .px_3()
+                                                .py(px(8.0))
+                                                .rounded(px(10.0))
+                                                .cursor_pointer()
+                                                .bg(if is_sel {
+                                                    AstraTheme::active_channel_bg()
+                                                } else {
+                                                    rgba(0x00000000)
+                                                })
+                                                .when(is_sel, |el| el.shadow(AstraTheme::active_channel_glow()))
+                                                .hover(|s| s.bg(AstraTheme::hover_row()))
+                                                .text_xs()
+                                                .font_weight(if is_sel {
+                                                    FontWeight::BOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(if is_sel {
+                                                    AstraTheme::text_primary()
+                                                } else {
+                                                    AstraTheme::text_secondary()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                                        w.settings_modal.active_tab = tab;
+                                                        w.settings_modal.active_input = None;
+                                                    }
+                                                    if tab == SettingsTab::VoiceVideo {
+                                                        let voice = this.voice.clone();
+                                                        let tx = cx.global::<TokioBridge>().sender();
+                                                        cx.global::<TokioBridge>().spawn(async move {
+                                                            let snap = voice.list_audio_devices();
+                                                            let _ = tx
+                                                                .send(DesktopCoreEvent::VoiceAudioDevicesLoaded(snap))
+                                                                .await;
+                                                        });
+                                                    } else if tab == SettingsTab::SecurityUpdates {
+                                                        this.trigger_load_security_state(cx);
+                                                    } else if tab == SettingsTab::ServerAudit {
+                                                        this.trigger_load_server_health(cx);
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(title)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-settings-logout")
+                                        .px_3()
+                                        .py(px(8.0))
+                                        .rounded(px(10.0))
+                                        .cursor_pointer()
+                                        .bg(AstraTheme::danger_soft_bg())
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(AstraTheme::danger_text())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_logout(cx);
+                                        }))
+                                        .child("🚪 Выйти из аккаунта"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-tab-scroll")
+                                .flex_1()
+                                .w_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .h_full()
+                                .overflow_y_scroll()
+                                .p_4()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(content_body.flex_shrink_0().pb_8()),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_voice_tab(
+    view: &AstraWorkspaceView,
+    ws: &LiveWorkspaceState,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::Div {
+    let dsp = &ws.voice_dsp;
+    let devices = &ws.voice_ui.audio_devices;
+    let rnnoise_live = view.voice.is_noise_suppression_enabled();
+    let cam_live_on = matches!(
+        ws.voice_ui.connection,
+        VoiceConnectionState::Connected {
+            camera_on: true,
+            ..
+        }
+    );
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            render_section_card("🎙️ Аудиоустройства (cpal)")
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(AstraTheme::text_secondary())
+                                .child(format!(
+                                    "Бэкенд: {} • Входов: {} • Выходов: {}",
+                                    view.voice.backend_label(),
+                                    devices.inputs.len(),
+                                    devices.outputs.len()
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("btn-settings-refresh-audio")
+                                .px_2()
+                                .py_1()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .text_size(px(11.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let voice = this.voice.clone();
+                                    let tx = cx.global::<TokioBridge>().sender();
+                                    cx.global::<TokioBridge>().spawn(async move {
+                                        let snap = voice.list_audio_devices();
+                                        let _ = tx
+                                            .send(DesktopCoreEvent::VoiceAudioDevicesLoaded(snap))
+                                            .await;
+                                    });
+                                }))
+                                .child("🔄 Обновить список"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_secondary())
+                                .child("Микрофон (ввод)"),
+                        )
+                        .children(devices.inputs.iter().take(6).enumerate().map(|(idx, dev)| {
+                            let dev_id = dev.id.clone();
+                            let selected = devices.selected_input.as_deref()
+                                == Some(dev.id.as_str())
+                                || dsp.selected_input_id.as_deref() == Some(dev.id.as_str());
+                            div()
+                                .id(SharedString::from(format!("set-mic-{idx}")))
+                                .px_3()
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .bg(if selected {
+                                    AstraTheme::emerald_soft_bg()
+                                } else {
+                                    AstraTheme::input_recessed()
+                                })
+                                .hover(|s| s.bg(AstraTheme::hover_row()))
+                                .text_xs()
+                                .text_color(if selected {
+                                    AstraTheme::emerald_text()
+                                } else {
+                                    AstraTheme::text_primary()
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_audio_input(dev_id.clone(), cx);
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.voice_dsp.selected_input_id = Some(dev_id.clone());
+                                        let _ = DesktopPrefsStore::save_json(
+                                            &this.store,
+                                            KEY_VOICE_DSP,
+                                            &w.voice_dsp,
+                                        );
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if selected {
+                                    format!("✓ {}", dev.name)
+                                } else {
+                                    dev.name.clone()
+                                })
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_secondary())
+                                .child("Динамики / наушники (вывод)"),
+                        )
+                        .children(devices.outputs.iter().take(6).enumerate().map(|(idx, dev)| {
+                            let dev_id = dev.id.clone();
+                            let selected = devices.selected_output.as_deref()
+                                == Some(dev.id.as_str())
+                                || dsp.selected_output_id.as_deref() == Some(dev.id.as_str());
+                            div()
+                                .id(SharedString::from(format!("set-spk-{idx}")))
+                                .px_3()
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .bg(if selected {
+                                    AstraTheme::emerald_soft_bg()
+                                } else {
+                                    AstraTheme::input_recessed()
+                                })
+                                .hover(|s| s.bg(AstraTheme::hover_row()))
+                                .text_xs()
+                                .text_color(if selected {
+                                    AstraTheme::emerald_text()
+                                } else {
+                                    AstraTheme::text_primary()
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_audio_output(dev_id.clone(), cx);
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.voice_dsp.selected_output_id = Some(dev_id.clone());
+                                        let _ = DesktopPrefsStore::save_json(
+                                            &this.store,
+                                            KEY_VOICE_DSP,
+                                            &w.voice_dsp,
+                                        );
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if selected {
+                                    format!("✓ {}", dev.name)
+                                } else {
+                                    dev.name.clone()
+                                })
+                        })),
+                ),
+        )
+        .child(
+            render_section_card("🛡️ Шумоподавление и эхоподавление")
+                .child(render_toggle_pill(
+                    "set-rnnoise-toggle",
+                    "✨ Шумоподавление RNNoise (nnnoiseless • активен)",
+                    rnnoise_live,
+                    |this, _, _, cx| {
+                        this.toggle_noise_suppression(cx);
+                        let now_on = this.voice.is_noise_suppression_enabled();
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.voice_dsp.noise_suppression = now_on;
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_VOICE_DSP,
+                                &w.voice_dsp,
+                            );
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(render_stepper_row(
+                    "Интенсивность подавления шума",
+                    format!("{}%", dsp.ns_strength_pct),
+                    "btn-ns-dec",
+                    "btn-ns-inc",
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.voice_dsp.ns_strength_pct =
+                                w.voice_dsp.ns_strength_pct.saturating_sub(10);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_VOICE_DSP,
+                                &w.voice_dsp,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.voice_dsp.ns_strength_pct =
+                                (w.voice_dsp.ns_strength_pct + 10).min(100);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_VOICE_DSP,
+                                &w.voice_dsp,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ))
+                .child(render_stepper_row(
+                    "Шумовой порог микрофона (Voice Gate)",
+                    format!("{}%", dsp.voice_gate_pct),
+                    "btn-gate-dec",
+                    "btn-gate-inc",
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.voice_dsp.voice_gate_pct =
+                                w.voice_dsp.voice_gate_pct.saturating_sub(5);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_VOICE_DSP,
+                                &w.voice_dsp,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.voice_dsp.voice_gate_pct = (w.voice_dsp.voice_gate_pct + 5).min(80);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_VOICE_DSP,
+                                &w.voice_dsp,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ))
+                .child(render_toggle_pill(
+                    "set-aec3-toggle",
+                    "🔇 Аппаратное эхоподавление (AEC3)",
+                    dsp.echo_cancellation,
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.voice_dsp.echo_cancellation = !w.voice_dsp.echo_cancellation;
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_VOICE_DSP,
+                                &w.voice_dsp,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ))
+                .child(render_toggle_pill(
+                    "set-agc-toggle",
+                    "📈 Автовыравнивание громкости (AGC)",
+                    dsp.auto_gain_control,
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.voice_dsp.auto_gain_control = !w.voice_dsp.auto_gain_control;
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_VOICE_DSP,
+                                &w.voice_dsp,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ))
+                .child(render_todo_badge(
+                    "TODO(rtc): вкл/выкл RNNoise работает в live-потоке; порог Voice Gate, интенсивность NS, AEC3 и AGC сохраняются в SQLite и ждут интеграции DSP-фильтра в rtc/audio.rs.",
+                )),
+        )
+        .child(
+            render_section_card("🎚️ Тембр голоса — 3-полосный эквалайзер (3-Band EQ)")
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(EqPresetId::all().iter().enumerate().map(|(i, preset)| {
+                            let p = *preset;
+                            let active = dsp.eq_preset == p;
+                            div()
+                                .id(SharedString::from(format!("eq-preset-{i}")))
+                                .px_3()
+                                .py(px(5.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if active {
+                                    AstraTheme::accent_primary()
+                                } else {
+                                    AstraTheme::pill_idle()
+                                })
+                                .when(active, |el| el.shadow(AstraTheme::active_tab_glow()))
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.voice_dsp.apply_eq_preset(p);
+                                        let _ = DesktopPrefsStore::save_json(
+                                            &this.store,
+                                            KEY_VOICE_DSP,
+                                            &w.voice_dsp,
+                                        );
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(p.label())
+                        })),
+                )
+                .child(render_stepper_row(
+                    "Низкие частоты (150 Гц)",
+                    format!("{:+} дБ", dsp.eq_low_db),
+                    "btn-eq-low-dec",
+                    "btn-eq-low-inc",
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.voice_dsp.eq_low_db = (w.voice_dsp.eq_low_db - 1).clamp(-12, 12);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_VOICE_DSP,
+                                &w.voice_dsp,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.voice_dsp.eq_low_db = (w.voice_dsp.eq_low_db + 1).clamp(-12, 12);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_VOICE_DSP,
+                                &w.voice_dsp,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ))
+                .child(render_stepper_row(
+                    "Средние частоты (1 кГц)",
+                    format!("{:+} дБ", dsp.eq_mid_db),
+                    "btn-eq-mid-dec",
+                    "btn-eq-mid-inc",
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.voice_dsp.eq_mid_db = (w.voice_dsp.eq_mid_db - 1).clamp(-12, 12);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_VOICE_DSP,
+                                &w.voice_dsp,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.voice_dsp.eq_mid_db = (w.voice_dsp.eq_mid_db + 1).clamp(-12, 12);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_VOICE_DSP,
+                                &w.voice_dsp,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ))
+                .child(render_stepper_row(
+                    "Высокие частоты (5.5 кГц)",
+                    format!("{:+} дБ", dsp.eq_high_db),
+                    "btn-eq-high-dec",
+                    "btn-eq-high-inc",
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.voice_dsp.eq_high_db = (w.voice_dsp.eq_high_db - 1).clamp(-12, 12);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_VOICE_DSP,
+                                &w.voice_dsp,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.voice_dsp.eq_high_db = (w.voice_dsp.eq_high_db + 1).clamp(-12, 12);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_VOICE_DSP,
+                                &w.voice_dsp,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ))
+                .child(render_todo_badge(
+                    "TODO(rtc): параметры 3-полосного EQ сохраняются локально, biquad DSP в cpal capture ещё не подключён.",
+                )),
+        )
+        .child(
+            render_section_card("📹 Видеокамера")
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(
+                            [
+                                ("", "По умолчанию (Windows)"),
+                                ("cam_0", "Встроенная / USB камера"),
+                                ("none", "Отключена"),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (cam_id, label))| {
+                                let is_sel = dsp.selected_camera_id.as_deref().unwrap_or("")
+                                    == cam_id;
+                                let val_str = cam_id.to_string();
+                                div()
+                                    .id(SharedString::from(format!("cam-opt-{i}")))
+                                    .px_3()
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .cursor_pointer()
+                                    .bg(if is_sel {
+                                        AstraTheme::active_channel_bg()
+                                    } else {
+                                        AstraTheme::input_recessed()
+                                    })
+                                    .border_1()
+                                    .border_color(if is_sel {
+                                        AstraTheme::accent_primary()
+                                    } else {
+                                        AstraTheme::divider()
+                                    })
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                                            w.voice_dsp.selected_camera_id = if val_str.is_empty() {
+                                                None
+                                            } else {
+                                                Some(val_str.clone())
+                                            };
+                                            let _ = DesktopPrefsStore::save_json(
+                                                &this.store,
+                                                KEY_VOICE_DSP,
+                                                &w.voice_dsp,
+                                            );
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(label)
+                            }),
+                        ),
+                )
+                .child(render_toggle_pill(
+                    "set-cam-state",
+                    "Камера в текущем голосовом канале",
+                    cam_live_on,
+                    move |this, _, _, cx| {
+                        let voice = this.voice.clone();
+                        let next = !cam_live_on;
+                        if let AppScreen::Workspace(ref w) = this.screen {
+                            let engine = w.engine.clone();
+                            cx.global::<TokioBridge>().spawn(async move {
+                                if voice.set_camera_enabled(next).await.is_ok() {
+                                    engine.emit_voice_video_state("camera", next, false).await;
+                                }
+                            });
+                        }
+                    },
+                    cx,
+                ))
+                .child(render_todo_badge(
+                    "TODO(rtc): перечисление камер Windows MediaFoundation и захват видеопотока веб-камеры пока не реализованы в rtc/livekit_engine.rs.",
+                )),
+        )
+}
+
+fn render_appearance_tab(
+    ws: &LiveWorkspaceState,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::Div {
+    let app = &ws.appearance;
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            render_section_card("🎨 Акцентный цвет и фон")
+                .child(div().grid().grid_cols(3).gap_2().children(
+                    AccentColorId::all().iter().enumerate().map(|(i, ac)| {
+                        let c = *ac;
+                        let active = app.accent == c;
+                        div()
+                            .id(SharedString::from(format!("acc-color-{i}")))
+                            .px_3()
+                            .py_2()
+                            .rounded(px(12.0))
+                            .cursor_pointer()
+                            .bg(if active {
+                                AstraTheme::pill_hover()
+                            } else {
+                                AstraTheme::input_recessed()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                rgb(c.hover_u32())
+                            } else {
+                                AstraTheme::divider()
+                            })
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let AppScreen::Workspace(ref mut w) = this.screen {
+                                    w.appearance.accent = c;
+                                    AstraTheme::apply_appearance(&w.appearance);
+                                    let _ = DesktopPrefsStore::save_json(
+                                        &this.store,
+                                        KEY_APPEARANCE,
+                                        &w.appearance,
+                                    );
+                                    cx.notify();
+                                }
+                            }))
+                            .child(div().size(px(14.0)).rounded_full().bg(rgb(c.hex_u32())))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(AstraTheme::text_primary())
+                                    .child(c.label()),
+                            )
+                    }),
+                ))
+                .child(render_toggle_pill(
+                    "app-amoled-toggle",
+                    "🖤 True #000000 AMOLED-фон",
+                    app.amoled_black,
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.appearance.amoled_black = !w.appearance.amoled_black;
+                            AstraTheme::apply_appearance(&w.appearance);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_APPEARANCE,
+                                &w.appearance,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                )),
+        )
+        .child(
+            render_section_card("🪟 Параметры Liquid Glass / Matte")
+                .child(div().grid().grid_cols(2).gap_2().children(
+                    GlassPresetId::all().iter().enumerate().map(|(i, pr)| {
+                        let p = *pr;
+                        let active = app.glass_preset == p;
+                        div()
+                            .id(SharedString::from(format!("glass-preset-{i}")))
+                            .px_3()
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .cursor_pointer()
+                            .bg(if active {
+                                AstraTheme::active_channel_bg()
+                            } else {
+                                AstraTheme::input_recessed()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                AstraTheme::accent_primary()
+                            } else {
+                                AstraTheme::divider()
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let AppScreen::Workspace(ref mut w) = this.screen {
+                                    w.appearance.apply_preset(p);
+                                    AstraTheme::apply_appearance(&w.appearance);
+                                    let _ = DesktopPrefsStore::save_json(
+                                        &this.store,
+                                        KEY_APPEARANCE,
+                                        &w.appearance,
+                                    );
+                                    cx.notify();
+                                }
+                            }))
+                            .child(p.label())
+                    }),
+                ))
+                .child(render_toggle_pill(
+                    "app-matte-toggle",
+                    "Matte-режим (плотный матовый контраст без полупрозрачности)",
+                    app.matte_mode,
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.appearance.matte_mode = !w.appearance.matte_mode;
+                            AstraTheme::apply_appearance(&w.appearance);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_APPEARANCE,
+                                &w.appearance,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ))
+                .child(render_stepper_row(
+                    "Прозрачность стекла (Clarity)",
+                    format!("{}%", app.clarity_pct),
+                    "btn-clarity-dec",
+                    "btn-clarity-inc",
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.appearance.clarity_pct =
+                                w.appearance.clarity_pct.saturating_sub(5).max(30);
+                            AstraTheme::apply_appearance(&w.appearance);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_APPEARANCE,
+                                &w.appearance,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.appearance.clarity_pct = (w.appearance.clarity_pct + 5).min(95);
+                            AstraTheme::apply_appearance(&w.appearance);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_APPEARANCE,
+                                &w.appearance,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ))
+                .child(render_stepper_row(
+                    "Насыщенность размытия / глубины (Blur)",
+                    format!("{}%", app.blur_pct),
+                    "btn-blur-dec",
+                    "btn-blur-inc",
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.appearance.blur_pct = w.appearance.blur_pct.saturating_sub(5);
+                            AstraTheme::apply_appearance(&w.appearance);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_APPEARANCE,
+                                &w.appearance,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.appearance.blur_pct = (w.appearance.blur_pct + 5).min(100);
+                            AstraTheme::apply_appearance(&w.appearance);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_APPEARANCE,
+                                &w.appearance,
+                            );
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                )),
+        )
+        .child(
+            render_section_card("🌌 Обои окна и масштаб шрифта")
+                .child(div().flex().flex_wrap().gap_2().children(
+                    ChatWallpaperId::all().iter().enumerate().map(|(i, wp)| {
+                        let w_id = *wp;
+                        let active = app.chat_wallpaper == w_id;
+                        div()
+                            .id(SharedString::from(format!("wallpaper-{i}")))
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded(px(10.0))
+                            .cursor_pointer()
+                            .bg(if active {
+                                AstraTheme::active_channel_bg()
+                            } else {
+                                AstraTheme::input_recessed()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                AstraTheme::accent_primary()
+                            } else {
+                                AstraTheme::divider()
+                            })
+                            .text_xs()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let AppScreen::Workspace(ref mut w) = this.screen {
+                                    w.appearance.chat_wallpaper = w_id;
+                                    AstraTheme::apply_appearance(&w.appearance);
+                                    let _ = DesktopPrefsStore::save_json(
+                                        &this.store,
+                                        KEY_APPEARANCE,
+                                        &w.appearance,
+                                    );
+                                    cx.notify();
+                                }
+                            }))
+                            .child(format!("{} {}", w_id.emoji(), w_id.label()))
+                    }),
+                ))
+                .child(div().flex().items_center().gap_2().children(
+                    [90u16, 100, 112, 125].into_iter().map(|scale| {
+                        let active = app.font_scale_pct == scale;
+                        div()
+                            .id(SharedString::from(format!("font-scale-{scale}")))
+                            .px_3()
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .bg(if active {
+                                AstraTheme::accent_primary()
+                            } else {
+                                AstraTheme::input_recessed()
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let AppScreen::Workspace(ref mut w) = this.screen {
+                                    w.appearance.font_scale_pct = scale;
+                                    AstraTheme::apply_appearance(&w.appearance);
+                                    let _ = DesktopPrefsStore::save_json(
+                                        &this.store,
+                                        KEY_APPEARANCE,
+                                        &w.appearance,
+                                    );
+                                    cx.notify();
+                                }
+                            }))
+                            .child(format!("{scale}%"))
+                    }),
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .mt_1()
+                        .p_3()
+                        .rounded(px(12.0))
+                        .bg(AstraTheme::glass_side_bg())
+                        .border_1()
+                        .border_color(AstraTheme::glass_contour())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(AstraTheme::scaled_px(14.0))
+                                .text_color(AstraTheme::text_primary())
+                                .child("Предпросмотр размера текста и прозрачности стекла"),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded_full()
+                                .bg(AstraTheme::active_channel_bg())
+                                .text_size(AstraTheme::scaled_px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::accent_primary_light())
+                                .child(format!(
+                                    "{} • {}%",
+                                    app.glass_preset.label(),
+                                    app.font_scale_pct
+                                )),
+                        ),
+                ),
+        )
+}
+
+fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceView>) -> gpui::Div {
+    let st = &ws.settings_modal;
+    let me = ws.snapshot.current_user.as_ref();
+    let me_id = me.map(|u| u.id.as_str()).unwrap_or("me");
+    let me_role = me.map(|u| u.role.as_str()).unwrap_or("user");
+    let me_username = me.map(|u| u.username.as_str()).unwrap_or("user");
+    let preview_name = if st.display_name.trim().is_empty() {
+        me.map(|u| u.effective_display_name()).unwrap_or("Вы")
+    } else {
+        st.display_name.trim()
+    };
+    let preview_raw_av = if !st.custom_avatar_url.trim().is_empty() {
+        st.custom_avatar_url.as_str()
+    } else {
+        st.avatar_emoji.as_str()
+    };
+    let preview_cached = if !st.custom_avatar_url.trim().is_empty() {
+        resolve_avatar_url(None, &st.custom_avatar_url)
+            .and_then(|u| ws.avatar_cache.get(&u).cloned())
+    } else {
+        None
+    };
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        // Live banner + avatar preview
+        .child(
+            div()
+                .flex_shrink_0()
+                .rounded(px(18.0))
+                .bg(AstraTheme::glass_side_bg())
+                .border_1()
+                .border_color(AstraTheme::card_border())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h(px(82.0))
+                        .w_full()
+                        .bg(banner_gradient(Some(&st.banner_preset_id), me_role)),
+                )
+                .child(
+                    div()
+                        .px_4()
+                        .pb_3()
+                        .mt(px(-26.0))
+                        .flex()
+                        .items_end()
+                        .gap_3()
+                        .child(div().p_1().rounded_full().bg(AstraTheme::bg_void()).child(
+                            render_nexus_avatar(
+                                60.0,
+                                me_id,
+                                preview_raw_av,
+                                preview_name,
+                                preview_cached,
+                                true,
+                                true,
+                                false,
+                            ),
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .pb(px(2.0))
+                                .flex()
+                                .flex_col()
+                                .child({
+                                    let mut r =
+                                        div().flex().flex_wrap().items_center().gap(px(6.0)).child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::EXTRA_BOLD)
+                                                .text_color(AstraTheme::text_primary())
+                                                .child(preview_name.to_string()),
+                                        );
+                                    if let Some(b) = render_role_badge(
+                                        me_role,
+                                        st.hide_role_badge,
+                                        RoleBadgeVariant::Pill,
+                                    ) {
+                                        r = r.child(b);
+                                    }
+                                    if let Some(tb) = render_custom_title_badge(
+                                        Some(st.custom_title.as_str()),
+                                        Some(st.custom_title_color.as_str()),
+                                    ) {
+                                        r = r.child(tb);
+                                    }
+                                    r
+                                })
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(AstraTheme::text_secondary())
+                                        .child(if st.status_text.trim().is_empty() {
+                                            format!("@{me_username}")
+                                        } else {
+                                            format!(
+                                                "{} {}",
+                                                st.status_emoji.trim(),
+                                                st.status_text.trim()
+                                            )
+                                        }),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            render_section_card("✏️ Имя, аватар и баннер")
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(AstraTheme::text_secondary())
+                                .child("Отображаемое имя"),
+                        )
+                        .child(
+                            div()
+                                .id("input-prof-display-name")
+                                .px_3()
+                                .py(px(8.0))
+                                .rounded(px(10.0))
+                                .cursor_text()
+                                .bg(AstraTheme::input_recessed())
+                                .border_1()
+                                .border_color(
+                                    if st.active_input
+                                        == Some(SettingsInputField::ProfileDisplayName)
+                                    {
+                                        AstraTheme::accent_primary()
+                                    } else {
+                                        AstraTheme::divider()
+                                    },
+                                )
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.settings_modal.active_input =
+                                            Some(SettingsInputField::ProfileDisplayName);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    if st.active_input
+                                        == Some(SettingsInputField::ProfileDisplayName)
+                                    {
+                                        format!("{}▌", st.display_name)
+                                    } else if st.display_name.is_empty() {
+                                        "Введите имя...".to_string()
+                                    } else {
+                                        st.display_name.clone()
+                                    },
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(AstraTheme::text_secondary())
+                                .child("Аватар профиля (эмодзи или локальный файл)"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(!st.custom_avatar_url.trim().is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .id("btn-prof-clear-avatar")
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(AstraTheme::danger_soft_bg())
+                                            .text_size(px(11.0))
+                                            .text_color(AstraTheme::danger_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Workspace(ref mut w) = this.screen
+                                                {
+                                                    w.settings_modal.custom_avatar_url.clear();
+                                                    w.settings_modal.pending_avatar_file = None;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child("Убрать фото"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("btn-prof-pick-avatar")
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(AstraTheme::pill_idle())
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_pick_profile_avatar(cx);
+                                        }))
+                                        .child(if st.avatar_picking {
+                                            "⏳ Выбор..."
+                                        } else {
+                                            "🖼️ Выбрать фото/GIF"
+                                        }),
+                                ),
+                        ),
+                )
+                .child(div().flex().flex_wrap().gap_2().children(
+                    AVATAR_EMOJIS.iter().enumerate().map(|(i, em)| {
+                        let em_s = (*em).to_string();
+                        let active =
+                            st.custom_avatar_url.trim().is_empty() && st.avatar_emoji == em_s;
+                        div()
+                            .id(SharedString::from(format!("prof-emoji-{i}")))
+                            .size(px(32.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(if active {
+                                AstraTheme::active_channel_bg()
+                            } else {
+                                AstraTheme::input_recessed()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                AstraTheme::accent_primary()
+                            } else {
+                                AstraTheme::divider()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let AppScreen::Workspace(ref mut w) = this.screen {
+                                    w.settings_modal.avatar_emoji = em_s.clone();
+                                    w.settings_modal.custom_avatar_url.clear();
+                                    w.settings_modal.pending_avatar_file = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(*em)
+                    }),
+                ))
+                .child(div().grid().grid_cols(4).gap_2().children(
+                    PROFILE_BANNERS.iter().enumerate().map(|(i, b)| {
+                        let active = st.banner_preset_id == b.id;
+                        let bid = b.id.to_string();
+                        div()
+                            .id(SharedString::from(format!("prof-banner-{i}")))
+                            .rounded(px(10.0))
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if active {
+                                AstraTheme::accent_primary_light()
+                            } else {
+                                AstraTheme::divider()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let AppScreen::Workspace(ref mut w) = this.screen {
+                                    w.settings_modal.banner_preset_id = bid.clone();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .h(px(22.0))
+                                    .w_full()
+                                    .bg(banner_gradient(Some(b.id), me_role)),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .bg(AstraTheme::input_recessed())
+                                    .text_size(px(10.0))
+                                    .truncate()
+                                    .child(b.name),
+                            )
+                    }),
+                )),
+        )
+        .child(
+            render_section_card("💬 Кастомный статус и титул")
+                .child(div().flex().flex_wrap().gap(px(6.0)).children(
+                    STATUS_PRESETS.iter().enumerate().map(|(i, (em, tx))| {
+                        let em_s = (*em).to_string();
+                        let tx_s = (*tx).to_string();
+                        div()
+                            .id(SharedString::from(format!("prof-st-preset-{i}")))
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(AstraTheme::pill_idle())
+                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                            .text_size(px(11.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let AppScreen::Workspace(ref mut w) = this.screen {
+                                    w.settings_modal.status_emoji = em_s.clone();
+                                    w.settings_modal.status_text = tx_s.clone();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(format!("{em} {tx}"))
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("input-prof-st-emoji")
+                                .w(px(54.0))
+                                .px_2()
+                                .py(px(7.0))
+                                .rounded(px(10.0))
+                                .cursor_text()
+                                .bg(AstraTheme::input_recessed())
+                                .border_1()
+                                .border_color(
+                                    if st.active_input
+                                        == Some(SettingsInputField::ProfileStatusEmoji)
+                                    {
+                                        AstraTheme::accent_primary()
+                                    } else {
+                                        AstraTheme::divider()
+                                    },
+                                )
+                                .text_center()
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.settings_modal.active_input =
+                                            Some(SettingsInputField::ProfileStatusEmoji);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    if st.active_input
+                                        == Some(SettingsInputField::ProfileStatusEmoji)
+                                    {
+                                        format!("{}▌", st.status_emoji)
+                                    } else {
+                                        st.status_emoji.clone()
+                                    },
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("input-prof-st-text")
+                                .min_w_0()
+                                .flex_1()
+                                .px_3()
+                                .py(px(7.0))
+                                .rounded(px(10.0))
+                                .cursor_text()
+                                .bg(AstraTheme::input_recessed())
+                                .border_1()
+                                .border_color(
+                                    if st.active_input
+                                        == Some(SettingsInputField::ProfileStatusText)
+                                    {
+                                        AstraTheme::accent_primary()
+                                    } else {
+                                        AstraTheme::divider()
+                                    },
+                                )
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.settings_modal.active_input =
+                                            Some(SettingsInputField::ProfileStatusText);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    if st.active_input
+                                        == Some(SettingsInputField::ProfileStatusText)
+                                    {
+                                        format!("{}▌", st.status_text)
+                                    } else if st.status_text.is_empty() {
+                                        "Текст статуса / описание...".to_string()
+                                    } else {
+                                        st.status_text.clone()
+                                    },
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("input-prof-title")
+                                .min_w_0()
+                                .flex_1()
+                                .px_3()
+                                .py(px(7.0))
+                                .rounded(px(10.0))
+                                .cursor_text()
+                                .bg(AstraTheme::input_recessed())
+                                .border_1()
+                                .border_color(
+                                    if st.active_input
+                                        == Some(SettingsInputField::ProfileCustomTitle)
+                                    {
+                                        AstraTheme::accent_primary()
+                                    } else {
+                                        AstraTheme::divider()
+                                    },
+                                )
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.settings_modal.active_input =
+                                            Some(SettingsInputField::ProfileCustomTitle);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    if st.active_input
+                                        == Some(SettingsInputField::ProfileCustomTitle)
+                                    {
+                                        format!("{}▌", st.custom_title)
+                                    } else if st.custom_title.is_empty() {
+                                        "Кастомный титул (напр. Легенда)".to_string()
+                                    } else {
+                                        st.custom_title.clone()
+                                    },
+                                ),
+                        )
+                        .children(TITLE_SWATCHES.iter().enumerate().map(|(i, hex)| {
+                            let h_str = (*hex).to_string();
+                            let active = st.custom_title_color.eq_ignore_ascii_case(hex);
+                            let raw_hex = u32::from_str_radix(&hex[1..], 16).unwrap_or(0xa855f7);
+                            div()
+                                .id(SharedString::from(format!("prof-title-col-{i}")))
+                                .size(px(22.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(rgb(raw_hex))
+                                .border_2()
+                                .border_color(if active {
+                                    AstraTheme::text_primary()
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.settings_modal.custom_title_color = h_str.clone();
+                                        cx.notify();
+                                    }
+                                }))
+                        })),
+                )
+                .when(is_staff_role(me_role), |card| {
+                    card.child(render_toggle_pill(
+                        "prof-hide-role-toggle",
+                        "Скрыть плашку роли (DEV / MOD)",
+                        st.hide_role_badge,
+                        |this, _, _, cx| {
+                            if let AppScreen::Workspace(ref mut w) = this.screen {
+                                w.settings_modal.hide_role_badge =
+                                    !w.settings_modal.hide_role_badge;
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    ))
+                })
+                .when_some(st.profile_notice.as_ref(), |card, (ok, msg)| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(if *ok {
+                                AstraTheme::emerald_soft_bg()
+                            } else {
+                                AstraTheme::danger_soft_bg()
+                            })
+                            .text_xs()
+                            .text_color(if *ok {
+                                AstraTheme::emerald_text()
+                            } else {
+                                AstraTheme::danger_text()
+                            })
+                            .child(msg.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("btn-save-profile")
+                                .flex_shrink_0()
+                                .px_4()
+                                .py(px(8.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if st.profile_saving {
+                                    AstraTheme::pill_idle()
+                                } else {
+                                    AstraTheme::accent_primary()
+                                })
+                                .hover(|s| {
+                                    s.bg(if st.profile_saving {
+                                        AstraTheme::pill_idle()
+                                    } else {
+                                        AstraTheme::accent_primary_hover()
+                                    })
+                                })
+                                .shadow(AstraTheme::active_tab_glow())
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_profile_from_settings(cx);
+                                }))
+                                .child(if st.profile_saving {
+                                    "⏳ Сохранение..."
+                                } else {
+                                    "💾 Сохранить профиль"
+                                }),
+                        ),
+                ),
+        )
+}
+
+fn render_security_input(
+    id: &'static str,
+    field: SettingsInputField,
+    value: &str,
+    placeholder: &'static str,
+    masked: bool,
+    active: Option<SettingsInputField>,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::Stateful<gpui::Div> {
+    let is_active = active == Some(field);
+    div()
+        .id(id)
+        .min_w_0()
+        .min_w(px(140.0))
+        .flex_1()
+        .px_3()
+        .py(px(7.0))
+        .rounded(px(10.0))
+        .cursor_text()
+        .bg(AstraTheme::input_recessed())
+        .border_1()
+        .border_color(if is_active {
+            AstraTheme::accent_primary()
+        } else {
+            AstraTheme::divider()
+        })
+        .text_xs()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if let AppScreen::Workspace(ref mut w) = this.screen {
+                w.settings_modal.active_input = Some(field);
+                cx.notify();
+            }
+        }))
+        .child(if value.is_empty() {
+            if is_active {
+                "▌".to_string()
+            } else {
+                placeholder.to_string()
+            }
+        } else if masked {
+            masked_dots(value.chars().count())
+        } else if is_active {
+            format!("{value}▌")
+        } else {
+            value.to_string()
+        })
+}
+
+fn render_notice_banner((ok, msg): &(bool, String)) -> gpui::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .px_3()
+        .py(px(6.0))
+        .rounded(px(8.0))
+        .bg(if *ok {
+            AstraTheme::emerald_soft_bg()
+        } else {
+            AstraTheme::danger_soft_bg()
+        })
+        .text_xs()
+        .text_color(if *ok {
+            AstraTheme::emerald_text()
+        } else {
+            AstraTheme::danger_text()
+        })
+        .child(msg.clone())
+}
+
+fn render_security_tab(
+    view: &AstraWorkspaceView,
+    ws: &LiveWorkspaceState,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::Div {
+    let st = &ws.settings_modal;
+    let me = ws.snapshot.current_user.as_ref();
+    let username = me.map(|u| u.username.as_str()).unwrap_or("—");
+    let e2ee_pub = ws.engine.e2ee_public_key_b64();
+    let e2ee_short: String = if e2ee_pub.len() > 28 {
+        format!("{}…{}", &e2ee_pub[..14], &e2ee_pub[e2ee_pub.len() - 10..])
+    } else {
+        e2ee_pub.to_string()
+    };
+
+    let now_ms = unix_now_ms();
+    let (_rt_connected, rt_transport) = stabilized_realtime_status(
+        ws.snapshot.realtime_connected,
+        &ws.snapshot.realtime_transport,
+        ws.last_realtime_connected_ms,
+        &ws.last_realtime_transport,
+        now_ms,
+    );
+
+    let two_fa_enabled = st.two_fa_status.as_ref().is_some_and(|s| s.enabled);
+    let backup_left = st
+        .two_fa_status
+        .as_ref()
+        .map(|s| s.backup_codes_left)
+        .unwrap_or(0);
+    let has_other_sessions = st.sessions.iter().any(|s| !s.is_current);
+
+    let mut two_fa_card = render_section_card("🔐 Двухфакторная аутентификация (2FA TOTP)").child(
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(if two_fa_enabled {
+                        AstraTheme::emerald_text()
+                    } else {
+                        AstraTheme::text_secondary()
+                    })
+                    .child(if st.two_fa_loading && st.two_fa_status.is_none() {
+                        "Проверка статуса 2FA...".to_string()
+                    } else if two_fa_enabled {
+                        format!("2FA включена • Резервных кодов осталось: {backup_left}")
+                    } else {
+                        "2FA отключена — рекомендуется включить TOTP.".to_string()
+                    }),
+            )
+            .child(
+                div()
+                    .id("btn-sec-2fa-refresh")
+                    .px_3()
+                    .py(px(5.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(AstraTheme::pill_idle())
+                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                    .text_size(px(11.0))
+                    .text_color(AstraTheme::text_primary())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_load_2fa_status(cx);
+                    }))
+                    .child(if st.two_fa_loading {
+                        "⏳..."
+                    } else {
+                        "🔄 Обновить"
+                    }),
+            ),
+    );
+
+    if two_fa_enabled {
+        two_fa_card = two_fa_card
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(render_security_input(
+                        "input-sec-2fa-dis-pass",
+                        SettingsInputField::TwoFaDisablePassword,
+                        &st.two_fa_disable_password,
+                        "Пароль от аккаунта",
+                        true,
+                        st.active_input,
+                        cx,
+                    ))
+                    .child(render_security_input(
+                        "input-sec-2fa-dis-code",
+                        SettingsInputField::TwoFaDisableCode,
+                        &st.two_fa_disable_code,
+                        "Код 2FA / резервный",
+                        false,
+                        st.active_input,
+                        cx,
+                    )),
+            )
+            .child(
+                div().w_full().flex().justify_end().child(
+                    div()
+                        .id("btn-sec-2fa-disable")
+                        .px_3()
+                        .py(px(6.0))
+                        .rounded(px(10.0))
+                        .cursor_pointer()
+                        .bg(AstraTheme::danger_soft_bg())
+                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(AstraTheme::danger_text())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_disable_2fa(cx);
+                        }))
+                        .child(if st.two_fa_busy {
+                            "⏳ Отключение..."
+                        } else {
+                            "Отключить 2FA"
+                        }),
+                ),
+            );
+    } else if let Some(ref setup) = st.two_fa_setup {
+        let secret_copy = setup.secret_base32.clone();
+        let codes_copy = setup.backup_codes.join("\n");
+        let mut setup_col = div()
+            .w_full()
+            .min_w_0()
+            .p_3()
+            .rounded(px(12.0))
+            .bg(AstraTheme::input_recessed())
+            .border_1()
+            .border_color(AstraTheme::divider())
+            .flex()
+            .flex_col()
+            .gap_3();
+
+        if let Some(ref qr) = st.two_fa_qr {
+            setup_col = setup_col.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(render_qr_matrix_element(qr))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(AstraTheme::text_secondary())
+                                    .child(
+                                        "Отсканируйте QR в Authenticator / Ente / 1Password или введите секрет вручную:",
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(AstraTheme::bg_void())
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(AstraTheme::text_primary())
+                                    .child(setup.secret_base32.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-sec-2fa-copy-secret")
+                                    .self_start()
+                                    .px_2()
+                                    .py(px(4.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(AstraTheme::pill_idle())
+                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                    .text_size(px(10.5))
+                                    .text_color(AstraTheme::text_primary())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        copy_text_to_clipboard(&secret_copy, cx);
+                                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                                            w.settings_modal.two_fa_notice = Some((
+                                                true,
+                                                "Секрет Base32 скопирован в буфер.".into(),
+                                            ));
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("📋 Скопировать секрет"),
+                            ),
+                    ),
+            );
+        }
+
+        if !setup.backup_codes.is_empty() {
+            setup_col = setup_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(AstraTheme::warn_text())
+                                    .child(
+                                        "Одноразовые резервные коды (сохраните в надёжном месте):",
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-sec-2fa-copy-codes")
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(AstraTheme::pill_idle())
+                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                    .text_size(px(10.5))
+                                    .text_color(AstraTheme::text_primary())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        copy_text_to_clipboard(&codes_copy, cx);
+                                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                                            w.settings_modal.two_fa_notice =
+                                                Some((true, "Резервные коды скопированы.".into()));
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("📋 Коды"),
+                            ),
+                    )
+                    .child(div().flex().flex_wrap().gap_1().children(
+                        setup.backup_codes.iter().map(|c| {
+                            div()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(AstraTheme::bg_void())
+                                .text_size(px(10.5))
+                                .text_color(AstraTheme::text_light())
+                                .child(c.clone())
+                        }),
+                    )),
+            );
+        }
+
+        setup_col = setup_col.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(render_security_input(
+                    "input-sec-2fa-enable-code",
+                    SettingsInputField::TwoFaEnableCode,
+                    &st.two_fa_enable_code,
+                    "6-значный код из приложения",
+                    false,
+                    st.active_input,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .id("btn-sec-2fa-enable")
+                        .px_3()
+                        .py(px(7.0))
+                        .rounded(px(10.0))
+                        .cursor_pointer()
+                        .bg(AstraTheme::accent_primary())
+                        .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(AstraTheme::text_primary())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_enable_2fa(cx);
+                        }))
+                        .child(if st.two_fa_busy {
+                            "⏳..."
+                        } else {
+                            "✓ Подтвердить и включить 2FA"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("btn-sec-2fa-cancel")
+                        .px_3()
+                        .py(px(7.0))
+                        .rounded(px(10.0))
+                        .cursor_pointer()
+                        .bg(AstraTheme::pill_idle())
+                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                        .text_xs()
+                        .text_color(AstraTheme::text_secondary())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let AppScreen::Workspace(ref mut w) = this.screen {
+                                w.settings_modal.two_fa_setup = None;
+                                w.settings_modal.two_fa_qr = None;
+                                w.settings_modal.two_fa_enable_code.clear();
+                                cx.notify();
+                            }
+                        }))
+                        .child("Отмена"),
+                ),
+        );
+
+        two_fa_card = two_fa_card.child(setup_col);
+    } else {
+        two_fa_card = two_fa_card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(render_security_input(
+                    "input-sec-2fa-setup-pass",
+                    SettingsInputField::TwoFaSetupPassword,
+                    &st.two_fa_setup_password,
+                    "Текущий пароль для настройки 2FA",
+                    true,
+                    st.active_input,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .id("btn-sec-2fa-setup")
+                        .px_3()
+                        .py(px(7.0))
+                        .rounded(px(10.0))
+                        .cursor_pointer()
+                        .bg(AstraTheme::accent_primary())
+                        .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(AstraTheme::text_primary())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_setup_2fa(cx);
+                        }))
+                        .child(if st.two_fa_busy {
+                            "⏳..."
+                        } else {
+                            "🔐 Настроить 2FA"
+                        }),
+                ),
+        );
+    }
+
+    if let Some(ref notice) = st.two_fa_notice {
+        two_fa_card = two_fa_card.child(render_notice_banner(notice));
+    }
+
+    let mut sessions_card = render_section_card("💻 Активные сессии").child(
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(AstraTheme::text_secondary())
+                    .child(if st.sessions_loading {
+                        "Загрузка активных сессий...".to_string()
+                    } else {
+                        format!("Всего устройств в сессии: {}", st.sessions.len())
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("btn-sec-sess-refresh")
+                            .px_3()
+                            .py(px(5.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(AstraTheme::pill_idle())
+                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                            .text_size(px(11.0))
+                            .text_color(AstraTheme::text_primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_load_user_sessions(cx);
+                            }))
+                            .child("🔄 Обновить"),
+                    )
+                    .when(has_other_sessions, |hdr| {
+                        hdr.child(
+                            div()
+                                .id("btn-sec-sess-revoke-others")
+                                .px_3()
+                                .py(px(5.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::danger_soft_bg())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::danger_text())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_revoke_user_session(None, true, cx);
+                                }))
+                                .child("🚫 Завершить все остальные"),
+                        )
+                    }),
+            ),
+    );
+
+    if let Some(ref notice) = st.sessions_notice {
+        sessions_card = sessions_card.child(render_notice_banner(notice));
+    }
+
+    if st.sessions.is_empty() {
+        sessions_card =
+            sessions_card.child(div().text_xs().text_color(AstraTheme::text_muted()).child(
+                if st.sessions_loading {
+                    "Запрос GET /api/user/sessions..."
+                } else {
+                    "Нажмите «Обновить», чтобы загрузить список устройств."
+                },
+            ));
+    } else {
+        for (idx, s) in st.sessions.iter().enumerate() {
+            let sid = s.id.clone();
+            let revoking_this = st.revoking_session_id.as_deref() == Some(s.id.as_str());
+            let seen = format_last_seen_label(
+                s.is_current,
+                (s.last_seen > 0).then_some(s.last_seen),
+                now_ms,
+            );
+            let dev = if s.device_info.trim().is_empty() {
+                "Устройство"
+            } else {
+                s.device_info.trim()
+            };
+            let ip_s = if s.ip.trim().is_empty() {
+                "—"
+            } else {
+                s.ip.trim()
+            };
+            sessions_card = sessions_card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(8.0))
+                    .rounded(px(10.0))
+                    .bg(AstraTheme::input_recessed())
+                    .border_1()
+                    .border_color(if s.is_current {
+                        AstraTheme::accent_e2ee()
+                    } else {
+                        AstraTheme::divider()
+                    })
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(AstraTheme::text_primary())
+                                            .child(dev.to_string()),
+                                    )
+                                    .when(s.is_current, |row| {
+                                        row.child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(AstraTheme::emerald_soft_bg())
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(AstraTheme::emerald_text())
+                                                .child("Текущая"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(AstraTheme::text_secondary())
+                                    .child(format!("IP: {ip_s} • {seen}")),
+                            ),
+                    )
+                    .when(!s.is_current, |row| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("btn-sec-revoke-{idx}")))
+                                .px_2()
+                                .py(px(4.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::danger_soft_bg())
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::danger_text())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.trigger_revoke_user_session(Some(sid.clone()), false, cx);
+                                }))
+                                .child(if revoking_this {
+                                    "⏳..."
+                                } else {
+                                    "Завершить"
+                                }),
+                        )
+                    }),
+            );
+        }
+    }
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            render_section_card("🛡️ Сессия, E2EE и зеркало")
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(AstraTheme::text_light())
+                        .child(format!(
+                            "Аккаунт: @{username} • Сервер: {} • Транспорт: {}",
+                            compact_origin_display(&view.active_origin),
+                            short_transport_badge(
+                                view.probe_in_flight,
+                                view.route_16k_capped,
+                                &rt_transport
+                            )
+                        )),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(AstraTheme::input_recessed())
+                        .text_size(px(11.0))
+                        .text_color(AstraTheme::emerald_text())
+                        .child(format!("🔑 P-256 E2EE ключ: {e2ee_short}")),
+                ),
+        )
+        .child(
+            render_section_card("📱 Подтверждение входа по QR (astra-qr:...)")
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(render_security_input(
+                            "input-sec-qr",
+                            SettingsInputField::SecurityQrCode,
+                            &st.qr_code_input,
+                            "Вставьте код astra-qr:... (Ctrl+V)",
+                            false,
+                            st.active_input,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .id("btn-sec-qr-approve")
+                                .flex_shrink_0()
+                                .px_3()
+                                .py(px(7.0))
+                                .rounded(px(10.0))
+                                .cursor_pointer()
+                                .bg(AstraTheme::accent_primary())
+                                .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_approve_qr_from_settings(cx);
+                                }))
+                                .child(if st.qr_approving {
+                                    "⏳..."
+                                } else {
+                                    "✓ Подтвердить QR"
+                                }),
+                        ),
+                )
+                .when_some(st.qr_notice.as_ref(), |card, notice| {
+                    card.child(render_notice_banner(notice))
+                }),
+        )
+        .child(
+            render_section_card("🔑 Смена пароля")
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(render_security_input(
+                            "input-sec-cur-pass",
+                            SettingsInputField::SecurityCurPass,
+                            &st.cur_pass,
+                            "Текущий пароль",
+                            true,
+                            st.active_input,
+                            cx,
+                        ))
+                        .child(render_security_input(
+                            "input-sec-new-pass",
+                            SettingsInputField::SecurityNewPass,
+                            &st.new_pass,
+                            "Новый пароль (от 4)",
+                            true,
+                            st.active_input,
+                            cx,
+                        ))
+                        .child(render_security_input(
+                            "input-sec-conf-pass",
+                            SettingsInputField::SecurityConfirmPass,
+                            &st.confirm_pass,
+                            "Повторите пароль",
+                            true,
+                            st.active_input,
+                            cx,
+                        )),
+                )
+                .when_some(st.pass_notice.as_ref(), |card, notice| {
+                    card.child(render_notice_banner(notice))
+                })
+                .child(
+                    div().w_full().flex().justify_end().child(
+                        div()
+                            .id("btn-sec-change-pass")
+                            .flex_shrink_0()
+                            .px_3()
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .cursor_pointer()
+                            .bg(if st.pass_saving {
+                                AstraTheme::pill_idle()
+                            } else {
+                                AstraTheme::accent_primary()
+                            })
+                            .hover(|s| {
+                                s.bg(if st.pass_saving {
+                                    AstraTheme::pill_idle()
+                                } else {
+                                    AstraTheme::accent_primary_hover()
+                                })
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(AstraTheme::text_primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_change_password(cx);
+                            }))
+                            .child(if st.pass_saving {
+                                "⏳ Сохранение..."
+                            } else {
+                                "Сменить пароль"
+                            }),
+                    ),
+                ),
+        )
+        .child(two_fa_card)
+        .child(sessions_card)
+        .child(
+            render_section_card("⬆️ Обновления и зеркала (Anti-TSPU)")
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(AstraTheme::text_light())
+                                .child(match &view.updater_state {
+                                    UpdaterUiState::Idle => {
+                                        format!("Текущая версия: v{}", env!("CARGO_PKG_VERSION"))
+                                    }
+                                    UpdaterUiState::Checking => {
+                                        "⏳ Проверка манифестов обновлений...".to_string()
+                                    }
+                                    UpdaterUiState::UpToDate => format!(
+                                        "✅ Установлена актуальная версия v{}",
+                                        env!("CARGO_PKG_VERSION")
+                                    ),
+                                    UpdaterUiState::Available(info) => {
+                                        format!("⬆️ Доступна v{}", info.version)
+                                    }
+                                    UpdaterUiState::Downloading { info, progress } => format!(
+                                        "⏳ Скачивание v{}: {}% ({} / {})",
+                                        info.version,
+                                        progress.percent,
+                                        format_bytes(progress.downloaded_bytes),
+                                        format_bytes(progress.total_bytes)
+                                    ),
+                                    UpdaterUiState::Ready(v) => {
+                                        format!("✅ Готово к установке: v{}", v.version)
+                                    }
+                                    UpdaterUiState::Error => {
+                                        "⚠️ Ошибка проверки обновлений".to_string()
+                                    }
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("btn-sec-probe-18k")
+                                        .px_3()
+                                        .py(px(6.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(AstraTheme::pill_idle())
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .text_xs()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_mirror_probe(cx);
+                                        }))
+                                        .child("📡 Зеркало 18КБ"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-sec-check-update")
+                                        .px_3()
+                                        .py(px(6.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(AstraTheme::accent_primary())
+                                        .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_check_updates(cx);
+                                        }))
+                                        .child("🔄 Проверить версию"),
+                                ),
+                        ),
+                )
+                .when_some(
+                    match &view.updater_state {
+                        UpdaterUiState::Available(info) => Some(Err(info.clone())),
+                        UpdaterUiState::Ready(v) => Some(Ok(v.clone())),
+                        _ => None,
+                    },
+                    |card, res| match res {
+                        Err(info) => card.child(
+                            div()
+                                .id("btn-sec-dl-update")
+                                .px_3()
+                                .py(px(7.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::accent_primary())
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_center()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.trigger_download_update(info.clone(), cx);
+                                }))
+                                .child("⬇ Скачать обновление (Anti-TSPU)"),
+                        ),
+                        Ok(verified) => card.child(
+                            div()
+                                .id("btn-sec-inst-update")
+                                .px_3()
+                                .py(px(7.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::accent_e2ee())
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::bg_void())
+                                .text_center()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.trigger_install_verified_update(verified.clone(), cx);
+                                }))
+                                .child("🚀 Установить и перезапустить"),
+                        ),
+                    },
+                ),
+        )
+}
+
+fn render_server_audit_tab(
+    view: &AstraWorkspaceView,
+    ws: &LiveWorkspaceState,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::Div {
+    let snap = &ws.snapshot;
+    let total_loaded_msgs: usize = snap.messages_by_channel.values().map(Vec::len).sum();
+    let voice_rooms = snap.voice_states.values().filter(|v| !v.is_empty()).count();
+    let (_rt_connected, rt_transport_label) = stabilized_realtime_status(
+        snap.realtime_connected,
+        &snap.realtime_transport,
+        ws.last_realtime_connected_ms,
+        &ws.last_realtime_transport,
+        unix_now_ms(),
+    );
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            render_section_card("📊 Состояние сервера и подключения")
+                .child(
+                    div()
+                        .grid()
+                        .grid_cols(3)
+                        .gap_2()
+                        .children(
+                            [
+                                ("Участников (кэш)", snap.users.len().to_string()),
+                                ("Сейчас онлайн", snap.online_user_ids.len().to_string()),
+                                ("Каналов", snap.channels.len().to_string()),
+                                ("Сообщений в RAM", total_loaded_msgs.to_string()),
+                                ("Голос. комнат", voice_rooms.to_string()),
+                                ("Realtime", rt_transport_label),
+                            ]
+                            .into_iter()
+                            .map(|(k, v)| {
+                                div()
+                                    .p_2()
+                                    .rounded(px(10.0))
+                                    .bg(AstraTheme::input_recessed())
+                                    .border_1()
+                                    .border_color(AstraTheme::divider())
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_color(AstraTheme::text_primary())
+                                            .child(v),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(AstraTheme::text_muted())
+                                            .child(k),
+                                    )
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(AstraTheme::text_secondary())
+                        .child(format!(
+                            "Активный узел: {} • Ограничение 16КБ: {}",
+                            compact_origin_display(&view.active_origin),
+                            if view.route_16k_capped { "Да" } else { "Нет" }
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("btn-audit-sync")
+                                .px_3()
+                                .py(px(6.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref w) = this.screen {
+                                        let eng = w.engine.clone();
+                                        let tx = cx.global::<TokioBridge>().sender();
+                                        cx.global::<TokioBridge>().spawn(async move {
+                                            match eng.sync_delta_now().await {
+                                                Ok(n) => {
+                                                    let _ = tx
+                                                        .send(DesktopCoreEvent::StatusNotice(format!(
+                                                            "🔄 Синхронизация завершена (новых событий: {n})"
+                                                        )))
+                                                        .await;
+                                                }
+                                                Err(e) => {
+                                                    let _ = tx
+                                                        .send(DesktopCoreEvent::StatusNotice(format!(
+                                                            "Ошибка синхронизации: {e}"
+                                                        )))
+                                                        .await;
+                                                }
+                                            }
+                                        });
+                                    }
+                                }))
+                                .child("🔄 Delta-синхронизация"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-audit-probe")
+                                .px_3()
+                                .py(px(6.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_mirror_probe(cx);
+                                }))
+                                .child("📡 Проба зеркал 18КБ"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-audit-open-admin")
+                                .px_3()
+                                .py(px(6.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::active_channel_bg())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.settings_modal.close();
+                                    }
+                                    this.open_admin_modal(AdminTab::Members, cx);
+                                }))
+                                .child("⚡ Открыть Админ-панель"),
+                        ),
+                ),
+        )
+        .child(render_server_health_section("set-srv", ws, cx))
+}

@@ -64,9 +64,9 @@ struct UploadCompleteWrapper {
     direct: NexusAttachment,
 }
 
-/// Downloads a file via `GET /api/media/chunk?path=...&offset=...&len=...&close=1`.
-/// Starts at 128 KB on direct non-capped routes and automatically steps down to 9.8 KB
-/// on ephemeral `Connection: close` sockets when TSPU truncation/timeout occurs.
+/// Downloads a file via `GET /api/media/chunk?path=...&offset=...&len=...`.
+/// Starts at 128 KB with keep-alive pooling on uncapped direct routes, and automatically steps
+/// down to 9.8 KB on ephemeral `Connection: close` sockets when TSPU truncation/timeout occurs.
 #[allow(clippy::too_many_arguments)]
 pub async fn download_media_chunked(
     pooled_client: &reqwest::Client,
@@ -107,6 +107,7 @@ pub async fn download_media_chunked(
             0,
             chunk_size,
             preview,
+            anti_tspu,
             request_timeout,
         )
         .await
@@ -208,6 +209,7 @@ pub async fn download_media_chunked(
                             off + filled,
                             sub_len,
                             preview,
+                            cur_small,
                             request_timeout,
                         )
                         .await
@@ -284,6 +286,31 @@ pub async fn download_media_chunked(
     })
 }
 
+fn build_media_chunk_url(
+    origin: &str,
+    rel_path: &str,
+    offset: usize,
+    len: usize,
+    preview: bool,
+    use_close: bool,
+) -> CoreResult<url::Url> {
+    let base = origin.trim_end_matches('/');
+    let mut url = url::Url::parse(&format!("{base}/api/media/chunk"))?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("path", rel_path);
+        qp.append_pair("offset", &offset.to_string());
+        qp.append_pair("len", &len.to_string());
+        if use_close {
+            qp.append_pair("close", "1");
+        }
+        if preview {
+            qp.append_pair("preview", "1");
+        }
+    }
+    Ok(url)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_single_media_chunk(
     client: &reqwest::Client,
@@ -293,25 +320,15 @@ async fn fetch_single_media_chunk(
     offset: usize,
     len: usize,
     preview: bool,
+    use_close: bool,
     timeout: Duration,
 ) -> CoreResult<(Vec<u8>, usize, String)> {
-    let base = origin.trim_end_matches('/');
-    let mut url = url::Url::parse(&format!("{base}/api/media/chunk"))?;
-    {
-        let mut qp = url.query_pairs_mut();
-        qp.append_pair("path", rel_path);
-        qp.append_pair("offset", &offset.to_string());
-        qp.append_pair("len", &len.to_string());
-        qp.append_pair("close", "1");
-        if preview {
-            qp.append_pair("preview", "1");
-        }
-    }
+    let url = build_media_chunk_url(origin, rel_path, offset, len, preview, use_close)?;
 
-    let mut req = client
-        .get(url)
-        .header("Connection", "close")
-        .timeout(timeout);
+    let mut req = client.get(url).timeout(timeout);
+    if use_close {
+        req = req.header("Connection", "close");
+    }
     if let Some(tok) = bearer_token {
         req = req.bearer_auth(tok);
     }
@@ -630,4 +647,38 @@ fn encode_query_component(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_chunk_url_omits_close_for_keepalive_and_keeps_preview_flag() {
+        let keepalive_url = build_media_chunk_url(
+            "https://arlekin.com.ru:8443/",
+            "/uploads/gifcache/test.gif",
+            0,
+            131_072,
+            true,
+            false,
+        )
+        .expect("url");
+        let query = keepalive_url.query().unwrap_or("");
+        assert!(!query.contains("close=1"), "keepalive query={query}");
+        assert!(query.contains("preview=1"), "preview query={query}");
+
+        let anti_tspu_url = build_media_chunk_url(
+            "https://www.arlekin.com.ru",
+            "/uploads/gifcache/test.gif",
+            9_800,
+            9_800,
+            false,
+            true,
+        )
+        .expect("url");
+        let anti_q = anti_tspu_url.query().unwrap_or("");
+        assert!(anti_q.contains("close=1"), "anti_tspu query={anti_q}");
+        assert!(!anti_q.contains("preview=1"), "anti_tspu query={anti_q}");
+    }
 }

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::models::{
     BackgroundSyncPayload, DeliveryState, DmCallBanner, InitialDataResponse, NexusChannel,
     NexusMessage, NexusPoll, NexusUser, OutboxItem, OutboxState, PinnedMessageRecord, ReplyToInfo,
-    UserCustomMeta, VoicePeerState, canonicalize_channel_id, make_dm_channel_id,
+    TicTacToeGame, UserCustomMeta, VoicePeerState, canonicalize_channel_id, make_dm_channel_id,
     make_saved_channel_id, split_dm_pair,
 };
 
@@ -190,6 +190,11 @@ pub enum CoreAction {
         message_id: String,
         poll: NexusPoll,
     },
+    ApplyGameUpdated {
+        channel_id: Option<String>,
+        message_id: String,
+        game: TicTacToeGame,
+    },
     QueueOutgoingMessage {
         client_temp_id: String,
         channel_id: String,
@@ -290,6 +295,14 @@ pub enum CoreAction {
     SetActiveVoiceChannel(Option<String>),
     SetIncomingCall(Option<DmCallBanner>),
     SetOutgoingCall(Option<DmCallBanner>),
+    UpsertUser(NexusUser),
+    /// Merges partial user telemetry (e.g. from `/api/admin/users`) without clearing omitted
+    /// status/banner/E2EE fields already present on the cached record.
+    MergePartialUser(NexusUser),
+    SetUserBanned {
+        user_id: String,
+        is_banned: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,6 +366,11 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             }
             for (uid, meta) in init.user_meta {
                 apply_user_meta_to_map(&mut state.users, &uid, &meta);
+            }
+            if let Some(ref me_id) = state.current_user_id
+                && let Some(merged_me) = state.users.get(me_id).cloned()
+            {
+                state.current_user = Some(merged_me);
             }
 
             state.channels = init
@@ -688,6 +706,30 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             }
         }
 
+        CoreAction::ApplyGameUpdated {
+            channel_id,
+            message_id,
+            game,
+        } => {
+            if let Some(ch) = channel_id.filter(|c| !c.trim().is_empty()) {
+                let canon = canonicalize_channel_id(&ch);
+                if let Some(list) = state.messages_by_channel.get_mut(&canon)
+                    && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                {
+                    msg.game = Some(game);
+                    effects.push(CoreEffect::PersistMessage(Box::new(msg.clone())));
+                }
+            } else {
+                for list in state.messages_by_channel.values_mut() {
+                    if let Some(msg) = list.iter_mut().find(|m| m.id == message_id) {
+                        msg.game = Some(game);
+                        effects.push(CoreEffect::PersistMessage(Box::new(msg.clone())));
+                        break;
+                    }
+                }
+            }
+        }
+
         CoreAction::QueueOutgoingMessage {
             client_temp_id,
             channel_id,
@@ -893,6 +935,50 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
 
         CoreAction::ApplyUserCustomMeta { user_id, meta } => {
             apply_user_meta_to_map(&mut state.users, &user_id, &meta);
+            if state.current_user_id.as_deref() == Some(user_id.as_str())
+                && let Some(updated_me) = state.users.get(&user_id).cloned()
+            {
+                state.current_user = Some(updated_me);
+            }
+        }
+        CoreAction::UpsertUser(user) => {
+            let is_me = state.current_user_id.as_deref() == Some(user.id.as_str());
+            if is_me {
+                state.current_user = Some(user.clone());
+            }
+            if user.is_banned {
+                state.online_user_ids.remove(&user.id);
+            }
+            state.users.insert(user.id.clone(), user);
+        }
+        CoreAction::MergePartialUser(incoming) => {
+            let merged = if let Some(existing) = state.users.get(&incoming.id).or_else(|| {
+                (state.current_user_id.as_deref() == Some(incoming.id.as_str()))
+                    .then_some(state.current_user.as_ref())
+                    .flatten()
+            }) {
+                merge_partial_user(existing, incoming)
+            } else {
+                incoming
+            };
+            if state.current_user_id.as_deref() == Some(merged.id.as_str()) {
+                state.current_user = Some(merged.clone());
+            }
+            if merged.is_banned {
+                state.online_user_ids.remove(&merged.id);
+            }
+            state.users.insert(merged.id.clone(), merged);
+        }
+        CoreAction::SetUserBanned { user_id, is_banned } => {
+            if let Some(u) = state.users.get_mut(&user_id) {
+                u.is_banned = is_banned;
+            }
+            if let Some(me) = state.current_user.as_mut().filter(|u| u.id == user_id) {
+                me.is_banned = is_banned;
+            }
+            if is_banned {
+                state.online_user_ids.remove(&user_id);
+            }
         }
 
         CoreAction::ApplyTypingEvent {
@@ -1231,6 +1317,49 @@ fn apply_user_meta_to_map(
         });
 }
 
+fn merge_partial_user(existing: &NexusUser, mut incoming: NexusUser) -> NexusUser {
+    if incoming.banner_preset_id.is_none() {
+        incoming.banner_preset_id = existing.banner_preset_id.clone();
+    }
+    if incoming.status_emoji.is_none() {
+        incoming.status_emoji = existing.status_emoji.clone();
+    }
+    if incoming.status_text.is_none() {
+        incoming.status_text = existing.status_text.clone();
+    }
+    if incoming.custom_avatar_url.is_none() {
+        incoming.custom_avatar_url = existing.custom_avatar_url.clone();
+    }
+    if incoming.custom_title.is_none() {
+        incoming.custom_title = existing.custom_title.clone();
+    }
+    if incoming.custom_title_color.is_none() {
+        incoming.custom_title_color = existing.custom_title_color.clone();
+    }
+    if incoming.hide_role_badge.is_none() {
+        incoming.hide_role_badge = existing.hide_role_badge;
+    }
+    if incoming.last_seen.is_none() {
+        incoming.last_seen = existing.last_seen;
+    }
+    if incoming.created_at.is_none() {
+        incoming.created_at = existing.created_at;
+    }
+    if incoming.activity.is_none() {
+        incoming.activity = existing.activity.clone();
+    }
+    if incoming.e2ee_public_key.is_none() {
+        incoming.e2ee_public_key = existing.e2ee_public_key.clone();
+    }
+    if incoming.e2ee_public_keys.is_empty() && !existing.e2ee_public_keys.is_empty() {
+        incoming.e2ee_public_keys = existing.e2ee_public_keys.clone();
+    }
+    if incoming.last_message_at.is_none() {
+        incoming.last_message_at = existing.last_message_at;
+    }
+    incoming
+}
+
 fn merge_message_into_state(
     state: &mut AppState,
     mut incoming: NexusMessage,
@@ -1533,6 +1662,57 @@ mod tests {
             state
                 .typing_names_for_channel("dm:usr_kate_usr_me", 16_000)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn merge_partial_user_preserves_status_banner_and_e2ee_keys() {
+        let full_me = NexusUser {
+            id: "usr_me".into(),
+            username: "arlekin".into(),
+            display_name: "Arlekin".into(),
+            role: "developer".into(),
+            banner_preset_id: Some("aurora".into()),
+            status_emoji: Some("💻".into()),
+            status_text: Some("Работаю".into()),
+            custom_title: Some("Основатель 🍷".into()),
+            hide_role_badge: Some(true),
+            e2ee_public_key: Some("pk_1".into()),
+            e2ee_public_keys: vec!["pk_1".into(), "pk_2".into()],
+            ..Default::default()
+        };
+        let mut state = AppState {
+            current_user_id: Some("usr_me".into()),
+            current_user: Some(full_me.clone()),
+            ..Default::default()
+        };
+        state.users.insert(full_me.id.clone(), full_me);
+
+        // Simulated stripped record from `/api/admin/users` (omits banner/status/e2ee keys)
+        reduce(
+            &mut state,
+            CoreAction::MergePartialUser(NexusUser {
+                id: "usr_me".into(),
+                username: "arlekin".into(),
+                display_name: "Arlekin".into(),
+                role: "developer".into(),
+                custom_title: Some("Основатель 🍷".into()),
+                hide_role_badge: Some(true),
+                last_seen: Some(1_797_000_000_000),
+                ..Default::default()
+            }),
+        );
+
+        let cur = state.current_user.as_ref().expect("current_user");
+        assert_eq!(cur.banner_preset_id.as_deref(), Some("aurora"));
+        assert_eq!(cur.status_emoji.as_deref(), Some("💻"));
+        assert_eq!(cur.status_text.as_deref(), Some("Работаю"));
+        assert_eq!(cur.e2ee_public_key.as_deref(), Some("pk_1"));
+        assert_eq!(cur.e2ee_public_keys, vec!["pk_1", "pk_2"]);
+        assert_eq!(cur.last_seen, Some(1_797_000_000_000));
+        assert_eq!(
+            state.users["usr_me"].status_text.as_deref(),
+            Some("Работаю")
         );
     }
 }

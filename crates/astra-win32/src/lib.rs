@@ -17,6 +17,8 @@ pub mod dpapi;
 #[cfg(target_os = "windows")]
 pub mod hotkeys;
 #[cfg(target_os = "windows")]
+pub mod media_decode;
+#[cfg(target_os = "windows")]
 pub mod toast;
 #[cfg(target_os = "windows")]
 pub mod tray;
@@ -123,6 +125,32 @@ pub struct CapturedAudioFrame {
     pub sample_rate: u32,
     pub channels: u16,
     pub pcm_i16: Vec<i16>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedAudioPcm {
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Interleaved normalized PCM samples in `[-1.0, 1.0]`.
+    pub samples_f32: Vec<f32>,
+    pub duration_sec: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedVideoFrameBgra {
+    pub timestamp_ms: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedVideoNote {
+    pub width: u32,
+    pub height: u32,
+    pub duration_sec: f32,
+    pub frames: Vec<DecodedVideoFrameBgra>,
+    pub audio: Option<DecodedAudioPcm>,
 }
 
 /// Escapes XML special characters for WinRT Toast XML templates.

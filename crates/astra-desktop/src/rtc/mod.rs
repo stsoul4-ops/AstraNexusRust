@@ -1,6 +1,7 @@
 pub mod audio;
 #[cfg(feature = "livekit-rtc")]
 pub mod livekit_engine;
+pub mod voice_notes;
 
 use std::sync::Arc;
 
@@ -94,13 +95,23 @@ pub struct VoiceJoinConfig {
 
 impl VoiceJoinConfig {
     pub fn from_token_response(room_id: String, resp: &LivekitTokenResponse) -> Option<Self> {
-        let urls = resp.all_ws_urls();
+        let jwt_token = resp.token.trim().to_string();
+        if jwt_token.is_empty() {
+            return None;
+        }
+        let mut urls = Vec::new();
+        for raw in resp.all_ws_urls() {
+            let clean = raw.trim().trim_end_matches('/').to_string();
+            if !clean.is_empty() && !urls.iter().any(|existing: &String| existing == &clean) {
+                urls.push(clean);
+            }
+        }
         let ws_url = urls.first()?.clone();
         Some(Self {
             room_id,
             ws_url,
             urls,
-            jwt_token: resp.token.clone(),
+            jwt_token,
             ice_servers_json: resp.ice_servers.clone(),
             force_relay_ice: false,
             opus_bitrate_bps: 96_000,
@@ -350,5 +361,36 @@ mod tests {
         let bgra = vec![255u8; 4 * 4 * 4];
         let img = bgra_to_render_image(4, 4, bgra).expect("render image");
         assert_eq!(img.id, img.id);
+    }
+
+    #[test]
+    fn voice_join_config_rejects_empty_token_and_normalizes_trailing_slashes() {
+        let empty_tok = LivekitTokenResponse {
+            enabled: Some(true),
+            token: "   ".into(),
+            url: Some("wss://arlekin.com.ru:8443/livekit".into()),
+            ..Default::default()
+        };
+        assert!(VoiceJoinConfig::from_token_response("voice-1".into(), &empty_tok).is_none());
+
+        let resp = LivekitTokenResponse {
+            enabled: Some(true),
+            token: " jwt_abc ".into(),
+            url: Some("wss://arlekin.com.ru:8443/livekit/".into()),
+            urls: vec![
+                "wss://arlekin.com.ru:8443/livekit".into(),
+                "  wss://www.arlekin.com.ru/livekit/// ".into(),
+            ],
+            ..Default::default()
+        };
+        let cfg = VoiceJoinConfig::from_token_response("voice-1".into(), &resp).expect("valid cfg");
+        assert_eq!(cfg.jwt_token, "jwt_abc");
+        assert_eq!(
+            cfg.urls,
+            vec![
+                "wss://arlekin.com.ru:8443/livekit".to_string(),
+                "wss://www.arlekin.com.ru/livekit".to_string(),
+            ]
+        );
     }
 }

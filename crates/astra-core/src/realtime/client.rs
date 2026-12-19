@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
@@ -321,6 +321,7 @@ impl RealtimeClient {
             match res {
                 Ok(()) => break,
                 Err(err) => {
+                    tracing::warn!(%err, backoff_ms, "Realtime transport dropped; reconnecting");
                     self.set_status(RealtimeStatus::Reconnecting {
                         reason: err.to_string(),
                     });
@@ -353,7 +354,8 @@ impl RealtimeClient {
         let token = self.http.bearer_token();
 
         // 1. Engine.IO Open handshake
-        let open_url = format!("{origin}/socket.io/?EIO=4&transport=polling");
+        let open_url =
+            with_eio_cache_buster(&format!("{origin}/socket.io/?EIO=4&transport=polling"), 0);
         let open_resp = tokio::select! {
             _ = &mut *stop_rx => return Ok(()),
             res = cli
@@ -414,6 +416,9 @@ impl RealtimeClient {
             sid: sid.clone(),
         });
 
+        let poll_nonce = Arc::new(AtomicU64::new(1));
+        let post_nonce = poll_nonce.clone();
+
         // Spawn dedicated concurrent outbound POST flusher (never cancels in-flight long-poll GET!).
         let (post_err_tx, mut post_err_rx) = oneshot::channel::<CoreError>();
         let post_cancel = Arc::new(AtomicBool::new(false));
@@ -431,12 +436,15 @@ impl RealtimeClient {
                 }
                 for batch in encode_default_polling_batches(&to_send) {
                     let mut retries_429 = 0u8;
+                    let mut retries_net = 0u8;
                     loop {
                         if post_cancel_c.load(Ordering::Acquire) {
                             return;
                         }
+                        let seq = post_nonce.fetch_add(1, Ordering::Relaxed);
+                        let timed_post_url = with_eio_cache_buster(&post_url_owned, seq);
                         let resp = match post_cli
-                            .post(&post_url_owned)
+                            .post(&timed_post_url)
                             .header("Content-Type", "text/plain;charset=UTF-8")
                             .header("Connection", "close")
                             .body(batch.clone())
@@ -446,6 +454,12 @@ impl RealtimeClient {
                         {
                             Ok(r) => r,
                             Err(e) => {
+                                if retries_net < 2 {
+                                    retries_net += 1;
+                                    let delay_ms = 300 * u64::from(retries_net);
+                                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                    continue;
+                                }
                                 let _ = post_err_tx.send(CoreError::Network(e.to_string()));
                                 return;
                             }
@@ -482,8 +496,10 @@ impl RealtimeClient {
                     "polling session closed by server".into(),
                 ));
             }
+            let get_seq = poll_nonce.fetch_add(1, Ordering::Relaxed);
+            let timed_get_url = with_eio_cache_buster(&poll_url, get_seq);
             let get_fut = cli
-                .get(&poll_url)
+                .get(&timed_get_url)
                 .header("Connection", "close")
                 .timeout(poll_timeout)
                 .send();
@@ -695,6 +711,15 @@ impl RealtimeClient {
             }
         }
     }
+}
+
+fn with_eio_cache_buster(base_url: &str, seq: u64) -> String {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    format!("{base_url}{sep}t={ts_ms}_{seq}")
 }
 
 #[cfg(test)]

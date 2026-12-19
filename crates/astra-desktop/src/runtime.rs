@@ -11,13 +11,18 @@ use tokio::runtime::{Builder, Handle, Runtime};
 use astra_core::auth::{
     BootstrapBundle, PasswordLoginOutcome, QrApprovalOutcome, QrCancelGuard, SessionRestoreOutcome,
 };
-use astra_core::models::{DmCallBanner, NexusMessage, QrInitResponse};
+use astra_core::models::{
+    ActiveSessionRecord, AdminUserRecord, DmCallBanner, NexusMessage, NexusUser, QrInitResponse,
+    ServerBackupItem, ServerHealthReport, TwoFactorSetupPayload, TwoFactorStatus,
+};
 use astra_core::net::MirrorDiscoveryResult;
 use astra_core::updater::{UpdateCheckOutcome, UpdateDownloadProgress, VerifiedUpdateFile};
 
 use crate::platform::PlatformEvent;
 use crate::rtc::audio::AudioDevicesSnapshot;
+use crate::rtc::voice_notes::MediaAudioPcm;
 use crate::rtc::{VideoTrackKind, VoiceConnectionState, VoiceParticipantView};
+use crate::ui::prefs::LocalFeedbackTicket;
 
 #[derive(Debug, Clone)]
 pub struct PickedAttachmentFile {
@@ -48,6 +53,13 @@ pub enum DesktopCoreEvent {
     },
     ImagePreviewFailed {
         cache_key: String,
+    },
+    AvatarImageReady {
+        url: String,
+        image: Arc<Image>,
+    },
+    AvatarImageFailed {
+        url: String,
     },
     AttachmentDownloadFinished(Result<String, String>),
     // --- Stage 3 Voice, Video & Calls ---
@@ -81,6 +93,53 @@ pub enum DesktopCoreEvent {
     UpdateCheckFinished(Result<UpdateCheckOutcome, String>),
     UpdateDownloadProgress(UpdateDownloadProgress),
     UpdateDownloadFinished(Result<VerifiedUpdateFile, String>),
+    QrApproveFinished(Result<String, String>),
+    ProfileAvatarPicked(Option<PickedAttachmentFile>),
+    AdminRefreshFinished(Result<usize, String>),
+    // --- Stage 5 Voice Messages & Video Notes ---
+    VoiceRecordTick,
+    MediaNotePlaybackTick,
+    VoiceNoteLoaded {
+        cache_key: String,
+        audio: Arc<MediaAudioPcm>,
+        autoplay: bool,
+    },
+    VoiceNoteFailed {
+        cache_key: String,
+        error: String,
+    },
+    VideoNoteLoaded {
+        cache_key: String,
+        duration_sec: f32,
+        frames: Vec<(u32, Arc<RenderImage>)>,
+        audio: Option<Arc<MediaAudioPcm>>,
+        autoplay: bool,
+    },
+    VideoNoteFailed {
+        cache_key: String,
+        error: String,
+    },
+    VideoNoteFilePicked(Option<(PickedAttachmentFile, Option<u32>)>),
+    // --- Account Profile, Admin Telemetry, Feedback & Security ---
+    UserProfileFetched(Result<NexusUser, String>),
+    ProfileSaved(Result<NexusUser, String>),
+    AdminUsersLoaded(Result<Vec<AdminUserRecord>, String>),
+    AdminActionFinished {
+        user_id: String,
+        res: Result<(String, Option<NexusUser>), String>,
+    },
+    ServerHealthLoaded(Result<ServerHealthReport, String>),
+    ServerBackupFinished(Result<Vec<ServerBackupItem>, String>),
+    FeedbackListLoaded(Result<Vec<LocalFeedbackTicket>, String>),
+    FeedbackMutationFinished(Result<(LocalFeedbackTicket, &'static str), String>),
+    FeedbackDeleteFinished(Result<(String, String), String>),
+    PasswordChanged(Result<String, String>),
+    UserSessionsLoaded(Result<Vec<ActiveSessionRecord>, String>),
+    UserSessionRevoked(Result<Vec<ActiveSessionRecord>, String>),
+    TwoFaStatusLoaded(Result<TwoFactorStatus, String>),
+    TwoFaSetupReady(Result<TwoFactorSetupPayload, String>),
+    TwoFaEnabled(Result<TwoFactorStatus, String>),
+    TwoFaDisabled(Result<String, String>),
     LoggedOut,
     StatusNotice(String),
 }

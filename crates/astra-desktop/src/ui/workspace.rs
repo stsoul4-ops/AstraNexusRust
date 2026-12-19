@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    Context, FocusHandle, Focusable, Image, ImageFormat, ImageSource, KeyDownEvent, ScrollHandle,
-    SharedString, Window, div, img, prelude::*, px,
+    BoxShadow, Context, FocusHandle, Focusable, FontWeight, Image, ImageFormat, ImageSource,
+    KeyDownEvent, ObjectFit, ScrollHandle, SharedString, Window, div, img, prelude::*, px, rgba,
 };
 use parking_lot::Mutex;
 
@@ -15,8 +16,10 @@ use astra_core::auth::{
 };
 use astra_core::config::ALT_TLS_ORIGINS;
 use astra_core::models::{
-    DeliveryState, DmCallBanner, E2eeAttachmentMetaItem, NexusAttachment, NexusChannel,
-    NexusMessage, NexusPoll, PinnedMessageRecord, ReplyToInfo, VoicePeerState,
+    CreateFeedbackRequest, DeliveryState, DmCallBanner, E2eeAttachmentMetaItem, NexusAttachment,
+    NexusChannel, NexusMessage, NexusPoll, NexusUser, PinnedMessageRecord, ReplyFeedbackRequest,
+    ReplyToInfo, RevokeSessionRequest, ServerHealthReport, TwoFactorStatus, UpdateProfileRequest,
+    VoicePeerState, make_dm_channel_id,
 };
 use astra_core::net::AstraHttpClient;
 use astra_core::reducer::AppState;
@@ -31,23 +34,49 @@ use crate::platform::{
     DesktopPlatformHooks, PlatformEvent, PlatformSecretStoreAdapter, ScreenCaptureSource,
     create_platform_hooks,
 };
+use crate::rtc::voice_notes::{
+    VoiceNoteRecorder, decode_audio_attachment_bytes, decode_video_note_attachment_bytes,
+    is_video_note_attachment, is_voice_note_attachment, probe_video_duration_secs,
+};
 use crate::rtc::{
     ScreenShareTarget, VideoTrackKind, VoiceConnectionState, VoiceEngine, VoiceEngineEvent,
-    VoiceJoinConfig, create_voice_engine,
+    VoiceJoinConfig, bgra_to_render_image, create_voice_engine,
 };
 use crate::runtime::{DesktopCoreEvent, PickedAttachmentFile, TokioBridge};
+use crate::ui::admin_modal::{AdminModalState, AdminTab, render_admin_modal};
+use crate::ui::avatar::{
+    RoleBadgeVariant, is_staff_role, render_custom_title_badge, render_nexus_avatar,
+    render_role_badge, resolve_avatar_url,
+};
 use crate::ui::composer::{ComposerBuffer, ComposerKeyOutcome};
+use crate::ui::feedback_view::{FeedbackMode, FeedbackUiState, render_feedback_hub};
+use crate::ui::game_card::render_tic_tac_toe_card;
 use crate::ui::login::{
     LoginField, LoginKeyOutcome, LoginScreenState, LoginTab, QrMatrixRender,
     copy_text_to_clipboard, field_border_color, masked_password_display, render_qr_matrix_element,
 };
+use crate::ui::media_cache::DiskMediaCache;
+use crate::ui::media_notes::{
+    CachedVideoNote, MediaNotesUiState, SilentVideoPlayback, render_video_note_modal,
+    render_video_note_player, render_voice_note_player, render_voice_recording_bar,
+};
+use crate::ui::prefs::{
+    AppearancePrefs, DesktopPrefsStore, FeedbackStatus, KEY_APPEARANCE, KEY_FEEDBACK_LOCAL,
+    KEY_PROFILE_DRAFT, KEY_VOICE_DSP, LocalFeedbackTicket, LocalProfileOverrides, VoiceDspPrefs,
+    unix_ms_to_utc_ymdhms,
+};
+use crate::ui::profile_modal::{ProfileModalState, render_profile_modal};
+use crate::ui::settings_modal::{SettingsModalState, SettingsTab, render_settings_modal};
 use crate::ui::theme::AstraTheme;
 use crate::ui::voice::VoiceUiState;
+use crate::ui::wallpaper::render_wallpaper_layer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NavSection {
+pub(crate) enum NavSection {
     Server,
     DirectMessages,
+    Suggestions,
+    Fixes,
 }
 
 struct SidebarChannelRow {
@@ -55,17 +84,18 @@ struct SidebarChannelRow {
     is_selected: bool,
     unread: u32,
     peer_online: Option<bool>,
+    peer_avatar: Option<(String, String, Option<Arc<Image>>)>,
     voice_peers: Vec<VoicePeerState>,
 }
 
-enum AppScreen {
+pub(crate) enum AppScreen {
     RestoringSession,
     Login(Box<LoginScreenState>),
     Workspace(Box<LiveWorkspaceState>),
 }
 
 #[derive(Debug, Clone)]
-enum UpdaterUiState {
+pub(crate) enum UpdaterUiState {
     Idle,
     Checking,
     UpToDate,
@@ -78,36 +108,76 @@ enum UpdaterUiState {
     Error,
 }
 
-struct LiveWorkspaceState {
-    engine: AstraSessionEngine,
-    snapshot: AppState,
-    nav_section: NavSection,
-    composer: ComposerBuffer,
-    timeline_scroll: ScrollHandle,
-    pending_attachment: Option<PickedAttachmentFile>,
-    uploading_attachment: bool,
+pub(crate) struct LiveWorkspaceState {
+    pub(crate) engine: AstraSessionEngine,
+    pub(crate) snapshot: AppState,
+    pub(crate) nav_section: NavSection,
+    pub(crate) composer: ComposerBuffer,
+    pub(crate) timeline_scroll: ScrollHandle,
+    pub(crate) last_timeline_channel_id: String,
+    pub(crate) last_timeline_tail_msg_id: Option<String>,
+    pub(crate) stick_to_bottom: bool,
+    pub(crate) pending_attachment: Option<PickedAttachmentFile>,
+    pub(crate) uploading_attachment: bool,
     /// RAM-only cache of decoded/decrypted `gpui::Image` previews (NEVER written to disk for E2EE!).
-    image_cache: HashMap<String, Arc<Image>>,
-    /// FIFO/LRU eviction order paired with `image_cache` (bounded to 60 images with `remove_asset(cx)`).
-    image_lru: VecDeque<String>,
-    images_loading: HashSet<String>,
-    images_failed: HashSet<String>,
-    last_scroll_autoload_ms: i64,
-    voice_ui: VoiceUiState,
-    voice_refresh_stop: Option<tokio::sync::oneshot::Sender<()>>,
+    pub(crate) image_cache: HashMap<String, Arc<Image>>,
+    /// FIFO/LRU eviction order paired with `image_cache` (bounded to 120 images with `remove_asset(cx)`).
+    pub(crate) image_lru: VecDeque<String>,
+    pub(crate) images_loading: HashSet<String>,
+    pub(crate) images_failed: HashSet<String>,
+    /// Persistent LRU disk cache for non-E2EE media previews/attachments ONLY.
+    pub(crate) disk_cache: Arc<DiskMediaCache>,
+    /// RAM-only cache of user/peer avatars (`url -> Image`), bounded LRU 80.
+    pub(crate) avatar_cache: HashMap<String, Arc<Image>>,
+    pub(crate) avatar_lru: VecDeque<String>,
+    pub(crate) avatars_loading: HashSet<String>,
+    pub(crate) avatars_failed: HashSet<String>,
+    /// Bounded semaphores so opening a channel never floods the origin with 200+ sockets.
+    pub(crate) preview_semaphore: Arc<tokio::sync::Semaphore>,
+    pub(crate) avatar_semaphore: Arc<tokio::sync::Semaphore>,
+    pub(crate) last_scroll_autoload_ms: i64,
+    pub(crate) voice_ui: VoiceUiState,
+    pub(crate) voice_refresh_stop: Option<tokio::sync::oneshot::Sender<()>>,
+    // --- Persisted Desktop Prefs & Modals ---
+    pub(crate) appearance: AppearancePrefs,
+    pub(crate) voice_dsp: VoiceDspPrefs,
+    pub(crate) profile_overrides: LocalProfileOverrides,
+    pub(crate) settings_modal: SettingsModalState,
+    pub(crate) profile_modal: Option<ProfileModalState>,
+    pub(crate) feedback: FeedbackUiState,
+    pub(crate) admin_modal: AdminModalState,
+    pub(crate) server_health: Option<ServerHealthReport>,
+    pub(crate) server_health_loading: bool,
+    pub(crate) server_health_error: Option<String>,
+    pub(crate) backup_busy: bool,
+    pub(crate) backup_notice: Option<(bool, String)>,
+    pub(crate) last_realtime_connected_ms: Option<i64>,
+    pub(crate) last_realtime_transport: String,
     // --- Stage 4 Chat Parity & E2EE Safety Number ---
-    replying_to: Option<ReplyToInfo>,
-    show_pins_panel: bool,
-    search_open: bool,
-    search_query: String,
-    search_all_channels: bool,
-    search_results: Vec<NexusMessage>,
-    highlighted_message_id: Option<String>,
-    safety_modal: Option<DmSafetyInfo>,
+    pub(crate) replying_to: Option<ReplyToInfo>,
+    pub(crate) show_pins_panel: bool,
+    pub(crate) search_open: bool,
+    pub(crate) search_query: String,
+    pub(crate) search_all_channels: bool,
+    pub(crate) search_results: Vec<NexusMessage>,
+    pub(crate) highlighted_message_id: Option<String>,
+    pub(crate) safety_modal: Option<DmSafetyInfo>,
+    // --- Stage 5 Voice Messages & Video Notes ---
+    pub(crate) media_notes: MediaNotesUiState,
 }
 
 impl Drop for LiveWorkspaceState {
     fn drop(&mut self) {
+        if let Some(rec) = self.media_notes.voice_recorder.take() {
+            rec.cancel();
+        }
+        if let Some(stop_tx) = self.media_notes.voice_record_tick_stop.take() {
+            let _ = stop_tx.send(());
+        }
+        if let Some(stop_tx) = self.media_notes.playback_tick_stop.take() {
+            let _ = stop_tx.send(());
+        }
+        self.media_notes.playback.stop();
         if let Some(stop_tx) = self.voice_refresh_stop.take() {
             let _ = stop_tx.send(());
         }
@@ -116,7 +186,7 @@ impl Drop for LiveWorkspaceState {
 }
 
 impl LiveWorkspaceState {
-    fn new(engine: AstraSessionEngine) -> Self {
+    fn new(engine: AstraSessionEngine, disk_cache: Arc<DiskMediaCache>) -> Self {
         let snapshot = engine.snapshot_state();
         Self {
             engine,
@@ -124,15 +194,39 @@ impl LiveWorkspaceState {
             nav_section: NavSection::Server,
             composer: ComposerBuffer::default(),
             timeline_scroll: ScrollHandle::new(),
+            last_timeline_channel_id: String::new(),
+            last_timeline_tail_msg_id: None,
+            stick_to_bottom: true,
             pending_attachment: None,
             uploading_attachment: false,
             image_cache: HashMap::new(),
             image_lru: VecDeque::new(),
             images_loading: HashSet::new(),
             images_failed: HashSet::new(),
+            disk_cache,
+            avatar_cache: HashMap::new(),
+            avatar_lru: VecDeque::new(),
+            avatars_loading: HashSet::new(),
+            avatars_failed: HashSet::new(),
+            preview_semaphore: Arc::new(tokio::sync::Semaphore::new(8)),
+            avatar_semaphore: Arc::new(tokio::sync::Semaphore::new(6)),
             last_scroll_autoload_ms: 0,
             voice_ui: VoiceUiState::default(),
             voice_refresh_stop: None,
+            appearance: AppearancePrefs::default(),
+            voice_dsp: VoiceDspPrefs::default(),
+            profile_overrides: LocalProfileOverrides::default(),
+            settings_modal: SettingsModalState::default(),
+            profile_modal: None,
+            feedback: FeedbackUiState::default(),
+            admin_modal: AdminModalState::default(),
+            server_health: None,
+            server_health_loading: false,
+            server_health_error: None,
+            backup_busy: false,
+            backup_notice: None,
+            last_realtime_connected_ms: None,
+            last_realtime_transport: String::new(),
             replying_to: None,
             show_pins_panel: false,
             search_open: false,
@@ -141,12 +235,13 @@ impl LiveWorkspaceState {
             search_results: Vec::new(),
             highlighted_message_id: None,
             safety_modal: None,
+            media_notes: MediaNotesUiState::default(),
         }
     }
 
     fn visible_channels(&self) -> Vec<NexusChannel> {
         match self.nav_section {
-            NavSection::Server => self
+            NavSection::Server | NavSection::Suggestions | NavSection::Fixes => self
                 .snapshot
                 .channels
                 .iter()
@@ -171,18 +266,18 @@ impl LiveWorkspaceState {
 /// Top-level GPUI application view orchestrating Session Restore -> Login (Password/2FA/QR) -> Live Workspace.
 pub struct AstraWorkspaceView {
     focus_handle: FocusHandle,
-    screen: AppScreen,
+    pub(crate) screen: AppScreen,
     auth: AuthManager,
     http: AstraHttpClient,
-    store: LocalStore,
+    pub(crate) store: LocalStore,
     platform: Arc<dyn DesktopPlatformHooks>,
-    voice: Arc<dyn VoiceEngine>,
-    probe_in_flight: bool,
-    active_origin: String,
-    route_16k_capped: bool,
+    pub(crate) voice: Arc<dyn VoiceEngine>,
+    pub(crate) probe_in_flight: bool,
+    pub(crate) active_origin: String,
+    pub(crate) route_16k_capped: bool,
     transport_badge: SharedString,
     status_banner: SharedString,
-    updater_state: UpdaterUiState,
+    pub(crate) updater_state: UpdaterUiState,
 }
 
 impl Focusable for AstraWorkspaceView {
@@ -452,8 +547,51 @@ impl AstraWorkspaceView {
             )
             .into()
         };
-        self.screen = AppScreen::Workspace(Box::new(LiveWorkspaceState::new(engine)));
+        let appearance =
+            DesktopPrefsStore::load_json::<AppearancePrefs>(&self.store, KEY_APPEARANCE)
+                .unwrap_or_default();
+        let voice_dsp = DesktopPrefsStore::load_json::<VoiceDspPrefs>(&self.store, KEY_VOICE_DSP)
+            .unwrap_or_default();
+        let profile_overrides = LocalProfileOverrides::default();
+        let feedback_tickets = DesktopPrefsStore::load_json::<Vec<LocalFeedbackTicket>>(
+            &self.store,
+            KEY_FEEDBACK_LOCAL,
+        )
+        .unwrap_or_default();
+
+        AstraTheme::apply_appearance(&appearance);
+        self.voice
+            .set_noise_suppression_enabled(voice_dsp.noise_suppression);
+        if voice_dsp.selected_input_id.is_some() || voice_dsp.selected_output_id.is_some() {
+            let voice = self.voice.clone();
+            let mic_id = voice_dsp.selected_input_id.clone();
+            let spk_id = voice_dsp.selected_output_id.clone();
+            cx.global::<TokioBridge>().spawn(async move {
+                if let Some(m) = mic_id {
+                    let _ = voice.select_input_device(Some(m)).await;
+                }
+                if let Some(s) = spk_id {
+                    let _ = voice.select_output_device(Some(s)).await;
+                }
+            });
+        }
+
+        let disk_cache = Arc::new(DiskMediaCache::new(
+            self.platform.app_data_dir().join("media_cache"),
+        ));
+        let mut ws = LiveWorkspaceState::new(engine, disk_cache);
+        ws.appearance = appearance;
+        ws.voice_dsp = voice_dsp;
+        ws.profile_overrides = profile_overrides;
+        ws.feedback = FeedbackUiState::from_tickets(feedback_tickets);
+        if ws.snapshot.realtime_connected {
+            ws.last_realtime_connected_ms = Some(unix_now_ms());
+            ws.last_realtime_transport = ws.snapshot.realtime_transport.clone();
+        }
+        self.screen = AppScreen::Workspace(Box::new(ws));
+        self.trigger_load_feedback(cx);
         self.schedule_image_previews(cx);
+        self.schedule_avatar_loads(cx);
         cx.notify();
     }
 
@@ -611,9 +749,16 @@ impl AstraWorkspaceView {
             DesktopCoreEvent::EngineStateChanged => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.snapshot = ws.engine.snapshot_state();
+                    if ws.snapshot.realtime_connected {
+                        ws.last_realtime_connected_ms = Some(unix_now_ms());
+                        if !ws.snapshot.realtime_transport.trim().is_empty() {
+                            ws.last_realtime_transport = ws.snapshot.realtime_transport.clone();
+                        }
+                    }
                     let total_unread: u32 = ws.snapshot.unread_counts.values().sum();
                     self.platform.set_tray_unread_count(total_unread);
                     self.schedule_image_previews(cx);
+                    self.schedule_avatar_loads(cx);
                 }
             }
             DesktopCoreEvent::SessionRevoked(reason) => {
@@ -650,10 +795,12 @@ impl AstraWorkspaceView {
             DesktopCoreEvent::AttachmentUploadFinished(res) => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.uploading_attachment = false;
+                    ws.media_notes.voice_sending = false;
+                    ws.media_notes.video_note_sending = false;
                     match res {
                         Ok(()) => {
                             self.status_banner =
-                                "Файл загружен через anti-TSPU чанки и отправлен".into();
+                                "Вложение загружено через anti-TSPU чанки и отправлено".into();
                         }
                         Err(err) => {
                             self.status_banner = format!("Ошибка отправки файла: {err}").into();
@@ -665,8 +812,8 @@ impl AstraWorkspaceView {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.images_loading.remove(&cache_key);
                     ws.images_failed.remove(&cache_key);
-                    // True bounded LRU (60 images): explicitly remove evicted assets from GPUI `App.loading_assets`!
-                    while ws.image_cache.len() >= 60 {
+                    // True bounded LRU (120 images): explicitly remove evicted assets from GPUI `App.loading_assets`!
+                    while ws.image_cache.len() >= 120 {
                         if let Some(oldest_key) = ws.image_lru.pop_front() {
                             if let Some(evicted) = ws.image_cache.remove(&oldest_key) {
                                 evicted.remove_asset(cx);
@@ -691,6 +838,35 @@ impl AstraWorkspaceView {
                     ws.images_failed.insert(cache_key);
                 }
             }
+            DesktopCoreEvent::AvatarImageReady { url, image } => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.avatars_loading.remove(&url);
+                    ws.avatars_failed.remove(&url);
+                    while ws.avatar_cache.len() >= 80 {
+                        if let Some(oldest_url) = ws.avatar_lru.pop_front() {
+                            if let Some(evicted) = ws.avatar_cache.remove(&oldest_url) {
+                                evicted.remove_asset(cx);
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    ws.avatar_lru.retain(|k| k != &url);
+                    ws.avatar_lru.push_back(url.clone());
+                    if let Some(prev) = ws.avatar_cache.insert(url, image) {
+                        prev.remove_asset(cx);
+                    }
+                }
+            }
+            DesktopCoreEvent::AvatarImageFailed { url } => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.avatars_loading.remove(&url);
+                    if ws.avatars_failed.len() >= 300 {
+                        ws.avatars_failed.clear();
+                    }
+                    ws.avatars_failed.insert(url);
+                }
+            }
             DesktopCoreEvent::AttachmentDownloadFinished(res) => match res {
                 Ok(saved_path) => {
                     self.status_banner = format!("Сохранено: {saved_path}").into();
@@ -703,18 +879,15 @@ impl AstraWorkspaceView {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     match &state {
                         VoiceConnectionState::Connected { room_id, .. } => {
-                            self.status_banner = format!(
-                                "🎙️ Голос подключён ({}) • {}",
-                                self.voice.backend_label(),
-                                room_id
-                            )
-                            .into();
+                            self.status_banner = format!("Голос подключён • {room_id}").into();
                         }
                         VoiceConnectionState::Failed(err) => {
                             self.status_banner = format!("Ошибка голоса: {err}").into();
                         }
                         VoiceConnectionState::Disconnected => {
                             ws.voice_ui.clear_all_video_frames(cx);
+                            ws.voice_ui.last_room_id = None;
+                            ws.voice_ui.last_enable_camera = false;
                             ws.voice_ui.participants.clear();
                             ws.voice_ui.local_speaking = false;
                             ws.voice_ui.ping_ms = 0;
@@ -728,7 +901,7 @@ impl AstraWorkspaceView {
                         }
                         VoiceConnectionState::Connecting { room_id } => {
                             self.status_banner =
-                                format!("⏳ Подключение к голосовому каналу {room_id}...").into();
+                                format!("Подключение к голосовому каналу {room_id}...").into();
                         }
                     }
                     ws.voice_ui.connection = state;
@@ -889,6 +1062,616 @@ impl AstraWorkspaceView {
                     self.updater_state = UpdaterUiState::Error;
                 }
             },
+            DesktopCoreEvent::QrApproveFinished(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.settings_modal.qr_approving = false;
+                    match res {
+                        Ok(msg) => {
+                            ws.settings_modal.qr_code_input.clear();
+                            ws.settings_modal.qr_notice = Some((true, msg.clone()));
+                            self.status_banner = msg.into();
+                        }
+                        Err(err) => {
+                            ws.settings_modal.qr_notice = Some((false, err));
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::ProfileAvatarPicked(maybe_file) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.settings_modal.avatar_picking = false;
+                    if let Some(file) = maybe_file {
+                        let fmt = detect_image_format_from_bytes(&file.bytes).or_else(|| {
+                            image_format_from_mime_or_name(&file.mime_type, &file.file_name)
+                        });
+                        if let Some(img_fmt) = fmt {
+                            let file_name = file.file_name.clone();
+                            ws.settings_modal.pending_avatar_file = Some(file.clone());
+                            let decoded_bytes = if img_fmt == ImageFormat::Gif
+                                && file.bytes.len() > 2 * 1024 * 1024
+                            {
+                                extract_first_gif_frame_as_png(&file.bytes)
+                                    .map(|p| (ImageFormat::Png, p))
+                                    .unwrap_or((ImageFormat::Gif, file.bytes))
+                            } else {
+                                (img_fmt, file.bytes)
+                            };
+                            let key = format!("local-avatar://draft-{}", unix_now_ms());
+                            let image =
+                                Arc::new(Image::from_bytes(decoded_bytes.0, decoded_bytes.1));
+                            ws.avatar_lru.retain(|k| k != &key);
+                            ws.avatar_lru.push_back(key.clone());
+                            if let Some(prev) = ws.avatar_cache.insert(key.clone(), image) {
+                                prev.remove_asset(cx);
+                            }
+                            ws.settings_modal.custom_avatar_url = key;
+                            ws.settings_modal.profile_notice = Some((
+                                true,
+                                format!(
+                                    "Файл {file_name} выбран (нажмите «Сохранить профиль» для загрузки на сервер)"
+                                ),
+                            ));
+                        } else {
+                            ws.settings_modal.pending_avatar_file = None;
+                            ws.settings_modal.profile_notice =
+                                Some((false, "Не удалось распознать формат изображения".into()));
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::UserProfileFetched(res) => {
+                let updated = match res {
+                    Ok(user) => {
+                        if let AppScreen::Workspace(ref mut ws) = self.screen {
+                            ws.snapshot = ws.engine.snapshot_state();
+                            if let Some(ref mut pm) = ws.profile_modal
+                                && pm.user.id == user.id
+                            {
+                                pm.user = user;
+                                pm.loading = false;
+                            }
+                        }
+                        true
+                    }
+                    Err(_) => {
+                        if let AppScreen::Workspace(ref mut ws) = self.screen
+                            && let Some(ref mut pm) = ws.profile_modal
+                        {
+                            pm.loading = false;
+                        }
+                        false
+                    }
+                };
+                if updated {
+                    self.schedule_avatar_loads(cx);
+                }
+            }
+            DesktopCoreEvent::ProfileSaved(res) => {
+                let ok = match res {
+                    Ok(user) => {
+                        if let AppScreen::Workspace(ref mut ws) = self.screen {
+                            ws.settings_modal.profile_saving = false;
+                            ws.settings_modal.pending_avatar_file = None;
+                            ws.settings_modal.sync_from_user(&user);
+                            ws.profile_overrides = LocalProfileOverrides::default();
+                            let _ = DesktopPrefsStore::save_json(
+                                &self.store,
+                                KEY_PROFILE_DRAFT,
+                                &ws.profile_overrides,
+                            );
+                            ws.snapshot = ws.engine.snapshot_state();
+                            if let Some(ref mut pm) = ws.profile_modal
+                                && pm.user.id == user.id
+                            {
+                                pm.user = user;
+                                pm.loading = false;
+                            }
+                            ws.settings_modal.profile_notice =
+                                Some((true, "Профиль обновлён на сервере.".into()));
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        if let AppScreen::Workspace(ref mut ws) = self.screen {
+                            ws.settings_modal.profile_saving = false;
+                            ws.settings_modal.profile_notice =
+                                Some((false, format!("Ошибка сохранения профиля: {err}")));
+                        }
+                        false
+                    }
+                };
+                if ok {
+                    self.schedule_avatar_loads(cx);
+                }
+            }
+            DesktopCoreEvent::AdminRefreshFinished(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.admin_modal.refreshing = false;
+                    match res {
+                        Ok(events) => {
+                            ws.admin_modal.action_notice = Some((
+                                false,
+                                format!(
+                                    "🔄 Снапшот участников обновлён (delta событий: {events})."
+                                ),
+                            ));
+                            self.status_banner =
+                                format!("🔄 Админ-обновление: delta событий {events}").into();
+                        }
+                        Err(err) => {
+                            ws.admin_modal.action_notice =
+                                Some((true, format!("Ошибка обновления: {err}")));
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::AdminUsersLoaded(res) => {
+                let loaded = match res {
+                    Ok(users) => {
+                        if let AppScreen::Workspace(ref mut ws) = self.screen {
+                            ws.admin_modal.admin_users_loading = false;
+                            ws.admin_modal.admin_users_error = None;
+                            ws.admin_modal.admin_users = users;
+                            ws.snapshot = ws.engine.snapshot_state();
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        if let AppScreen::Workspace(ref mut ws) = self.screen {
+                            ws.admin_modal.admin_users_loading = false;
+                            ws.admin_modal.admin_users_error = Some(err);
+                        }
+                        false
+                    }
+                };
+                if loaded {
+                    self.schedule_avatar_loads(cx);
+                }
+            }
+            DesktopCoreEvent::AdminActionFinished { user_id, res } => {
+                let ok_user = match res {
+                    Ok((notice, maybe_user)) => {
+                        if let AppScreen::Workspace(ref mut ws) = self.screen {
+                            ws.admin_modal.busy_user_id = None;
+                            ws.admin_modal.action_notice = Some((false, notice));
+                            if let Some(updated) = maybe_user {
+                                if let Some(rec) = ws
+                                    .admin_modal
+                                    .admin_users
+                                    .iter_mut()
+                                    .find(|r| r.user.id == user_id)
+                                {
+                                    rec.user = updated.clone();
+                                }
+                                if let Some(ref cur) = ws.snapshot.current_user
+                                    && cur.id == updated.id
+                                {
+                                    ws.settings_modal.sync_from_user(&updated);
+                                }
+                            }
+                            ws.snapshot = ws.engine.snapshot_state();
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        if let AppScreen::Workspace(ref mut ws) = self.screen {
+                            ws.admin_modal.busy_user_id = None;
+                            ws.admin_modal.action_notice = Some((true, err));
+                        }
+                        false
+                    }
+                };
+                if ok_user {
+                    self.schedule_avatar_loads(cx);
+                }
+            }
+            DesktopCoreEvent::ServerHealthLoaded(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.server_health_loading = false;
+                    match res {
+                        Ok(report) => {
+                            ws.server_health_error = None;
+                            ws.server_health = Some(report);
+                        }
+                        Err(err) => {
+                            ws.server_health_error = Some(err);
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::ServerBackupFinished(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.backup_busy = false;
+                    match res {
+                        Ok(backups) => {
+                            let count = backups.len();
+                            if let Some(ref mut report) = ws.server_health {
+                                report.backups = backups;
+                            }
+                            ws.backup_notice =
+                                Some((true, format!("Бэкап создан (доступно архивов: {count}).")));
+                        }
+                        Err(err) => {
+                            ws.backup_notice =
+                                Some((false, format!("Ошибка создания бэкапа: {err}")));
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::FeedbackListLoaded(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.feedback.loading = false;
+                    match res {
+                        Ok(tickets) => {
+                            ws.feedback.replace_from_server(tickets);
+                            let _ = DesktopPrefsStore::save_json(
+                                &self.store,
+                                KEY_FEEDBACK_LOCAL,
+                                &ws.feedback.tickets,
+                            );
+                        }
+                        Err(err) => {
+                            ws.feedback.sync_error = Some(err);
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::FeedbackMutationFinished(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.feedback.submitting = false;
+                    ws.feedback.busy_ticket_id = None;
+                    match res {
+                        Ok((ticket, notice)) => {
+                            ws.feedback.sync_error = None;
+                            ws.feedback.error = None;
+                            if notice.contains("отправлено") {
+                                ws.feedback.new_text.clear();
+                                ws.feedback.active_input = None;
+                            } else if notice.contains("Ответ") {
+                                ws.feedback.reply_text.clear();
+                                ws.feedback.reply_target_id = None;
+                                ws.feedback.active_input = None;
+                            }
+                            if !notice.is_empty() {
+                                ws.feedback.sync_notice = Some(notice.to_string());
+                            }
+                            ws.feedback.upsert_ticket(ticket);
+                            let _ = DesktopPrefsStore::save_json(
+                                &self.store,
+                                KEY_FEEDBACK_LOCAL,
+                                &ws.feedback.tickets,
+                            );
+                        }
+                        Err(err) => {
+                            ws.feedback.error = Some(err.clone());
+                            ws.feedback.sync_error = Some(err);
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::FeedbackDeleteFinished(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.feedback.busy_ticket_id = None;
+                    match res {
+                        Ok((ticket_id, notice)) => {
+                            ws.feedback.sync_error = None;
+                            ws.feedback.sync_notice = Some(notice);
+                            ws.feedback.remove_ticket(&ticket_id);
+                            let _ = DesktopPrefsStore::save_json(
+                                &self.store,
+                                KEY_FEEDBACK_LOCAL,
+                                &ws.feedback.tickets,
+                            );
+                        }
+                        Err(err) => {
+                            ws.feedback.sync_error = Some(err);
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::PasswordChanged(res) => {
+                let changed = if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.settings_modal.pass_saving = false;
+                    match res {
+                        Ok(msg) => {
+                            ws.settings_modal.cur_pass.clear();
+                            ws.settings_modal.new_pass.clear();
+                            ws.settings_modal.confirm_pass.clear();
+                            ws.settings_modal.pass_notice = Some((true, msg));
+                            true
+                        }
+                        Err(err) => {
+                            ws.settings_modal.pass_notice = Some((false, err));
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    self.trigger_load_user_sessions(cx);
+                }
+            }
+            DesktopCoreEvent::UserSessionsLoaded(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.settings_modal.sessions_loading = false;
+                    match res {
+                        Ok(sessions) => {
+                            ws.settings_modal.sessions = sessions;
+                        }
+                        Err(err) => {
+                            ws.settings_modal.sessions_notice = Some((false, err));
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::UserSessionRevoked(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.settings_modal.revoking_session_id = None;
+                    match res {
+                        Ok(sessions) => {
+                            ws.settings_modal.sessions = sessions;
+                            ws.settings_modal.sessions_notice =
+                                Some((true, "Список активных сессий обновлён.".into()));
+                        }
+                        Err(err) => {
+                            ws.settings_modal.sessions_notice = Some((false, err));
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::TwoFaStatusLoaded(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.settings_modal.two_fa_loading = false;
+                    match res {
+                        Ok(st) => {
+                            ws.settings_modal.two_fa_status = Some(st);
+                        }
+                        Err(err) => {
+                            ws.settings_modal.two_fa_notice = Some((false, err));
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::TwoFaSetupReady(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.settings_modal.two_fa_busy = false;
+                    match res {
+                        Ok(payload) => {
+                            let qr = QrMatrixRender::from_payload(&payload.otpauth_url);
+                            ws.settings_modal.two_fa_setup_password.clear();
+                            ws.settings_modal.two_fa_enable_code.clear();
+                            ws.settings_modal.two_fa_setup = Some(payload);
+                            ws.settings_modal.two_fa_qr = qr;
+                            ws.settings_modal.two_fa_notice = Some((
+                                true,
+                                "Отсканируйте QR или скопируйте ключ и введите 6-значный код."
+                                    .into(),
+                            ));
+                        }
+                        Err(err) => {
+                            ws.settings_modal.two_fa_notice = Some((false, err));
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::TwoFaEnabled(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.settings_modal.two_fa_busy = false;
+                    match res {
+                        Ok(st) => {
+                            ws.settings_modal.two_fa_setup = None;
+                            ws.settings_modal.two_fa_qr = None;
+                            ws.settings_modal.two_fa_enable_code.clear();
+                            ws.settings_modal.two_fa_status = Some(st);
+                            ws.settings_modal.two_fa_notice =
+                                Some((true, "2FA успешно включена!".into()));
+                        }
+                        Err(err) => {
+                            ws.settings_modal.two_fa_notice = Some((false, err));
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::TwoFaDisabled(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.settings_modal.two_fa_busy = false;
+                    match res {
+                        Ok(msg) => {
+                            ws.settings_modal.two_fa_disable_password.clear();
+                            ws.settings_modal.two_fa_disable_code.clear();
+                            ws.settings_modal.two_fa_status = Some(TwoFactorStatus {
+                                ok: true,
+                                enabled: false,
+                                backup_codes_left: 0,
+                            });
+                            ws.settings_modal.two_fa_notice = Some((true, msg));
+                        }
+                        Err(err) => {
+                            ws.settings_modal.two_fa_notice = Some((false, err));
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::VoiceRecordTick => {
+                let reached_limit = if let AppScreen::Workspace(ref ws) = self.screen {
+                    ws.media_notes
+                        .voice_recorder
+                        .as_ref()
+                        .is_some_and(VoiceNoteRecorder::reached_limit)
+                } else {
+                    false
+                };
+                if reached_limit {
+                    self.finish_and_send_voice_note(cx);
+                    return;
+                }
+            }
+            DesktopCoreEvent::MediaNotePlaybackTick => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    if let Some(ref mut sv) = ws.media_notes.active_video_silent
+                        && sv.is_finished()
+                    {
+                        sv.paused = true;
+                        sv.offset_sec = 0.0;
+                    }
+                    if !ws.media_notes.is_any_playing()
+                        && let Some(stop_tx) = ws.media_notes.playback_tick_stop.take()
+                    {
+                        let _ = stop_tx.send(());
+                    }
+                }
+            }
+            DesktopCoreEvent::VoiceNoteLoaded {
+                cache_key,
+                audio,
+                autoplay,
+            } => {
+                let mut should_start_tick = false;
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.media_notes
+                        .insert_voice_audio(cache_key.clone(), audio.clone());
+                    if autoplay
+                        && ws.media_notes.pending_autoplay_key.as_deref()
+                            == Some(cache_key.as_str())
+                    {
+                        ws.media_notes.pending_autoplay_key = None;
+                        ws.media_notes.active_video_silent = None;
+                        let rate = ws.media_notes.rate_for(&cache_key);
+                        let out_id = ws.voice_dsp.selected_output_id.clone();
+                        match ws.media_notes.playback.start(
+                            cache_key,
+                            audio,
+                            rate,
+                            out_id.as_deref(),
+                        ) {
+                            Ok(()) => should_start_tick = true,
+                            Err(err) => {
+                                self.status_banner =
+                                    format!("Ошибка воспроизведения ГС: {err}").into();
+                            }
+                        }
+                    }
+                }
+                if should_start_tick {
+                    self.ensure_media_note_playback_tick(cx);
+                }
+            }
+            DesktopCoreEvent::VoiceNoteFailed { cache_key, error } => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.media_notes.voice_loading.remove(&cache_key);
+                    if ws.media_notes.pending_autoplay_key.as_deref() == Some(cache_key.as_str()) {
+                        ws.media_notes.pending_autoplay_key = None;
+                    }
+                    ws.media_notes.voice_failed.insert(cache_key, error);
+                }
+            }
+            DesktopCoreEvent::VideoNoteLoaded {
+                cache_key,
+                duration_sec,
+                frames,
+                audio,
+                autoplay,
+            } => {
+                let mut should_start_tick = false;
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.media_notes.insert_video_note(
+                        cache_key.clone(),
+                        CachedVideoNote {
+                            duration_sec,
+                            frames,
+                            audio: audio.clone(),
+                        },
+                        cx,
+                    );
+                    if autoplay
+                        && ws.media_notes.pending_autoplay_key.as_deref()
+                            == Some(cache_key.as_str())
+                    {
+                        ws.media_notes.pending_autoplay_key = None;
+                        let rate = ws.media_notes.rate_for(&cache_key);
+                        if let Some(pcm) = audio {
+                            ws.media_notes.active_video_silent = None;
+                            let out_id = ws.voice_dsp.selected_output_id.clone();
+                            match ws.media_notes.playback.start(
+                                cache_key,
+                                pcm,
+                                rate,
+                                out_id.as_deref(),
+                            ) {
+                                Ok(()) => should_start_tick = true,
+                                Err(err) => {
+                                    self.status_banner =
+                                        format!("Ошибка звука кружка: {err}").into();
+                                }
+                            }
+                        } else {
+                            ws.media_notes.playback.stop();
+                            ws.media_notes.active_video_silent = Some(SilentVideoPlayback {
+                                key: cache_key,
+                                started_at: Instant::now(),
+                                offset_sec: 0.0,
+                                duration_sec,
+                                rate,
+                                paused: false,
+                            });
+                            should_start_tick = true;
+                        }
+                    }
+                } else {
+                    for (_, frame) in frames {
+                        cx.drop_image(frame, None);
+                    }
+                }
+                if should_start_tick {
+                    self.ensure_media_note_playback_tick(cx);
+                }
+            }
+            DesktopCoreEvent::VideoNoteFailed { cache_key, error } => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.media_notes.video_loading.remove(&cache_key);
+                    if ws.media_notes.pending_autoplay_key.as_deref() == Some(cache_key.as_str()) {
+                        ws.media_notes.pending_autoplay_key = None;
+                    }
+                    ws.media_notes.video_failed.insert(cache_key, error);
+                }
+            }
+            DesktopCoreEvent::VideoNoteFilePicked(maybe_picked) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.media_notes.video_note_picking = false;
+                    if let Some((file, dur_opt)) = maybe_picked
+                        && let Some(channel_id) = ws.snapshot.active_channel_id.clone()
+                    {
+                        let dur = dur_opt.unwrap_or(5).clamp(1, 60);
+                        let file_name = format!("videonote_{dur}s_{}.mp4", unix_now_ms());
+                        ws.media_notes.video_note_sending = true;
+                        ws.media_notes.video_note_modal_open = false;
+                        ws.stick_to_bottom = true;
+                        ws.timeline_scroll.scroll_to_bottom();
+                        let reply_to = ws.replying_to.take();
+                        let engine = ws.engine.clone();
+                        let tx = cx.global::<TokioBridge>().sender();
+                        self.status_banner = format!("Отправка видеокружка {file_name}...").into();
+                        cx.global::<TokioBridge>().spawn(async move {
+                            let res = engine
+                                .send_attachment_message_with_reply(
+                                    &channel_id,
+                                    String::new(),
+                                    file_name,
+                                    "video/mp4".to_string(),
+                                    file.bytes,
+                                    reply_to,
+                                )
+                                .await
+                                .map(|_| ())
+                                .map_err(|e| e.to_string());
+                            let _ = tx
+                                .send(DesktopCoreEvent::AttachmentUploadFinished(res))
+                                .await;
+                        });
+                    }
+                }
+            }
             DesktopCoreEvent::LoggedOut => {
                 self.clear_workspace_gpu_assets(cx);
                 self.screen = AppScreen::Login(Box::new(LoginScreenState {
@@ -904,7 +1687,7 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
-    fn trigger_mirror_probe(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn trigger_mirror_probe(&mut self, cx: &mut Context<Self>) {
         if self.probe_in_flight {
             return;
         }
@@ -1007,11 +1790,18 @@ impl AstraWorkspaceView {
             ws.image_lru.clear();
             ws.images_loading.clear();
             ws.images_failed.clear();
+            for (_, img) in ws.avatar_cache.drain() {
+                img.remove_asset(cx);
+            }
+            ws.avatar_lru.clear();
+            ws.avatars_loading.clear();
+            ws.avatars_failed.clear();
             ws.voice_ui.clear_all_video_frames(cx);
+            ws.media_notes.clear_gpu_and_streams(cx);
         }
     }
 
-    fn trigger_logout(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn trigger_logout(&mut self, cx: &mut Context<Self>) {
         self.clear_workspace_gpu_assets(cx);
         if let AppScreen::Workspace(ref mut ws) = self.screen {
             if let Some(stop_tx) = ws.voice_refresh_stop.take() {
@@ -1048,6 +1838,8 @@ impl AstraWorkspaceView {
             let _ = stop_tx.send(());
         }
         ws.voice_ui.clear_all_video_frames(cx);
+        ws.voice_ui.last_room_id = Some(channel_id.clone());
+        ws.voice_ui.last_enable_camera = enable_camera;
         ws.voice_ui.connection = VoiceConnectionState::Connecting {
             room_id: channel_id.clone(),
         };
@@ -1069,11 +1861,14 @@ impl AstraWorkspaceView {
             let token_res = tokio::select! {
                 biased;
                 _ = &mut stop_rx => return,
-                res = engine.fetch_livekit_token(&ch) => res,
+                res = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    engine.fetch_livekit_token(&ch),
+                ) => res,
             };
 
             match token_res {
-                Ok(resp) => {
+                Ok(Ok(resp)) => {
                     if !matches!(
                         stop_rx.try_recv(),
                         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -1084,7 +1879,7 @@ impl AstraWorkspaceView {
                         let _ = tx
                             .send(DesktopCoreEvent::VoiceStateChanged(
                                 VoiceConnectionState::Failed(
-                                    "LiveKit SFU отключён на сервере".into(),
+                                    "Голосовой сервер отключён на сервере".into(),
                                 ),
                             ))
                             .await;
@@ -1094,7 +1889,8 @@ impl AstraWorkspaceView {
                         let _ = tx
                             .send(DesktopCoreEvent::VoiceStateChanged(
                                 VoiceConnectionState::Failed(
-                                    "Сервер не вернул URL/токен LiveKit".into(),
+                                    "Сервер не вернул корректный адрес или токен для голосового канала"
+                                        .into(),
                                 ),
                             ))
                             .await;
@@ -1105,8 +1901,20 @@ impl AstraWorkspaceView {
                         .map(|t| (t * 3 / 4).clamp(60, 1_350))
                         .unwrap_or(1_350);
 
-                    match voice.join_room(cfg).await {
-                        Ok(()) => {
+                    let join_res = tokio::select! {
+                        biased;
+                        _ = &mut stop_rx => {
+                            let _ = voice.leave_room().await;
+                            return;
+                        }
+                        res = tokio::time::timeout(
+                            Duration::from_secs(30),
+                            voice.join_room(cfg),
+                        ) => res,
+                    };
+
+                    match join_res {
+                        Ok(Ok(())) => {
                             if !matches!(
                                 stop_rx.try_recv(),
                                 Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -1134,11 +1942,12 @@ impl AstraWorkspaceView {
                                 }
                             }
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             if matches!(
                                 stop_rx.try_recv(),
                                 Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                            ) {
+                            ) && !matches!(voice.state(), VoiceConnectionState::Failed(_))
+                            {
                                 let _ = tx
                                     .send(DesktopCoreEvent::VoiceStateChanged(
                                         VoiceConnectionState::Failed(err),
@@ -1146,16 +1955,49 @@ impl AstraWorkspaceView {
                                     .await;
                             }
                         }
+                        Err(_elapsed) => {
+                            let _ = voice.leave_room().await;
+                            if matches!(
+                                stop_rx.try_recv(),
+                                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                            ) {
+                                let _ = tx
+                                    .send(DesktopCoreEvent::VoiceStateChanged(
+                                        VoiceConnectionState::Failed(
+                                            "Превышено время подключения к голосовому серверу (30 с)"
+                                                .into(),
+                                        ),
+                                    ))
+                                    .await;
+                            }
+                        }
                     }
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     if matches!(
                         stop_rx.try_recv(),
                         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
                     ) {
                         let _ = tx
                             .send(DesktopCoreEvent::VoiceStateChanged(
-                                VoiceConnectionState::Failed(format!("Ошибка токена LiveKit: {err}")),
+                                VoiceConnectionState::Failed(format!(
+                                    "Ошибка получения токена голосового канала: {err}"
+                                )),
+                            ))
+                            .await;
+                    }
+                }
+                Err(_elapsed) => {
+                    if matches!(
+                        stop_rx.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    ) {
+                        let _ = tx
+                            .send(DesktopCoreEvent::VoiceStateChanged(
+                                VoiceConnectionState::Failed(
+                                    "Таймаут получения токена голосового канала (12 с). Проверьте подключение к серверу."
+                                        .into(),
+                                ),
                             ))
                             .await;
                     }
@@ -1165,6 +2007,24 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
+    fn retry_voice_channel(&mut self, cx: &mut Context<Self>) {
+        let (room_id, enable_camera) = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            let Some(room_id) = ws
+                .voice_ui
+                .active_or_failed_room_id()
+                .map(ToOwned::to_owned)
+            else {
+                return;
+            };
+            ws.voice_ui.connection = VoiceConnectionState::Disconnected;
+            (room_id, ws.voice_ui.last_enable_camera)
+        };
+        self.join_voice_channel(room_id, enable_camera, cx);
+    }
+
     fn leave_voice_channel(&mut self, cx: &mut Context<Self>) {
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
@@ -1172,13 +2032,22 @@ impl AstraWorkspaceView {
         if let Some(stop_tx) = ws.voice_refresh_stop.take() {
             let _ = stop_tx.send(());
         }
-        let active_room = ws.voice_ui.connected_room_id().map(ToOwned::to_owned);
+        let active_room = ws
+            .voice_ui
+            .active_or_failed_room_id()
+            .map(ToOwned::to_owned);
         let dm_peer = active_room
             .as_deref()
             .filter(|id| id.starts_with("dm:"))
             .and_then(|id| ws.snapshot.dm_peer_id_for_channel(id));
 
         ws.voice_ui.clear_all_video_frames(cx);
+        ws.voice_ui.connection = VoiceConnectionState::Disconnected;
+        ws.voice_ui.last_room_id = None;
+        ws.voice_ui.last_enable_camera = false;
+        ws.voice_ui.participants.clear();
+        ws.voice_ui.local_speaking = false;
+        ws.voice_ui.ping_ms = 0;
         ws.voice_ui.show_voice_stage = false;
         ws.voice_ui.show_audio_picker = false;
         ws.voice_ui.show_screen_picker = false;
@@ -1196,7 +2065,7 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
-    fn toggle_voice_mute(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_voice_mute(&mut self, cx: &mut Context<Self>) {
         let AppScreen::Workspace(ref ws) = self.screen else {
             return;
         };
@@ -1213,7 +2082,7 @@ impl AstraWorkspaceView {
         });
     }
 
-    fn toggle_voice_deafen(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_voice_deafen(&mut self, cx: &mut Context<Self>) {
         let AppScreen::Workspace(ref ws) = self.screen else {
             return;
         };
@@ -1230,7 +2099,7 @@ impl AstraWorkspaceView {
         });
     }
 
-    fn toggle_noise_suppression(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_noise_suppression(&mut self, cx: &mut Context<Self>) {
         let next = !self.voice.is_noise_suppression_enabled();
         self.voice.set_noise_suppression_enabled(next);
         self.status_banner = if next {
@@ -1404,7 +2273,7 @@ impl AstraWorkspaceView {
         });
     }
 
-    fn trigger_check_updates(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn trigger_check_updates(&mut self, cx: &mut Context<Self>) {
         if matches!(
             self.updater_state,
             UpdaterUiState::Checking | UpdaterUiState::Downloading { .. }
@@ -1422,7 +2291,11 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
-    fn trigger_download_update(&mut self, info: UpdateArtifactInfo, cx: &mut Context<Self>) {
+    pub(crate) fn trigger_download_update(
+        &mut self,
+        info: UpdateArtifactInfo,
+        cx: &mut Context<Self>,
+    ) {
         self.updater_state = UpdaterUiState::Downloading {
             info: info.clone(),
             progress: UpdateDownloadProgress {
@@ -1448,7 +2321,7 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
-    fn trigger_install_verified_update(
+    pub(crate) fn trigger_install_verified_update(
         &mut self,
         verified: VerifiedUpdateFile,
         cx: &mut Context<Self>,
@@ -1547,7 +2420,7 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
-    fn select_audio_input(&mut self, device_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn select_audio_input(&mut self, device_id: String, cx: &mut Context<Self>) {
         let voice = self.voice.clone();
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
@@ -1574,7 +2447,7 @@ impl AstraWorkspaceView {
         });
     }
 
-    fn select_audio_output(&mut self, device_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn select_audio_output(&mut self, device_id: String, cx: &mut Context<Self>) {
         let voice = self.voice.clone();
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
@@ -1601,7 +2474,7 @@ impl AstraWorkspaceView {
         });
     }
 
-    fn start_dm_call(
+    pub(crate) fn start_dm_call(
         &mut self,
         channel_id: String,
         peer_id: String,
@@ -1704,13 +2577,823 @@ impl AstraWorkspaceView {
         });
     }
 
+    pub(crate) fn trigger_pick_profile_avatar(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.settings_modal.avatar_picking {
+            return;
+        }
+        ws.settings_modal.avatar_picking = true;
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let file_handle = rfd::AsyncFileDialog::new()
+                .set_title("Выберите аватар (PNG, JPG, WebP, GIF)")
+                .add_filter("Изображения", &["png", "jpg", "jpeg", "webp", "gif"])
+                .pick_file()
+                .await;
+            let payload = match file_handle {
+                Some(h) => {
+                    let path = h.path().to_path_buf();
+                    let file_name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("avatar.png")
+                        .to_string();
+                    match std::fs::read(&path) {
+                        Ok(bytes) if !bytes.is_empty() && bytes.len() <= 15 * 1024 * 1024 => {
+                            let mime_type = guess_mime_from_filename(&file_name);
+                            Some(PickedAttachmentFile {
+                                file_name,
+                                mime_type: mime_type.to_string(),
+                                bytes,
+                            })
+                        }
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
+            let _ = tx
+                .send(DesktopCoreEvent::ProfileAvatarPicked(payload))
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_user_profile(&mut self, user: NexusUser, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        let uid = user.id.clone();
+        ws.profile_modal = Some(ProfileModalState {
+            loading: true,
+            ..ProfileModalState::open(user)
+        });
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .fetch_user_info(&uid)
+                .await
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::UserProfileFetched(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn save_profile_from_settings(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.settings_modal.profile_saving {
+            return;
+        }
+        let Some(cur_user) = ws.snapshot.current_user.as_ref().cloned() else {
+            return;
+        };
+        let st = &mut ws.settings_modal;
+        st.profile_saving = true;
+        st.profile_notice = None;
+
+        let clean_name = st.display_name.trim().to_string();
+        let avatar_emoji = st.avatar_emoji.trim().to_string();
+        let custom_avatar_url = st.custom_avatar_url.trim().to_string();
+        let banner_preset_id = st.banner_preset_id.trim().to_string();
+        let status_emoji = st.status_emoji.trim().to_string();
+        let status_text = st.status_text.trim().to_string();
+        let custom_title = st.custom_title.trim().to_string();
+        let custom_title_color = st.custom_title_color.trim().to_string();
+        let hide_role_badge = st.hide_role_badge;
+        let pending_file = st.pending_avatar_file.clone();
+
+        let me_id = cur_user.id.clone();
+        let me_is_staff = is_staff_role(&cur_user.role);
+        let prev_title = cur_user.custom_title.as_deref().unwrap_or("").trim();
+        let prev_color = cur_user.custom_title_color.as_deref().unwrap_or("").trim();
+        let prev_hide = cur_user.hide_role_badge.unwrap_or(false);
+        let title_dirty = me_is_staff
+            && (custom_title != prev_title
+                || (!custom_title_color.is_empty() && custom_title_color != prev_color)
+                || hide_role_badge != prev_hide);
+
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res: Result<NexusUser, String> = async {
+                let (avatar, custom_av) = if let Some(file) = pending_file {
+                    let uploaded = engine
+                        .upload_profile_avatar(&file.file_name, &file.mime_type, &file.bytes)
+                        .await
+                        .map_err(|e| e.api_error_message())?;
+                    let url = uploaded.url.trim().to_string();
+                    (Some(url.clone()), Some(url))
+                } else if !custom_avatar_url.is_empty()
+                    && !custom_avatar_url.starts_with("local-avatar://")
+                {
+                    (Some(custom_avatar_url.clone()), Some(custom_avatar_url))
+                } else {
+                    (
+                        (!avatar_emoji.is_empty()).then_some(avatar_emoji),
+                        Some(String::new()),
+                    )
+                };
+
+                let req = UpdateProfileRequest {
+                    display_name: (!clean_name.is_empty()).then_some(clean_name),
+                    avatar,
+                    banner_preset_id: (!banner_preset_id.is_empty()).then_some(banner_preset_id),
+                    status_emoji: Some(status_emoji),
+                    status_text: Some(status_text),
+                    custom_avatar_url: custom_av,
+                    hide_role_badge: me_is_staff.then_some(hide_role_badge),
+                };
+
+                let mut updated = engine
+                    .update_profile(req)
+                    .await
+                    .map_err(|e| e.api_error_message())?;
+
+                if title_dirty {
+                    let color_opt =
+                        (!custom_title_color.is_empty()).then_some(custom_title_color.as_str());
+                    updated = engine
+                        .admin_set_title(&me_id, &custom_title, color_opt, Some(hide_role_badge))
+                        .await
+                        .map_err(|e| e.api_error_message())?;
+                }
+
+                Ok(updated)
+            }
+            .await;
+
+            let _ = tx.send(DesktopCoreEvent::ProfileSaved(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_admin_modal(&mut self, tab: AdminTab, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.admin_modal.open_tab(tab);
+        }
+        self.trigger_load_admin_users(cx);
+        match tab {
+            AdminTab::Server => self.trigger_load_server_health(cx),
+            AdminTab::Fixes => self.trigger_load_feedback(cx),
+            AdminTab::Members => {}
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_load_feedback(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.feedback.loading {
+            return;
+        }
+        ws.feedback.loading = true;
+        ws.feedback.sync_error = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .fetch_feedback()
+                .await
+                .map(|r| {
+                    r.tickets
+                        .into_iter()
+                        .map(LocalFeedbackTicket::from)
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::FeedbackListLoaded(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_create_feedback(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.feedback.submitting {
+            return;
+        }
+        let text = ws.feedback.new_text.trim().to_string();
+        if text.is_empty() {
+            ws.feedback.error = Some("Введите текст пожелания или описания бага.".to_string());
+            cx.notify();
+            return;
+        }
+        ws.feedback.submitting = true;
+        ws.feedback.error = None;
+        ws.feedback.sync_error = None;
+        ws.feedback.sync_notice = None;
+        let category = ws.feedback.category.to_core();
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let req = CreateFeedbackRequest {
+                text,
+                category,
+                attachments: Vec::new(),
+            };
+            let res = engine
+                .create_feedback(req)
+                .await
+                .map(|t| {
+                    (
+                        LocalFeedbackTicket::from(t),
+                        "Обращение отправлено на сервер.",
+                    )
+                })
+                .map_err(|e| e.api_error_message());
+            let _ = tx
+                .send(DesktopCoreEvent::FeedbackMutationFinished(res))
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_reply_feedback(&mut self, ticket_id: String, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.feedback.busy_ticket_id.is_some() {
+            return;
+        }
+        let text = ws.feedback.reply_text.trim().to_string();
+        if text.is_empty() {
+            ws.feedback.sync_error = Some("Введите текст ответа.".to_string());
+            cx.notify();
+            return;
+        }
+        ws.feedback.busy_ticket_id = Some(ticket_id.clone());
+        ws.feedback.sync_error = None;
+        ws.feedback.sync_notice = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let req = ReplyFeedbackRequest {
+                text,
+                attachments: Vec::new(),
+                status: None,
+            };
+            let res = engine
+                .reply_feedback(&ticket_id, req)
+                .await
+                .map(|t| (LocalFeedbackTicket::from(t), "Ответ отправлен."))
+                .map_err(|e| e.api_error_message());
+            let _ = tx
+                .send(DesktopCoreEvent::FeedbackMutationFinished(res))
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_set_feedback_status(
+        &mut self,
+        ticket_id: String,
+        status: FeedbackStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.feedback.busy_ticket_id.is_some() {
+            return;
+        }
+        ws.feedback.busy_ticket_id = Some(ticket_id.clone());
+        ws.feedback.sync_error = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .set_feedback_status(&ticket_id, status.to_core())
+                .await
+                .map(|t| (LocalFeedbackTicket::from(t), "Статус обновлён."))
+                .map_err(|e| e.api_error_message());
+            let _ = tx
+                .send(DesktopCoreEvent::FeedbackMutationFinished(res))
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_mark_feedback_read_all(
+        &mut self,
+        mode: FeedbackMode,
+        cx: &mut Context<Self>,
+    ) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        let me_uid = ws
+            .snapshot
+            .current_user_id
+            .clone()
+            .or_else(|| ws.snapshot.current_user.as_ref().map(|u| u.id.clone()))
+            .unwrap_or_default();
+        let ids: Vec<String> = ws
+            .feedback
+            .tickets
+            .iter()
+            .filter(|t| match mode {
+                FeedbackMode::User => !me_uid.is_empty() && t.user_id == me_uid && t.unread_by_user,
+                FeedbackMode::Developer => t.unread_by_dev,
+            })
+            .map(|t| t.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        if ws.feedback.mark_visible_read(mode, &me_uid) {
+            let _ =
+                DesktopPrefsStore::save_json(&self.store, KEY_FEEDBACK_LOCAL, &ws.feedback.tickets);
+        }
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            for tid in ids {
+                if let Ok(updated) = engine.mark_feedback_read(&tid).await {
+                    let _ = tx
+                        .send(DesktopCoreEvent::FeedbackMutationFinished(Ok((
+                            LocalFeedbackTicket::from(updated),
+                            "",
+                        ))))
+                        .await;
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_delete_feedback(&mut self, ticket_id: String, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.feedback.busy_ticket_id.is_some() {
+            return;
+        }
+        ws.feedback.busy_ticket_id = Some(ticket_id.clone());
+        ws.feedback.sync_error = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .delete_feedback(&ticket_id)
+                .await
+                .map(|()| (ticket_id, "Обращение удалено.".to_string()))
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::FeedbackDeleteFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_load_admin_users(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.admin_modal.admin_users_loading {
+            return;
+        }
+        ws.admin_modal.admin_users_loading = true;
+        ws.admin_modal.admin_users_error = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .fetch_admin_users()
+                .await
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::AdminUsersLoaded(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_admin_toggle_ban(
+        &mut self,
+        user_id: String,
+        is_banned: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.admin_modal.busy_user_id.is_some() {
+            return;
+        }
+        ws.admin_modal.busy_user_id = Some(user_id.clone());
+        ws.admin_modal.action_notice = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let uid = user_id.clone();
+            let res = match engine.admin_toggle_ban(&uid, is_banned).await {
+                Ok(resp) => {
+                    let msg = if resp.is_banned {
+                        "Пользователь заблокирован.".to_string()
+                    } else {
+                        "Блокировка пользователя снята.".to_string()
+                    };
+                    let updated = engine.snapshot_state().users.get(&uid).cloned();
+                    Ok((msg, updated))
+                }
+                Err(err) => Err(err.api_error_message()),
+            };
+            let _ = tx
+                .send(DesktopCoreEvent::AdminActionFinished { user_id, res })
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_admin_set_role(
+        &mut self,
+        user_id: String,
+        role: String,
+        cx: &mut Context<Self>,
+    ) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.admin_modal.busy_user_id.is_some() {
+            return;
+        }
+        ws.admin_modal.busy_user_id = Some(user_id.clone());
+        ws.admin_modal.action_notice = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = match engine.admin_set_role(&user_id, &role).await {
+                Ok(user) => {
+                    let msg = format!("Роль @{} изменена на {}.", user.username, user.role);
+                    Ok((msg, Some(user)))
+                }
+                Err(err) => Err(err.api_error_message()),
+            };
+            let _ = tx
+                .send(DesktopCoreEvent::AdminActionFinished { user_id, res })
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_admin_set_title(
+        &mut self,
+        user_id: String,
+        title: String,
+        color: Option<String>,
+        hide_role_badge: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.admin_modal.busy_user_id.is_some() {
+            return;
+        }
+        ws.admin_modal.busy_user_id = Some(user_id.clone());
+        ws.admin_modal.action_notice = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = match engine
+                .admin_set_title(&user_id, &title, color.as_deref(), hide_role_badge)
+                .await
+            {
+                Ok(user) => {
+                    let msg = format!("Титул для @{} обновлён.", user.username);
+                    Ok((msg, Some(user)))
+                }
+                Err(err) => Err(err.api_error_message()),
+            };
+            let _ = tx
+                .send(DesktopCoreEvent::AdminActionFinished { user_id, res })
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_load_server_health(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.server_health_loading {
+            return;
+        }
+        ws.server_health_loading = true;
+        ws.server_health_error = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .fetch_server_health()
+                .await
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerHealthLoaded(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_server_backup_now(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.backup_busy {
+            return;
+        }
+        ws.backup_busy = true;
+        ws.backup_notice = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .trigger_server_backup_now()
+                .await
+                .map(|r| r.backups)
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerBackupFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_admin_refresh(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.admin_modal.refreshing {
+            return;
+        }
+        ws.admin_modal.refreshing = true;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .sync_delta_now()
+                .await
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::AdminRefreshFinished(res)).await;
+        });
+        self.trigger_load_admin_users(cx);
+        self.trigger_load_server_health(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_load_security_state(&mut self, cx: &mut Context<Self>) {
+        self.trigger_load_user_sessions(cx);
+        self.trigger_load_2fa_status(cx);
+    }
+
+    pub(crate) fn trigger_change_password(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.settings_modal.pass_saving {
+            return;
+        }
+        let m = &mut ws.settings_modal;
+        if m.cur_pass.is_empty() || m.new_pass.chars().count() < 4 {
+            m.pass_notice = Some((
+                false,
+                "Введите текущий пароль и новый (минимум 4 символа).".into(),
+            ));
+            cx.notify();
+            return;
+        }
+        if m.new_pass != m.confirm_pass {
+            m.pass_notice = Some((false, "Новые пароли не совпадают.".into()));
+            cx.notify();
+            return;
+        }
+        m.pass_saving = true;
+        m.pass_notice = None;
+        let cur = m.cur_pass.clone();
+        let new_p = m.new_pass.clone();
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .change_password(&cur, &new_p)
+                .await
+                .map(|()| "Пароль успешно изменён (остальные сессии отозваны).".to_string())
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::PasswordChanged(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_load_user_sessions(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.settings_modal.sessions_loading {
+            return;
+        }
+        ws.settings_modal.sessions_loading = true;
+        ws.settings_modal.sessions_notice = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .fetch_user_sessions()
+                .await
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::UserSessionsLoaded(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_revoke_user_session(
+        &mut self,
+        session_id: Option<String>,
+        revoke_all_others: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.settings_modal.revoking_session_id.is_some() {
+            return;
+        }
+        ws.settings_modal.revoking_session_id = Some(
+            session_id
+                .clone()
+                .unwrap_or_else(|| "__all_others__".to_string()),
+        );
+        ws.settings_modal.sessions_notice = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let req = RevokeSessionRequest {
+                session_id,
+                revoke_all_others: revoke_all_others.then_some(true),
+            };
+            let res = match engine.revoke_user_session(req).await {
+                Ok(resp) => {
+                    if resp.sessions.is_empty() {
+                        engine
+                            .fetch_user_sessions()
+                            .await
+                            .map_err(|e| e.api_error_message())
+                    } else {
+                        Ok(resp.sessions)
+                    }
+                }
+                Err(err) => Err(err.api_error_message()),
+            };
+            let _ = tx.send(DesktopCoreEvent::UserSessionRevoked(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_load_2fa_status(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.settings_modal.two_fa_loading {
+            return;
+        }
+        ws.settings_modal.two_fa_loading = true;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .fetch_2fa_status()
+                .await
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::TwoFaStatusLoaded(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_setup_2fa(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.settings_modal.two_fa_busy {
+            return;
+        }
+        let pw = ws.settings_modal.two_fa_setup_password.clone();
+        if pw.is_empty() {
+            ws.settings_modal.two_fa_notice =
+                Some((false, "Введите текущий пароль для настройки 2FA.".into()));
+            cx.notify();
+            return;
+        }
+        ws.settings_modal.two_fa_busy = true;
+        ws.settings_modal.two_fa_notice = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .setup_2fa(&pw)
+                .await
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::TwoFaSetupReady(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_enable_2fa(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.settings_modal.two_fa_busy {
+            return;
+        }
+        let code = ws.settings_modal.two_fa_enable_code.trim().to_string();
+        if code.is_empty() {
+            ws.settings_modal.two_fa_notice =
+                Some((false, "Введите 6-значный код из приложения.".into()));
+            cx.notify();
+            return;
+        }
+        ws.settings_modal.two_fa_busy = true;
+        ws.settings_modal.two_fa_notice = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .enable_2fa(&code)
+                .await
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::TwoFaEnabled(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_disable_2fa(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.settings_modal.two_fa_busy {
+            return;
+        }
+        let pw = ws.settings_modal.two_fa_disable_password.clone();
+        let code = ws.settings_modal.two_fa_disable_code.trim().to_string();
+        if pw.is_empty() || code.is_empty() {
+            ws.settings_modal.two_fa_notice = Some((
+                false,
+                "Введите пароль и код 2FA (или резервный код).".into(),
+            ));
+            cx.notify();
+            return;
+        }
+        ws.settings_modal.two_fa_busy = true;
+        ws.settings_modal.two_fa_notice = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .disable_2fa(&pw, &code)
+                .await
+                .map(|_| "2FA отключена для вашего аккаунта.".to_string())
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::TwoFaDisabled(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_approve_qr_from_settings(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.settings_modal.qr_approving {
+            return;
+        }
+        let raw_code = ws.settings_modal.qr_code_input.trim().to_string();
+        if raw_code.is_empty() {
+            ws.settings_modal.qr_notice = Some((false, "Вставьте строку astra-qr:...".into()));
+            cx.notify();
+            return;
+        }
+        ws.settings_modal.qr_approving = true;
+        ws.settings_modal.qr_notice = None;
+        let http = self.auth.http().clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = http
+                .approve_qr_login(&raw_code)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(DesktopCoreEvent::QrApproveFinished(res)).await;
+        });
+        cx.notify();
+    }
+
     fn submit_workspace_composer(&mut self, cx: &mut Context<Self>) {
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
+        if ws.media_notes.voice_recorder.is_some() || ws.media_notes.voice_sending {
+            return;
+        }
         let Some(channel_id) = ws.snapshot.active_channel_id.clone() else {
             return;
         };
+        ws.stick_to_bottom = true;
+        ws.timeline_scroll.scroll_to_bottom();
         let caption = ws.composer.take_trimmed().unwrap_or_default();
         let pending_file = ws.pending_attachment.take();
         let reply_to = ws.replying_to.take();
@@ -1757,7 +3440,7 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
-    fn trigger_download_attachment(
+    pub(crate) fn trigger_download_attachment(
         &mut self,
         att: NexusAttachment,
         e2ee_meta: Option<E2eeAttachmentMetaItem>,
@@ -1815,17 +3498,154 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
-    /// Automatically loads and decrypts (in RAM!) the most recent `<= 45` image attachments in the
-    /// active channel (strictly below the 60-entry LRU ceiling so >60-image channels never thrash!).
+    /// Loads and caches user/peer avatars (`/uploads/avatars/...`) in RAM using a bounded semaphore.
+    fn schedule_avatar_loads(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        const MAX_SCHEDULED_AVATARS: usize = 80;
+        let mut to_fetch = Vec::new();
+        let mut enqueue = |maybe_url: Option<String>,
+                           cache: &HashMap<String, Arc<Image>>,
+                           loading: &mut HashSet<String>,
+                           failed: &HashSet<String>| {
+            if to_fetch.len() >= MAX_SCHEDULED_AVATARS {
+                return;
+            }
+            let Some(url) = maybe_url else {
+                return;
+            };
+            if cache.contains_key(&url) || loading.contains(&url) || failed.contains(&url) {
+                return;
+            }
+            loading.insert(url.clone());
+            to_fetch.push(url);
+        };
+
+        if let Some(ref cur) = ws.snapshot.current_user {
+            enqueue(
+                resolve_avatar_url(Some(cur), &cur.avatar),
+                &ws.avatar_cache,
+                &mut ws.avatars_loading,
+                &ws.avatars_failed,
+            );
+        }
+        for msg in ws.snapshot.active_messages().iter().rev() {
+            let user_opt = ws.snapshot.users.get(&msg.user_id);
+            enqueue(
+                resolve_avatar_url(user_opt, &msg.avatar),
+                &ws.avatar_cache,
+                &mut ws.avatars_loading,
+                &ws.avatars_failed,
+            );
+        }
+        for ch in ws.snapshot.channels.iter().filter(|c| c.is_dm()) {
+            if let Some(peer) = ws.snapshot.dm_peer_for_channel(&ch.id) {
+                enqueue(
+                    resolve_avatar_url(Some(peer), &peer.avatar),
+                    &ws.avatar_cache,
+                    &mut ws.avatars_loading,
+                    &ws.avatars_failed,
+                );
+            }
+        }
+        for uid in &ws.snapshot.online_user_ids {
+            if let Some(user) = ws.snapshot.users.get(uid) {
+                enqueue(
+                    resolve_avatar_url(Some(user), &user.avatar),
+                    &ws.avatar_cache,
+                    &mut ws.avatars_loading,
+                    &ws.avatars_failed,
+                );
+            }
+        }
+        for user in ws.snapshot.users.values() {
+            enqueue(
+                resolve_avatar_url(Some(user), &user.avatar),
+                &ws.avatar_cache,
+                &mut ws.avatars_loading,
+                &ws.avatars_failed,
+            );
+        }
+
+        if to_fetch.is_empty() {
+            return;
+        }
+        let http = ws.engine.http().clone();
+        let sem = ws.avatar_semaphore.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        for url in to_fetch {
+            let http_c = http.clone();
+            let sem_c = sem.clone();
+            let tx_c = tx.clone();
+            cx.global::<TokioBridge>().spawn(async move {
+                let Ok(_permit) = sem_c.acquire_owned().await else {
+                    let _ = tx_c.send(DesktopCoreEvent::AvatarImageFailed { url }).await;
+                    return;
+                };
+                let fetched = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    http_c.download_media(&url, false),
+                )
+                .await;
+                let Ok(Ok(media)) = fetched else {
+                    let _ = tx_c.send(DesktopCoreEvent::AvatarImageFailed { url }).await;
+                    return;
+                };
+                if media.bytes.is_empty() {
+                    let _ = tx_c.send(DesktopCoreEvent::AvatarImageFailed { url }).await;
+                    return;
+                }
+                let fmt = detect_image_format_from_bytes(&media.bytes)
+                    .or_else(|| image_format_from_mime_or_name(&media.mime_type, &url));
+                let Some(img_fmt) = fmt else {
+                    let _ = tx_c.send(DesktopCoreEvent::AvatarImageFailed { url }).await;
+                    return;
+                };
+                let decoded = if img_fmt == ImageFormat::Gif && media.bytes.len() > 2 * 1024 * 1024
+                {
+                    let raw = media.bytes;
+                    tokio::task::spawn_blocking(move || {
+                        extract_first_gif_frame_as_png(&raw)
+                            .map(|png| (ImageFormat::Png, png))
+                            .unwrap_or((ImageFormat::Gif, raw))
+                    })
+                    .await
+                    .ok()
+                } else {
+                    Some((img_fmt, media.bytes))
+                };
+                match decoded {
+                    Some((final_fmt, final_bytes)) => {
+                        let image = Arc::new(Image::from_bytes(final_fmt, final_bytes));
+                        let _ = tx_c
+                            .send(DesktopCoreEvent::AvatarImageReady { url, image })
+                            .await;
+                    }
+                    None => {
+                        let _ = tx_c.send(DesktopCoreEvent::AvatarImageFailed { url }).await;
+                    }
+                }
+            });
+        }
+    }
+
+    /// Automatically loads and decrypts (in RAM!) the most recent `<= 45` image attachments and
+    /// `<= 6` video notes in the active channel.
     fn schedule_image_previews(&mut self, cx: &mut Context<Self>) {
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
         const MAX_SCHEDULED_IMAGES_PER_CHANNEL: usize = 45;
+        const MAX_SCHEDULED_VIDEONOTES_PER_CHANNEL: usize = 6;
         let mut to_fetch = Vec::new();
+        let mut video_to_fetch = Vec::new();
         let mut eligible_seen = 0usize;
+        let mut video_seen = 0usize;
         for msg in ws.snapshot.active_messages().iter().rev() {
-            if eligible_seen >= MAX_SCHEDULED_IMAGES_PER_CHANNEL {
+            if eligible_seen >= MAX_SCHEDULED_IMAGES_PER_CHANNEL
+                && video_seen >= MAX_SCHEDULED_VIDEONOTES_PER_CHANNEL
+            {
                 break;
             }
             if msg.is_view_once() {
@@ -1835,6 +3655,26 @@ impl AstraWorkspaceView {
                 continue;
             };
             if att.url.is_empty() {
+                continue;
+            }
+            if is_video_note_attachment(&att, meta.as_ref()) {
+                if video_seen < MAX_SCHEDULED_VIDEONOTES_PER_CHANNEL {
+                    video_seen += 1;
+                    let cache_key = attachment_cache_key(&msg.id, &att.url);
+                    if !ws.media_notes.video_cache.contains_key(&cache_key)
+                        && !ws.media_notes.video_loading.contains(&cache_key)
+                        && !ws.media_notes.video_failed.contains_key(&cache_key)
+                    {
+                        ws.media_notes.video_loading.insert(cache_key.clone());
+                        video_to_fetch.push((cache_key, att, meta));
+                    }
+                }
+                continue;
+            }
+            if is_voice_note_attachment(&att, meta.as_ref()) {
+                continue;
+            }
+            if eligible_seen >= MAX_SCHEDULED_IMAGES_PER_CHANNEL {
                 continue;
             }
             let effective_mime = meta
@@ -1863,33 +3703,470 @@ impl AstraWorkspaceView {
             to_fetch.push((cache_key, att, meta, img_fmt));
         }
 
-        if to_fetch.is_empty() {
-            return;
-        }
         let engine = ws.engine.clone();
+        let disk_cache = ws.disk_cache.clone();
+        let sem = ws.preview_semaphore.clone();
         let tx = cx.global::<TokioBridge>().sender();
         for (cache_key, att, meta, img_fmt) in to_fetch {
-            let eng = engine.clone();
-            let tx_c = tx.clone();
-            cx.global::<TokioBridge>().spawn(async move {
-                match eng
-                    .download_and_decrypt_attachment(&att, meta.as_ref())
-                    .await
-                {
-                    Ok(dec) if !dec.bytes.is_empty() => {
-                        let image = Arc::new(Image::from_bytes(img_fmt, dec.bytes));
-                        let _ = tx_c
-                            .send(DesktopCoreEvent::ImagePreviewReady { cache_key, image })
-                            .await;
-                    }
-                    _ => {
-                        let _ = tx_c
-                            .send(DesktopCoreEvent::ImagePreviewFailed { cache_key })
-                            .await;
+            cx.global::<TokioBridge>().spawn(spawn_image_preview_fetch(
+                engine.clone(),
+                disk_cache.clone(),
+                sem.clone(),
+                tx.clone(),
+                cache_key,
+                att,
+                meta,
+                img_fmt,
+            ));
+        }
+        for (cache_key, att, meta) in video_to_fetch {
+            cx.global::<TokioBridge>().spawn(spawn_video_note_load(
+                engine.clone(),
+                disk_cache.clone(),
+                sem.clone(),
+                tx.clone(),
+                cache_key,
+                att,
+                meta,
+                false,
+            ));
+        }
+    }
+
+    fn retry_image_preview(
+        &mut self,
+        cache_key: String,
+        att: NexusAttachment,
+        meta: Option<E2eeAttachmentMetaItem>,
+        cx: &mut Context<Self>,
+    ) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.images_loading.contains(&cache_key) || att.url.is_empty() {
+            return;
+        }
+        let effective_mime = meta
+            .as_ref()
+            .map(|m| m.mime.as_str())
+            .or(att.file_type.as_deref())
+            .unwrap_or("");
+        let Some(img_fmt) = image_format_from_mime_or_name(
+            effective_mime,
+            meta.as_ref()
+                .map(|m| m.name.as_str())
+                .or(att.file_name.as_deref())
+                .unwrap_or(&att.url),
+        ) else {
+            return;
+        };
+        ws.images_failed.remove(&cache_key);
+        ws.images_loading.insert(cache_key.clone());
+        let engine = ws.engine.clone();
+        let disk_cache = ws.disk_cache.clone();
+        let sem = ws.preview_semaphore.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(spawn_image_preview_fetch(
+            engine, disk_cache, sem, tx, cache_key, att, meta, img_fmt,
+        ));
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_media_note_playback_tick(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.media_notes.playback_tick_stop.is_some() {
+            return;
+        }
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+        ws.media_notes.playback_tick_stop = Some(stop_tx);
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(80));
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    _ = ticker.tick() => {
+                        if tx.send(DesktopCoreEvent::MediaNotePlaybackTick).await.is_err() {
+                            break;
+                        }
                     }
                 }
-            });
+            }
+        });
+    }
+
+    pub(crate) fn start_voice_note_recording(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.media_notes.voice_recorder.is_some() || ws.media_notes.voice_sending {
+            return;
         }
+        ws.media_notes.playback.stop();
+        ws.media_notes.active_video_silent = None;
+        if let Some(stop_tx) = ws.media_notes.playback_tick_stop.take() {
+            let _ = stop_tx.send(());
+        }
+        let preferred_mic = ws.voice_dsp.selected_input_id.as_deref();
+        match VoiceNoteRecorder::start(preferred_mic) {
+            Ok(recorder) => {
+                ws.media_notes.voice_recorder = Some(recorder);
+                let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+                if let Some(old_tx) = ws.media_notes.voice_record_tick_stop.replace(stop_tx) {
+                    let _ = old_tx.send(());
+                }
+                let tx = cx.global::<TokioBridge>().sender();
+                cx.global::<TokioBridge>().spawn(async move {
+                    let mut ticker = tokio::time::interval(Duration::from_millis(150));
+                    loop {
+                        tokio::select! {
+                            _ = &mut stop_rx => break,
+                            _ = ticker.tick() => {
+                                if tx.send(DesktopCoreEvent::VoiceRecordTick).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                self.status_banner = "Запись голосового сообщения...".into();
+            }
+            Err(err) => {
+                self.status_banner = format!("Ошибка записи ГС: {err}").into();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_voice_note_pause(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen
+            && let Some(ref rec) = ws.media_notes.voice_recorder
+        {
+            rec.toggle_pause();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_voice_note_recording(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            if let Some(stop_tx) = ws.media_notes.voice_record_tick_stop.take() {
+                let _ = stop_tx.send(());
+            }
+            if let Some(rec) = ws.media_notes.voice_recorder.take() {
+                rec.cancel();
+            }
+            self.status_banner = "Запись голосового отменена".into();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn finish_and_send_voice_note(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if let Some(stop_tx) = ws.media_notes.voice_record_tick_stop.take() {
+            let _ = stop_tx.send(());
+        }
+        let Some(rec) = ws.media_notes.voice_recorder.take() else {
+            return;
+        };
+        let Some(channel_id) = ws.snapshot.active_channel_id.clone() else {
+            rec.cancel();
+            self.status_banner = "Выберите канал или чат перед отправкой ГС".into();
+            cx.notify();
+            return;
+        };
+        ws.media_notes.last_voice_rec_secs = rec.elapsed_secs();
+        ws.media_notes.voice_sending = true;
+        ws.stick_to_bottom = true;
+        ws.timeline_scroll.scroll_to_bottom();
+        let reply_to = ws.replying_to.take();
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        self.status_banner = "Кодирование и отправка голосового сообщения...".into();
+        cx.global::<TokioBridge>().spawn(async move {
+            let encoded = tokio::task::spawn_blocking(move || rec.stop_and_encode())
+                .await
+                .map_err(|e| format!("Ошибка потока кодирования ГС: {e}"))
+                .and_then(|inner| inner);
+            let res = match encoded {
+                Ok((wav_bytes, dur_sec)) => {
+                    let file_name = format!("voice_{dur_sec}s_{}.wav", unix_now_ms());
+                    engine
+                        .send_attachment_message_with_reply(
+                            &channel_id,
+                            String::new(),
+                            file_name,
+                            "audio/wav".to_string(),
+                            wav_bytes,
+                            reply_to,
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+                Err(err) => Err(err),
+            };
+            let _ = tx
+                .send(DesktopCoreEvent::AttachmentUploadFinished(res))
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_voice_note_playback(
+        &mut self,
+        cache_key: String,
+        att: NexusAttachment,
+        meta: Option<E2eeAttachmentMetaItem>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut should_start_tick = false;
+        {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            ws.media_notes.active_video_silent = None;
+            if ws.media_notes.playback.active_key() == Some(cache_key.as_str()) {
+                if ws.media_notes.playback.toggle_pause() == Some(true) {
+                    should_start_tick = true;
+                }
+                cx.notify();
+                if should_start_tick {
+                    self.ensure_media_note_playback_tick(cx);
+                }
+                return;
+            }
+            if let Some(audio) = ws.media_notes.voice_cache.get(&cache_key).cloned() {
+                ws.media_notes.pending_autoplay_key = None;
+                let rate = ws.media_notes.rate_for(&cache_key);
+                let out_id = ws.voice_dsp.selected_output_id.clone();
+                match ws
+                    .media_notes
+                    .playback
+                    .start(cache_key, audio, rate, out_id.as_deref())
+                {
+                    Ok(()) => should_start_tick = true,
+                    Err(err) => {
+                        self.status_banner = format!("Ошибка воспроизведения ГС: {err}").into();
+                    }
+                }
+            } else if !ws.media_notes.voice_loading.contains(&cache_key) && !att.url.is_empty() {
+                ws.media_notes.voice_failed.remove(&cache_key);
+                ws.media_notes.voice_loading.insert(cache_key.clone());
+                ws.media_notes.pending_autoplay_key = Some(cache_key.clone());
+                let engine = ws.engine.clone();
+                let disk_cache = ws.disk_cache.clone();
+                let sem = ws.preview_semaphore.clone();
+                let tx = cx.global::<TokioBridge>().sender();
+                cx.global::<TokioBridge>().spawn(spawn_voice_note_load(
+                    engine, disk_cache, sem, tx, cache_key, att, meta, true,
+                ));
+            }
+        }
+        if should_start_tick {
+            self.ensure_media_note_playback_tick(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn seek_or_play_voice_note(
+        &mut self,
+        cache_key: String,
+        frac: f32,
+        att: NexusAttachment,
+        meta: Option<E2eeAttachmentMetaItem>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut need_play = false;
+        let mut should_start_tick = false;
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            if ws.media_notes.playback.active_key() == Some(cache_key.as_str()) {
+                ws.media_notes.playback.seek_fraction(frac);
+                should_start_tick = ws.media_notes.is_any_playing();
+            } else {
+                need_play = true;
+            }
+        }
+        if need_play {
+            self.toggle_voice_note_playback(cache_key, att, meta, cx);
+            return;
+        }
+        if should_start_tick {
+            self.ensure_media_note_playback_tick(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_media_note_rate(&mut self, cache_key: &str, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            let next_rate = ws.media_notes.next_rate_for(cache_key);
+            if ws.media_notes.playback.active_key() == Some(cache_key) {
+                ws.media_notes.playback.set_rate(next_rate);
+            }
+            if let Some(ref mut sv) = ws.media_notes.active_video_silent
+                && sv.key == cache_key
+            {
+                sv.offset_sec = sv.current_sec();
+                sv.started_at = Instant::now();
+                sv.rate = next_rate;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_video_note_playback(
+        &mut self,
+        cache_key: String,
+        att: NexusAttachment,
+        meta: Option<E2eeAttachmentMetaItem>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut should_start_tick = false;
+        {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            if ws.media_notes.playback.active_key() == Some(cache_key.as_str()) {
+                if ws.media_notes.playback.toggle_pause() == Some(true) {
+                    should_start_tick = true;
+                }
+                cx.notify();
+                if should_start_tick {
+                    self.ensure_media_note_playback_tick(cx);
+                }
+                return;
+            }
+            if let Some(ref mut sv) = ws.media_notes.active_video_silent
+                && sv.key == cache_key
+            {
+                if sv.paused {
+                    if sv.is_finished() || sv.offset_sec + 0.05 >= sv.duration_sec {
+                        sv.offset_sec = 0.0;
+                    }
+                    sv.started_at = Instant::now();
+                    sv.paused = false;
+                    should_start_tick = true;
+                } else {
+                    sv.offset_sec = sv.current_sec();
+                    sv.paused = true;
+                }
+                cx.notify();
+                if should_start_tick {
+                    self.ensure_media_note_playback_tick(cx);
+                }
+                return;
+            }
+
+            if let Some(cached) = ws.media_notes.video_cache.get(&cache_key) {
+                let dur = cached.duration_sec;
+                let audio_opt = cached.audio.clone();
+                let rate = ws.media_notes.rate_for(&cache_key);
+                let out_id = ws.voice_dsp.selected_output_id.clone();
+                ws.media_notes.pending_autoplay_key = None;
+                if let Some(pcm) = audio_opt {
+                    ws.media_notes.active_video_silent = None;
+                    match ws
+                        .media_notes
+                        .playback
+                        .start(cache_key, pcm, rate, out_id.as_deref())
+                    {
+                        Ok(()) => should_start_tick = true,
+                        Err(err) => {
+                            self.status_banner =
+                                format!("Ошибка воспроизведения кружка: {err}").into();
+                        }
+                    }
+                } else {
+                    ws.media_notes.playback.stop();
+                    ws.media_notes.active_video_silent = Some(SilentVideoPlayback {
+                        key: cache_key,
+                        started_at: Instant::now(),
+                        offset_sec: 0.0,
+                        duration_sec: dur,
+                        rate,
+                        paused: false,
+                    });
+                    should_start_tick = true;
+                }
+            } else if !ws.media_notes.video_loading.contains(&cache_key) && !att.url.is_empty() {
+                ws.media_notes.video_failed.remove(&cache_key);
+                ws.media_notes.video_loading.insert(cache_key.clone());
+                ws.media_notes.pending_autoplay_key = Some(cache_key.clone());
+                let engine = ws.engine.clone();
+                let disk_cache = ws.disk_cache.clone();
+                let sem = ws.preview_semaphore.clone();
+                let tx = cx.global::<TokioBridge>().sender();
+                cx.global::<TokioBridge>().spawn(spawn_video_note_load(
+                    engine, disk_cache, sem, tx, cache_key, att, meta, true,
+                ));
+            }
+        }
+        if should_start_tick {
+            self.ensure_media_note_playback_tick(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_video_note_modal(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.media_notes.video_note_modal_open = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_video_note_modal(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.media_notes.video_note_modal_open = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pick_and_send_video_note_file(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.media_notes.video_note_picking || ws.media_notes.video_note_sending {
+            return;
+        }
+        ws.media_notes.video_note_picking = true;
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title("Выбрать .mp4 или .mov для отправки как видеокружок")
+                .add_filter("Видеокружок (MP4/MOV)", &["mp4", "mov"])
+                .pick_file()
+                .await;
+            let payload = match picked {
+                Some(handle) => {
+                    let path = handle.path().to_path_buf();
+                    let file_name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("videonote.mp4")
+                        .to_string();
+                    let bytes = tokio::fs::read(&path).await.ok();
+                    bytes.map(|b| {
+                        let dur = probe_video_duration_secs(&b, &file_name, Some("video/mp4"));
+                        (
+                            PickedAttachmentFile {
+                                file_name,
+                                mime_type: "video/mp4".to_string(),
+                                bytes: b,
+                            },
+                            dur,
+                        )
+                    })
+                }
+                None => None,
+            };
+            let _ = tx
+                .send(DesktopCoreEvent::VideoNoteFilePicked(payload))
+                .await;
+        });
+        cx.notify();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1901,6 +4178,51 @@ impl AstraWorkspaceView {
                 LoginKeyOutcome::SubmitPassword => self.submit_password_login(cx),
             },
             AppScreen::Workspace(ws) => {
+                if let Some(ref mut pm) = ws.profile_modal {
+                    if event.keystroke.key == "escape" {
+                        if pm.zoom_avatar {
+                            pm.zoom_avatar = false;
+                        } else {
+                            ws.profile_modal = None;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    return;
+                }
+                if ws.settings_modal.open {
+                    if ws.settings_modal.handle_key_down(event, cx) {
+                        cx.notify();
+                    }
+                    return;
+                }
+                if ws.admin_modal.open {
+                    if ws.admin_modal.active_tab == AdminTab::Fixes
+                        && ws.feedback.active_input.is_some()
+                    {
+                        if ws.feedback.handle_key_down(event, cx) {
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    if ws.admin_modal.handle_key_down(event, cx) {
+                        cx.notify();
+                    }
+                    return;
+                }
+                if ws.media_notes.video_note_modal_open {
+                    if event.keystroke.key == "escape" {
+                        ws.media_notes.video_note_modal_open = false;
+                        cx.notify();
+                    }
+                    return;
+                }
+                if matches!(ws.nav_section, NavSection::Suggestions | NavSection::Fixes) {
+                    if ws.feedback.handle_key_down(event, cx) {
+                        cx.notify();
+                    }
+                    return;
+                }
                 // Cmd/Ctrl+F toggles local SQLite FTS5 search bar
                 let mods = &event.keystroke.modifiers;
                 if (mods.platform || mods.control) && event.keystroke.key.eq_ignore_ascii_case("f")
@@ -1981,20 +4303,26 @@ impl AstraWorkspaceView {
             .items_center()
             .justify_center()
             .gap_4()
-            .bg(AstraTheme::bg_rail())
+            .bg(AstraTheme::bg_abyss_gradient())
             .text_color(AstraTheme::text_primary())
             .child(
                 div()
-                    .size(px(64.0))
-                    .rounded_2xl()
-                    .bg(AstraTheme::accent_primary())
+                    .size(px(80.0))
+                    .rounded(px(22.0))
+                    .bg(AstraTheme::brand_badge_bg())
+                    .shadow(AstraTheme::active_tab_glow())
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_2xl()
+                    .text_3xl()
                     .child("✦"),
             )
-            .child(div().text_lg().child("Astra Nexus • Rust + GPUI"))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .child("Astra Nexus"),
+            )
             .child(
                 div()
                     .text_sm()
@@ -2003,6 +4331,12 @@ impl AstraWorkspaceView {
             )
             .child(
                 div()
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .bg(AstraTheme::glass_bar_bg())
+                    .border_1()
+                    .border_color(AstraTheme::glass_bar_contour())
                     .text_xs()
                     .text_color(AstraTheme::text_muted())
                     .child(self.transport_badge.clone()),
@@ -2043,22 +4377,25 @@ impl AstraWorkspaceView {
             login.totp_code.clone()
         };
 
+        let origin_compact = compact_origin_display(&self.active_origin);
+
         div()
             .flex()
             .flex_col()
             .size_full()
             .items_center()
             .justify_center()
-            .bg(AstraTheme::bg_rail())
+            .bg(AstraTheme::bg_abyss_gradient())
             .text_color(AstraTheme::text_primary())
             .child(
                 div()
-                    .w(px(440.0))
-                    .p_6()
-                    .rounded_2xl()
-                    .bg(AstraTheme::bg_sidebar())
+                    .w(px(420.0))
+                    .p(px(26.0))
+                    .rounded(px(24.0))
+                    .bg(AstraTheme::glass_modal_bg())
                     .border_1()
-                    .border_color(AstraTheme::border_subtle())
+                    .border_color(AstraTheme::glass_contour())
+                    .shadow(AstraTheme::center_island_shadows())
                     .flex()
                     .flex_col()
                     .gap_4()
@@ -2068,6 +4405,7 @@ impl AstraWorkspaceView {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .child(
                                 div()
                                     .flex()
@@ -2075,39 +4413,49 @@ impl AstraWorkspaceView {
                                     .gap_3()
                                     .child(
                                         div()
-                                            .size(px(40.0))
-                                            .rounded_xl()
-                                            .bg(AstraTheme::accent_primary())
+                                            .size(px(44.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(14.0))
+                                            .bg(AstraTheme::brand_badge_bg())
+                                            .shadow(AstraTheme::active_tab_glow())
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_lg()
+                                            .text_xl()
                                             .child("✦"),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .child(div().text_base().child("Astra Nexus"))
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                                    .child("Astra Nexus"),
+                                            )
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(AstraTheme::text_muted())
-                                                    .child("Rust + GPUI • E2EE + Anti-TSPU"),
+                                                    .text_color(AstraTheme::text_secondary())
+                                                    .child("E2EE • Anti-TSPU • Liquid Glass"),
                                             ),
                                     ),
                             )
                             .child(
                                 div()
                                     .id("login-probe-18k")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded_full()
                                     .cursor_pointer()
-                                    .bg(AstraTheme::bg_surface())
+                                    .bg(AstraTheme::pill_idle())
+                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
                                     .border_1()
                                     .border_color(transport_color)
                                     .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(transport_color)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.trigger_mirror_probe(cx);
@@ -2124,39 +4472,71 @@ impl AstraWorkspaceView {
                         div()
                             .px_3()
                             .py_2()
-                            .rounded_lg()
-                            .bg(AstraTheme::bg_rail())
+                            .rounded(px(10.0))
+                            .bg(AstraTheme::input_recessed())
+                            .border_1()
+                            .border_color(AstraTheme::divider())
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .text_xs()
-                            .child(div().text_color(transport_color).child(self.transport_badge.clone()))
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(transport_color)
+                                    .child(self.transport_badge.clone()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_color(AstraTheme::text_muted())
-                                    .child(self.active_origin.clone()),
+                                    .child(origin_compact),
                             ),
                     )
                     // Tabs: Password+2FA | QR Code
                     .child(
                         div()
+                            .p_1()
+                            .rounded(px(12.0))
+                            .bg(AstraTheme::input_recessed())
+                            .border_1()
+                            .border_color(AstraTheme::divider())
                             .flex()
-                            .gap_2()
+                            .gap_1()
                             .child(
                                 div()
                                     .id("tab-login-password")
                                     .flex_1()
-                                    .py_2()
-                                    .rounded_lg()
+                                    .py(px(7.0))
+                                    .rounded(px(9.0))
                                     .cursor_pointer()
                                     .bg(if login.tab == LoginTab::Password {
-                                        AstraTheme::bg_active_item()
+                                        AstraTheme::accent_primary()
                                     } else {
-                                        AstraTheme::bg_surface()
+                                        rgba(0x00000000)
+                                    })
+                                    .when(login.tab == LoginTab::Password, |el| {
+                                        el.shadow(AstraTheme::active_tab_glow())
+                                    })
+                                    .when(login.tab != LoginTab::Password, |el| {
+                                        el.hover(|s| s.bg(AstraTheme::hover_row()))
                                     })
                                     .flex()
                                     .justify_center()
                                     .text_sm()
+                                    .font_weight(if login.tab == LoginTab::Password {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if login.tab == LoginTab::Password {
+                                        AstraTheme::text_primary()
+                                    } else {
+                                        AstraTheme::text_secondary()
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let AppScreen::Login(ref mut l) = this.screen {
                                             l.cancel_qr();
@@ -2170,17 +4550,33 @@ impl AstraWorkspaceView {
                                 div()
                                     .id("tab-login-qr")
                                     .flex_1()
-                                    .py_2()
-                                    .rounded_lg()
+                                    .py(px(7.0))
+                                    .rounded(px(9.0))
                                     .cursor_pointer()
                                     .bg(if login.tab == LoginTab::QrCode {
-                                        AstraTheme::bg_active_item()
+                                        AstraTheme::accent_primary()
                                     } else {
-                                        AstraTheme::bg_surface()
+                                        rgba(0x00000000)
+                                    })
+                                    .when(login.tab == LoginTab::QrCode, |el| {
+                                        el.shadow(AstraTheme::active_tab_glow())
+                                    })
+                                    .when(login.tab != LoginTab::QrCode, |el| {
+                                        el.hover(|s| s.bg(AstraTheme::hover_row()))
                                     })
                                     .flex()
                                     .justify_center()
                                     .text_sm()
+                                    .font_weight(if login.tab == LoginTab::QrCode {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if login.tab == LoginTab::QrCode {
+                                        AstraTheme::text_primary()
+                                    } else {
+                                        AstraTheme::text_secondary()
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let AppScreen::Login(ref mut l) = this.screen {
                                             l.tab = LoginTab::QrCode;
@@ -2196,12 +4592,12 @@ impl AstraWorkspaceView {
                             div()
                                 .px_3()
                                 .py_2()
-                                .rounded_lg()
-                                .bg(AstraTheme::bg_surface())
+                                .rounded(px(10.0))
+                                .bg(AstraTheme::danger_soft_bg())
                                 .border_1()
                                 .border_color(AstraTheme::accent_danger())
                                 .text_xs()
-                                .text_color(AstraTheme::accent_danger())
+                                .text_color(AstraTheme::danger_text())
                                 .child(err),
                         )
                     })
@@ -2210,12 +4606,12 @@ impl AstraWorkspaceView {
                             div()
                                 .px_3()
                                 .py_2()
-                                .rounded_lg()
-                                .bg(AstraTheme::bg_surface())
+                                .rounded(px(10.0))
+                                .bg(AstraTheme::emerald_soft_bg())
                                 .border_1()
                                 .border_color(AstraTheme::accent_e2ee())
                                 .text_xs()
-                                .text_color(AstraTheme::accent_e2ee())
+                                .text_color(AstraTheme::emerald_text())
                                 .child(info),
                         )
                     })
@@ -2233,6 +4629,7 @@ impl AstraWorkspaceView {
                                     .child(
                                         div()
                                             .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(AstraTheme::text_secondary())
                                             .child("Логин"),
                                     )
@@ -2240,10 +4637,10 @@ impl AstraWorkspaceView {
                                         div()
                                             .id("field-username")
                                             .px_3()
-                                            .py_2()
-                                            .rounded_lg()
+                                            .py(px(9.0))
+                                            .rounded(px(10.0))
                                             .cursor_text()
-                                            .bg(AstraTheme::bg_surface())
+                                            .bg(AstraTheme::input_recessed())
                                             .border_1()
                                             .border_color(field_border_color(
                                                 login.active_field == LoginField::Username,
@@ -2271,6 +4668,7 @@ impl AstraWorkspaceView {
                                     .child(
                                         div()
                                             .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(AstraTheme::text_secondary())
                                             .child("Пароль"),
                                     )
@@ -2278,10 +4676,10 @@ impl AstraWorkspaceView {
                                         div()
                                             .id("field-password")
                                             .px_3()
-                                            .py_2()
-                                            .rounded_lg()
+                                            .py(px(9.0))
+                                            .rounded(px(10.0))
                                             .cursor_text()
-                                            .bg(AstraTheme::bg_surface())
+                                            .bg(AstraTheme::input_recessed())
                                             .border_1()
                                             .border_color(field_border_color(
                                                 login.active_field == LoginField::Password,
@@ -2310,17 +4708,18 @@ impl AstraWorkspaceView {
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(AstraTheme::accent_e2ee())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(AstraTheme::emerald_text())
                                                 .child("Код двухфакторной защиты (2FA / backup)"),
                                         )
                                         .child(
                                             div()
                                                 .id("field-totp")
                                                 .px_3()
-                                                .py_2()
-                                                .rounded_lg()
+                                                .py(px(9.0))
+                                                .rounded(px(10.0))
                                                 .cursor_text()
-                                                .bg(AstraTheme::bg_surface())
+                                                .bg(AstraTheme::input_recessed())
                                                 .border_1()
                                                 .border_color(field_border_color(
                                                     login.active_field == LoginField::Totp,
@@ -2344,14 +4743,16 @@ impl AstraWorkspaceView {
                             .child(
                                 div()
                                     .id("btn-login-submit")
-                                    .py_2()
-                                    .rounded_lg()
+                                    .py(px(10.0))
+                                    .rounded(px(12.0))
                                     .cursor_pointer()
                                     .bg(AstraTheme::accent_primary())
                                     .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                                    .shadow(AstraTheme::active_tab_glow())
                                     .flex()
                                     .justify_center()
                                     .text_sm()
+                                    .font_weight(FontWeight::BOLD)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.submit_password_login(cx);
                                     }))
@@ -2381,8 +4782,10 @@ impl AstraWorkspaceView {
                                 el.child(
                                     div()
                                         .size(px(180.0))
-                                        .rounded_xl()
-                                        .bg(AstraTheme::bg_surface())
+                                        .rounded(px(16.0))
+                                        .bg(AstraTheme::input_recessed())
+                                        .border_1()
+                                        .border_color(AstraTheme::divider())
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -2410,11 +4813,14 @@ impl AstraWorkspaceView {
                                             .id("btn-qr-refresh")
                                             .px_3()
                                             .py_2()
-                                            .rounded_lg()
+                                            .rounded(px(10.0))
                                             .cursor_pointer()
-                                            .bg(AstraTheme::bg_surface())
-                                            .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
+                                            .bg(AstraTheme::pill_idle())
+                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                            .border_1()
+                                            .border_color(AstraTheme::divider())
                                             .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.start_qr_login(cx);
                                             }))
@@ -2426,11 +4832,13 @@ impl AstraWorkspaceView {
                                                 .id("btn-qr-copy")
                                                 .px_3()
                                                 .py_2()
-                                                .rounded_lg()
+                                                .rounded(px(10.0))
                                                 .cursor_pointer()
                                                 .bg(AstraTheme::accent_primary())
                                                 .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                                                .shadow(AstraTheme::active_tab_glow())
                                                 .text_xs()
+                                                .font_weight(FontWeight::BOLD)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     copy_text_to_clipboard(&payload, cx);
                                                     if let AppScreen::Login(ref mut l) = this.screen {
@@ -2453,9 +4861,28 @@ impl AstraWorkspaceView {
             return div();
         };
 
-        // Auto-load older messages when user scrolls to top of an already-scrollable timeline
+        // Auto-load older messages when user scrolls to top, and maintain sticky-bottom without GIF scroll jump
         let scroll_off = ws.timeline_scroll.offset();
         let max_scroll = ws.timeline_scroll.max_offset();
+        let active_id_snapshot = ws.snapshot.active_channel_id.clone().unwrap_or_default();
+        let curr_tail_id = ws.snapshot.active_messages().last().map(|m| m.id.clone());
+        if active_id_snapshot != ws.last_timeline_channel_id {
+            ws.last_timeline_channel_id = active_id_snapshot.clone();
+            ws.last_timeline_tail_msg_id = curr_tail_id;
+            ws.stick_to_bottom = true;
+            if !ws.snapshot.active_messages().is_empty() {
+                ws.timeline_scroll.scroll_to_bottom();
+            }
+        } else if curr_tail_id != ws.last_timeline_tail_msg_id {
+            ws.last_timeline_tail_msg_id = curr_tail_id;
+            if ws.stick_to_bottom {
+                ws.timeline_scroll.scroll_to_bottom();
+            }
+        } else {
+            ws.stick_to_bottom =
+                is_near_timeline_bottom(f32::from(scroll_off.y), f32::from(max_scroll.y), 64.0);
+        }
+
         if max_scroll.y > px(80.0)
             && scroll_off.y >= px(-8.0)
             && now_ms - ws.last_scroll_autoload_ms > 2_000
@@ -2476,15 +4903,18 @@ impl AstraWorkspaceView {
         let active_ch = ws.active_channel().cloned();
         let messages: Vec<NexusMessage> = ws.snapshot.active_messages().to_vec();
         let is_dm_active = active_ch.as_ref().is_some_and(NexusChannel::is_dm);
+        let dm_peer_user = active_ch
+            .as_ref()
+            .and_then(|c| ws.snapshot.dm_peer_for_channel(&c.id))
+            .cloned();
         let dm_peer_id = active_ch
             .as_ref()
             .and_then(|c| ws.snapshot.dm_peer_id_for_channel(&c.id));
         let dm_peer_online = dm_peer_id
             .as_deref()
             .is_some_and(|pid| ws.snapshot.is_user_online(pid));
-        let dm_peer_has_e2ee = active_ch
+        let dm_peer_has_e2ee = dm_peer_user
             .as_ref()
-            .and_then(|c| ws.snapshot.dm_peer_for_channel(&c.id))
             .and_then(|u| u.e2ee_public_key.as_deref())
             .is_some_and(|k| !k.trim().is_empty());
         let dm_safety_badge = if is_dm_active && dm_peer_has_e2ee {
@@ -2518,25 +4948,49 @@ impl AstraWorkspaceView {
         } else {
             ws.snapshot.server_name.clone()
         };
-        let me_display_name = ws
-            .snapshot
-            .current_user
+        let current_user_opt = ws.snapshot.current_user.clone();
+        let me_is_staff = current_user_opt
+            .as_ref()
+            .is_some_and(|u| is_staff_role(&u.role));
+        let fb_user_unread = ws.feedback.unread_for_user(&me_user_id);
+        let fb_dev_unread = ws.feedback.unread_for_developer();
+        let me_display_name = current_user_opt
             .as_ref()
             .map(|u| u.effective_display_name().to_string())
             .unwrap_or_else(|| "Вы".into());
-        let me_label = ws
-            .snapshot
-            .current_user
+        let me_username = current_user_opt
             .as_ref()
-            .map(|u| format!("{} (@{})", u.effective_display_name(), u.username))
-            .unwrap_or_else(|| "Авторизован".into());
-        let rt_connected = ws.snapshot.realtime_connected;
-        let rt_label = if rt_connected {
-            format!("● {}", ws.snapshot.realtime_transport)
-        } else {
-            format!("○ {}", ws.snapshot.realtime_transport)
-        };
+            .map(|u| u.username.clone())
+            .unwrap_or_default();
+        let me_avatar_raw = current_user_opt
+            .as_ref()
+            .and_then(|u| {
+                u.custom_avatar_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| Some(u.avatar.clone()))
+            })
+            .unwrap_or_default();
+        let avatar_cache_snapshot = ws.avatar_cache.clone();
+        let me_cached_avatar = lookup_cached_avatar(
+            current_user_opt.as_ref(),
+            &me_avatar_raw,
+            &avatar_cache_snapshot,
+        );
+        let dm_peer_cached_avatar = dm_peer_user
+            .as_ref()
+            .and_then(|u| lookup_cached_avatar(Some(u), &u.avatar, &avatar_cache_snapshot));
+        let (rt_connected, _rt_transport) = stabilized_realtime_status(
+            ws.snapshot.realtime_connected,
+            &ws.snapshot.realtime_transport,
+            ws.last_realtime_connected_ms,
+            &ws.last_realtime_transport,
+            now_ms,
+        );
         let nav_section = ws.nav_section;
+        let is_feedback_section =
+            matches!(nav_section, NavSection::Suggestions | NavSection::Fixes);
         let composer_text = ws.composer.text.clone();
         let pending_att_info = ws
             .pending_attachment
@@ -2546,15 +5000,32 @@ impl AstraWorkspaceView {
         let scroll_handle = ws.timeline_scroll.clone();
         let image_cache_snapshot = ws.image_cache.clone();
         let images_loading_snapshot = ws.images_loading.clone();
+        let images_failed_snapshot = ws.images_failed.clone();
+        let media_notes_snap = ws.media_notes.snapshot();
+        let users_snapshot = ws.snapshot.users.clone();
+        let online_ids_snapshot = ws.snapshot.online_user_ids.clone();
 
         // Snapshot voice & call state so closures don't borrow `ws`
         let incoming_call = ws.snapshot.incoming_call.clone();
         let outgoing_call = ws.snapshot.outgoing_call.clone();
         let voice_active = ws.voice_ui.is_active();
         let voice_connection = ws.voice_ui.connection.clone();
-        let voice_connected_room = ws.voice_ui.connected_room_id().map(ToOwned::to_owned);
+        let voice_connected_room = ws
+            .voice_ui
+            .active_or_failed_room_id()
+            .map(ToOwned::to_owned);
+        let voice_can_retry = matches!(voice_connection, VoiceConnectionState::Failed(_))
+            && ws.voice_ui.active_or_failed_room_id().is_some();
         let voice_participants = ws.voice_ui.participants.clone();
         let voice_local_speaking = ws.voice_ui.local_speaking;
+        let voice_local_muted = matches!(
+            voice_connection,
+            VoiceConnectionState::Connected { muted: true, .. }
+        );
+        let voice_local_deafened = matches!(
+            voice_connection,
+            VoiceConnectionState::Connected { deafened: true, .. }
+        );
         let voice_ping_ms = ws.voice_ui.ping_ms;
         let show_voice_stage = ws.voice_ui.show_voice_stage && voice_active;
         let show_audio_picker = ws.voice_ui.show_audio_picker && voice_active;
@@ -2583,44 +5054,129 @@ impl AstraWorkspaceView {
             .or_else(|| voice_connected_room.clone())
             .unwrap_or_default();
 
-        // Precompute channel metadata rows (including nested voice channel participants)
-        let channel_rows: Vec<SidebarChannelRow> = channels
-            .into_iter()
-            .map(|channel| {
-                let is_selected = channel.id == active_id
-                    || (channel.is_voice()
-                        && voice_connected_room.as_deref() == Some(channel.id.as_str()));
-                let unread = ws
-                    .snapshot
+        // Compute TopNavBar unread totals across Server vs DirectMessages tabs
+        let mut dm_unread_total = 0u32;
+        let mut server_unread_total = 0u32;
+        for ch in &ws.snapshot.channels {
+            let unread = ws.snapshot.unread_counts.get(&ch.id).copied().unwrap_or(0);
+            if ch.is_dm() || ch.is_saved() {
+                dm_unread_total = dm_unread_total.saturating_add(unread);
+            } else {
+                server_unread_total = server_unread_total.saturating_add(unread);
+            }
+        }
+
+        // Partition channels matching Electron Sidebar sections (Text, Voice, Groups, Saved, DMs)
+        let mut sidebar_source_channels: Vec<NexusChannel> = match nav_section {
+            NavSection::Server | NavSection::Suggestions | NavSection::Fixes => ws
+                .snapshot
+                .channels
+                .iter()
+                .filter(|c| !c.is_dm() && !c.is_saved())
+                .cloned()
+                .collect(),
+            NavSection::DirectMessages => ws
+                .snapshot
+                .channels
+                .iter()
+                .filter(|c| c.is_saved() || c.is_group())
+                .cloned()
+                .chain(ws.snapshot.sorted_dm_channels().into_iter().cloned())
+                .collect(),
+        };
+        if sidebar_source_channels.is_empty() {
+            sidebar_source_channels = channels;
+        }
+        let mut text_rows = Vec::new();
+        let mut voice_rows = Vec::new();
+        let mut group_rows = Vec::new();
+        let mut saved_rows = Vec::new();
+        let mut dm_rows = Vec::new();
+        for channel in sidebar_source_channels {
+            let unread = if channel.id == active_id {
+                0
+            } else {
+                ws.snapshot
                     .unread_counts
                     .get(&channel.id)
                     .copied()
-                    .unwrap_or(0);
-                let peer_online = if channel.is_dm() {
-                    ws.snapshot
-                        .dm_peer_id_for_channel(&channel.id)
-                        .map(|pid| ws.snapshot.is_user_online(&pid))
-                } else {
-                    None
-                };
-                let voice_peers = if channel.is_voice() {
-                    ws.snapshot
-                        .voice_states
-                        .get(&channel.id)
-                        .cloned()
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                SidebarChannelRow {
-                    channel,
-                    is_selected,
-                    unread,
-                    peer_online,
-                    voice_peers,
-                }
-            })
-            .collect();
+                    .unwrap_or(0)
+            };
+            let is_selected = channel.id == active_id
+                || (channel.is_voice()
+                    && voice_connected_room.as_deref() == Some(channel.id.as_str()));
+            let peer_online = if channel.is_dm() {
+                ws.snapshot
+                    .dm_peer_id_for_channel(&channel.id)
+                    .map(|pid| ws.snapshot.is_user_online(&pid))
+            } else {
+                None
+            };
+            let peer_avatar = if channel.is_dm() {
+                ws.snapshot.dm_peer_for_channel(&channel.id).map(|u| {
+                    let cached = lookup_cached_avatar(Some(u), &u.avatar, &avatar_cache_snapshot);
+                    let raw = u
+                        .custom_avatar_url
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&u.avatar)
+                        .to_string();
+                    (u.id.clone(), raw, cached)
+                })
+            } else {
+                None
+            };
+            let voice_peers = if channel.is_voice() {
+                ws.snapshot
+                    .voice_states
+                    .get(&channel.id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let row = SidebarChannelRow {
+                channel,
+                is_selected,
+                unread,
+                peer_online,
+                peer_avatar,
+                voice_peers,
+            };
+            if row.channel.is_dm() {
+                dm_rows.push(row);
+            } else if row.channel.is_saved() {
+                saved_rows.push(row);
+            } else if row.channel.is_group() {
+                group_rows.push(row);
+            } else if row.channel.is_voice() {
+                voice_rows.push(row);
+            } else {
+                text_rows.push(row);
+            }
+        }
+
+        // Snapshot deduplicated online members for rightBlock MembersList (Server tab)
+        let mut online_members: Vec<NexusUser> = Vec::new();
+        let mut seen_member_ids = HashSet::new();
+        for uid in &ws.snapshot.online_user_ids {
+            if seen_member_ids.insert(uid.clone())
+                && let Some(u) = ws.snapshot.users.get(uid)
+            {
+                online_members.push(u.clone());
+            }
+        }
+        if rt_connected
+            && let Some(ref cur) = current_user_opt
+            && seen_member_ids.insert(cur.id.clone())
+        {
+            online_members.push(cur.clone());
+        }
+        online_members.sort_by(|a, b| {
+            a.effective_display_name()
+                .to_lowercase()
+                .cmp(&b.effective_display_name().to_lowercase())
+        });
 
         let transport_color = if self.route_16k_capped {
             AstraTheme::accent_tspu_warn()
@@ -2628,706 +5184,121 @@ impl AstraWorkspaceView {
             AstraTheme::accent_e2ee()
         };
 
+        let has_profile_modal = ws.profile_modal.is_some();
+        let has_settings_modal = ws.settings_modal.open;
+        let has_admin_modal = ws.admin_modal.open;
+        let appearance_snapshot = ws.appearance.clone();
+
         div()
+            .relative()
             .flex()
             .size_full()
-            .bg(AstraTheme::bg_canvas())
+            .bg(AstraTheme::bg_abyss_gradient())
+            .p(px(10.0))
+            .gap(px(10.0))
             .text_color(AstraTheme::text_primary())
-            // 1. Far-left navigation rail
+            .child(render_wallpaper_layer(&appearance_snapshot, true))
+            // 1. Left Island (Sidebar, r=22px — no Discord server rail!)
+            .child(self.render_sidebar_island(
+                nav_section,
+                &server_title,
+                rt_connected,
+                transport_color,
+                &me_user_id,
+                &me_display_name,
+                &me_username,
+                &me_avatar_raw,
+                me_cached_avatar.clone(),
+                me_is_staff,
+                voice_active,
+                &voice_connection,
+                &voice_room_label,
+                voice_local_muted,
+                voice_local_deafened,
+                voice_local_speaking,
+                text_rows,
+                voice_rows,
+                group_rows,
+                saved_rows,
+                dm_rows,
+                cx,
+            ))
+            // 2. Center Island (Floating TopNavBar capsule + Seamless Chat Header + Timeline + Composer, r=22px)
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .w(px(76.0))
-                    .h_full()
-                    .bg(AstraTheme::bg_rail())
-                    .border_r_1()
-                    .border_color(AstraTheme::border_subtle())
-                    .py_3()
-                    .px_2()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .items_center()
-                            .child(
-                                div()
-                                    .size(px(44.0))
-                                    .rounded_xl()
-                                    .bg(AstraTheme::accent_primary())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_lg()
-                                    .child("✦"),
-                            )
-                            .child(
-                                div()
-                                    .id("nav-server")
-                                    .w(px(56.0))
-                                    .py_2()
-                                    .rounded_lg()
-                                    .cursor_pointer()
-                                    .bg(if nav_section == NavSection::Server {
-                                        AstraTheme::bg_active_item()
-                                    } else {
-                                        AstraTheme::bg_surface()
-                                    })
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                                            w.nav_section = NavSection::Server;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child("🛰️")
-                                    .child("Сервер"),
-                            )
-                            .child(
-                                div()
-                                    .id("nav-dms")
-                                    .w(px(56.0))
-                                    .py_2()
-                                    .rounded_lg()
-                                    .cursor_pointer()
-                                    .bg(if nav_section == NavSection::DirectMessages {
-                                        AstraTheme::bg_active_item()
-                                    } else {
-                                        AstraTheme::bg_surface()
-                                    })
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                                            w.nav_section = NavSection::DirectMessages;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child("💬")
-                                    .child("ЛС"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .id("btn-probe-18k")
-                                    .w(px(58.0))
-                                    .py_2()
-                                    .px_1()
-                                    .rounded_lg()
-                                    .cursor_pointer()
-                                    .bg(AstraTheme::bg_surface())
-                                    .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
-                                    .border_1()
-                                    .border_color(transport_color)
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_mirror_probe(cx);
-                                    }))
-                                    .child(if self.probe_in_flight { "⏳" } else { "📡" })
-                                    .child("18 КБ"),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-logout")
-                                    .w(px(58.0))
-                                    .py_2()
-                                    .px_1()
-                                    .rounded_lg()
-                                    .cursor_pointer()
-                                    .bg(AstraTheme::bg_surface())
-                                    .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
-                                    .border_1()
-                                    .border_color(AstraTheme::accent_danger())
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .text_xs()
-                                    .text_color(AstraTheme::accent_danger())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_logout(cx);
-                                    }))
-                                    .child("🚪")
-                                    .child("Выйти"),
-                            ),
-                    ),
-            )
-            // 2. Sidebar (Server channels / Live DMs with online indicators)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w(px(260.0))
-                    .h_full()
-                    .bg(AstraTheme::bg_sidebar())
-                    .border_r_1()
-                    .border_color(AstraTheme::border_subtle())
-                    .child(
-                        div()
-                            .px_4()
-                            .py_3()
-                            .border_b_1()
-                            .border_color(AstraTheme::border_subtle())
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(AstraTheme::text_primary())
-                                    .child(match nav_section {
-                                        NavSection::Server => server_title,
-                                        NavSection::DirectMessages => "Личные сообщения (ЛС)".into(),
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child(
-                                        div()
-                                            .text_color(if rt_connected {
-                                                AstraTheme::accent_e2ee()
-                                            } else {
-                                                AstraTheme::accent_tspu_warn()
-                                            })
-                                            .child(rt_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(AstraTheme::text_muted())
-                                            .child(me_label),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("channel-list-scroll")
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .p_2()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .children(channel_rows.into_iter().map(|row| {
-                                let SidebarChannelRow {
-                                    channel: ch,
-                                    is_selected,
-                                    unread,
-                                    peer_online,
-                                    voice_peers,
-                                } = row;
-                                let ch_id = ch.id.clone();
-                                    let is_voice = ch.is_voice();
-                                    let is_connected_voice = is_voice
-                                        && voice_connected_room.as_deref() == Some(ch.id.as_str());
-                                    let prefix = if ch.is_dm() {
-                                        "🔒"
-                                    } else if is_voice {
-                                        "🔊"
-                                    } else if ch.is_saved() {
-                                        "🔖"
-                                    } else if ch.is_group() {
-                                        "👥"
-                                    } else {
-                                        "#"
-                                    };
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("ch-{}", ch.id)))
-                                                .px_3()
-                                                .py_2()
-                                                .rounded_md()
-                                                .cursor_pointer()
-                                                .bg(if is_selected {
-                                                    AstraTheme::bg_active_item()
-                                                } else {
-                                                    AstraTheme::bg_sidebar()
-                                                })
-                                                .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if is_voice {
-                                                        this.join_voice_channel(
-                                                            ch_id.clone(),
-                                                            false,
-                                                            cx,
-                                                        );
-                                                    } else if let AppScreen::Workspace(ref mut w) =
-                                                        this.screen
-                                                    {
-                                                        w.voice_ui.show_voice_stage = false;
-                                                        let eng = w.engine.clone();
-                                                        let target = ch_id.clone();
-                                                        cx.global::<TokioBridge>().spawn(
-                                                            async move {
-                                                                eng.select_channel(&target).await;
-                                                            },
-                                                        );
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .text_sm()
-                                                        .text_color(if is_connected_voice {
-                                                            AstraTheme::accent_e2ee()
-                                                        } else if is_selected {
-                                                            AstraTheme::text_primary()
-                                                        } else {
-                                                            AstraTheme::text_secondary()
-                                                        })
-                                                        .when_some(peer_online, |el, online| {
-                                                            el.child(
-                                                                div()
-                                                                    .size(px(8.0))
-                                                                    .rounded_full()
-                                                                    .bg(if online {
-                                                                        AstraTheme::accent_e2ee()
-                                                                    } else {
-                                                                        AstraTheme::text_muted()
-                                                                    }),
-                                                            )
-                                                        })
-                                                        .child(prefix)
-                                                        .child(ch.name),
-                                                )
-                                                .when(is_connected_voice, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(AstraTheme::accent_e2ee())
-                                                            .child("LIVE"),
-                                                    )
-                                                })
-                                                .when(!is_voice && unread > 0, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .px_2()
-                                                            .py(px(1.0))
-                                                            .rounded_full()
-                                                            .bg(AstraTheme::accent_primary())
-                                                            .text_xs()
-                                                            .text_color(AstraTheme::text_primary())
-                                                            .child(unread.to_string()),
-                                                    )
-                                                }),
-                                        )
-                                        .when(!voice_peers.is_empty(), |col| {
-                                            col.child(
-                                                div()
-                                                    .pl_6()
-                                                    .pr_2()
-                                                    .pb_1()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(3.0))
-                                                    .children(voice_peers.into_iter().map(
-                                                        |peer| {
-                                                            let name =
-                                                                if peer.display_name.is_empty() {
-                                                                    peer.user_id
-                                                                } else {
-                                                                    peer.display_name
-                                                                };
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .text_xs()
-                                                                .text_color(if peer.is_speaking {
-                                                                    AstraTheme::accent_e2ee()
-                                                                } else {
-                                                                    AstraTheme::text_muted()
-                                                                })
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .gap_2()
-                                                                        .child(
-                                                                            div()
-                                                                                .size(px(7.0))
-                                                                                .rounded_full()
-                                                                                .bg(if peer
-                                                                                    .is_speaking
-                                                                                {
-                                                                                    AstraTheme::accent_e2ee()
-                                                                                } else {
-                                                                                    AstraTheme::border_subtle()
-                                                                                }),
-                                                                        )
-                                                                        .child(name),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .flex()
-                                                                        .gap_1()
-                                                                        .when(peer.is_muted, |x| {
-                                                                            x.child("🔇")
-                                                                        })
-                                                                        .when(
-                                                                            peer.has_screen,
-                                                                            |x| x.child("🖥️"),
-                                                                        )
-                                                                        .when(
-                                                                            peer.has_camera,
-                                                                            |x| x.child("📹"),
-                                                                        ),
-                                                                )
-                                                        },
-                                                    )),
-                                            )
-                                        })
-                                })
-                            ),
-                    )
-                    .child(
-                        div()
-                            .p_3()
-                            .border_t_1()
-                            .border_color(AstraTheme::border_subtle())
-                            .bg(AstraTheme::bg_rail())
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(transport_color)
-                                    .child(self.transport_badge.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(AstraTheme::text_muted())
-                                    .child(self.active_origin.clone()),
-                            ),
-                    ),
-            )
-            // 3. Main chat timeline + attachments + typing + composer
-            .child(
-                div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .min_w(px(400.0))
                     .h_full()
-                    // Header bar
-                    .child(
-                        div()
-                            .px_5()
-                            .py_3()
-                            .border_b_1()
-                            .border_color(AstraTheme::border_subtle())
-                            .bg(AstraTheme::bg_sidebar())
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .text_color(AstraTheme::text_primary())
-                                            .child(
-                                                active_ch
-                                                    .as_ref()
-                                                    .map(|c| c.name.clone())
-                                                    .unwrap_or_else(|| "Выберите канал".into()),
-                                            ),
-                                    )
-                                    .when(is_dm_active, |el| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(if dm_peer_online {
-                                                    AstraTheme::accent_e2ee()
-                                                } else {
-                                                    AstraTheme::text_muted()
-                                                })
-                                                .child(if dm_peer_online {
-                                                    "● В сети"
-                                                } else {
-                                                    "○ Не в сети"
-                                                }),
-                                        )
-                                    })
-                                    .when(is_dm_active && dm_peer_has_e2ee, |el| {
-                                        let (badge_text, badge_color) = match dm_safety_badge
-                                            .as_ref()
-                                        {
-                                            Some(info) if info.pin_status.key_changed => (
-                                                "⚠️ Ключ E2EE изменился!",
-                                                AstraTheme::accent_tspu_warn(),
-                                            ),
-                                            Some(info) if info.pin_status.verified => {
-                                                ("🔒✓ E2EE подтверждён", AstraTheme::accent_e2ee())
-                                            }
-                                            _ => ("🔒 E2EE • Проверить", AstraTheme::accent_e2ee()),
-                                        };
-                                        el.child(
-                                            div()
-                                                .id("btn-open-safety-number")
-                                                .px_2()
-                                                .py(px(2.0))
-                                                .rounded_md()
-                                                .cursor_pointer()
-                                                .bg(AstraTheme::bg_surface())
-                                                .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
-                                                .border_1()
-                                                .border_color(badge_color)
-                                                .text_xs()
-                                                .text_color(badge_color)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.open_safety_number_modal(cx);
-                                                }))
-                                                .child(badge_text),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(AstraTheme::text_secondary())
-                                            .child(self.status_banner.clone()),
-                                    )
-                                    .when(is_dm_active, |el| {
-                                        let ch_audio = active_id.clone();
-                                        let ch_video = active_id.clone();
-                                        let peer_audio = dm_peer_id.clone();
-                                        let peer_video = dm_peer_id.clone();
-                                        el.when_some(peer_audio, |row, pid| {
-                                            row.child(
-                                                div()
-                                                    .id("btn-dm-audio-call")
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .cursor_pointer()
-                                                    .bg(AstraTheme::bg_surface())
-                                                    .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
-                                                    .border_1()
-                                                    .border_color(AstraTheme::accent_e2ee())
-                                                    .text_xs()
-                                                    .text_color(AstraTheme::accent_e2ee())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        // Audio call MUST keep with_video = false
-                                                        this.start_dm_call(
-                                                            ch_audio.clone(),
-                                                            pid.clone(),
-                                                            false,
-                                                            cx,
-                                                        );
-                                                    }))
-                                                    .child("📞 Позвонить"),
-                                            )
-                                        })
-                                        .when_some(peer_video, |row, pid| {
-                                            row.child(
-                                                div()
-                                                    .id("btn-dm-video-call")
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .cursor_pointer()
-                                                    .bg(AstraTheme::bg_surface())
-                                                    .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
-                                                    .border_1()
-                                                    .border_color(AstraTheme::accent_primary())
-                                                    .text_xs()
-                                                    .text_color(AstraTheme::text_primary())
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.start_dm_call(
-                                                            ch_video.clone(),
-                                                            pid.clone(),
-                                                            true,
-                                                            cx,
-                                                        );
-                                                    }))
-                                                    .child("📹 Видео"),
-                                            )
-                                        })
-                                    })
-                                    .when(voice_active, |el| {
-                                        el.child(
-                                            div()
-                                                .id("btn-toggle-voice-stage")
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_md()
-                                                .cursor_pointer()
-                                                .bg(if show_voice_stage {
-                                                    AstraTheme::bg_active_item()
-                                                } else {
-                                                    AstraTheme::bg_surface()
-                                                })
-                                                .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
-                                                .border_1()
-                                                .border_color(AstraTheme::accent_e2ee())
-                                                .text_xs()
-                                                .text_color(AstraTheme::accent_e2ee())
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let AppScreen::Workspace(ref mut w) =
-                                                        this.screen
-                                                    {
-                                                        w.voice_ui.show_voice_stage =
-                                                            !w.voice_ui.show_voice_stage;
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child(if show_voice_stage {
-                                                    "💬 К чату"
-                                                } else {
-                                                    "🎙️ Голос"
-                                                }),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id("btn-toggle-fts-search")
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(if search_open {
-                                                AstraTheme::bg_active_item()
-                                            } else {
-                                                AstraTheme::bg_surface()
-                                            })
-                                            .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
-                                            .text_xs()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let AppScreen::Workspace(ref mut w) = this.screen
-                                                {
-                                                    w.search_open = !w.search_open;
-                                                    if !w.search_open {
-                                                        w.search_query.clear();
-                                                        w.search_results.clear();
-                                                    }
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .child("🔍 Поиск"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("btn-check-updates")
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(AstraTheme::bg_surface())
-                                            .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
-                                            .text_xs()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.trigger_check_updates(cx);
-                                            }))
-                                            .child(match &updater_state {
-                                                UpdaterUiState::Checking => "⏳ Обнов...",
-                                                UpdaterUiState::Available(_) => "⬆️ Есть обнов.!",
-                                                UpdaterUiState::Ready(_) => "✅ Готово",
-                                                _ => "⬆️ Обнов.",
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("btn-delta-sync")
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(AstraTheme::bg_surface())
-                                            .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
-                                            .text_xs()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let AppScreen::Workspace(ref w) = this.screen {
-                                                    let eng = w.engine.clone();
-                                                    let tx = cx.global::<TokioBridge>().sender();
-                                                    cx.global::<TokioBridge>().spawn(async move {
-                                                        match eng.sync_delta_now().await {
-                                                            Ok(n) => {
-                                                                let _ = tx
-                                                                    .send(DesktopCoreEvent::StatusNotice(format!(
-                                                                        "Дельта-синк: получено {n} сообщ."
-                                                                    )))
-                                                                    .await;
-                                                            }
-                                                            Err(e) => {
-                                                                let _ = tx
-                                                                    .send(DesktopCoreEvent::StatusNotice(format!(
-                                                                        "Ошибка синка: {e}"
-                                                                    )))
-                                                                    .await;
-                                                            }
-                                                        }
-                                                    });
-                                                }
-                                            }))
-                                            .child("🔄 Синхр."),
-                                    ),
-                            ),
-                    )
-                    // 3-Stage Anti-TSPU Auto-Updater banner (Available / Downloading / Verified SHA-256 Ready)
-                    .when(
-                        matches!(
-                            updater_state,
-                            UpdaterUiState::Available(_)
-                                | UpdaterUiState::Downloading { .. }
-                                | UpdaterUiState::Ready(_)
-                        ),
-                        |el| el.child(self.render_updater_banner(&updater_state, cx)),
-                    )
-                    // Local SQLite FTS5 Search bar + live hits dropdown
-                    .when(search_open, |el| {
-                        el.child(self.render_fts_search_panel(
-                            &search_query,
-                            search_all_channels,
-                            &search_results,
+                    .rounded(px(22.0))
+                    .bg(AstraTheme::glass_center_bg())
+                    .border_1()
+                    .border_color(AstraTheme::glass_center_contour())
+                    .shadow(AstraTheme::center_island_shadows())
+                    .overflow_hidden()
+                    .child(render_wallpaper_layer(&appearance_snapshot, false))
+                    // Floating TopNavBar capsule
+                    .child(self.render_top_nav_bar(
+                        nav_section,
+                        me_is_staff,
+                        dm_unread_total,
+                        server_unread_total,
+                        fb_user_unread,
+                        fb_dev_unread,
+                        voice_active,
+                        &voice_room_label,
+                        cx,
+                    ))
+                    .when(!is_feedback_section, |el| {
+                        el.child(self.render_chat_header(
+                            &active_id,
+                            active_ch.as_ref(),
+                            is_dm_active,
+                            dm_peer_user.as_ref(),
+                            dm_peer_id.as_deref(),
+                            dm_peer_online,
+                            dm_peer_cached_avatar,
+                            dm_peer_has_e2ee,
+                            dm_safety_badge.as_ref(),
+                            voice_active,
+                            show_voice_stage,
+                            search_open,
                             cx,
                         ))
-                    })
-                    // Pinned messages summary bar + expandable pins list
-                    .when(!show_voice_stage && !active_pins.is_empty(), |el| {
-                        el.child(self.render_pins_bar(&active_id, &active_pins, show_pins_panel, cx))
-                    })
-                    // E2EE Safety Number Verification Modal (6 emojis + 6x4 digits + e2ee_peer_pins)
-                    .when_some(safety_modal, |el, info| {
-                        el.child(self.render_safety_number_modal(&info, cx))
+                        // 3-Stage Anti-TSPU Auto-Updater banner (Available / Downloading / Verified SHA-256 Ready)
+                        .when(
+                            matches!(
+                                updater_state,
+                                UpdaterUiState::Available(_)
+                                    | UpdaterUiState::Downloading { .. }
+                                    | UpdaterUiState::Ready(_)
+                            ),
+                            |el| el.child(self.render_updater_banner(&updater_state, cx)),
+                        )
+                        // Local SQLite FTS5 Search bar + live hits dropdown
+                        .when(search_open, |el| {
+                            el.child(self.render_fts_search_panel(
+                                &search_query,
+                                search_all_channels,
+                                &search_results,
+                                cx,
+                            ))
+                        })
+                        // Pinned messages summary bar + expandable pins list
+                        .when(!show_voice_stage && !active_pins.is_empty(), |el| {
+                            el.child(self.render_pins_bar(
+                                &active_id,
+                                &active_pins,
+                                show_pins_panel,
+                                cx,
+                            ))
+                        })
+                        // E2EE Safety Number Verification Modal (6 emojis + 6x4 digits + e2ee_peer_pins)
+                        .when_some(safety_modal, |el, info| {
+                            el.child(self.render_safety_number_modal(&info, cx))
+                        })
                     })
                     // Incoming DM call banner
                     .when_some(incoming_call, |el, banner| {
@@ -3460,556 +5431,1193 @@ impl AstraWorkspaceView {
                                 ),
                         )
                     })
-                    // Center panel: either LiveKit Voice & Video Stage OR Scrollable Chat Timeline
-                    .when(show_voice_stage, |el| {
+                    // Feedback / Suggestions / Fixes full-center workspace view
+                    .when(is_feedback_section, |el| {
+                        let fb_mode = if nav_section == NavSection::Fixes && me_is_staff {
+                            FeedbackMode::Developer
+                        } else {
+                            FeedbackMode::User
+                        };
+                        if let AppScreen::Workspace(ref ws_ref) = self.screen {
+                            el.child(render_feedback_hub(ws_ref, fb_mode, false, cx))
+                        } else {
+                            el
+                        }
+                    })
+                    // Center panel: either Voice Stage OR Scrollable Chat Timeline
+                    .when(!is_feedback_section && show_voice_stage, |el| {
                         el.child(self.render_voice_stage(
                             &voice_room_label,
+                            &me_user_id,
                             &me_display_name,
+                            &me_avatar_raw,
+                            me_cached_avatar,
+                            &users_snapshot,
+                            &avatar_cache_snapshot,
                             &voice_connection,
                             voice_local_speaking,
+                            voice_ping_ms,
+                            voice_can_retry,
                             &voice_participants,
                             &video_frames,
                             cx,
                         ))
                     })
-                    // Scrollable message timeline (visible when not on full Voice Stage)
-                    .when(!show_voice_stage, |el| {
-                        el.child(
-                        div()
-                            .id("message-timeline-scroll")
-                            .track_scroll(&scroll_handle)
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .px_5()
-                            .py_4()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .when(has_more && !active_id.is_empty(), |el| {
-                                let target_ch = active_id.clone();
-                                el.child(
+                    // Scrollable message timeline (Discord-style borderless grouping + real avatars)
+                    .when(!is_feedback_section && !show_voice_stage, |el| {
+                        let mut timeline_nodes: Vec<gpui::AnyElement> =
+                            Vec::with_capacity(messages.len() + 8);
+                        for (idx, msg) in messages.iter().enumerate() {
+                            let prev_msg = idx.checked_sub(1).and_then(|p| messages.get(p));
+                            let curr_ymd = {
+                                let (y, m, d, _, _, _) = unix_ms_to_utc_ymdhms(msg.timestamp);
+                                (y, m, d)
+                            };
+                            let show_day_divider = match prev_msg {
+                                None => true,
+                                Some(prev) => {
+                                    let (py, pm, pd, _, _, _) =
+                                        unix_ms_to_utc_ymdhms(prev.timestamp);
+                                    (py, pm, pd) != curr_ymd
+                                }
+                            };
+                            if show_day_divider {
+                                timeline_nodes.push(
                                     div()
+                                        .w_full()
+                                        .px_5()
+                                        .py(px(10.0))
                                         .flex()
-                                        .justify_center()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(div().flex_1().h(px(1.0)).bg(AstraTheme::divider()))
                                         .child(
                                             div()
-                                                .id("btn-load-older")
-                                                .px_3()
-                                                .py_1()
+                                                .px(px(10.0))
+                                                .py(px(2.0))
                                                 .rounded_full()
-                                                .cursor_pointer()
-                                                .bg(AstraTheme::bg_surface())
-                                                .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
+                                                .bg(AstraTheme::glass_side_bg())
                                                 .border_1()
-                                                .border_color(AstraTheme::border_subtle())
-                                                .text_xs()
-                                                .text_color(AstraTheme::text_secondary())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let AppScreen::Workspace(ref w) = this.screen {
-                                                        let eng = w.engine.clone();
-                                                        let ch = target_ch.clone();
-                                                        cx.global::<TokioBridge>().spawn(async move {
-                                                            let _ = eng.load_older_messages(&ch).await;
-                                                        });
-                                                    }
-                                                }))
-                                                .child(if loading_older {
-                                                    "⏳ Загрузка истории..."
-                                                } else {
-                                                    "↑ Загрузить ранние сообщения"
-                                                }),
-                                        ),
-                                )
-                            })
-                            .children(messages.into_iter().map(|msg| {
-                                let badge = match msg.delivery_state {
-                                    Some(DeliveryState::Sending) => "⏳ отправка",
-                                    Some(DeliveryState::Queued) => "📦 outbox",
-                                    Some(DeliveryState::Failed) => "⚠️ повтор...",
-                                    None => "✓",
-                                };
-                                let body_text = msg.display_text().to_string();
-                                let is_e2ee = msg.is_e2ee();
-                                let is_vo = msg.is_view_once();
-                                let author = if msg.display_name.is_empty() {
-                                    msg.user_id.clone()
-                                } else {
-                                    msg.display_name.clone()
-                                };
-                                let avatar = if msg.avatar.is_empty() {
-                                    "💬".to_string()
-                                } else {
-                                    msg.avatar.clone()
-                                };
-                                let att_pair = primary_attachment_and_meta(&msg);
-                                let is_highlighted = highlighted_message_id.as_deref()
-                                    == Some(msg.id.as_str());
-                                let is_pinned = pinned_id_set.contains(&msg.id);
-                                let msg_id_for_actions = msg.id.clone();
-                                let msg_ch_for_actions = msg.channel_id.clone();
-                                let msg_ts = msg.timestamp;
-                                let reply_info = msg.reply_to.clone();
-                                let poll_opt = msg.poll.clone();
-                                let reactions_map = msg.reactions.clone().unwrap_or_default();
-                                let author_for_reply = author.clone();
-                                let snippet_for_reply: String =
-                                    body_text.chars().take(90).collect();
-
-                                div()
-                                    .p_3()
-                                    .rounded_xl()
-                                    .bg(if is_highlighted {
-                                        AstraTheme::bg_active_item()
-                                    } else {
-                                        AstraTheme::bg_surface()
-                                    })
-                                    .border_1()
-                                    .border_color(if is_highlighted {
-                                        AstraTheme::accent_primary()
-                                    } else {
-                                        AstraTheme::border_subtle()
-                                    })
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .when_some(reply_info, |card, r| {
-                                        card.child(
-                                            div()
-                                                .px_2()
-                                                .py_1()
-                                                .rounded_md()
-                                                .bg(AstraTheme::bg_rail())
-                                                .border_l_2()
-                                                .border_color(AstraTheme::accent_primary())
-                                                .text_xs()
-                                                .text_color(AstraTheme::text_secondary())
-                                                .child(format!(
-                                                    "↩ {}: {}",
-                                                    r.author_name, r.snippet
-                                                )),
+                                                .border_color(AstraTheme::divider())
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(AstraTheme::text_muted())
+                                                .child(format_day_divider(msg.timestamp, now_ms)),
                                         )
-                                    })
-                                    .child(
+                                        .child(div().flex_1().h(px(1.0)).bg(AstraTheme::divider()))
+                                        .into_any_element(),
+                                );
+                            }
+
+                            let is_grouped = should_group_message(prev_msg, msg);
+                            let delivery_badge = match msg.delivery_state {
+                                Some(DeliveryState::Sending) => {
+                                    Some(("⏳ отправка", AstraTheme::text_muted()))
+                                }
+                                Some(DeliveryState::Queued) => {
+                                    Some(("📦 в очереди", AstraTheme::warn_text()))
+                                }
+                                Some(DeliveryState::Failed) => {
+                                    Some(("⚠️ ошибка", AstraTheme::danger_text()))
+                                }
+                                None => None,
+                            };
+                            let body_text = msg.display_text().to_string();
+                            let is_e2ee = msg.is_e2ee();
+                            let is_vo = msg.is_view_once();
+                            let is_edited = msg.edited_at.is_some();
+                            let author_user = users_snapshot.get(&msg.user_id);
+                            let author = if !msg.display_name.is_empty() {
+                                msg.display_name.clone()
+                            } else if let Some(u) = author_user {
+                                u.effective_display_name().to_string()
+                            } else {
+                                msg.user_id.clone()
+                            };
+                            let effective_avatar_raw = author_user
+                                .and_then(|u| {
+                                    u.custom_avatar_url
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| {
+                                            (!u.avatar.trim().is_empty()).then_some(u.avatar.as_str())
+                                        })
+                                })
+                                .unwrap_or(msg.avatar.as_str())
+                                .to_string();
+                            let author_cached_avatar =
+                                lookup_cached_avatar(author_user, &msg.avatar, &avatar_cache_snapshot);
+                            let effective_role = if !msg.role.trim().is_empty() {
+                                msg.role.as_str()
+                            } else {
+                                author_user.map(|u| u.role.as_str()).unwrap_or("")
+                            };
+                            let effective_hide_role = msg
+                                .hide_role_badge
+                                .or_else(|| author_user.and_then(|u| u.hide_role_badge))
+                                .unwrap_or(false);
+                            let effective_custom_title = msg
+                                .custom_title
+                                .as_deref()
+                                .or_else(|| author_user.and_then(|u| u.custom_title.as_deref()));
+                            let effective_custom_title_color =
+                                msg.custom_title_color.as_deref().or_else(|| {
+                                    author_user.and_then(|u| u.custom_title_color.as_deref())
+                                });
+                            let target_profile_user = author_user.cloned().unwrap_or_else(|| NexusUser {
+                                id: msg.user_id.clone(),
+                                username: msg
+                                    .username
+                                    .clone()
+                                    .unwrap_or_else(|| msg.user_id.clone()),
+                                display_name: author.clone(),
+                                avatar: effective_avatar_raw.clone(),
+                                role: effective_role.to_string(),
+                                custom_title: effective_custom_title.map(ToOwned::to_owned),
+                                custom_title_color: effective_custom_title_color
+                                    .map(ToOwned::to_owned),
+                                hide_role_badge: Some(effective_hide_role),
+                                ..Default::default()
+                            });
+                            let target_prof_av = target_profile_user.clone();
+                            let target_prof_name = target_profile_user;
+                            let author_online = online_ids_snapshot.contains(&msg.user_id)
+                                || msg.user_id == me_user_id;
+
+                            let att_pair = primary_attachment_and_meta(msg);
+                            let is_highlighted =
+                                highlighted_message_id.as_deref() == Some(msg.id.as_str());
+                            let is_pinned = pinned_id_set.contains(&msg.id);
+                            let msg_id_for_actions = msg.id.clone();
+                            let msg_ch_for_actions = msg.channel_id.clone();
+                            let msg_ts = msg.timestamp;
+                            let reply_info = msg.reply_to.clone();
+                            let forwarded_info = msg.forwarded_from.clone();
+                            let call_info = msg.call_info.clone();
+                            let poll_opt = msg.poll.clone();
+                            let game_opt = msg.game.clone();
+                            let transcript_opt = msg.transcript.clone();
+                            let reactions_map = msg.reactions.clone().unwrap_or_default();
+                            let author_for_reply = author.clone();
+                            let snippet_for_reply: String = body_text.chars().take(90).collect();
+
+                            let group_key =
+                                SharedString::from(format!("msg-grp-{idx}-{}", msg.id));
+                            let row_id = SharedString::from(format!("msg-row-{idx}-{}", msg.id));
+                            let gutter_ts_id =
+                                SharedString::from(format!("msg-ts-{idx}-{}", msg.id));
+                            let hover_bar_id =
+                                SharedString::from(format!("msg-actions-{idx}-{}", msg.id));
+                            let header_ts_text = format_header_timestamp(msg.timestamp, now_ms);
+                            let short_hhmm = format_short_hhmm(msg.timestamp);
+
+                            let left_gutter: gpui::AnyElement = if is_grouped {
+                                div()
+                                    .id(gutter_ts_id)
+                                    .w(px(40.0))
+                                    .flex_shrink_0()
+                                    .pt(px(3.0))
+                                    .opacity(0.0)
+                                    .group_hover(group_key.clone(), |s| s.opacity(1.0))
+                                    .flex()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .text_color(AstraTheme::text_muted())
+                                    .child(short_hhmm)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id(SharedString::from(format!("msg-av-{idx}-{}", msg.id)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_user_profile(target_prof_av.clone(), cx);
+                                    }))
+                                    .child(render_nexus_avatar(
+                                        40.0,
+                                        &msg.user_id,
+                                        &effective_avatar_raw,
+                                        &author,
+                                        author_cached_avatar,
+                                        false,
+                                        author_online,
+                                        false,
+                                    ))
+                                    .into_any_element()
+                            };
+
+                            let quick_emojis = ["👍", "❤️", "🔥", "😂"];
+                            let reply_msg_id = msg_id_for_actions.clone();
+                            let reply_author = author_for_reply.clone();
+                            let reply_snippet = snippet_for_reply.clone();
+                            let pin_ch = msg_ch_for_actions.clone();
+                            let pin_mid = msg_id_for_actions.clone();
+                            let pin_author = author_for_reply.clone();
+                            let pin_preview = snippet_for_reply.clone();
+
+                            let hover_actions_bar = div()
+                                .id(hover_bar_id)
+                                .flex_shrink_0()
+                                .self_start()
+                                .opacity(0.0)
+                                .group_hover(group_key.clone(), |s| s.opacity(1.0))
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(10.0))
+                                .bg(AstraTheme::glass_modal_bg())
+                                .border_1()
+                                .border_color(AstraTheme::glass_contour())
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .children(quick_emojis.into_iter().enumerate().map(
+                                    |(q_idx, emoji)| {
+                                        let ch_c = msg_ch_for_actions.clone();
+                                        let mid_c = msg_id_for_actions.clone();
+                                        let em_str = emoji.to_string();
+                                        let qid = SharedString::from(format!(
+                                            "qreact-{idx}-{}-{q_idx}",
+                                            msg_id_for_actions
+                                        ));
                                         div()
+                                            .id(qid)
+                                            .px(px(5.0))
+                                            .py(px(2.0))
+                                            .rounded(px(6.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                            .text_xs()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let AppScreen::Workspace(ref w) = this.screen {
+                                                    let eng = w.engine.clone();
+                                                    let c = ch_c.clone();
+                                                    let m = mid_c.clone();
+                                                    let e = em_str.clone();
+                                                    cx.global::<TokioBridge>().spawn(async move {
+                                                        eng.toggle_reaction(&c, &m, &e, true).await;
+                                                    });
+                                                }
+                                            }))
+                                            .child(emoji)
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "btn-reply-{idx}-{}",
+                                            reply_msg_id
+                                        )))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .text_xs()
+                                        .text_color(AstraTheme::text_secondary())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let AppScreen::Workspace(ref mut w) = this.screen {
+                                                w.replying_to = Some(ReplyToInfo {
+                                                    id: Some(reply_msg_id.clone()),
+                                                    author_name: reply_author.clone(),
+                                                    snippet: reply_snippet.clone(),
+                                                });
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child("↩"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "btn-pin-{idx}-{}",
+                                            pin_mid
+                                        )))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .when(is_pinned, |el| el.bg(AstraTheme::pill_idle()))
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .text_xs()
+                                        .text_color(if is_pinned {
+                                            AstraTheme::accent_tspu_warn()
+                                        } else {
+                                            AstraTheme::text_secondary()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let AppScreen::Workspace(ref w) = this.screen {
+                                                let eng = w.engine.clone();
+                                                let c = pin_ch.clone();
+                                                let m = pin_mid.clone();
+                                                let a = pin_author.clone();
+                                                let p = pin_preview.clone();
+                                                let next_pin = !is_pinned;
+                                                cx.global::<TokioBridge>().spawn(async move {
+                                                    eng.toggle_pin_message(
+                                                        &c, &m, next_pin, a, p, msg_ts,
+                                                    )
+                                                    .await;
+                                                });
+                                            }
+                                        }))
+                                        .child("📌"),
+                                );
+
+                            let mut sorted_reactions: Vec<(String, Vec<String>)> =
+                                reactions_map.into_iter().collect();
+                            sorted_reactions.sort_by(|a, b| a.0.cmp(&b.0));
+
+                            let mut main_col = div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .when_some(forwarded_info, |col, fwd| {
+                                    let fwd_label = if let Some(ref ch_name) = fwd.channel_name {
+                                        format!("↪ Переслано от {} • #{ch_name}", fwd.author_name)
+                                    } else {
+                                        format!("↪ Переслано от {}", fwd.author_name)
+                                    };
+                                    col.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(AstraTheme::text_muted())
+                                            .child(fwd_label),
+                                    )
+                                })
+                                .when_some(reply_info, |col, r| {
+                                    col.child(
+                                        div()
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(8.0))
+                                            .bg(AstraTheme::reply_card_bg())
+                                            .border_l_2()
+                                            .border_color(AstraTheme::reply_card_border())
                                             .flex()
                                             .items_center()
-                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .min_w_0()
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(avatar)
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .text_color(AstraTheme::text_primary())
-                                                            .child(author),
-                                                    )
-                                                    .when(is_e2ee, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(AstraTheme::accent_e2ee())
-                                                                .child("🔒 E2EE"),
-                                                        )
-                                                    })
-                                                    .when(is_vo, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(
-                                                                    AstraTheme::accent_tspu_warn(),
-                                                                )
-                                                                .child("🔥 View-Once"),
-                                                        )
-                                                    }),
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(AstraTheme::accent_primary_light())
+                                                    .child(format!("↩ {}", r.author_name)),
                                             )
                                             .child(
                                                 div()
-                                                    .text_xs()
-                                                    .text_color(AstraTheme::text_muted())
-                                                    .child(badge),
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_size(AstraTheme::scaled_px(12.0))
+                                                    .text_color(AstraTheme::text_secondary())
+                                                    .child(r.snippet),
                                             ),
                                     )
-                                    .when(!body_text.is_empty(), |el| {
+                                });
+
+                            if !is_grouped {
+                                let mut header_line = div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "msg-author-{idx}-{}",
+                                                msg.id
+                                            )))
+                                            .cursor_pointer()
+                                            .hover(|s| s.underline())
+                                            .text_size(AstraTheme::scaled_px(14.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if is_staff_role(effective_role) {
+                                                AstraTheme::accent_staff()
+                                            } else {
+                                                AstraTheme::text_primary()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_user_profile(
+                                                    target_prof_name.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(author),
+                                    );
+                                if let Some(role_badge) = render_role_badge(
+                                    effective_role,
+                                    effective_hide_role,
+                                    RoleBadgeVariant::Bordered,
+                                ) {
+                                    header_line = header_line.child(role_badge);
+                                }
+                                if let Some(title_badge) = render_custom_title_badge(
+                                    effective_custom_title,
+                                    effective_custom_title_color,
+                                ) {
+                                    header_line = header_line.child(title_badge);
+                                }
+                                header_line = header_line
+                                    .child(
+                                        div()
+                                            .text_size(AstraTheme::scaled_px(11.0))
+                                            .text_color(AstraTheme::text_muted())
+                                            .child(header_ts_text),
+                                    )
+                                    .when(is_e2ee, |el| {
                                         el.child(
                                             div()
-                                                .text_sm()
-                                                .text_color(AstraTheme::text_primary())
-                                                .child(body_text),
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(AstraTheme::emerald_soft_bg())
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(AstraTheme::emerald_text())
+                                                .child("🔒 E2EE"),
                                         )
                                     })
-                                    .when_some(att_pair, |el, (att, meta)| {
-                                        let cache_key = attachment_cache_key(&msg.id, &att.url);
-                                        let cached_img = image_cache_snapshot.get(&cache_key).cloned();
-                                        let is_img_loading = images_loading_snapshot.contains(&cache_key);
-                                        let display_name = meta
-                                            .as_ref()
-                                            .map(|m| m.name.clone())
-                                            .or_else(|| att.file_name.clone())
-                                            .unwrap_or_else(|| "Вложение".into());
-                                        let size_str = att
-                                            .size
-                                            .map(format_bytes)
-                                            .unwrap_or_default();
-                                        let is_enc = meta.is_some() || att.encrypted.unwrap_or(false);
-                                        let dl_id = SharedString::from(format!("dl-{}", msg.id));
-
+                                    .when(is_vo, |el| {
                                         el.child(
                                             div()
-                                                .p_2()
-                                                .rounded_lg()
-                                                .bg(AstraTheme::bg_rail())
-                                                .border_1()
-                                                .border_color(AstraTheme::border_subtle())
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(AstraTheme::warn_soft_bg())
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(AstraTheme::accent_view_once())
+                                                .child("🔥 View-Once"),
+                                        )
+                                    })
+                                    .when(is_pinned, |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(AstraTheme::accent_tspu_warn())
+                                                .child("📌"),
+                                        )
+                                    })
+                                    .when(is_edited, |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(AstraTheme::text_muted())
+                                                .child("(ред.)"),
+                                        )
+                                    })
+                                    .when_some(delivery_badge, |el, (label, color)| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(color)
+                                                .child(label),
+                                        )
+                                    });
+                                main_col = main_col.child(header_line);
+                            }
+
+                            if let Some(ci) = call_info {
+                                let is_bad_call = matches!(
+                                    ci.status.as_str(),
+                                    "missed" | "declined" | "rejected"
+                                ) || ci.failed_connect == Some(true);
+                                let call_icon = if ci.with_video { "📹" } else { "📞" };
+                                let call_title = match ci.status.as_str() {
+                                    "missed" => "Пропущенный звонок",
+                                    "declined" | "rejected" => "Звонок отклонён",
+                                    "ended" | "completed" => {
+                                        if ci.with_video {
+                                            "Видеозвонок завершён"
+                                        } else {
+                                            "Аудиозвонок завершён"
+                                        }
+                                    }
+                                    _ => {
+                                        if ci.with_video {
+                                            "Видеозвонок"
+                                        } else {
+                                            "Аудиозвонок"
+                                        }
+                                    }
+                                };
+                                let call_sub = if ci.duration_sec > 0 {
+                                    format!(
+                                        "Длительность: {:02}:{:02}",
+                                        ci.duration_sec / 60,
+                                        ci.duration_sec % 60
+                                    )
+                                } else if ci.failed_connect == Some(true) {
+                                    "Не удалось установить соединение".to_string()
+                                } else if !ci.caller_name.is_empty() {
+                                    format!("Инициатор: {}", ci.caller_name)
+                                } else {
+                                    "Голосовой вызов DM".to_string()
+                                };
+                                main_col = main_col.child(
+                                    div()
+                                        .max_w(px(320.0))
+                                        .px_3()
+                                        .py(px(8.0))
+                                        .rounded(px(12.0))
+                                        .bg(AstraTheme::glass_side_bg())
+                                        .border_1()
+                                        .border_color(if is_bad_call {
+                                            AstraTheme::accent_danger()
+                                        } else {
+                                            AstraTheme::card_border()
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .size(px(32.0))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(if is_bad_call {
+                                                    AstraTheme::danger_soft_bg()
+                                                } else {
+                                                    AstraTheme::emerald_soft_bg()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_sm()
+                                                .child(call_icon),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
                                                 .flex()
                                                 .flex_col()
-                                                .gap_2()
-                                                .when_some(cached_img, |card, arc_img| {
-                                                    card.child(
-                                                        img(ImageSource::Image(arc_img))
-                                                            .max_w(px(320.0))
-                                                            .max_h(px(240.0))
-                                                            .rounded_lg(),
-                                                    )
-                                                })
-                                                .when(is_img_loading, |card| {
-                                                    card.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(AstraTheme::text_muted())
-                                                            .child("⏳ Загрузка / расшифровка изображения..."),
-                                                    )
-                                                })
                                                 .child(
                                                     div()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(if is_bad_call {
+                                                            AstraTheme::danger_text()
+                                                        } else {
+                                                            AstraTheme::text_primary()
+                                                        })
+                                                        .child(call_title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(AstraTheme::text_secondary())
+                                                        .child(call_sub),
+                                                ),
+                                        ),
+                                );
+                            } else if !body_text.is_empty()
+                                && !should_suppress_structured_body_text(
+                                    &body_text,
+                                    poll_opt.as_ref(),
+                                    game_opt.is_some(),
+                                )
+                            {
+                                main_col = main_col.child(
+                                    div()
+                                        .text_size(AstraTheme::scaled_px(14.5))
+                                        .text_color(AstraTheme::text_light())
+                                        .child(body_text),
+                                );
+                            }
+
+                            if is_grouped && (is_edited || delivery_badge.is_some()) {
+                                main_col = main_col.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .when(is_edited, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(AstraTheme::text_muted())
+                                                    .child("(ред.)"),
+                                            )
+                                        })
+                                        .when_some(delivery_badge, |el, (label, color)| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(color)
+                                                    .child(label),
+                                            )
+                                        }),
+                                );
+                            }
+
+                            if let Some((att, meta)) = att_pair {
+                                let cache_key = attachment_cache_key(&msg.id, &att.url);
+                                let cached_img = image_cache_snapshot.get(&cache_key).cloned();
+                                let is_img_loading = images_loading_snapshot.contains(&cache_key);
+                                let is_img_failed = images_failed_snapshot.contains(&cache_key);
+                                let display_name = meta
+                                    .as_ref()
+                                    .map(|m| m.name.clone())
+                                    .or_else(|| att.file_name.clone())
+                                    .unwrap_or_else(|| "Вложение".into());
+                                let size_str = att.size.map(format_bytes).unwrap_or_default();
+                                let is_enc = meta.is_some() || att.encrypted.unwrap_or(false);
+                                let dl_id = SharedString::from(format!("dl-{idx}-{}", msg.id));
+                                let retry_id =
+                                    SharedString::from(format!("img-retry-{idx}-{}", msg.id));
+                                let retry_key = cache_key.clone();
+                                let retry_att = att.clone();
+                                let retry_meta = meta.clone();
+                                let effective_mime_att = meta
+                                    .as_ref()
+                                    .map(|m| m.mime.as_str())
+                                    .or(att.file_type.as_deref())
+                                    .unwrap_or("");
+                                let effective_name_att = meta
+                                    .as_ref()
+                                    .map(|m| m.name.as_str())
+                                    .or(att.file_name.as_deref())
+                                    .unwrap_or(&att.url);
+                                let is_video_note = !is_vo
+                                    && !att.url.is_empty()
+                                    && is_video_note_attachment(&att, meta.as_ref());
+                                let is_voice_note = !is_vo
+                                    && !is_video_note
+                                    && !att.url.is_empty()
+                                    && is_voice_note_attachment(&att, meta.as_ref());
+                                let is_previewable_media = !is_vo
+                                    && !is_video_note
+                                    && !is_voice_note
+                                    && !att.url.is_empty()
+                                    && image_format_from_mime_or_name(
+                                        effective_mime_att,
+                                        effective_name_att,
+                                    )
+                                    .is_some();
+                                let known_dims = meta
+                                    .as_ref()
+                                    .and_then(|m| m.w)
+                                    .or(att.width)
+                                    .is_some_and(|w| w > 0)
+                                    && meta
+                                        .as_ref()
+                                        .and_then(|m| m.h)
+                                        .or(att.height)
+                                        .is_some_and(|h| h > 0);
+                                let (box_w, box_h) = compute_media_preview_box(
+                                    meta.as_ref().and_then(|m| m.w).or(att.width),
+                                    meta.as_ref().and_then(|m| m.h).or(att.height),
+                                );
+
+                                if is_video_note {
+                                    main_col = main_col.child(render_video_note_player(
+                                        &media_notes_snap,
+                                        &cache_key,
+                                        idx,
+                                        &msg.id,
+                                        &att,
+                                        meta.as_ref(),
+                                        is_enc,
+                                        cx,
+                                    ));
+                                } else if is_voice_note {
+                                    main_col = main_col.child(render_voice_note_player(
+                                        &media_notes_snap,
+                                        &cache_key,
+                                        idx,
+                                        &msg.id,
+                                        &att,
+                                        meta.as_ref(),
+                                        transcript_opt.as_deref(),
+                                        is_enc,
+                                        cx,
+                                    ));
+                                } else if is_previewable_media {
+                                    let media_group =
+                                        SharedString::from(format!("media-grp-{idx}-{}", msg.id));
+                                    let dl_att = att.clone();
+                                    let dl_meta = meta.clone();
+                                    let slot: gpui::AnyElement = if let Some(arc_img) = cached_img {
+                                        img(ImageSource::Image(arc_img))
+                                            .w(px(box_w))
+                                            .h(px(box_h))
+                                            .object_fit(if known_dims {
+                                                ObjectFit::Cover
+                                            } else {
+                                                ObjectFit::Contain
+                                            })
+                                            .rounded(px(14.0))
+                                            .with_loading(move || {
+                                                div()
+                                                    .w(px(box_w))
+                                                    .h(px(box_h))
+                                                    .rounded(px(14.0))
+                                                    .bg(AstraTheme::input_recessed())
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .text_color(AstraTheme::text_muted())
+                                                    .child("⏳ Декодирование...")
+                                                    .into_any_element()
+                                            })
+                                            .with_fallback(move || {
+                                                div()
+                                                    .w(px(box_w))
+                                                    .h(px(box_h))
+                                                    .rounded(px(14.0))
+                                                    .bg(AstraTheme::danger_soft_bg())
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .text_color(AstraTheme::danger_text())
+                                                    .child("⚠️ Не удалось декодировать")
+                                                    .into_any_element()
+                                            })
+                                            .into_any_element()
+                                    } else if is_img_loading {
+                                        div()
+                                            .w(px(box_w))
+                                            .h(px(box_h))
+                                            .rounded(px(14.0))
+                                            .bg(AstraTheme::input_recessed())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .text_color(AstraTheme::text_muted())
+                                            .child("⏳ Загрузка GIF / фото...")
+                                            .into_any_element()
+                                    } else if is_img_failed {
+                                        div()
+                                            .w(px(box_w))
+                                            .h(px(box_h))
+                                            .rounded(px(14.0))
+                                            .bg(AstraTheme::danger_soft_bg())
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(AstraTheme::danger_text())
+                                                    .child("⚠️ Превью не загрузилось"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(retry_id)
+                                                    .px_3()
+                                                    .py(px(4.0))
+                                                    .rounded(px(8.0))
+                                                    .cursor_pointer()
+                                                    .bg(AstraTheme::pill_idle())
+                                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(AstraTheme::text_primary())
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.retry_image_preview(
+                                                                retry_key.clone(),
+                                                                retry_att.clone(),
+                                                                retry_meta.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("↻ Повторить"),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .w(px(box_w))
+                                            .h(px(box_h))
+                                            .rounded(px(14.0))
+                                            .bg(AstraTheme::input_recessed())
+                                            .into_any_element()
+                                    };
+
+                                    main_col = main_col.child(
+                                        div()
+                                            .relative()
+                                            .group(media_group.clone())
+                                            .w(px(box_w))
+                                            .h(px(box_h))
+                                            .rounded(px(14.0))
+                                            .overflow_hidden()
+                                            .bg(AstraTheme::input_recessed())
+                                            .border_1()
+                                            .border_color(AstraTheme::divider())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(slot)
+                                            .when(is_enc, |card| {
+                                                card.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(8.0))
+                                                        .left(px(8.0))
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded_full()
+                                                        .bg(rgba(0x0b0916b8))
+                                                        .text_size(px(10.0))
+                                                        .text_color(AstraTheme::emerald_text())
+                                                        .child("🔐"),
+                                                )
+                                            })
+                                            .when(!att.url.is_empty(), |card| {
+                                                card.child(
+                                                    div()
+                                                        .id(dl_id)
+                                                        .absolute()
+                                                        .top(px(8.0))
+                                                        .right(px(8.0))
+                                                        .size(px(28.0))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(rgba(0x0b0916b8))
+                                                        .border_1()
+                                                        .border_color(rgba(0xffffff2e))
+                                                        .hover(|s| s.bg(AstraTheme::accent_primary()))
                                                         .flex()
                                                         .items_center()
-                                                        .justify_between()
-                                                        .gap_3()
-                                                        .child(
+                                                        .justify_center()
+                                                        .text_xs()
+                                                        .text_color(AstraTheme::text_primary())
+                                                        .opacity(0.0)
+                                                        .group_hover(media_group, |s| {
+                                                            s.opacity(1.0)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.trigger_download_attachment(
+                                                                    dl_att.clone(),
+                                                                    dl_meta.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("⬇"),
+                                                )
+                                            }),
+                                    );
+                                } else {
+                                    main_col = main_col.child(
+                                        div()
+                                            .max_w(px(364.0))
+                                            .p(px(8.0))
+                                            .rounded(px(12.0))
+                                            .bg(AstraTheme::glass_side_bg())
+                                            .border_1()
+                                            .border_color(AstraTheme::card_border())
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .text_xs()
+                                                    .text_color(AstraTheme::text_secondary())
+                                                    .child(div().flex_shrink_0().child(if is_enc {
+                                                        "🔐"
+                                                    } else {
+                                                        "📎"
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .child(display_name),
+                                                    )
+                                                    .when(!size_str.is_empty(), |x| {
+                                                        x.child(
                                                             div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap_2()
-                                                                .text_xs()
-                                                                .text_color(AstraTheme::text_secondary())
-                                                                .child(if is_enc { "🔐" } else { "📎" })
-                                                                .child(display_name)
-                                                                .when(!size_str.is_empty(), |x| {
-                                                                    x.child(
-                                                                        div()
-                                                                            .text_color(
-                                                                                AstraTheme::text_muted(),
-                                                                            )
-                                                                            .child(format!("({size_str})")),
-                                                                    )
-                                                                }),
+                                                                .flex_shrink_0()
+                                                                .text_color(
+                                                                    AstraTheme::text_muted(),
+                                                                )
+                                                                .child(format!("({size_str})")),
                                                         )
-                                                        .when(!att.url.is_empty() && !is_vo, |row| {
-                                                            row.child(
-                                                                div()
-                                                                    .id(dl_id)
-                                                                    .px_2()
-                                                                    .py_1()
-                                                                    .rounded_md()
-                                                                    .cursor_pointer()
-                                                                    .bg(AstraTheme::bg_surface())
-                                                                    .hover(|s| {
-                                                                        s.bg(AstraTheme::bg_surface_hover())
-                                                                    })
-                                                                    .text_xs()
-                                                                    .text_color(
-                                                                        AstraTheme::text_primary(),
-                                                                    )
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            this.trigger_download_attachment(
-                                                                                att.clone(),
-                                                                                meta.clone(),
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    ))
-                                                                    .child("⬇ Скачать"),
-                                                            )
-                                                        }),
-                                                 ),
-                                         )
-                                     })
-                                     // Poll card (display + interactive voting)
-                                     .when_some(poll_opt, |card, poll| {
-                                         card.child(self.render_poll_card(
-                                             &msg_ch_for_actions,
-                                             &msg_id_for_actions,
-                                             &poll,
-                                             &me_user_id,
-                                             cx,
-                                         ))
-                                     })
-                                     // Existing reactions + quick reaction / reply / pin action bar
-                                     .child({
-                                         let mut sorted_reactions: Vec<(String, Vec<String>)> =
-                                             reactions_map.into_iter().collect();
-                                         sorted_reactions.sort_by(|a, b| a.0.cmp(&b.0));
-                                         let quick_emojis = ["👍", "❤️", "🔥", "😂", "👀"];
-                                         let reply_msg_id = msg_id_for_actions.clone();
-                                         let reply_author = author_for_reply.clone();
-                                         let reply_snippet = snippet_for_reply.clone();
-                                         let pin_ch = msg_ch_for_actions.clone();
-                                         let pin_mid = msg_id_for_actions.clone();
-                                         let pin_author = author_for_reply.clone();
-                                         let pin_preview = snippet_for_reply.clone();
+                                                    }),
+                                            )
+                                            .when(!att.url.is_empty() && !is_vo, |row| {
+                                                row.child(
+                                                    div()
+                                                        .id(dl_id)
+                                                        .flex_shrink_0()
+                                                        .px_2()
+                                                        .py(px(3.0))
+                                                        .rounded(px(7.0))
+                                                        .cursor_pointer()
+                                                        .bg(AstraTheme::pill_idle())
+                                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(AstraTheme::text_primary())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.trigger_download_attachment(
+                                                                    att.clone(),
+                                                                    meta.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("⬇ Скачать"),
+                                                )
+                                            }),
+                                    );
+                                }
+                            }
 
-                                         div()
-                                             .flex()
-                                             .flex_wrap()
-                                             .items_center()
-                                             .justify_between()
-                                             .gap_2()
-                                             .pt_1()
-                                             .child(
-                                                 div()
-                                                     .flex()
-                                                     .flex_wrap()
-                                                     .items_center()
-                                                     .gap_1()
-                                                     .children(sorted_reactions.into_iter().enumerate().map(
-                                                         |(r_idx, (emoji, users))| {
-                                                             let reacted_by_me = users
-                                                                 .iter()
-                                                                 .any(|u| u == &me_user_id);
-                                                             let count = users.len();
-                                                             let ch_c = msg_ch_for_actions.clone();
-                                                             let mid_c = msg_id_for_actions.clone();
-                                                             let em_c = emoji.clone();
-                                                             let chip_id = SharedString::from(format!(
-                                                                 "react-{}-{r_idx}",
-                                                                 msg_id_for_actions
-                                                             ));
-                                                             div()
-                                                                 .id(chip_id)
-                                                                 .px_2()
-                                                                 .py(px(1.0))
-                                                                 .rounded_full()
-                                                                 .cursor_pointer()
-                                                                 .bg(if reacted_by_me {
-                                                                     AstraTheme::bg_active_item()
-                                                                 } else {
-                                                                     AstraTheme::bg_rail()
-                                                                 })
-                                                                 .border_1()
-                                                                 .border_color(if reacted_by_me {
-                                                                     AstraTheme::accent_primary()
-                                                                 } else {
-                                                                     AstraTheme::border_subtle()
-                                                                 })
-                                                                 .text_xs()
-                                                                 .on_click(cx.listener(
-                                                                     move |this, _, _, cx| {
-                                                                         if let AppScreen::Workspace(
-                                                                             ref w,
-                                                                         ) = this.screen
-                                                                         {
-                                                                             let eng =
-                                                                                 w.engine.clone();
-                                                                             let c = ch_c.clone();
-                                                                             let m = mid_c.clone();
-                                                                             let e = em_c.clone();
-                                                                             let add =
-                                                                                 !reacted_by_me;
-                                                                             cx.global::<TokioBridge>()
-                                                                                 .spawn(async move {
-                                                                                     eng.toggle_reaction(
-                                                                                         &c, &m, &e, add,
-                                                                                     )
-                                                                                     .await;
-                                                                                 });
-                                                                         }
-                                                                     },
-                                                                 ))
-                                                                 .child(format!("{emoji} {count}"))
-                                                         },
-                                                     )),
-                                             )
-                                             .child(
-                                                 div()
-                                                     .flex()
-                                                     .items_center()
-                                                     .gap_1()
-                                                     .children(quick_emojis.into_iter().enumerate().map(
-                                                         |(q_idx, emoji)| {
-                                                             let ch_c = msg_ch_for_actions.clone();
-                                                             let mid_c = msg_id_for_actions.clone();
-                                                             let em_str = emoji.to_string();
-                                                             let qid = SharedString::from(format!(
-                                                                 "qreact-{}-{q_idx}",
-                                                                 msg_id_for_actions
-                                                             ));
-                                                             div()
-                                                                 .id(qid)
-                                                                 .px_1()
-                                                                 .py(px(1.0))
-                                                                 .rounded_md()
-                                                                 .cursor_pointer()
-                                                                 .hover(|s| {
-                                                                     s.bg(AstraTheme::bg_surface_hover())
-                                                                 })
-                                                                 .text_xs()
-                                                                 .on_click(cx.listener(
-                                                                     move |this, _, _, cx| {
-                                                                         if let AppScreen::Workspace(
-                                                                             ref w,
-                                                                         ) = this.screen
-                                                                         {
-                                                                             let eng =
-                                                                                 w.engine.clone();
-                                                                             let c = ch_c.clone();
-                                                                             let m = mid_c.clone();
-                                                                             let e = em_str.clone();
-                                                                             cx.global::<TokioBridge>()
-                                                                                 .spawn(async move {
-                                                                                     eng.toggle_reaction(
-                                                                                         &c, &m, &e, true,
-                                                                                     )
-                                                                                     .await;
-                                                                                 });
-                                                                         }
-                                                                     },
-                                                                 ))
-                                                                 .child(emoji)
-                                                         },
-                                                     ))
-                                                     .child(
-                                                         div()
-                                                             .id(SharedString::from(format!(
-                                                                 "btn-reply-{}",
-                                                                 reply_msg_id
-                                                             )))
-                                                             .px_2()
-                                                             .py(px(1.0))
-                                                             .rounded_md()
-                                                             .cursor_pointer()
-                                                             .bg(AstraTheme::bg_rail())
-                                                             .hover(|s| {
-                                                                 s.bg(AstraTheme::bg_surface_hover())
-                                                             })
-                                                             .text_xs()
-                                                             .text_color(AstraTheme::text_secondary())
-                                                             .on_click(cx.listener(
-                                                                 move |this, _, _, cx| {
-                                                                     if let AppScreen::Workspace(
-                                                                         ref mut w,
-                                                                     ) = this.screen
-                                                                     {
-                                                                         w.replying_to =
-                                                                             Some(ReplyToInfo {
-                                                                                 id: Some(
-                                                                                     reply_msg_id
-                                                                                         .clone(),
-                                                                                 ),
-                                                                                 author_name:
-                                                                                     reply_author
-                                                                                         .clone(),
-                                                                                 snippet:
-                                                                                     reply_snippet
-                                                                                         .clone(),
-                                                                             });
-                                                                         cx.notify();
-                                                                     }
-                                                                 },
-                                                             ))
-                                                             .child("↩"),
-                                                     )
-                                                     .child(
-                                                         div()
-                                                             .id(SharedString::from(format!(
-                                                                 "btn-pin-{}",
-                                                                 pin_mid
-                                                             )))
-                                                             .px_2()
-                                                             .py(px(1.0))
-                                                             .rounded_md()
-                                                             .cursor_pointer()
-                                                             .bg(if is_pinned {
-                                                                 AstraTheme::bg_active_item()
-                                                             } else {
-                                                                 AstraTheme::bg_rail()
-                                                             })
-                                                             .hover(|s| {
-                                                                 s.bg(AstraTheme::bg_surface_hover())
-                                                             })
-                                                             .text_xs()
-                                                             .text_color(if is_pinned {
-                                                                 AstraTheme::accent_tspu_warn()
-                                                             } else {
-                                                                 AstraTheme::text_secondary()
-                                                             })
-                                                             .on_click(cx.listener(
-                                                                 move |this, _, _, cx| {
-                                                                     if let AppScreen::Workspace(
-                                                                         ref w,
-                                                                     ) = this.screen
-                                                                     {
-                                                                         let eng = w.engine.clone();
-                                                                         let c = pin_ch.clone();
-                                                                         let m = pin_mid.clone();
-                                                                         let a = pin_author.clone();
-                                                                         let p =
-                                                                             pin_preview.clone();
-                                                                         let next_pin = !is_pinned;
-                                                                         cx.global::<TokioBridge>()
-                                                                             .spawn(async move {
-                                                                                 eng.toggle_pin_message(
-                                                                                     &c, &m,
-                                                                                     next_pin, a, p,
-                                                                                     msg_ts,
-                                                                                 )
-                                                                                 .await;
-                                                                             });
-                                                                     }
-                                                                 },
-                                                             ))
-                                                             .child("📌"),
-                                                     ),
-                                             )
-                                     })
-                             })),
-                     )
+                            if let Some(poll) = poll_opt {
+                                main_col = main_col.child(self.render_poll_card(
+                                    &msg_ch_for_actions,
+                                    &msg_id_for_actions,
+                                    &poll,
+                                    &me_user_id,
+                                    cx,
+                                ));
+                            }
+
+                            if let Some(game) = game_opt
+                                && (game.kind.eq_ignore_ascii_case("ttt")
+                                    || (game.kind.is_empty() && game.board.len() == 9))
+                            {
+                                main_col = main_col.child(render_tic_tac_toe_card(
+                                    &msg_ch_for_actions,
+                                    &msg_id_for_actions,
+                                    &game,
+                                    &me_user_id,
+                                    cx,
+                                ));
+                            }
+
+                            if !sorted_reactions.is_empty() {
+                                main_col = main_col.child(
+                                    div()
+                                        .pt(px(2.0))
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .children(sorted_reactions.into_iter().enumerate().map(
+                                            |(r_idx, (emoji, users))| {
+                                                let reacted_by_me =
+                                                    users.iter().any(|u| u == &me_user_id);
+                                                let count = users.len();
+                                                let ch_c = msg_ch_for_actions.clone();
+                                                let mid_c = msg_id_for_actions.clone();
+                                                let em_c = emoji.clone();
+                                                let chip_id = SharedString::from(format!(
+                                                    "react-{idx}-{}-{r_idx}",
+                                                    msg_id_for_actions
+                                                ));
+                                                div()
+                                                    .id(chip_id)
+                                                    .h(px(24.0))
+                                                    .px_2()
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(if reacted_by_me {
+                                                        AstraTheme::reaction_mine_bg()
+                                                    } else {
+                                                        AstraTheme::reaction_bg()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if reacted_by_me {
+                                                        AstraTheme::reaction_mine_border()
+                                                    } else {
+                                                        AstraTheme::reaction_border()
+                                                    })
+                                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(12.0))
+                                                    .text_color(if reacted_by_me {
+                                                        AstraTheme::reaction_mine_text()
+                                                    } else {
+                                                        AstraTheme::text_light()
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let AppScreen::Workspace(ref w) =
+                                                            this.screen
+                                                        {
+                                                            let eng = w.engine.clone();
+                                                            let c = ch_c.clone();
+                                                            let m = mid_c.clone();
+                                                            let e = em_c.clone();
+                                                            let add = !reacted_by_me;
+                                                            cx.global::<TokioBridge>().spawn(
+                                                                async move {
+                                                                    eng.toggle_reaction(
+                                                                        &c, &m, &e, add,
+                                                                    )
+                                                                    .await;
+                                                                },
+                                                            );
+                                                        }
+                                                    }))
+                                                    .child(format!("{emoji} {count}"))
+                                            },
+                                        )),
+                                );
+                            }
+
+                            let mut row_div = div()
+                                .id(row_id)
+                                .group(group_key)
+                                .w_full()
+                                .px_5()
+                                .py(px(if is_grouped { 2.5 } else { 4.5 }))
+                                .when(!is_grouped && idx > 0, |r| r.mt(px(10.0)))
+                                .hover(|s| s.bg(AstraTheme::hover_message()))
+                                .flex()
+                                .items_start()
+                                .gap(px(14.0));
+
+                            if is_highlighted {
+                                row_div = row_div
+                                    .bg(AstraTheme::highlight_msg_bg())
+                                    .border_l_2()
+                                    .border_color(AstraTheme::highlight_msg_border());
+                            }
+
+                            timeline_nodes.push(
+                                row_div
+                                    .child(left_gutter)
+                                    .child(main_col)
+                                    .child(hover_actions_bar)
+                                    .into_any_element(),
+                            );
+                        }
+
+                        el.child(
+                            div()
+                                .id("message-timeline-scroll")
+                                .track_scroll(&scroll_handle)
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .py_3()
+                                .flex()
+                                .flex_col()
+                                .when(has_more && !active_id.is_empty(), |el| {
+                                    let target_ch = active_id.clone();
+                                    el.child(
+                                        div()
+                                            .pb_3()
+                                            .flex()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .id("btn-load-older")
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(AstraTheme::pill_idle())
+                                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                    .border_1()
+                                                    .border_color(AstraTheme::glass_contour())
+                                                    .text_xs()
+                                                    .text_color(AstraTheme::text_secondary())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let AppScreen::Workspace(ref w) =
+                                                            this.screen
+                                                        {
+                                                            let eng = w.engine.clone();
+                                                            let ch = target_ch.clone();
+                                                            cx.global::<TokioBridge>().spawn(
+                                                                async move {
+                                                                    let _ = eng
+                                                                        .load_older_messages(&ch)
+                                                                        .await;
+                                                                },
+                                                            );
+                                                        }
+                                                    }))
+                                                    .child(if loading_older {
+                                                        "⏳ Загрузка истории..."
+                                                    } else {
+                                                        "↑ Загрузить ранние сообщения"
+                                                    }),
+                                            ),
+                                    )
+                                })
+                                .children(timeline_nodes),
+                        )
                     })
                     // Reply preview chip right above composer
-                    .when(!show_voice_stage, |el| {
+                    .when(!is_feedback_section && !show_voice_stage, |el| {
                         el.when_some(replying_to, |el, r| {
                             el.child(
                                 div()
-                                    .px_5()
-                                    .py_2()
-                                    .bg(AstraTheme::bg_rail())
-                                    .border_t_1()
-                                    .border_color(AstraTheme::accent_primary())
+                                    .mx_4()
+                                    .mb_1()
+                                    .px_3()
+                                    .py(px(7.0))
+                                    .rounded(px(12.0))
+                                    .bg(AstraTheme::glass_bar_bg())
+                                    .border_1()
+                                    .border_color(AstraTheme::glass_bar_contour())
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap_2()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(AstraTheme::text_secondary())
-                                            .child(format!(
-                                                "↩ Ответ для {}: {}",
-                                                r.author_name, r.snippet
-                                            )),
+                                            .min_w_0()
+                                            .flex_1()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .w(px(3.0))
+                                                    .h(px(16.0))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(AstraTheme::accent_primary()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(AstraTheme::text_secondary())
+                                                    .child(format!(
+                                                        "↩ Ответ для {}: {}",
+                                                        r.author_name, r.snippet
+                                                    )),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .id("btn-cancel-reply")
+                                            .flex_shrink_0()
                                             .px_2()
-                                            .py(px(2.0))
-                                            .rounded_md()
+                                            .py(px(3.0))
+                                            .rounded(px(8.0))
                                             .cursor_pointer()
-                                            .bg(AstraTheme::bg_surface())
+                                            .bg(AstraTheme::danger_soft_bg())
+                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
                                             .text_xs()
-                                            .text_color(AstraTheme::accent_danger())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::danger_text())
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let AppScreen::Workspace(ref mut w) =
                                                     this.screen
@@ -4023,8 +6631,8 @@ impl AstraWorkspaceView {
                             )
                         })
                     })
-                     // Live typing indicator bar
-                    .when(!show_voice_stage && !typing_names.is_empty(), |el| {
+                    // Live typing indicator bar
+                    .when(!is_feedback_section && !show_voice_stage && !typing_names.is_empty(), |el| {
                         let text = if typing_names.len() == 1 {
                             format!("{} печатает...", typing_names[0])
                         } else {
@@ -4034,138 +6642,210 @@ impl AstraWorkspaceView {
                             div()
                                 .px_5()
                                 .py_1()
-                                .bg(AstraTheme::bg_canvas())
                                 .text_xs()
-                                .text_color(AstraTheme::accent_e2ee())
+                                .text_color(AstraTheme::accent_primary_light())
                                 .child(text),
                         )
                     })
                     // Pending attachment preview chip
-                    .when(!show_voice_stage, |el| {
+                    .when(!is_feedback_section && !show_voice_stage, |el| {
                         el.when_some(pending_att_info, |el, (fname, fsize)| {
-                        el.child(
-                            div()
-                                .px_5()
-                                .py_2()
-                                .bg(AstraTheme::bg_rail())
-                                .border_t_1()
-                                .border_color(AstraTheme::border_subtle())
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(AstraTheme::text_primary())
-                                        .child(format!(
-                                            "📎 Готово к отправке: {fname} ({})",
-                                            format_bytes(fsize)
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-clear-pending-att")
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(AstraTheme::bg_surface())
-                                        .text_xs()
-                                        .text_color(AstraTheme::accent_danger())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let AppScreen::Workspace(ref mut w) = this.screen {
-                                                w.pending_attachment = None;
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child("✕ Отменить"),
-                                ),
-                        )
-                    })
-                    })
-                    // Composer footer (hidden while inspecting Voice Stage)
-                    .when(!show_voice_stage, |el| {
-                        el.child(
-                        div()
-                            .px_5()
-                            .py_3()
-                            .border_t_1()
-                            .border_color(AstraTheme::border_subtle())
-                            .bg(AstraTheme::bg_sidebar())
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
+                            el.child(
                                 div()
-                                    .id("btn-attach-file")
+                                    .mx_4()
+                                    .mb_1()
+                                    .px_3()
+                                    .py(px(7.0))
+                                    .rounded(px(12.0))
+                                    .bg(AstraTheme::glass_bar_bg())
+                                    .border_1()
+                                    .border_color(AstraTheme::glass_bar_contour())
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(AstraTheme::text_primary())
+                                            .child(format!(
+                                                "Файл: {fname} ({})",
+                                                format_bytes(fsize)
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-clear-pending-att")
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py(px(3.0))
+                                            .rounded(px(8.0))
+                                            .cursor_pointer()
+                                            .bg(AstraTheme::danger_soft_bg())
+                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::danger_text())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Workspace(ref mut w) =
+                                                    this.screen
+                                                {
+                                                    w.pending_attachment = None;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child("✕ Отменить"),
+                                    ),
+                            )
+                        })
+                    })
+                    // Floating barsAndInput Composer capsule (r=22px, DESIGN_SPEC.md)
+                    .when(!is_feedback_section && !show_voice_stage, |el| {
+                        el.child(div().px_4().pb_3().pt_1().child(
+                            if let Some(ref rec_snap) = media_notes_snap.recording_bar {
+                                render_voice_recording_bar(rec_snap, cx)
+                            } else {
+                                div()
+                                    .rounded(px(22.0))
+                                    .bg(AstraTheme::glass_bar_bg())
+                                    .border_1()
+                                    .border_color(AstraTheme::glass_bar_contour())
                                     .px_3()
                                     .py_2()
-                                    .rounded_lg()
-                                    .cursor_pointer()
-                                    .bg(AstraTheme::bg_surface())
-                                    .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
-                                    .border_1()
-                                    .border_color(AstraTheme::border_subtle())
-                                    .text_sm()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_pick_attachment(cx);
-                                    }))
-                                    .child(if uploading_att { "⏳" } else { "📎" }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .px_4()
-                                    .py_2()
-                                    .rounded_lg()
-                                    .bg(AstraTheme::bg_surface())
-                                    .border_1()
-                                    .border_color(AstraTheme::accent_primary())
-                                    .text_sm()
-                                    .text_color(if composer_text.is_empty() {
-                                        AstraTheme::text_muted()
-                                    } else {
-                                        AstraTheme::text_primary()
-                                    })
-                                    .child(if composer_text.is_empty() {
-                                        if is_dm_active && dm_peer_has_e2ee {
-                                            "🔒 Зашифрованное сообщение (Enter — отправить)...".to_string()
-                                        } else {
-                                            "Напишите сообщение (Enter — отправить)...".to_string()
-                                        }
-                                    } else {
-                                        format!("{composer_text}▌")
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-send-msg")
-                                    .px_4()
-                                    .py_2()
-                                    .rounded_lg()
-                                    .cursor_pointer()
-                                    .bg(AstraTheme::accent_primary())
-                                    .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
-                                    .text_sm()
-                                    .text_color(AstraTheme::text_primary())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_workspace_composer(cx);
-                                    }))
-                                    .child(if uploading_att {
-                                        "Загрузка..."
-                                    } else {
-                                        "Отправить"
-                                    }),
-                            ),
-                        )
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("btn-attach-file")
+                                            .size(px(32.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(AstraTheme::pill_idle())
+                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                            .border_1()
+                                            .border_color(AstraTheme::divider())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(18.0))
+                                            .line_height(px(18.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::text_light())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.trigger_pick_attachment(cx);
+                                            }))
+                                            .child(if uploading_att { "…" } else { "+" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .px_3()
+                                            .py(px(7.0))
+                                            .rounded(px(14.0))
+                                            .bg(AstraTheme::input_recessed())
+                                            .border_1()
+                                            .border_color(AstraTheme::divider())
+                                            .text_size(AstraTheme::scaled_px(14.0))
+                                            .text_color(if composer_text.is_empty() {
+                                                AstraTheme::text_muted()
+                                            } else {
+                                                AstraTheme::text_primary()
+                                            })
+                                            .child(if composer_text.is_empty() {
+                                                if is_dm_active && dm_peer_has_e2ee {
+                                                    "🔒 Зашифрованное сообщение (Enter — отправить)...".to_string()
+                                                } else {
+                                                    "Напишите сообщение (Enter — отправить)...".to_string()
+                                                }
+                                            } else {
+                                                format!("{composer_text}▌")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-send-msg")
+                                            .flex_shrink_0()
+                                            .h(px(32.0))
+                                            .px_4()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(AstraTheme::accent_primary())
+                                            .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                                            .shadow(AstraTheme::active_tab_glow())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(AstraTheme::text_primary())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.submit_workspace_composer(cx);
+                                            }))
+                                            .child(if uploading_att {
+                                                "Загрузка..."
+                                            } else {
+                                                "Отправить"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-record-voice")
+                                            .size(px(32.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(AstraTheme::pill_idle())
+                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                            .border_1()
+                                            .border_color(AstraTheme::divider())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_sm()
+                                            .text_color(AstraTheme::text_primary())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.start_voice_note_recording(cx);
+                                            }))
+                                            .child("🎙"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-record-video-note")
+                                            .size(px(32.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(AstraTheme::pill_idle())
+                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                            .border_1()
+                                            .border_color(AstraTheme::divider())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_sm()
+                                            .text_color(AstraTheme::text_primary())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_video_note_modal(cx);
+                                            }))
+                                            .child("🎥"),
+                                    )
+                            },
+                        ))
                     })
-                    // Pinned bottom LiveKit Voice Control Bar + Audio Device & WGC Screen Pickers
+                    // Pinned bottom Voice Control Bar + Audio Device & WGC Screen Pickers
                     .when(voice_active, |el| {
                         el.child(self.render_voice_control_bar(
                             &voice_room_label,
                             &voice_connection,
                             voice_local_speaking,
                             voice_ping_ms,
+                            voice_can_retry,
                             ptt_mode,
                             ptt_active,
                             show_audio_picker,
@@ -4178,18 +6858,1634 @@ impl AstraWorkspaceView {
                         ))
                     }),
             )
+            // 3. Right Island (MembersList, r=22px — visible on Server tab matching DESIGN_SPEC.md)
+            .when(nav_section == NavSection::Server, |el| {
+                el.child(self.render_members_island(
+                    &me_user_id,
+                    &online_members,
+                    &avatar_cache_snapshot,
+                    cx,
+                ))
+            })
+            .when(
+                has_profile_modal
+                    || has_settings_modal
+                    || has_admin_modal
+                    || media_notes_snap.video_note_modal_open,
+                |el| {
+                    let mut res = el;
+                    if let AppScreen::Workspace(ref ws_ref) = self.screen {
+                        if ws_ref.settings_modal.open {
+                            res = res.child(render_settings_modal(self, ws_ref, cx));
+                        }
+                        if ws_ref.admin_modal.open {
+                            res = res.child(render_admin_modal(self, ws_ref, cx));
+                        }
+                        if let Some(ref pm) = ws_ref.profile_modal {
+                            res = res.child(render_profile_modal(ws_ref, pm, now_ms, cx));
+                        }
+                    }
+                    if media_notes_snap.video_note_modal_open {
+                        res = res.child(render_video_note_modal(&media_notes_snap, cx));
+                    }
+                    res
+                },
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_sidebar_island(
+        &self,
+        nav_section: NavSection,
+        server_title: &str,
+        rt_connected: bool,
+        transport_color: gpui::Rgba,
+        me_user_id: &str,
+        me_display_name: &str,
+        me_username: &str,
+        me_avatar_raw: &str,
+        me_cached_avatar: Option<Arc<Image>>,
+        me_is_staff: bool,
+        voice_active: bool,
+        voice_connection: &VoiceConnectionState,
+        voice_room_label: &str,
+        voice_local_muted: bool,
+        voice_local_deafened: bool,
+        voice_local_speaking: bool,
+        text_rows: Vec<SidebarChannelRow>,
+        voice_rows: Vec<SidebarChannelRow>,
+        group_rows: Vec<SidebarChannelRow>,
+        saved_rows: Vec<SidebarChannelRow>,
+        dm_rows: Vec<SidebarChannelRow>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let header_title = match nav_section {
+            NavSection::Server => server_title.to_string(),
+            NavSection::DirectMessages => "Личные сообщения".to_string(),
+            NavSection::Suggestions => "Предложка".to_string(),
+            NavSection::Fixes => "Исправления".to_string(),
+        };
+        let voice_is_connected = matches!(voice_connection, VoiceConnectionState::Connected { .. });
+        let (voice_badge_dot, voice_badge_color, voice_badge_label, voice_leave_label) =
+            match voice_connection {
+                VoiceConnectionState::Connecting { .. } => (
+                    AstraTheme::accent_tspu_warn(),
+                    AstraTheme::warn_text(),
+                    "⏳ Подключение...",
+                    "Отм.",
+                ),
+                VoiceConnectionState::Failed(_) => (
+                    AstraTheme::accent_danger(),
+                    AstraTheme::danger_text(),
+                    "Ошибка подключения",
+                    "Скрыть",
+                ),
+                VoiceConnectionState::Connected { .. } => (
+                    AstraTheme::online(),
+                    AstraTheme::online(),
+                    "🔊 В эфире",
+                    "Откл.",
+                ),
+                VoiceConnectionState::Disconnected => (
+                    AstraTheme::text_muted(),
+                    AstraTheme::text_muted(),
+                    "Отключено",
+                    "Откл.",
+                ),
+            };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(266.0))
+            .h_full()
+            .rounded(px(22.0))
+            .bg(AstraTheme::glass_side_bg())
+            .border_1()
+            .border_color(AstraTheme::glass_contour())
+            .shadow(AstraTheme::island_shadows())
+            .overflow_hidden()
+            // Top Sidebar Header
+            .child(
+                div()
+                    .px_3()
+                    .py(px(14.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .size(px(32.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(10.0))
+                                    .bg(AstraTheme::brand_badge_bg())
+                                    .shadow(AstraTheme::active_channel_glow())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_sm()
+                                    .child(match nav_section {
+                                        NavSection::Server => "⚡",
+                                        NavSection::DirectMessages => "💬",
+                                        NavSection::Suggestions => "💡",
+                                        NavSection::Fixes => "🛠️",
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(AstraTheme::text_primary())
+                                            .child(header_title),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(if rt_connected {
+                                                        AstraTheme::online()
+                                                    } else {
+                                                        AstraTheme::accent_tspu_warn()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(9.0))
+                                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                                    .text_color(if rt_connected {
+                                                        AstraTheme::online()
+                                                    } else {
+                                                        AstraTheme::warn_text()
+                                                    })
+                                                    .child(if rt_connected {
+                                                        "ПОДКЛЮЧЕНО"
+                                                    } else {
+                                                        "ОФФЛАЙН-КЭШ"
+                                                    }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("btn-probe-18k")
+                            .flex_shrink_0()
+                            .h(px(26.0))
+                            .px_2()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .bg(AstraTheme::pill_idle())
+                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                            .border_1()
+                            .border_color(transport_color)
+                            .flex()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(transport_color)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_mirror_probe(cx);
+                            }))
+                            .child(if self.probe_in_flight {
+                                "⏳ 18КБ"
+                            } else {
+                                "📡 18КБ"
+                            }),
+                    ),
+            )
+            // Scrollable Navigation Sections
+            .child({
+                let nav_list = div()
+                    .id("channel-list-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0));
+                match nav_section {
+                    NavSection::Server | NavSection::Suggestions | NavSection::Fixes => nav_list
+                        .when(!text_rows.is_empty(), |col| {
+                            col.child(self.render_sidebar_section(
+                                "ТЕКСТОВЫЕ КАНАЛЫ",
+                                AstraTheme::text_muted(),
+                                text_rows,
+                                cx,
+                            ))
+                        })
+                        .when(!voice_rows.is_empty(), |col| {
+                            col.child(self.render_sidebar_section(
+                                "ГОЛОСОВЫЕ КАНАЛЫ",
+                                rgba(0xa855f7d9),
+                                voice_rows,
+                                cx,
+                            ))
+                        })
+                        .when(!group_rows.is_empty(), |col| {
+                            col.child(self.render_sidebar_section(
+                                "ПРИВАТНЫЕ ГРУППЫ",
+                                rgba(0x38bdf8d9),
+                                group_rows,
+                                cx,
+                            ))
+                        }),
+                    NavSection::DirectMessages => nav_list
+                        .when(!saved_rows.is_empty(), |col| {
+                            col.child(self.render_sidebar_section(
+                                "ИЗБРАННОЕ",
+                                AstraTheme::warn_text(),
+                                saved_rows,
+                                cx,
+                            ))
+                        })
+                        .when(!group_rows.is_empty(), |col| {
+                            col.child(self.render_sidebar_section(
+                                "ГРУППЫ",
+                                AstraTheme::accent_info(),
+                                group_rows,
+                                cx,
+                            ))
+                        })
+                        .child(self.render_sidebar_section(
+                            "ПРЯМЫЕ СООБЩЕНИЯ",
+                            AstraTheme::text_muted(),
+                            dm_rows,
+                            cx,
+                        )),
+                }
+            })
+            // Bottom Active Voice Card (Sidebar.tsx:1110-1140)
+            .when(voice_active, |el| {
+                el.child(
+                    div()
+                        .mx_2()
+                        .mb_2()
+                        .rounded(px(12.0))
+                        .bg(AstraTheme::glass_bar_bg())
+                        .border_1()
+                        .border_color(AstraTheme::voice_mini_border())
+                        .px_3()
+                        .py_2()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("btn-sidebar-voice-jump")
+                                .min_w_0()
+                                .flex_1()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.voice_ui.show_voice_stage = true;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .size(px(7.0))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(voice_badge_dot),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(voice_badge_color)
+                                                .child(voice_badge_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .mt(px(2.0))
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(AstraTheme::text_secondary())
+                                        .child(voice_room_label.to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("btn-sidebar-voice-leave")
+                                .flex_shrink_0()
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(rgba(0xef444466))
+                                .bg(AstraTheme::danger_soft_bg())
+                                .hover(|s| s.bg(AstraTheme::accent_danger()))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::danger_text())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.leave_voice_channel(cx);
+                                }))
+                                .child(voice_leave_label),
+                        ),
+                )
+            })
+            // Mini User Profile Bar (Sidebar.tsx:1143-1228)
+            .child(
+                div()
+                    .mx_2()
+                    .mb_2()
+                    .rounded(px(14.0))
+                    .bg(AstraTheme::mini_profile_bg())
+                    .border_1()
+                    .border_color(rgba(0xffffff0f))
+                    .px(px(9.0))
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("btn-mini-profile-self")
+                            .min_w_0()
+                            .flex_1()
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(AstraTheme::hover_row()))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let cur = if let AppScreen::Workspace(ref w) = this.screen {
+                                    w.snapshot.current_user.clone()
+                                } else {
+                                    None
+                                };
+                                if let Some(u) = cur {
+                                    this.open_user_profile(u, cx);
+                                }
+                            }))
+                            .child(render_nexus_avatar(
+                                36.0,
+                                me_user_id,
+                                me_avatar_raw,
+                                me_display_name,
+                                me_cached_avatar,
+                                false,
+                                true,
+                                voice_local_speaking && !voice_local_muted,
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(AstraTheme::text_primary())
+                                            .child(me_display_name.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(AstraTheme::text_secondary())
+                                            .child(format!("@{me_username}")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .when(voice_is_connected, |row| {
+                                row.child(
+                                    div()
+                                        .id("btn-mini-mute")
+                                        .size(px(24.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .bg(if voice_local_muted {
+                                            AstraTheme::danger_soft_bg()
+                                        } else {
+                                            AstraTheme::pill_idle()
+                                        })
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(if voice_local_muted {
+                                            AstraTheme::accent_danger()
+                                        } else if voice_local_speaking {
+                                            AstraTheme::online()
+                                        } else {
+                                            AstraTheme::text_secondary()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_voice_mute(cx);
+                                        }))
+                                        .child(if voice_local_muted { "🔇" } else { "🎙️" }),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-mini-deafen")
+                                        .size(px(24.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .bg(if voice_local_deafened {
+                                            AstraTheme::danger_soft_bg()
+                                        } else {
+                                            AstraTheme::pill_idle()
+                                        })
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(if voice_local_deafened {
+                                            AstraTheme::accent_danger()
+                                        } else {
+                                            AstraTheme::text_secondary()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_voice_deafen(cx);
+                                        }))
+                                        .child(if voice_local_deafened { "🔕" } else { "🎧" }),
+                                )
+                            })
+                            .when(me_is_staff, |btns| {
+                                btns.child(
+                                    div()
+                                        .id("btn-open-admin-mini")
+                                        .size(px(24.0))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .bg(AstraTheme::pill_idle())
+                                        .hover(|s| s.bg(AstraTheme::active_channel_bg()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(AstraTheme::accent_primary_light())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_admin_modal(AdminTab::Members, cx);
+                                        }))
+                                        .child("⚡"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("btn-open-settings")
+                                    .size(px(24.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(AstraTheme::pill_idle())
+                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(AstraTheme::text_secondary())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                                            let cur = w.snapshot.current_user.clone();
+                                            w.settings_modal
+                                                .open_for(cur.as_ref(), SettingsTab::VoiceVideo);
+                                        }
+                                        let voice = this.voice.clone();
+                                        let tx = cx.global::<TokioBridge>().sender();
+                                        cx.global::<TokioBridge>().spawn(async move {
+                                            let snap = voice.list_audio_devices();
+                                            let _ = tx
+                                                .send(DesktopCoreEvent::VoiceAudioDevicesLoaded(
+                                                    snap,
+                                                ))
+                                                .await;
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child("⚙️"),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_sidebar_section(
+        &self,
+        title: &str,
+        title_color: gpui::Rgba,
+        rows: Vec<SidebarChannelRow>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .px_4()
+                    .mb(px(2.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .text_color(title_color)
+                    .child(title.to_string()),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .when(rows.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .text_xs()
+                                .text_color(AstraTheme::text_muted())
+                                .child("Нет каналов"),
+                        )
+                    })
+                    .children(rows.into_iter().map(|row| {
+                        let SidebarChannelRow {
+                            channel: ch,
+                            is_selected,
+                            unread,
+                            peer_online,
+                            peer_avatar,
+                            voice_peers,
+                        } = row;
+                        let ch_id = ch.id.clone();
+                        let is_voice = ch.is_voice();
+                        let is_dm = ch.is_dm();
+                        let is_connected_voice = !voice_peers.is_empty() && is_selected;
+                        let prefix = if ch.is_dm() {
+                            "💬"
+                        } else if is_voice {
+                            "🔊"
+                        } else if ch.is_saved() {
+                            "🔖"
+                        } else if ch.is_group() {
+                            "👥"
+                        } else {
+                            "#"
+                        };
+
+                        let mut row_el = div()
+                            .id(SharedString::from(format!("ch-{}", ch.id)))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_voice {
+                                    this.join_voice_channel(ch_id.clone(), false, cx);
+                                } else if let AppScreen::Workspace(ref mut w) = this.screen {
+                                    w.voice_ui.show_voice_stage = false;
+                                    if matches!(
+                                        w.nav_section,
+                                        NavSection::Suggestions | NavSection::Fixes
+                                    ) {
+                                        w.nav_section = if is_dm {
+                                            NavSection::DirectMessages
+                                        } else {
+                                            NavSection::Server
+                                        };
+                                    }
+                                    let eng = w.engine.clone();
+                                    let target = ch_id.clone();
+                                    cx.global::<TokioBridge>().spawn(async move {
+                                        eng.select_channel(&target).await;
+                                    });
+                                    cx.notify();
+                                }
+                            }));
+
+                        row_el = if is_selected {
+                            row_el
+                                .bg(AstraTheme::active_channel_bg())
+                                .shadow(AstraTheme::active_channel_glow())
+                                .text_color(AstraTheme::text_primary())
+                        } else {
+                            row_el
+                                .hover(|s| s.bg(AstraTheme::hover_row()))
+                                .text_color(AstraTheme::text_secondary())
+                        };
+
+                        let row_with_content = row_el
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(9.0))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .when_some(peer_avatar, |el, (peer_uid, raw_av, cached_av)| {
+                                        el.child(render_nexus_avatar(
+                                            26.0,
+                                            &peer_uid,
+                                            &raw_av,
+                                            &ch.name,
+                                            cached_av,
+                                            true,
+                                            peer_online.unwrap_or(false),
+                                            false,
+                                        ))
+                                    })
+                                    .when(!ch.is_dm(), |el| {
+                                        el.child(
+                                            div()
+                                                .w(px(18.0))
+                                                .flex_shrink_0()
+                                                .text_center()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(if is_selected {
+                                                    AstraTheme::accent_primary_hover()
+                                                } else {
+                                                    AstraTheme::text_muted()
+                                                })
+                                                .child(prefix),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(AstraTheme::scaled_px(13.5))
+                                            .font_weight(if is_selected || unread > 0 {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_selected || unread > 0 {
+                                                AstraTheme::text_primary()
+                                            } else {
+                                                AstraTheme::text_secondary()
+                                            })
+                                            .child(ch.name),
+                                    ),
+                            )
+                            .when(is_connected_voice, |el| {
+                                el.child(
+                                    div()
+                                        .size(px(7.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(AstraTheme::online()),
+                                )
+                            })
+                            .when(!is_voice && unread > 0, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(AstraTheme::accent_danger())
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::EXTRA_BOLD)
+                                        .text_color(AstraTheme::text_primary())
+                                        .child(if unread > 99 {
+                                            "99+".to_string()
+                                        } else {
+                                            unread.to_string()
+                                        }),
+                                )
+                            });
+
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(row_with_content)
+                            .when(!voice_peers.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .pl_6()
+                                        .pr_2()
+                                        .pb_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .children(voice_peers.into_iter().map(|peer| {
+                                            let name = if peer.display_name.is_empty() {
+                                                peer.user_id
+                                            } else {
+                                                peer.display_name
+                                            };
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .text_xs()
+                                                .text_color(if peer.is_speaking {
+                                                    AstraTheme::online()
+                                                } else {
+                                                    AstraTheme::text_muted()
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .child(
+                                                            div()
+                                                                .size(px(7.0))
+                                                                .flex_shrink_0()
+                                                                .rounded_full()
+                                                                .bg(if peer.is_speaking {
+                                                                    AstraTheme::online()
+                                                                } else {
+                                                                    AstraTheme::border_subtle()
+                                                                }),
+                                                        )
+                                                        .child(div().truncate().child(name)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_shrink_0()
+                                                        .gap_1()
+                                                        .when(peer.is_muted, |x| x.child("🔇"))
+                                                        .when(peer.has_screen, |x| x.child("🖥️"))
+                                                        .when(peer.has_camera, |x| x.child("📹")),
+                                                )
+                                        })),
+                                )
+                            })
+                    })),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_top_nav_bar(
+        &self,
+        nav_section: NavSection,
+        is_staff: bool,
+        dm_unread_total: u32,
+        server_unread_total: u32,
+        fb_user_unread: usize,
+        fb_dev_unread: usize,
+        voice_active: bool,
+        voice_room_label: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut dms_btn = div()
+            .id("nav-dms")
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .whitespace_nowrap()
+            .rounded_full()
+            .px(px(14.0))
+            .py(px(6.0))
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let AppScreen::Workspace(ref mut w) = this.screen {
+                    w.nav_section = NavSection::DirectMessages;
+                }
+                this.schedule_avatar_loads(cx);
+                cx.notify();
+            }));
+
+        dms_btn = if nav_section == NavSection::DirectMessages {
+            dms_btn
+                .bg(AstraTheme::accent_primary())
+                .shadow(AstraTheme::active_tab_glow())
+                .font_weight(FontWeight::BOLD)
+                .text_color(AstraTheme::text_primary())
+        } else {
+            dms_btn
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(AstraTheme::text_secondary())
+                .hover(|s| s.bg(AstraTheme::pill_idle()))
+        };
+
+        let dms_btn = dms_btn.child("💬 Личные").when(dm_unread_total > 0, |el| {
+            el.child(
+                div()
+                    .rounded_full()
+                    .px(px(5.5))
+                    .py(px(1.5))
+                    .bg(if nav_section == NavSection::DirectMessages {
+                        rgba(0xffffff42)
+                    } else {
+                        AstraTheme::accent_danger()
+                    })
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .text_color(AstraTheme::text_primary())
+                    .child(if dm_unread_total > 99 {
+                        "99+".to_string()
+                    } else {
+                        dm_unread_total.to_string()
+                    }),
+            )
+        });
+
+        let mut srv_btn = div()
+            .id("nav-server")
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .whitespace_nowrap()
+            .rounded_full()
+            .px(px(14.0))
+            .py(px(6.0))
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let AppScreen::Workspace(ref mut w) = this.screen {
+                    w.nav_section = NavSection::Server;
+                }
+                this.schedule_avatar_loads(cx);
+                cx.notify();
+            }));
+
+        srv_btn = if nav_section == NavSection::Server {
+            srv_btn
+                .bg(AstraTheme::accent_primary())
+                .shadow(AstraTheme::active_tab_glow())
+                .font_weight(FontWeight::BOLD)
+                .text_color(AstraTheme::text_primary())
+        } else {
+            srv_btn
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(AstraTheme::text_secondary())
+                .hover(|s| s.bg(AstraTheme::pill_idle()))
+        };
+
+        let srv_btn = srv_btn
+            .child("✦ Сервер")
+            .when(server_unread_total > 0, |el| {
+                el.child(
+                    div()
+                        .rounded_full()
+                        .px(px(5.5))
+                        .py(px(1.5))
+                        .bg(if nav_section == NavSection::Server {
+                            rgba(0xffffff42)
+                        } else {
+                            AstraTheme::accent_danger()
+                        })
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_color(AstraTheme::text_primary())
+                        .child(if server_unread_total > 99 {
+                            "99+".to_string()
+                        } else {
+                            server_unread_total.to_string()
+                        }),
+                )
+            });
+
+        let sug_active = nav_section == NavSection::Suggestions;
+        let mut sug_btn = div()
+            .id("nav-suggestions")
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .whitespace_nowrap()
+            .rounded_full()
+            .px(px(12.0))
+            .py(px(6.0))
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let AppScreen::Workspace(ref mut w) = this.screen {
+                    w.nav_section = NavSection::Suggestions;
+                    w.voice_ui.show_voice_stage = false;
+                }
+                this.trigger_load_feedback(cx);
+                this.trigger_mark_feedback_read_all(FeedbackMode::User, cx);
+            }));
+        sug_btn = if sug_active {
+            sug_btn
+                .bg(AstraTheme::accent_primary())
+                .shadow(AstraTheme::active_tab_glow())
+                .font_weight(FontWeight::BOLD)
+                .text_color(AstraTheme::text_primary())
+        } else {
+            sug_btn
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(AstraTheme::text_secondary())
+                .hover(|s| s.bg(AstraTheme::pill_idle()))
+        };
+        let sug_btn = sug_btn
+            .child("💡 Предложка")
+            .when(fb_user_unread > 0, |el| {
+                el.child(
+                    div()
+                        .rounded_full()
+                        .px(px(5.5))
+                        .py(px(1.5))
+                        .bg(if sug_active {
+                            rgba(0xffffff42)
+                        } else {
+                            AstraTheme::accent_e2ee()
+                        })
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_color(if sug_active {
+                            AstraTheme::text_primary()
+                        } else {
+                            AstraTheme::bg_void()
+                        })
+                        .child(if fb_user_unread > 99 {
+                            "99+".to_string()
+                        } else {
+                            fb_user_unread.to_string()
+                        }),
+                )
+            });
+
+        let fixes_active = nav_section == NavSection::Fixes;
+        let mut fixes_btn = div()
+            .id("nav-fixes")
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .whitespace_nowrap()
+            .rounded_full()
+            .px(px(12.0))
+            .py(px(6.0))
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let AppScreen::Workspace(ref mut w) = this.screen {
+                    w.nav_section = NavSection::Fixes;
+                    w.voice_ui.show_voice_stage = false;
+                }
+                this.trigger_load_feedback(cx);
+                this.trigger_mark_feedback_read_all(FeedbackMode::Developer, cx);
+            }));
+        fixes_btn = if fixes_active {
+            fixes_btn
+                .bg(AstraTheme::accent_primary())
+                .shadow(AstraTheme::active_tab_glow())
+                .font_weight(FontWeight::BOLD)
+                .text_color(AstraTheme::text_primary())
+        } else {
+            fixes_btn
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(AstraTheme::text_secondary())
+                .hover(|s| s.bg(AstraTheme::pill_idle()))
+        };
+        let fixes_btn = fixes_btn
+            .child("🛠️ Исправления")
+            .when(fb_dev_unread > 0, |el| {
+                el.child(
+                    div()
+                        .rounded_full()
+                        .px(px(5.5))
+                        .py(px(1.5))
+                        .bg(if fixes_active {
+                            rgba(0xffffff42)
+                        } else {
+                            AstraTheme::accent_danger()
+                        })
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_color(AstraTheme::text_primary())
+                        .child(if fb_dev_unread > 99 {
+                            "99+".to_string()
+                        } else {
+                            fb_dev_unread.to_string()
+                        }),
+                )
+            });
+
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px_2()
+            .pt(px(8.0))
+            .pb(px(4.0))
+            .child(
+                div()
+                    .rounded(px(18.0))
+                    .bg(AstraTheme::glass_bar_bg())
+                    .border_1()
+                    .border_color(AstraTheme::glass_bar_contour())
+                    .shadow(AstraTheme::island_shadows())
+                    .p(px(4.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.0))
+                    .child(dms_btn)
+                    .child(srv_btn)
+                    .child(sug_btn)
+                    .when(is_staff, |capsule| {
+                        capsule.child(fixes_btn).child(
+                            div()
+                                .id("nav-admin")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .rounded_full()
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::accent_primary_light())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_admin_modal(AdminTab::Members, cx);
+                                }))
+                                .child("⚡ Админ"),
+                        )
+                    })
+                    .when(voice_active, |capsule| {
+                        capsule.child(
+                            div()
+                                .id("nav-active-voice-pill")
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .rounded(px(11.0))
+                                .bg(AstraTheme::emerald_soft_bg())
+                                .hover(|s| s.bg(rgba(0x10b9814d)))
+                                .px_3()
+                                .py(px(6.0))
+                                .cursor_pointer()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(AstraTheme::online())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.voice_ui.show_voice_stage = !w.voice_ui.show_voice_stage;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(div().size(px(7.0)).rounded_full().bg(AstraTheme::online()))
+                                .child(
+                                    div()
+                                        .max_w(px(120.0))
+                                        .truncate()
+                                        .child(voice_room_label.to_string()),
+                                ),
+                        )
+                    }),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_chat_header(
+        &self,
+        active_id: &str,
+        active_ch: Option<&NexusChannel>,
+        is_dm_active: bool,
+        dm_peer_user: Option<&NexusUser>,
+        dm_peer_id: Option<&str>,
+        dm_peer_online: bool,
+        dm_peer_cached_avatar: Option<Arc<Image>>,
+        dm_peer_has_e2ee: bool,
+        dm_safety_badge: Option<&DmSafetyInfo>,
+        voice_active: bool,
+        show_voice_stage: bool,
+        search_open: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let header_symbol = match active_ch {
+            Some(c) if c.is_dm() => "@",
+            Some(c) if c.is_voice() => "🔊",
+            Some(c) if c.is_group() => "👥",
+            Some(c) if c.is_saved() => "🔖",
+            _ => "#",
+        };
+        let header_title = active_ch
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Выберите канал".to_string());
+        let peer_username = dm_peer_user
+            .map(|u| u.username.clone())
+            .or_else(|| dm_peer_id.map(ToOwned::to_owned))
+            .unwrap_or_default();
+
+        div()
+            .px_4()
+            .py_3()
+            .border_b_1()
+            .border_color(AstraTheme::divider())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .flex_1()
+                    .child(if is_dm_active {
+                        let peer_uid = dm_peer_user
+                            .map(|u| u.id.as_str())
+                            .or(dm_peer_id)
+                            .unwrap_or(active_id);
+                        let peer_raw_av = dm_peer_user
+                            .and_then(|u| {
+                                u.custom_avatar_url
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .or(Some(u.avatar.as_str()))
+                            })
+                            .unwrap_or("");
+                        render_nexus_avatar(
+                            28.0,
+                            peer_uid,
+                            peer_raw_av,
+                            &header_title,
+                            dm_peer_cached_avatar,
+                            true,
+                            dm_peer_online,
+                            false,
+                        )
+                    } else {
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(20.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(AstraTheme::text_secondary())
+                            .child(header_symbol)
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(AstraTheme::scaled_px(16.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(AstraTheme::text_primary())
+                                            .child(header_title),
+                                    )
+                                    .when(is_dm_active && dm_peer_has_e2ee, |el| {
+                                        let (badge_text, badge_color) = match dm_safety_badge {
+                                            Some(info) if info.pin_status.key_changed => (
+                                                "⚠️ Ключ E2EE изменился!",
+                                                AstraTheme::accent_tspu_warn(),
+                                            ),
+                                            Some(info) if info.pin_status.verified => {
+                                                ("🔒 E2EE ✓", AstraTheme::emerald_text())
+                                            }
+                                            _ => ("🔒 E2EE", AstraTheme::emerald_text()),
+                                        };
+                                        el.child(
+                                            div()
+                                                .id("btn-open-safety-number")
+                                                .flex_shrink_0()
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(AstraTheme::emerald_soft_bg())
+                                                .hover(|s| s.bg(rgba(0x10b9814d)))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::EXTRA_BOLD)
+                                                .text_color(badge_color)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_safety_number_modal(cx);
+                                                }))
+                                                .child(badge_text),
+                                        )
+                                    }),
+                            )
+                            .when(is_dm_active && !peer_username.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_size(px(11.0))
+                                        .text_color(AstraTheme::text_secondary())
+                                        .child(format!("@{peer_username}"))
+                                        .child("•")
+                                        .child(
+                                            div()
+                                                .font_weight(if dm_peer_online {
+                                                    FontWeight::BOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if dm_peer_online {
+                                                    AstraTheme::online()
+                                                } else {
+                                                    AstraTheme::text_muted()
+                                                })
+                                                .child(if dm_peer_online {
+                                                    "в сети"
+                                                } else {
+                                                    "не в сети"
+                                                }),
+                                        ),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(is_dm_active, |el| {
+                        let ch_audio = active_id.to_string();
+                        let ch_video = active_id.to_string();
+                        let peer_audio = dm_peer_id.map(ToOwned::to_owned);
+                        let peer_video = dm_peer_id.map(ToOwned::to_owned);
+                        el.when_some(peer_audio, |row, pid| {
+                            row.child(
+                                div()
+                                    .id("btn-dm-audio-call")
+                                    .h(px(32.0))
+                                    .px_3()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(AstraTheme::emerald_soft_bg())
+                                    .hover(|s| s.bg(rgba(0x10b9814d)))
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(AstraTheme::emerald_text())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_dm_call(
+                                            ch_audio.clone(),
+                                            pid.clone(),
+                                            false,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("📞 Позвонить"),
+                            )
+                        })
+                        .when_some(peer_video, |row, pid| {
+                            row.child(
+                                div()
+                                    .id("btn-dm-video-call")
+                                    .h(px(32.0))
+                                    .px_3()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(AstraTheme::pill_idle())
+                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(AstraTheme::text_light())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_dm_call(ch_video.clone(), pid.clone(), true, cx);
+                                    }))
+                                    .child("📹 Видео"),
+                            )
+                        })
+                    })
+                    .when(voice_active, |el| {
+                        el.child(
+                            div()
+                                .id("btn-toggle-voice-stage")
+                                .h(px(32.0))
+                                .px_3()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if show_voice_stage {
+                                    AstraTheme::accent_primary()
+                                } else {
+                                    AstraTheme::emerald_soft_bg()
+                                })
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .flex()
+                                .items_center()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if show_voice_stage {
+                                    AstraTheme::text_primary()
+                                } else {
+                                    AstraTheme::emerald_text()
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.voice_ui.show_voice_stage = !w.voice_ui.show_voice_stage;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(if show_voice_stage {
+                                    "💬 К чату"
+                                } else {
+                                    "🎙️ Голос"
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("btn-toggle-fts-search")
+                            .h(px(32.0))
+                            .px_3()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(if search_open {
+                                AstraTheme::accent_primary()
+                            } else {
+                                AstraTheme::pill_idle()
+                            })
+                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if search_open {
+                                AstraTheme::text_primary()
+                            } else {
+                                AstraTheme::text_light()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let AppScreen::Workspace(ref mut w) = this.screen {
+                                    w.search_open = !w.search_open;
+                                    if !w.search_open {
+                                        w.search_query.clear();
+                                        w.search_results.clear();
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Поиск"),
+                    ),
+            )
+    }
+
+    fn render_members_island(
+        &self,
+        me_user_id: &str,
+        online_members: &[NexusUser],
+        avatar_cache: &HashMap<String, Arc<Image>>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let count = online_members.len();
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(214.0))
+            .h_full()
+            .rounded(px(22.0))
+            .bg(AstraTheme::glass_side_bg())
+            .border_1()
+            .border_color(AstraTheme::glass_contour())
+            .shadow(AstraTheme::island_shadows())
+            .overflow_hidden()
+            .child(
+                div()
+                    .px_4()
+                    .py(px(14.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().size(px(7.0)).rounded_full().bg(AstraTheme::online()))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(AstraTheme::text_secondary())
+                            .child(format!("В СЕТИ — {count}")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("members-list-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .pb_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .when(online_members.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .text_xs()
+                                .text_color(AstraTheme::text_muted())
+                                .child("Никого нет в сети"),
+                        )
+                    })
+                    .children(online_members.iter().map(|member| {
+                        let is_self = member.id == me_user_id;
+                        let name = member.effective_display_name().to_string();
+                        let effective_raw_av = member
+                            .custom_avatar_url
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&member.avatar);
+                        let cached_avatar =
+                            lookup_cached_avatar(Some(member), &member.avatar, avatar_cache);
+                        let status_line = if let Some(ref act) = member.activity {
+                            format!("🎮 {}", act.name)
+                        } else if let Some(ref st) = member.status_text
+                            && !st.trim().is_empty()
+                        {
+                            let emoji = member.status_emoji.as_deref().unwrap_or("⚡");
+                            format!("{emoji} {}", st.trim())
+                        } else {
+                            format!("@{}", member.username)
+                        };
+                        let dm_ch_for_call = make_dm_channel_id(me_user_id, &member.id);
+                        let target_uid = member.id.clone();
+                        let member_for_modal = member.clone();
+
+                        div()
+                            .id(SharedString::from(format!("member-row-{}", member.id)))
+                            .rounded(px(10.0))
+                            .px_2()
+                            .py(px(6.0))
+                            .hover(|s| s.bg(AstraTheme::hover_row()))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("member-prof-{}", member.id)))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_user_profile(member_for_modal.clone(), cx);
+                                    }))
+                                    .child(render_nexus_avatar(
+                                        36.0,
+                                        &member.id,
+                                        effective_raw_av,
+                                        &name,
+                                        cached_avatar,
+                                        true,
+                                        true,
+                                        false,
+                                    ))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .child({
+                                                let mut name_row = div()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .truncate()
+                                                            .text_size(AstraTheme::scaled_px(13.5))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(
+                                                                if is_staff_role(&member.role) {
+                                                                    AstraTheme::accent_staff()
+                                                                } else {
+                                                                    AstraTheme::text_primary()
+                                                                },
+                                                            )
+                                                            .child(name),
+                                                    );
+                                                if let Some(mini_badge) = render_role_badge(
+                                                    &member.role,
+                                                    member.hide_role_badge.unwrap_or(false),
+                                                    RoleBadgeVariant::Mini,
+                                                ) {
+                                                    name_row = name_row.child(mini_badge);
+                                                }
+                                                name_row
+                                            })
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(10.5))
+                                                    .text_color(if member.activity.is_some() {
+                                                        AstraTheme::accent_staff()
+                                                    } else {
+                                                        AstraTheme::text_muted()
+                                                    })
+                                                    .child(status_line),
+                                            ),
+                                    ),
+                            )
+                            .when(!is_self, |row| {
+                                row.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "member-call-{}",
+                                            target_uid
+                                        )))
+                                        .size(px(28.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(AstraTheme::emerald_soft_bg())
+                                        .hover(|s| s.bg(rgba(0x10b98166)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(AstraTheme::emerald_text())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.start_dm_call(
+                                                dm_ch_for_call.clone(),
+                                                target_uid.clone(),
+                                                false,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("📞"),
+                                )
+                            })
+                    })),
+            )
     }
 
     fn render_updater_banner(&self, state: &UpdaterUiState, cx: &mut Context<Self>) -> gpui::Div {
         div()
-            .px_5()
+            .mx_4()
+            .mt_2()
+            .px_4()
             .py_2()
-            .bg(AstraTheme::bg_active_item())
-            .border_b_1()
+            .rounded(px(12.0))
+            .bg(AstraTheme::glass_bar_bg())
+            .border_1()
             .border_color(AstraTheme::accent_primary())
             .flex()
             .items_center()
             .justify_between()
+            .gap_2()
             .child(match state {
                 UpdaterUiState::Available(info) => div()
                     .text_xs()
@@ -4200,7 +8496,7 @@ impl AstraWorkspaceView {
                     )),
                 UpdaterUiState::Downloading { info, progress } => div()
                     .text_xs()
-                    .text_color(AstraTheme::accent_e2ee())
+                    .text_color(AstraTheme::emerald_text())
                     .child(format!(
                         "⏳ v{} • {} ({}% • {} / {})",
                         info.version,
@@ -4211,7 +8507,7 @@ impl AstraWorkspaceView {
                     )),
                 UpdaterUiState::Ready(verified) => div()
                     .text_xs()
-                    .text_color(AstraTheme::accent_e2ee())
+                    .text_color(AstraTheme::emerald_text())
                     .child(format!(
                         "✅ Обновление v{} готово (SHA-256: {}…)",
                         verified.version,
@@ -4225,11 +8521,14 @@ impl AstraWorkspaceView {
                     div()
                         .id("btn-start-update-download")
                         .px_3()
-                        .py_1()
-                        .rounded_md()
+                        .py(px(5.0))
+                        .rounded_full()
                         .cursor_pointer()
                         .bg(AstraTheme::accent_primary())
+                        .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                        .shadow(AstraTheme::active_tab_glow())
                         .text_xs()
+                        .font_weight(FontWeight::BOLD)
                         .text_color(AstraTheme::text_primary())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.trigger_download_update(info_c.clone(), cx);
@@ -4241,12 +8540,13 @@ impl AstraWorkspaceView {
                     div()
                         .id("btn-install-verified-update")
                         .px_3()
-                        .py_1()
-                        .rounded_md()
+                        .py(px(5.0))
+                        .rounded_full()
                         .cursor_pointer()
                         .bg(AstraTheme::accent_e2ee())
                         .text_xs()
-                        .text_color(AstraTheme::bg_rail())
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(AstraTheme::bg_void())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.trigger_install_verified_update(ver_c.clone(), cx);
                         }))
@@ -4270,11 +8570,14 @@ impl AstraWorkspaceView {
         };
 
         div()
-            .px_5()
-            .py_2()
-            .bg(AstraTheme::bg_rail())
-            .border_b_1()
-            .border_color(AstraTheme::accent_primary())
+            .mx_4()
+            .mt_2()
+            .px_4()
+            .py_3()
+            .rounded(px(14.0))
+            .bg(AstraTheme::glass_modal_bg())
+            .border_1()
+            .border_color(AstraTheme::glass_contour())
             .flex()
             .flex_col()
             .gap_2()
@@ -4285,11 +8588,12 @@ impl AstraWorkspaceView {
                     .gap_2()
                     .child(
                         div()
+                            .min_w_0()
                             .flex_1()
                             .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .bg(AstraTheme::bg_surface())
+                            .py(px(6.0))
+                            .rounded(px(10.0))
+                            .bg(AstraTheme::input_recessed())
                             .border_1()
                             .border_color(AstraTheme::accent_primary())
                             .text_xs()
@@ -4303,12 +8607,15 @@ impl AstraWorkspaceView {
                     .child(
                         div()
                             .id("btn-fts-scope-toggle")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
+                            .flex_shrink_0()
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded(px(10.0))
                             .cursor_pointer()
-                            .bg(AstraTheme::bg_surface())
-                            .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
+                            .bg(AstraTheme::pill_idle())
+                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                            .border_1()
+                            .border_color(AstraTheme::divider())
                             .text_xs()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let AppScreen::Workspace(ref mut w) = this.screen {
@@ -4326,13 +8633,16 @@ impl AstraWorkspaceView {
                     .child(
                         div()
                             .id("btn-fts-close")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
+                            .flex_shrink_0()
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .rounded(px(10.0))
                             .cursor_pointer()
-                            .bg(AstraTheme::bg_surface())
+                            .bg(AstraTheme::danger_soft_bg())
+                            .hover(|s| s.bg(AstraTheme::pill_hover()))
                             .text_xs()
-                            .text_color(AstraTheme::accent_danger())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(AstraTheme::danger_text())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let AppScreen::Workspace(ref mut w) = this.screen {
                                     w.search_open = false;
@@ -4372,12 +8682,12 @@ impl AstraWorkspaceView {
                             let preview: String = hit.display_text().chars().take(80).collect();
                             div()
                                 .id(SharedString::from(format!("fts-hit-{idx}")))
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
+                                .px_3()
+                                .py(px(5.0))
+                                .rounded(px(8.0))
                                 .cursor_pointer()
-                                .bg(AstraTheme::bg_surface())
-                                .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
+                                .bg(AstraTheme::input_recessed())
+                                .hover(|s| s.bg(AstraTheme::hover_row()))
                                 .text_xs()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let AppScreen::Workspace(ref mut w) = this.screen {
@@ -4413,11 +8723,14 @@ impl AstraWorkspaceView {
         );
 
         div()
-            .px_5()
+            .mx_4()
+            .mt_2()
+            .px_4()
             .py_2()
-            .bg(AstraTheme::bg_rail())
-            .border_b_1()
-            .border_color(AstraTheme::border_subtle())
+            .rounded(px(12.0))
+            .bg(AstraTheme::glass_bar_bg())
+            .border_1()
+            .border_color(AstraTheme::divider())
             .flex()
             .flex_col()
             .gap_2()
@@ -4428,6 +8741,7 @@ impl AstraWorkspaceView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let AppScreen::Workspace(ref mut w) = this.screen {
                             w.show_pins_panel = !w.show_pins_panel;
@@ -4436,17 +8750,25 @@ impl AstraWorkspaceView {
                     }))
                     .child(
                         div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
                             .text_xs()
-                            .text_color(AstraTheme::accent_tspu_warn())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(AstraTheme::warn_text())
                             .child(summary),
                     )
-                    .child(div().text_xs().text_color(AstraTheme::text_muted()).child(
-                        if expanded {
-                            "▲ Скрыть"
-                        } else {
-                            "▼ Показать все"
-                        },
-                    )),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(AstraTheme::text_muted())
+                            .child(if expanded {
+                                "▲ Скрыть"
+                            } else {
+                                "▼ Показать все"
+                            }),
+                    ),
             )
             .when(expanded, |el| {
                 el.child(
@@ -4459,10 +8781,12 @@ impl AstraWorkspaceView {
                             let mid_c = p.id.clone();
                             let mid_hl = p.id.clone();
                             div()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(AstraTheme::bg_surface())
+                                .px_3()
+                                .py(px(5.0))
+                                .rounded(px(8.0))
+                                .bg(AstraTheme::input_recessed())
+                                .border_1()
+                                .border_color(AstraTheme::divider())
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -4470,7 +8794,9 @@ impl AstraWorkspaceView {
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("pin-jump-{idx}")))
+                                        .min_w_0()
                                         .flex_1()
+                                        .truncate()
                                         .cursor_pointer()
                                         .text_xs()
                                         .text_color(AstraTheme::text_primary())
@@ -4485,13 +8811,15 @@ impl AstraWorkspaceView {
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("pin-remove-{idx}")))
+                                        .flex_shrink_0()
                                         .px_2()
-                                        .py(px(1.0))
-                                        .rounded_md()
+                                        .py(px(2.0))
+                                        .rounded(px(6.0))
                                         .cursor_pointer()
-                                        .bg(AstraTheme::bg_rail())
+                                        .bg(AstraTheme::danger_soft_bg())
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
                                         .text_xs()
-                                        .text_color(AstraTheme::accent_danger())
+                                        .text_color(AstraTheme::danger_text())
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let AppScreen::Workspace(ref w) = this.screen {
                                                 let eng = w.engine.clone();
@@ -4531,11 +8859,12 @@ impl AstraWorkspaceView {
         let is_closed = poll.closed;
 
         div()
+            .max_w(px(380.0))
             .p_3()
-            .rounded_lg()
-            .bg(AstraTheme::bg_rail())
+            .rounded(px(14.0))
+            .bg(AstraTheme::glass_side_bg())
             .border_1()
-            .border_color(AstraTheme::accent_primary())
+            .border_color(AstraTheme::card_border())
             .flex()
             .flex_col()
             .gap_2()
@@ -4544,17 +8873,22 @@ impl AstraWorkspaceView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
-                            .text_sm()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(AstraTheme::scaled_px(14.0))
+                            .font_weight(FontWeight::BOLD)
                             .text_color(AstraTheme::text_primary())
                             .child(format!("📊 {}", poll.question)),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(if is_closed {
-                                AstraTheme::accent_danger()
+                                AstraTheme::danger_text()
                             } else {
                                 AstraTheme::text_muted()
                             })
@@ -4599,19 +8933,19 @@ impl AstraWorkspaceView {
                     .id(SharedString::from(format!("poll-{message_id}-{o_idx}")))
                     .px_3()
                     .py_2()
-                    .rounded_md()
+                    .rounded(px(10.0))
                     .cursor_pointer()
                     .bg(if voted_by_me {
-                        AstraTheme::bg_active_item()
+                        AstraTheme::reaction_mine_bg()
                     } else {
-                        AstraTheme::bg_surface()
+                        AstraTheme::input_recessed()
                     })
-                    .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
+                    .hover(|s| s.bg(AstraTheme::hover_row()))
                     .border_1()
                     .border_color(if voted_by_me {
-                        AstraTheme::accent_e2ee()
+                        AstraTheme::reaction_mine_border()
                     } else {
-                        AstraTheme::border_subtle()
+                        AstraTheme::divider()
                     })
                     .flex()
                     .flex_col()
@@ -4657,7 +8991,7 @@ impl AstraWorkspaceView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_xs()
+                            .text_size(AstraTheme::scaled_px(12.5))
                             .child(div().text_color(AstraTheme::text_primary()).child(
                                 if voted_by_me {
                                     format!("✓ {}", opt.text)
@@ -4676,7 +9010,7 @@ impl AstraWorkspaceView {
                             .h(px(4.0))
                             .w_full()
                             .rounded_full()
-                            .bg(AstraTheme::bg_rail())
+                            .bg(AstraTheme::input_recessed())
                             .child(
                                 div()
                                     .h(px(4.0))
@@ -4695,15 +9029,18 @@ impl AstraWorkspaceView {
     fn render_safety_number_modal(&self, info: &DmSafetyInfo, cx: &mut Context<Self>) -> gpui::Div {
         let emojis_line = info.fingerprint.emojis.join("  ");
         div()
-            .px_5()
-            .py_4()
-            .bg(AstraTheme::bg_sidebar())
-            .border_b_2()
+            .mx_4()
+            .mt_2()
+            .p_4()
+            .rounded(px(16.0))
+            .bg(AstraTheme::glass_modal_bg())
+            .border_1()
             .border_color(if info.pin_status.key_changed {
                 AstraTheme::accent_tspu_warn()
             } else {
                 AstraTheme::accent_e2ee()
             })
+            .shadow(AstraTheme::island_shadows())
             .flex()
             .flex_col()
             .gap_3()
@@ -4715,6 +9052,7 @@ impl AstraWorkspaceView {
                     .child(
                         div()
                             .text_sm()
+                            .font_weight(FontWeight::BOLD)
                             .text_color(AstraTheme::text_primary())
                             .child(format!(
                                 "🛡️ Код безопасности E2EE (Safety Number) — {}",
@@ -4724,11 +9062,12 @@ impl AstraWorkspaceView {
                     .child(
                         div()
                             .id("btn-close-safety-modal")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
+                            .px_3()
+                            .py(px(5.0))
+                            .rounded_full()
                             .cursor_pointer()
-                            .bg(AstraTheme::bg_surface())
+                            .bg(AstraTheme::pill_idle())
+                            .hover(|s| s.bg(AstraTheme::pill_hover()))
                             .text_xs()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let AppScreen::Workspace(ref mut w) = this.screen {
@@ -4744,22 +9083,22 @@ impl AstraWorkspaceView {
                     div()
                         .px_3()
                         .py_2()
-                        .rounded_lg()
-                        .bg(AstraTheme::bg_rail())
+                        .rounded(px(10.0))
+                        .bg(AstraTheme::warn_soft_bg())
                         .border_1()
                         .border_color(AstraTheme::accent_tspu_warn())
                         .text_xs()
-                        .text_color(AstraTheme::accent_tspu_warn())
+                        .text_color(AstraTheme::warn_text())
                         .child("⚠️ Внимание: публичный P-256 ключ собеседника изменился! Сверьте код безопасности лично или по звонку."),
                 )
             })
             .child(
                 div()
                     .p_3()
-                    .rounded_xl()
-                    .bg(AstraTheme::bg_rail())
+                    .rounded(px(12.0))
+                    .bg(AstraTheme::input_recessed())
                     .border_1()
-                    .border_color(AstraTheme::border_subtle())
+                    .border_color(AstraTheme::card_border())
                     .flex()
                     .flex_col()
                     .items_center()
@@ -4768,7 +9107,8 @@ impl AstraWorkspaceView {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(AstraTheme::accent_e2ee())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(AstraTheme::emerald_text())
                             .child(info.fingerprint.formatted_digits.clone()),
                     )
                     .child(
@@ -4787,7 +9127,7 @@ impl AstraWorkspaceView {
                         div()
                             .text_xs()
                             .text_color(if info.pin_status.verified {
-                                AstraTheme::accent_e2ee()
+                                AstraTheme::emerald_text()
                             } else {
                                 AstraTheme::text_secondary()
                             })
@@ -4801,12 +9141,13 @@ impl AstraWorkspaceView {
                         div()
                             .id("btn-verify-peer-key")
                             .px_3()
-                            .py_1()
-                            .rounded_md()
+                            .py(px(6.0))
+                            .rounded_full()
                             .cursor_pointer()
                             .bg(AstraTheme::accent_e2ee())
                             .text_xs()
-                            .text_color(AstraTheme::bg_rail())
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(AstraTheme::bg_void())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirm_verify_peer_key(cx);
                             }))
@@ -4823,23 +9164,65 @@ impl AstraWorkspaceView {
     fn render_voice_stage(
         &self,
         room_label: &str,
+        me_user_id: &str,
         me_name: &str,
+        me_avatar_raw: &str,
+        me_cached_avatar: Option<Arc<Image>>,
+        users: &HashMap<String, NexusUser>,
+        avatar_cache: &HashMap<String, Arc<Image>>,
         connection: &VoiceConnectionState,
         local_speaking: bool,
+        ping_ms: u32,
+        can_retry: bool,
         participants: &[crate::rtc::VoiceParticipantView],
         video_frames: &[(String, VideoTrackKind, Arc<gpui::RenderImage>)],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (local_muted, local_deafened, local_screen, local_rnnoise) = match connection {
+        let (stage_badge_text, stage_badge_bg, stage_badge_border, stage_badge_color) =
+            match connection {
+                VoiceConnectionState::Connecting { .. } => (
+                    "⏳ Подключение...".to_string(),
+                    AstraTheme::input_recessed(),
+                    AstraTheme::accent_tspu_warn(),
+                    AstraTheme::warn_text(),
+                ),
+                VoiceConnectionState::Connected { .. } => {
+                    let txt = if ping_ms > 0 {
+                        format!("● В эфире • {ping_ms} мс")
+                    } else {
+                        "● В эфире".to_string()
+                    };
+                    (
+                        txt,
+                        AstraTheme::emerald_soft_bg(),
+                        AstraTheme::online(),
+                        AstraTheme::emerald_text(),
+                    )
+                }
+                VoiceConnectionState::Failed(_) => (
+                    "⚠️ Ошибка подключения".to_string(),
+                    AstraTheme::danger_soft_bg(),
+                    AstraTheme::accent_danger(),
+                    AstraTheme::danger_text(),
+                ),
+                VoiceConnectionState::Disconnected => (
+                    "Отключено".to_string(),
+                    AstraTheme::input_recessed(),
+                    AstraTheme::divider(),
+                    AstraTheme::text_muted(),
+                ),
+            };
+
+        let (local_muted, local_deafened, local_screen) = match connection {
             VoiceConnectionState::Connected {
                 muted,
                 deafened,
                 screen_share_on,
-                noise_suppression,
                 ..
-            } => (*muted, *deafened, *screen_share_on, *noise_suppression),
-            _ => (false, false, false, true),
+            } => (*muted, *deafened, *screen_share_on),
+            _ => (false, false, false),
         };
+        let local_is_speaking = local_speaking && !local_muted;
 
         div()
             .id("voice-stage-scroll")
@@ -4850,236 +9233,508 @@ impl AstraWorkspaceView {
             .flex_col()
             .gap_4()
             .bg(AstraTheme::bg_canvas())
-            // Stage header
+            // Stage header (clean room label + live status, no technical SFU/codec labels)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_base().child(format!("🔊 {room_label}")))
                             .child(
                                 div()
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_md()
-                                    .bg(AstraTheme::bg_surface())
-                                    .border_1()
-                                    .border_color(AstraTheme::accent_e2ee())
-                                    .text_xs()
-                                    .text_color(AstraTheme::accent_e2ee())
-                                    .child(self.voice.backend_label()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(AstraTheme::text_secondary())
-                            .child(format!("Участников: {}", participants.len() + 1)),
-                    ),
-            )
-            // Live video / screen share tiles (zero-encode GPUI RenderImage)
-            .when(!video_frames.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_4()
-                        .children(video_frames.iter().map(|(identity, kind, frame)| {
-                            let badge = match kind {
-                                VideoTrackKind::ScreenShare => "🖥️ Демонстрация экрана",
-                                VideoTrackKind::Camera => "📹 Камера",
-                            };
-                            div()
-                                .p_2()
-                                .rounded_xl()
-                                .bg(AstraTheme::bg_rail())
-                                .border_1()
-                                .border_color(AstraTheme::accent_primary())
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    img(ImageSource::Render(frame.clone()))
-                                        .max_w(px(640.0))
-                                        .max_h(px(360.0))
-                                        .rounded_lg(),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_xs()
-                                        .child(
-                                            div()
-                                                .text_color(AstraTheme::text_primary())
-                                                .child(identity.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(AstraTheme::accent_primary_hover())
-                                                .child(badge),
-                                        ),
-                                )
-                        })),
-                )
-            })
-            // Participant cards grid (local user + remote participants with per-user volume controls)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_3()
-                    // Local user tile
-                    .child(
-                        div()
-                            .w(px(230.0))
-                            .p_4()
-                            .rounded_xl()
-                            .bg(AstraTheme::bg_surface())
-                            .border_2()
-                            .border_color(if local_speaking && !local_muted {
-                                AstraTheme::accent_e2ee()
-                            } else {
-                                AstraTheme::border_subtle()
-                            })
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(AstraTheme::text_primary())
-                                            .child(format!("{me_name} (Вы)")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(if local_speaking && !local_muted {
-                                                AstraTheme::accent_e2ee()
-                                            } else {
-                                                AstraTheme::text_muted()
-                                            })
-                                            .child(if local_muted {
-                                                "🔇"
-                                            } else if local_speaking {
-                                                "🎙️ Говорит"
-                                            } else {
-                                                "🎙️"
-                                            }),
-                                    ),
+                                    .truncate()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(format!("🔊 {room_label}")),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded_full()
+                                    .bg(stage_badge_bg)
+                                    .border_1()
+                                    .border_color(stage_badge_border)
                                     .text_xs()
-                                    .text_color(AstraTheme::text_secondary())
-                                    .when(local_deafened, |x| x.child("🔕 Звук выкл."))
-                                    .when(local_rnnoise, |x| x.child("✨ RNNoise"))
-                                    .when(local_screen, |x| x.child("🖥️ Экран")),
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(stage_badge_color)
+                                    .child(stage_badge_text),
                             ),
                     )
-                    // Remote participants with volume control pills (0% .. 200%)
-                    .children(participants.iter().map(|p| {
-                        let vol_pct = (p.volume * 100.0).round() as u32;
-                        let identity_base = p.identity.clone();
-                        let presets: [(f32, &str); 5] = [
-                            (0.0, "🔇"),
-                            (0.5, "50%"),
-                            (1.0, "100%"),
-                            (1.5, "150%"),
-                            (2.0, "200%"),
-                        ];
-                        div()
-                            .w(px(230.0))
-                            .p_4()
-                            .rounded_xl()
-                            .bg(AstraTheme::bg_surface())
-                            .border_2()
-                            .border_color(if p.is_speaking {
-                                AstraTheme::accent_e2ee()
-                            } else {
-                                AstraTheme::border_subtle()
-                            })
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
+                    .when(
+                        matches!(connection, VoiceConnectionState::Connected { .. }),
+                        |hdr| {
+                            hdr.child(
                                 div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(AstraTheme::text_secondary())
+                                    .child(format!("Участников: {}", participants.len() + 1)),
+                            )
+                        },
+                    ),
+            )
+            .map(|stage| match connection {
+                VoiceConnectionState::Connecting { .. } => stage.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .py_8()
+                        .child(
+                            div()
+                                .w(px(460.0))
+                                .max_w_full()
+                                .p_6()
+                                .rounded_2xl()
+                                .bg(AstraTheme::bg_surface())
+                                .border_1()
+                                .border_color(AstraTheme::glass_contour())
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .size(px(48.0))
+                                        .rounded_full()
+                                        .bg(AstraTheme::pill_idle())
+                                        .border_1()
+                                        .border_color(AstraTheme::accent_tspu_warn())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_lg()
+                                        .child("🎙️"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_center()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(AstraTheme::text_primary())
+                                        .child(format!(
+                                            "Подключение к голосовому каналу «{room_label}»..."
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(AstraTheme::text_secondary())
+                                        .child(
+                                            "Устанавливаем защищённое аудиосоединение с сервером.",
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-voice-cancel-connecting")
+                                        .mt_2()
+                                        .px_4()
+                                        .py(px(7.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(AstraTheme::danger_soft_bg())
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .border_1()
+                                        .border_color(AstraTheme::accent_danger())
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(AstraTheme::danger_text())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.leave_voice_channel(cx);
+                                        }))
+                                        .child("Отмена"),
+                                ),
+                        ),
+                ),
+                VoiceConnectionState::Failed(err) => stage.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .py_8()
+                        .child(
+                            div()
+                                .w(px(500.0))
+                                .max_w_full()
+                                .p_6()
+                                .rounded_2xl()
+                                .bg(AstraTheme::bg_surface())
+                                .border_1()
+                                .border_color(AstraTheme::accent_danger())
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_center()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(AstraTheme::danger_text())
+                                        .child("Не удалось подключиться к голосовому каналу"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .p_3()
+                                        .rounded_xl()
+                                        .bg(AstraTheme::input_recessed())
+                                        .border_1()
+                                        .border_color(AstraTheme::divider())
+                                        .text_xs()
+                                        .text_color(AstraTheme::text_secondary())
+                                        .child(err.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .mt_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_2()
+                                        .when(can_retry, |row| {
+                                            row.child(
+                                                div()
+                                                    .id("btn-voice-retry-stage")
+                                                    .px_4()
+                                                    .py(px(7.0))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(AstraTheme::accent_primary())
+                                                    .hover(|s| {
+                                                        s.bg(AstraTheme::accent_primary_hover())
+                                                    })
+                                                    .shadow(AstraTheme::active_tab_glow())
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(AstraTheme::text_primary())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.retry_voice_channel(cx);
+                                                    }))
+                                                    .child("Повторить"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id("btn-voice-close-error")
+                                                .px_4()
+                                                .py(px(7.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(AstraTheme::pill_idle())
+                                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                .border_1()
+                                                .border_color(AstraTheme::divider())
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(AstraTheme::text_secondary())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.leave_voice_channel(cx);
+                                                }))
+                                                .child("Закрыть"),
+                                        ),
+                                ),
+                        ),
+                ),
+                _ => stage
+                    // Live video / screen share tiles (zero-encode GPUI RenderImage)
+                    .when(!video_frames.is_empty(), |el| {
+                        el.child(div().flex().flex_wrap().gap_4().children(
+                            video_frames.iter().map(|(identity, kind, frame)| {
+                                let badge = match kind {
+                                    VideoTrackKind::ScreenShare => "🖥️ Демонстрация экрана",
+                                    VideoTrackKind::Camera => "📹 Камера",
+                                };
+                                let owner_name =
+                                    resolve_voice_participant_user(identity, "", users)
+                                        .map(|u| u.effective_display_name().to_string())
+                                        .unwrap_or_else(|| identity.clone());
+                                div()
+                                    .p_2()
+                                    .rounded_xl()
+                                    .bg(AstraTheme::bg_rail())
+                                    .border_1()
+                                    .border_color(AstraTheme::accent_primary())
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
+                                    .flex_col()
+                                    .gap_2()
                                     .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(AstraTheme::text_primary())
-                                            .child(p.display_name.clone()),
+                                        img(ImageSource::Render(frame.clone()))
+                                            .max_w(px(640.0))
+                                            .max_h(px(360.0))
+                                            .rounded_lg(),
                                     )
                                     .child(
                                         div()
                                             .flex()
-                                            .gap_1()
+                                            .items_center()
+                                            .justify_between()
                                             .text_xs()
-                                            .when(p.is_muted, |x| x.child("🔇"))
-                                            .when(p.has_screen, |x| x.child("🖥️"))
-                                            .when(p.has_video, |x| x.child("📹")),
-                                    ),
-                            )
+                                            .child(
+                                                div()
+                                                    .text_color(AstraTheme::text_primary())
+                                                    .child(owner_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(AstraTheme::accent_primary_hover())
+                                                    .child(badge),
+                                            ),
+                                    )
+                            }),
+                        ))
+                    })
+                    // Participant cards grid (real avatars + prominent speaking indicator + volume presets)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_3()
+                            // Local user tile
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(AstraTheme::text_muted())
-                                    .child(format!("Громкость: {vol_pct}%")),
+                                    .w(px(236.0))
+                                    .p_4()
+                                    .rounded_2xl()
+                                    .bg(AstraTheme::bg_surface())
+                                    .border_2()
+                                    .border_color(if local_is_speaking {
+                                        AstraTheme::online()
+                                    } else {
+                                        AstraTheme::border_subtle()
+                                    })
+                                    .when(local_is_speaking, |card| {
+                                        card.shadow(voice_speaking_glow())
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(render_voice_avatar_halo(
+                                        me_user_id,
+                                        me_avatar_raw,
+                                        me_name,
+                                        me_cached_avatar,
+                                        local_is_speaking,
+                                    ))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .max_w_full()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(AstraTheme::text_primary())
+                                                    .child(format!("{me_name} (Вы)")),
+                                            )
+                                            .child(render_voice_mic_badge(
+                                                local_is_speaking,
+                                                local_muted,
+                                                "🎙️ Микрофон вкл.",
+                                            )),
+                                    )
+                                    .when(local_deafened || local_screen, |chips| {
+                                        chips.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .justify_center()
+                                                .gap_2()
+                                                .text_xs()
+                                                .text_color(AstraTheme::text_secondary())
+                                                .when(local_deafened, |x| x.child("🔕 Звук выкл."))
+                                                .when(local_screen, |x| x.child("🖥️ Экран")),
+                                        )
+                                    }),
                             )
-                            .child(div().flex().gap_1().children(presets.into_iter().map(
-                                |(gain, label)| {
-                                    let id_clone = identity_base.clone();
-                                    let is_active = (p.volume - gain).abs() < 0.08;
-                                    let pill_id = SharedString::from(format!(
-                                        "vol-{}-{}",
-                                        identity_base,
-                                        (gain * 100.0) as u32
-                                    ));
-                                    div()
-                                        .id(pill_id)
-                                        .px_1()
-                                        .py(px(2.0))
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(if is_active {
-                                            AstraTheme::accent_primary()
-                                        } else {
-                                            AstraTheme::bg_rail()
-                                        })
-                                        .text_xs()
-                                        .text_color(AstraTheme::text_primary())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.voice.set_participant_volume(&id_clone, gain);
-                                            if let AppScreen::Workspace(ref mut w) = this.screen {
-                                                for item in &mut w.voice_ui.participants {
-                                                    if item.identity == id_clone {
-                                                        item.volume = gain;
-                                                    }
-                                                }
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(label)
-                                },
-                            )))
-                    })),
-            )
+                            // Remote participants with avatars, speaking indicator & volume controls
+                            .children(participants.iter().map(|p| {
+                                let vol_pct = (p.volume * 100.0).round() as u32;
+                                let identity_base = p.identity.clone();
+                                let remote_speaking = p.is_speaking && !p.is_muted;
+                                let remote_user = resolve_voice_participant_user(
+                                    &p.identity,
+                                    &p.display_name,
+                                    users,
+                                );
+                                let remote_seed =
+                                    remote_user.map(|u| u.id.as_str()).unwrap_or(&p.identity);
+                                let remote_raw_av = remote_user
+                                    .and_then(|u| {
+                                        u.custom_avatar_url
+                                            .as_deref()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .or(Some(u.avatar.as_str()))
+                                    })
+                                    .unwrap_or("");
+                                let remote_cached_av =
+                                    lookup_cached_avatar(remote_user, remote_raw_av, avatar_cache);
+                                let presets: [(f32, &str); 5] = [
+                                    (0.0, "🔇"),
+                                    (0.5, "50%"),
+                                    (1.0, "100%"),
+                                    (1.5, "150%"),
+                                    (2.0, "200%"),
+                                ];
+                                div()
+                                    .w(px(236.0))
+                                    .p_4()
+                                    .rounded_2xl()
+                                    .bg(AstraTheme::bg_surface())
+                                    .border_2()
+                                    .border_color(if remote_speaking {
+                                        AstraTheme::online()
+                                    } else {
+                                        AstraTheme::border_subtle()
+                                    })
+                                    .when(remote_speaking, |card| {
+                                        card.shadow(voice_speaking_glow())
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(render_voice_avatar_halo(
+                                        remote_seed,
+                                        remote_raw_av,
+                                        &p.display_name,
+                                        remote_cached_av,
+                                        remote_speaking,
+                                    ))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .max_w_full()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(AstraTheme::text_primary())
+                                                    .child(p.display_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(render_voice_mic_badge(
+                                                        remote_speaking,
+                                                        p.is_muted,
+                                                        "🎙️ В эфире",
+                                                    ))
+                                                    .when(p.has_screen, |x| x.child("🖥️"))
+                                                    .when(p.has_video, |x| x.child("📹")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(AstraTheme::text_muted())
+                                                    .child(format!("Громкость: {vol_pct}%")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .justify_center()
+                                                    .gap_1()
+                                                    .children(presets.into_iter().map(
+                                                        |(gain, label)| {
+                                                            let id_clone = identity_base.clone();
+                                                            let is_active =
+                                                                (p.volume - gain).abs() < 0.08;
+                                                            let pill_id =
+                                                                SharedString::from(format!(
+                                                                    "vol-{}-{}",
+                                                                    identity_base,
+                                                                    (gain * 100.0) as u32
+                                                                ));
+                                                            div()
+                                                                .id(pill_id)
+                                                                .px_1()
+                                                                .py(px(2.0))
+                                                                .rounded_md()
+                                                                .cursor_pointer()
+                                                                .bg(if is_active {
+                                                                    AstraTheme::accent_primary()
+                                                                } else {
+                                                                    AstraTheme::bg_rail()
+                                                                })
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    AstraTheme::text_primary(),
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.voice
+                                                                            .set_participant_volume(
+                                                                                &id_clone, gain,
+                                                                            );
+                                                                        if let AppScreen::Workspace(
+                                                                            ref mut w,
+                                                                        ) = this.screen
+                                                                        {
+                                                                            for item in &mut w
+                                                                                .voice_ui
+                                                                                .participants
+                                                                            {
+                                                                                if item.identity
+                                                                                    == id_clone
+                                                                                {
+                                                                                    item.volume =
+                                                                                        gain;
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(label)
+                                                        },
+                                                    )),
+                                            ),
+                                    )
+                            })),
+                    ),
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5089,6 +9744,7 @@ impl AstraWorkspaceView {
         connection: &VoiceConnectionState,
         local_speaking: bool,
         ping_ms: u32,
+        can_retry: bool,
         ptt_mode: bool,
         ptt_active: bool,
         show_audio_picker: bool,
@@ -5099,9 +9755,11 @@ impl AstraWorkspaceView {
         devices: &crate::rtc::audio::AudioDevicesSnapshot,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let is_connected = matches!(connection, VoiceConnectionState::Connected { .. });
+        let is_failed = matches!(connection, VoiceConnectionState::Failed(_));
         let (status_text, status_color, muted, deafened, screen_on, rnnoise_on) = match connection {
             VoiceConnectionState::Connecting { .. } => (
-                "⏳ Подключение к LiveKit...".to_string(),
+                "⏳ Подключение к голосовому каналу...".to_string(),
                 AstraTheme::accent_tspu_warn(),
                 false,
                 false,
@@ -5116,9 +9774,9 @@ impl AstraWorkspaceView {
                 ..
             } => (
                 if local_speaking && !muted {
-                    "● LiveKit SFU • 🎙️ Голос активен".to_string()
+                    "● Голос активен".to_string()
                 } else {
-                    "● LiveKit SFU подключён".to_string()
+                    "● Голос подключён".to_string()
                 },
                 AstraTheme::accent_e2ee(),
                 *muted,
@@ -5127,7 +9785,7 @@ impl AstraWorkspaceView {
                 *noise_suppression,
             ),
             VoiceConnectionState::Failed(err) => (
-                format!("⚠️ {err}"),
+                format!("⚠️ Ошибка: {err}"),
                 AstraTheme::accent_danger(),
                 false,
                 false,
@@ -5143,13 +9801,24 @@ impl AstraWorkspaceView {
                 false,
             ),
         };
+        let leave_label = if is_connected {
+            "📞 Выйти"
+        } else if is_failed {
+            "Закрыть"
+        } else {
+            "Отмена"
+        };
 
         div()
+            .mx_3()
+            .mb_3()
+            .rounded(px(18.0))
+            .bg(AstraTheme::voice_mini_bg())
+            .border_1()
+            .border_color(AstraTheme::voice_mini_border())
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .border_t_1()
-            .border_color(AstraTheme::border_subtle())
-            .bg(AstraTheme::bg_rail())
             // Inline WGC Window/Monitor + WASAPI Process Loopback source picker
             .when(show_screen_picker, |el| {
                 let selected_is_window = selected_source_id
@@ -5157,11 +9826,11 @@ impl AstraWorkspaceView {
                     .is_some_and(|s| !s.is_monitor && s.process_id > 0);
                 el.child(
                     div()
-                        .px_5()
+                        .px_4()
                         .py_3()
                         .border_b_1()
-                        .border_color(AstraTheme::border_subtle())
-                        .bg(AstraTheme::bg_sidebar())
+                        .border_color(AstraTheme::divider())
+                        .bg(AstraTheme::glass_modal_bg())
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -5200,11 +9869,13 @@ impl AstraWorkspaceView {
                                             div()
                                                 .id("btn-cancel-screen-picker")
                                                 .px_2()
-                                                .py_1()
-                                                .rounded_md()
+                                                .py(px(5.0))
+                                                .rounded(px(8.0))
                                                 .cursor_pointer()
-                                                .bg(AstraTheme::bg_surface())
+                                                .bg(AstraTheme::danger_soft_bg())
+                                                .hover(|s| s.bg(AstraTheme::pill_hover()))
                                                 .text_xs()
+                                                .text_color(AstraTheme::danger_text())
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     if let AppScreen::Workspace(ref mut w) =
                                                         this.screen
@@ -5235,18 +9906,19 @@ impl AstraWorkspaceView {
                                             .id(SharedString::from(format!("cap-src-{idx}")))
                                             .px_2()
                                             .py_1()
-                                            .rounded_md()
+                                            .rounded(px(8.0))
                                             .cursor_pointer()
                                             .bg(if selected {
-                                                AstraTheme::bg_active_item()
+                                                AstraTheme::emerald_soft_bg()
                                             } else {
-                                                AstraTheme::bg_surface()
+                                                AstraTheme::input_recessed()
                                             })
+                                            .hover(|s| s.bg(AstraTheme::hover_row()))
                                             .border_1()
                                             .border_color(if selected {
                                                 AstraTheme::accent_e2ee()
                                             } else {
-                                                AstraTheme::border_subtle()
+                                                AstraTheme::divider()
                                             })
                                             .text_xs()
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -5265,16 +9937,16 @@ impl AstraWorkspaceView {
                         .child(
                             div()
                                 .id("btn-toggle-wasapi-loopback")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
+                                .px_3()
+                                .py(px(5.0))
+                                .rounded(px(8.0))
                                 .cursor_pointer()
-                                .bg(AstraTheme::bg_surface())
+                                .bg(AstraTheme::input_recessed())
                                 .border_1()
                                 .border_color(if capture_process_audio && selected_is_window {
                                     AstraTheme::accent_e2ee()
                                 } else {
-                                    AstraTheme::border_subtle()
+                                    AstraTheme::divider()
                                 })
                                 .text_xs()
                                 .text_color(if selected_is_window {
@@ -5301,11 +9973,11 @@ impl AstraWorkspaceView {
             .when(show_audio_picker, |el| {
                 el.child(
                     div()
-                        .px_5()
+                        .px_4()
                         .py_3()
                         .border_b_1()
-                        .border_color(AstraTheme::border_subtle())
-                        .bg(AstraTheme::bg_sidebar())
+                        .border_color(AstraTheme::divider())
+                        .bg(AstraTheme::glass_modal_bg())
                         .flex()
                         .gap_6()
                         .child(
@@ -5317,6 +9989,7 @@ impl AstraWorkspaceView {
                                 .child(
                                     div()
                                         .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(AstraTheme::text_secondary())
                                         .child("🎙️ Микрофон (ввод)"),
                                 )
@@ -5328,17 +10001,17 @@ impl AstraWorkspaceView {
                                         .id(SharedString::from(format!("mic-dev-{idx}")))
                                         .px_2()
                                         .py_1()
-                                        .rounded_md()
+                                        .rounded(px(8.0))
                                         .cursor_pointer()
                                         .bg(if selected {
-                                            AstraTheme::bg_active_item()
+                                            AstraTheme::emerald_soft_bg()
                                         } else {
-                                            AstraTheme::bg_surface()
+                                            AstraTheme::input_recessed()
                                         })
-                                        .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
+                                        .hover(|s| s.bg(AstraTheme::hover_row()))
                                         .text_xs()
                                         .text_color(if selected {
-                                            AstraTheme::accent_e2ee()
+                                            AstraTheme::emerald_text()
                                         } else {
                                             AstraTheme::text_primary()
                                         })
@@ -5361,6 +10034,7 @@ impl AstraWorkspaceView {
                                 .child(
                                     div()
                                         .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(AstraTheme::text_secondary())
                                         .child("🔊 Динамики / наушники (вывод)"),
                                 )
@@ -5372,17 +10046,17 @@ impl AstraWorkspaceView {
                                         .id(SharedString::from(format!("spk-dev-{idx}")))
                                         .px_2()
                                         .py_1()
-                                        .rounded_md()
+                                        .rounded(px(8.0))
                                         .cursor_pointer()
                                         .bg(if selected {
-                                            AstraTheme::bg_active_item()
+                                            AstraTheme::emerald_soft_bg()
                                         } else {
-                                            AstraTheme::bg_surface()
+                                            AstraTheme::input_recessed()
                                         })
-                                        .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
+                                        .hover(|s| s.bg(AstraTheme::hover_row()))
                                         .text_xs()
                                         .text_color(if selected {
-                                            AstraTheme::accent_e2ee()
+                                            AstraTheme::emerald_text()
                                         } else {
                                             AstraTheme::text_primary()
                                         })
@@ -5401,25 +10075,34 @@ impl AstraWorkspaceView {
             // Main bottom control bar row
             .child(
                 div()
-                    .px_5()
+                    .px_4()
                     .py_2()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_3()
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(
-                                        div().text_xs().text_color(status_color).child(status_text),
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(status_color)
+                                            .child(status_text),
                                     )
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(AstraTheme::text_muted())
                                             .child(format!("🔊 {room_label}")),
@@ -5428,15 +10111,16 @@ impl AstraWorkspaceView {
                             .when(ping_ms > 0, |x| {
                                 x.child(
                                     div()
+                                        .flex_shrink_0()
                                         .px_2()
                                         .py(px(2.0))
-                                        .rounded_md()
-                                        .bg(AstraTheme::bg_surface())
+                                        .rounded_full()
+                                        .bg(AstraTheme::input_recessed())
                                         .text_xs()
                                         .text_color(if ping_ms < 120 {
-                                            AstraTheme::accent_e2ee()
+                                            AstraTheme::emerald_text()
                                         } else {
-                                            AstraTheme::accent_tspu_warn()
+                                            AstraTheme::warn_text()
                                         })
                                         .child(format!("{ping_ms} ms")),
                                 )
@@ -5444,153 +10128,212 @@ impl AstraWorkspaceView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("btn-voice-mute")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(if muted {
-                                        AstraTheme::accent_danger()
-                                    } else {
-                                        AstraTheme::bg_surface()
-                                    })
-                                    .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_voice_mute(cx);
-                                    }))
-                                    .child(if muted {
-                                        "🔇 Вкл. микр."
-                                    } else {
-                                        "🎙️ Микр."
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-voice-deafen")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(if deafened {
-                                        AstraTheme::accent_danger()
-                                    } else {
-                                        AstraTheme::bg_surface()
-                                    })
-                                    .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_voice_deafen(cx);
-                                    }))
-                                    .child(if deafened {
-                                        "🔕 Звук выкл."
-                                    } else {
-                                        "🎧 Звук"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-voice-ptt-mode")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(if ptt_active {
-                                        AstraTheme::accent_e2ee()
-                                    } else if ptt_mode {
-                                        AstraTheme::bg_active_item()
-                                    } else {
-                                        AstraTheme::bg_surface()
-                                    })
-                                    .border_1()
-                                    .border_color(if ptt_mode {
-                                        AstraTheme::accent_primary()
-                                    } else {
-                                        AstraTheme::border_subtle()
-                                    })
-                                    .text_xs()
-                                    .text_color(if ptt_active {
-                                        AstraTheme::bg_rail()
-                                    } else {
-                                        AstraTheme::text_primary()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_ptt_mode(cx);
-                                    }))
-                                    .child(if ptt_active {
-                                        "⌨️ PTT (ГОВОРЮ)"
-                                    } else if ptt_mode {
-                                        "⌨️ PTT (V)"
-                                    } else {
-                                        "🎙️ VAD"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-voice-rnnoise")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(AstraTheme::bg_surface())
-                                    .border_1()
-                                    .border_color(if rnnoise_on {
-                                        AstraTheme::accent_e2ee()
-                                    } else {
-                                        AstraTheme::border_subtle()
-                                    })
-                                    .text_xs()
-                                    .text_color(if rnnoise_on {
-                                        AstraTheme::accent_e2ee()
-                                    } else {
-                                        AstraTheme::text_muted()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_noise_suppression(cx);
-                                    }))
-                                    .child("✨ RNNoise"),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-voice-screen")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(if screen_on {
-                                        AstraTheme::accent_primary()
-                                    } else {
-                                        AstraTheme::bg_surface()
-                                    })
-                                    .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_screen_share(cx);
-                                    }))
-                                    .child(if screen_on {
-                                        "🖥️ Стоп экран"
-                                    } else {
-                                        "🖥️ Экран"
-                                    }),
-                            )
+                            .gap(px(6.0))
+                            .when(is_connected, |row| {
+                                row.child(
+                                    div()
+                                        .id("btn-voice-mute")
+                                        .px_3()
+                                        .py(px(5.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(if muted {
+                                            AstraTheme::danger_soft_bg()
+                                        } else {
+                                            AstraTheme::pill_idle()
+                                        })
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .border_1()
+                                        .border_color(if muted {
+                                            AstraTheme::accent_danger()
+                                        } else {
+                                            AstraTheme::divider()
+                                        })
+                                        .text_xs()
+                                        .text_color(if muted {
+                                            AstraTheme::danger_text()
+                                        } else {
+                                            AstraTheme::text_primary()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_voice_mute(cx);
+                                        }))
+                                        .child(if muted {
+                                            "🔇 Вкл. микр."
+                                        } else {
+                                            "🎙️ Микр."
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-voice-deafen")
+                                        .px_3()
+                                        .py(px(5.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(if deafened {
+                                            AstraTheme::danger_soft_bg()
+                                        } else {
+                                            AstraTheme::pill_idle()
+                                        })
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .border_1()
+                                        .border_color(if deafened {
+                                            AstraTheme::accent_danger()
+                                        } else {
+                                            AstraTheme::divider()
+                                        })
+                                        .text_xs()
+                                        .text_color(if deafened {
+                                            AstraTheme::danger_text()
+                                        } else {
+                                            AstraTheme::text_primary()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_voice_deafen(cx);
+                                        }))
+                                        .child(if deafened {
+                                            "🔕 Звук выкл."
+                                        } else {
+                                            "🎧 Звук"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-voice-ptt-mode")
+                                        .px_3()
+                                        .py(px(5.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(if ptt_active {
+                                            AstraTheme::accent_e2ee()
+                                        } else if ptt_mode {
+                                            AstraTheme::active_channel_bg()
+                                        } else {
+                                            AstraTheme::pill_idle()
+                                        })
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .border_1()
+                                        .border_color(if ptt_mode {
+                                            AstraTheme::accent_primary()
+                                        } else {
+                                            AstraTheme::divider()
+                                        })
+                                        .text_xs()
+                                        .text_color(if ptt_active {
+                                            AstraTheme::bg_void()
+                                        } else {
+                                            AstraTheme::text_primary()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_ptt_mode(cx);
+                                        }))
+                                        .child(if ptt_active {
+                                            "⌨️ PTT (ГОВОРЮ)"
+                                        } else if ptt_mode {
+                                            "⌨️ PTT (V)"
+                                        } else {
+                                            "🎙️ VAD"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-voice-rnnoise")
+                                        .px_3()
+                                        .py(px(5.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(if rnnoise_on {
+                                            AstraTheme::emerald_soft_bg()
+                                        } else {
+                                            AstraTheme::pill_idle()
+                                        })
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .border_1()
+                                        .border_color(if rnnoise_on {
+                                            AstraTheme::accent_e2ee()
+                                        } else {
+                                            AstraTheme::divider()
+                                        })
+                                        .text_xs()
+                                        .text_color(if rnnoise_on {
+                                            AstraTheme::emerald_text()
+                                        } else {
+                                            AstraTheme::text_muted()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_noise_suppression(cx);
+                                        }))
+                                        .child("Шумодав"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-voice-screen")
+                                        .px_3()
+                                        .py(px(5.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(if screen_on {
+                                            AstraTheme::accent_primary()
+                                        } else {
+                                            AstraTheme::pill_idle()
+                                        })
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .border_1()
+                                        .border_color(if screen_on {
+                                            AstraTheme::accent_primary_hover()
+                                        } else {
+                                            AstraTheme::divider()
+                                        })
+                                        .text_xs()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_screen_share(cx);
+                                        }))
+                                        .child(if screen_on {
+                                            "🖥️ Стоп экран"
+                                        } else {
+                                            "🖥️ Экран"
+                                        }),
+                                )
+                            })
+                            .when(can_retry, |row| {
+                                row.child(
+                                    div()
+                                        .id("btn-voice-retry-bar")
+                                        .px_3()
+                                        .py(px(5.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(AstraTheme::accent_primary())
+                                        .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                                        .shadow(AstraTheme::active_tab_glow())
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(AstraTheme::text_primary())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.retry_voice_channel(cx);
+                                        }))
+                                        .child("↻ Повторить"),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("btn-voice-devices")
                                     .px_3()
-                                    .py_1()
-                                    .rounded_md()
+                                    .py(px(5.0))
+                                    .rounded_full()
                                     .cursor_pointer()
                                     .bg(if show_audio_picker {
-                                        AstraTheme::bg_active_item()
+                                        AstraTheme::active_channel_bg()
                                     } else {
-                                        AstraTheme::bg_surface()
+                                        AstraTheme::pill_idle()
                                     })
-                                    .hover(|s| s.bg(AstraTheme::bg_surface_hover()))
+                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                    .border_1()
+                                    .border_color(AstraTheme::divider())
                                     .text_xs()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_audio_picker(cx);
@@ -5601,16 +10344,17 @@ impl AstraWorkspaceView {
                                 div()
                                     .id("btn-voice-leave")
                                     .px_3()
-                                    .py_1()
-                                    .rounded_md()
+                                    .py(px(5.0))
+                                    .rounded_full()
                                     .cursor_pointer()
                                     .bg(AstraTheme::accent_danger())
                                     .text_xs()
+                                    .font_weight(FontWeight::BOLD)
                                     .text_color(AstraTheme::text_primary())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.leave_voice_channel(cx);
                                     }))
-                                    .child("📞 Выйти"),
+                                    .child(leave_label),
                             ),
                     ),
             )
@@ -5692,21 +10436,707 @@ fn image_format_from_mime_or_name(mime: &str, name: &str) -> Option<ImageFormat>
         "image/gif" => return Some(ImageFormat::Gif),
         _ => {}
     }
-    let ext = Path::new(name)
+    let clean_name = name.split(['?', '#']).next().unwrap_or(name).trim();
+    let lower_clean = clean_name.to_ascii_lowercase();
+    let ext = Path::new(&lower_clean)
         .extension()
         .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match ext.as_str() {
+        .unwrap_or("");
+    match ext {
         "png" => Some(ImageFormat::Png),
         "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
         "webp" => Some(ImageFormat::Webp),
         "gif" => Some(ImageFormat::Gif),
+        "" if lower_clean.contains("/gifcache/") => Some(ImageFormat::Gif),
         _ => None,
     }
 }
 
-fn format_bytes(bytes: u64) -> String {
+fn detect_image_format_from_bytes(bytes: &[u8]) -> Option<ImageFormat> {
+    match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Png => Some(ImageFormat::Png),
+        image::ImageFormat::Jpeg => Some(ImageFormat::Jpeg),
+        image::ImageFormat::WebP => Some(ImageFormat::Webp),
+        image::ImageFormat::Gif => Some(ImageFormat::Gif),
+        image::ImageFormat::Bmp => Some(ImageFormat::Bmp),
+        _ => None,
+    }
+}
+
+fn is_gif_attachment(
+    att: &NexusAttachment,
+    meta: Option<&E2eeAttachmentMetaItem>,
+    img_fmt: ImageFormat,
+) -> bool {
+    if img_fmt == ImageFormat::Gif {
+        return true;
+    }
+    let mime = meta
+        .map(|m| m.mime.as_str())
+        .or(att.file_type.as_deref())
+        .unwrap_or("");
+    if mime.trim().eq_ignore_ascii_case("image/gif") {
+        return true;
+    }
+    let clean_url = att.url.split(['?', '#']).next().unwrap_or(&att.url);
+    clean_url.to_ascii_lowercase().ends_with(".gif")
+        || clean_url.to_ascii_lowercase().contains("/gifcache/")
+}
+
+fn extract_first_gif_frame_as_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    use image::AnimationDecoder;
+    let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+    let frame = decoder.into_frames().next()?.ok()?;
+    let dyn_img = image::DynamicImage::ImageRgba8(frame.into_buffer());
+    let mut out = Vec::new();
+    dyn_img
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
+fn extract_upload_path_and_preview_flag(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), false);
+    }
+    let parsed_rel = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        url::Url::parse(trimmed)
+            .ok()
+            .map(|u| {
+                let mut s = u.path().to_string();
+                if let Some(q) = u.query() {
+                    s.push('?');
+                    s.push_str(q);
+                }
+                s
+            })
+            .unwrap_or_else(|| trimmed.to_string())
+    } else {
+        trimmed.to_string()
+    };
+
+    let no_frag = parsed_rel.split('#').next().unwrap_or(&parsed_rel);
+    let mut parts = no_frag.splitn(2, '?');
+    let clean_path = parts.next().unwrap_or("").trim().to_string();
+    let had_preview_query = parts
+        .next()
+        .map(|q| {
+            url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| {
+                k.eq_ignore_ascii_case("preview") && (v == "1" || v.eq_ignore_ascii_case("true"))
+            })
+        })
+        .unwrap_or(false);
+    (clean_path, had_preview_query)
+}
+
+pub(crate) fn normalize_media_preview_target(
+    att: &NexusAttachment,
+    is_gif: bool,
+    is_e2ee: bool,
+) -> (String, bool) {
+    if is_e2ee {
+        let (clean, _) = extract_upload_path_and_preview_flag(&att.url);
+        return (clean, false);
+    }
+    let raw_candidate = att
+        .thumb_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(att.url.as_str());
+    let (clean_path, had_preview_query) = extract_upload_path_and_preview_flag(raw_candidate);
+    let use_preview = had_preview_query
+        || is_gif
+        || att.size.is_none()
+        || att.size.is_some_and(|sz| sz > 2 * 1024 * 1024);
+    (clean_path, use_preview)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_image_preview_fetch(
+    eng: AstraSessionEngine,
+    disk_cache: Arc<DiskMediaCache>,
+    sem: Arc<tokio::sync::Semaphore>,
+    tx_c: async_channel::Sender<DesktopCoreEvent>,
+    cache_key: String,
+    att: NexusAttachment,
+    meta: Option<E2eeAttachmentMetaItem>,
+    expected_fmt: ImageFormat,
+) {
+    let Ok(_permit) = sem.acquire_owned().await else {
+        let _ = tx_c
+            .send(DesktopCoreEvent::ImagePreviewFailed { cache_key })
+            .await;
+        return;
+    };
+    let total_start = Instant::now();
+    let is_e2ee = meta.is_some() || att.encrypted.unwrap_or(false);
+    let is_gif = is_gif_attachment(&att, meta.as_ref(), expected_fmt);
+    let (rel_path, use_preview) = normalize_media_preview_target(&att, is_gif, is_e2ee);
+    let (full_rel_path, _) = extract_upload_path_and_preview_flag(&att.url);
+    let origin = eng.http().active_origin();
+    let capped = eng.http().is_route_16k_capped();
+    let proxy_set = std::env::var_os("HTTPS_PROXY").is_some()
+        || std::env::var_os("https_proxy").is_some()
+        || std::env::var_os("HTTP_PROXY").is_some()
+        || std::env::var_os("http_proxy").is_some();
+
+    let mut downloaded_bytes: Option<Vec<u8>> = None;
+    let mut mode: &'static str = "unknown";
+    let mut actual_preview_used = use_preview;
+    let mut ttfb_ms: u64 = 0;
+    let mut download_ms: u64 = 0;
+
+    // 0. Persistent disk cache check (STRICTLY non-E2EE only — never persist E2EE plaintext!)
+    if !is_e2ee && !rel_path.is_empty() {
+        let dc = disk_cache.clone();
+        let rp = rel_path.clone();
+        if let Ok(Some(cached)) =
+            tokio::task::spawn_blocking(move || dc.get(&rp, use_preview)).await
+            && !cached.is_empty()
+            && detect_image_format_from_bytes(&cached).is_some()
+        {
+            mode = "disk_cache";
+            downloaded_bytes = Some(cached);
+        }
+    }
+
+    // 1. Direct pooled HTTP keep-alive fast-path on uncapped routes (avoids chunking + TLS close tax)
+    if downloaded_bytes.is_none()
+        && !is_e2ee
+        && !rel_path.is_empty()
+        && rel_path.starts_with("/uploads/")
+        && !capped
+    {
+        let base = origin.trim_end_matches('/');
+        let req_url = if use_preview {
+            format!("{base}{rel_path}?preview=1")
+        } else {
+            format!("{base}{rel_path}")
+        };
+        let mut req = eng
+            .http()
+            .pooled_client()
+            .get(&req_url)
+            .timeout(Duration::from_secs(12));
+        if let Some(tok) = eng.http().bearer_token() {
+            req = req.bearer_auth(tok);
+        }
+        let t_req = Instant::now();
+        if let Ok(resp) = req.send().await {
+            ttfb_ms = t_req.elapsed().as_millis() as u64;
+            if resp.status().is_success() {
+                let t_body = Instant::now();
+                if let Ok(bytes) = resp.bytes().await {
+                    download_ms = t_body.elapsed().as_millis() as u64;
+                    if !bytes.is_empty() && detect_image_format_from_bytes(&bytes).is_some() {
+                        mode = if use_preview {
+                            "direct_keepalive_preview"
+                        } else {
+                            "direct_keepalive_full"
+                        };
+                        downloaded_bytes = Some(bytes.to_vec());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Chunked preview fallback (handles anti-TSPU routes or failed direct request)
+    if downloaded_bytes.is_none() && !is_e2ee && !rel_path.is_empty() {
+        let t_chunk = Instant::now();
+        if let Ok(Ok(media)) = tokio::time::timeout(
+            Duration::from_secs(15),
+            eng.http().download_media(&rel_path, use_preview),
+        )
+        .await
+            && !media.bytes.is_empty()
+            && detect_image_format_from_bytes(&media.bytes).is_some()
+        {
+            download_ms = t_chunk.elapsed().as_millis() as u64;
+            mode = if use_preview {
+                "chunk_preview"
+            } else {
+                "chunk_full"
+            };
+            downloaded_bytes = Some(media.bytes);
+        }
+    }
+
+    // 3. Full attachment / E2EE decryption fallback
+    if downloaded_bytes.is_none() {
+        let t_full = Instant::now();
+        if let Ok(Ok(dec)) = tokio::time::timeout(
+            Duration::from_secs(25),
+            eng.download_and_decrypt_attachment(&att, meta.as_ref()),
+        )
+        .await
+            && !dec.bytes.is_empty()
+        {
+            download_ms = t_full.elapsed().as_millis() as u64;
+            actual_preview_used = false;
+            mode = if is_e2ee {
+                "e2ee_full"
+            } else {
+                "full_fallback"
+            };
+            downloaded_bytes = Some(dec.bytes);
+        }
+    }
+
+    let Some(raw_bytes) = downloaded_bytes else {
+        tracing::warn!(
+            target: "astra_desktop::gif_perf",
+            url_path = %rel_path,
+            preview = use_preview,
+            is_gif = is_gif,
+            is_e2ee = is_e2ee,
+            ttfb_ms = ttfb_ms,
+            download_ms = download_ms,
+            total_ms = total_start.elapsed().as_millis() as u64,
+            origin = %origin,
+            capped = capped,
+            proxy_set = proxy_set,
+            "media preview failed"
+        );
+        let _ = tx_c
+            .send(DesktopCoreEvent::ImagePreviewFailed { cache_key })
+            .await;
+        return;
+    };
+
+    let bytes_len = raw_bytes.len();
+    if !is_e2ee && mode != "disk_cache" {
+        let cache_key_path = if mode == "full_fallback" {
+            full_rel_path.clone()
+        } else {
+            rel_path.clone()
+        };
+        if !cache_key_path.is_empty() {
+            let dc = disk_cache;
+            let bytes_copy = raw_bytes.clone();
+            tokio::task::spawn_blocking(move || {
+                dc.put(&cache_key_path, actual_preview_used, &bytes_copy);
+            });
+        }
+    }
+
+    let decode_start = Instant::now();
+    let resolved_fmt = detect_image_format_from_bytes(&raw_bytes).unwrap_or(expected_fmt);
+    let decode_res = if resolved_fmt == ImageFormat::Gif && raw_bytes.len() > 5 * 1024 * 1024 {
+        tokio::task::spawn_blocking(move || {
+            let (fmt, bytes) = extract_first_gif_frame_as_png(&raw_bytes)
+                .map(|png| (ImageFormat::Png, png))
+                .unwrap_or((ImageFormat::Gif, raw_bytes));
+            Some(Image::from_bytes(fmt, bytes))
+        })
+        .await
+        .ok()
+        .flatten()
+    } else if resolved_fmt == ImageFormat::Gif {
+        tokio::task::spawn_blocking(move || {
+            if image::codecs::gif::GifDecoder::new(Cursor::new(&raw_bytes)).is_ok() {
+                Some(Image::from_bytes(ImageFormat::Gif, raw_bytes))
+            } else {
+                extract_first_gif_frame_as_png(&raw_bytes)
+                    .map(|png| Image::from_bytes(ImageFormat::Png, png))
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        Some(Image::from_bytes(resolved_fmt, raw_bytes))
+    };
+    let decode_ms = decode_start.elapsed().as_millis() as u64;
+
+    tracing::info!(
+        target: "astra_desktop::gif_perf",
+        url_path = %rel_path,
+        mode = mode,
+        preview = actual_preview_used,
+        is_gif = is_gif,
+        is_e2ee = is_e2ee,
+        bytes = bytes_len,
+        ttfb_ms = ttfb_ms,
+        download_ms = download_ms,
+        decode_ms = decode_ms,
+        total_ms = total_start.elapsed().as_millis() as u64,
+        origin = %origin,
+        capped = capped,
+        proxy_set = proxy_set,
+        "media preview loaded"
+    );
+
+    match decode_res {
+        Some(img_asset) => {
+            let _ = tx_c
+                .send(DesktopCoreEvent::ImagePreviewReady {
+                    cache_key,
+                    image: Arc::new(img_asset),
+                })
+                .await;
+        }
+        None => {
+            let _ = tx_c
+                .send(DesktopCoreEvent::ImagePreviewFailed { cache_key })
+                .await;
+        }
+    }
+}
+
+async fn fetch_attachment_bytes_with_disk_cache(
+    eng: &AstraSessionEngine,
+    disk_cache: &Arc<DiskMediaCache>,
+    att: &NexusAttachment,
+    meta: Option<&E2eeAttachmentMetaItem>,
+) -> Result<(Vec<u8>, String, Option<String>), String> {
+    let is_e2ee = meta.is_some() || att.encrypted.unwrap_or(false);
+    let (clean_rel, _) = extract_upload_path_and_preview_flag(&att.url);
+    let file_hint = meta
+        .map(|m| m.name.clone())
+        .or_else(|| att.file_name.clone())
+        .unwrap_or_else(|| clean_rel.clone());
+    let mime_hint = meta
+        .map(|m| m.mime.clone())
+        .or_else(|| att.file_type.clone());
+
+    if !is_e2ee && !clean_rel.is_empty() {
+        let dc = disk_cache.clone();
+        let rp = clean_rel.clone();
+        if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || dc.get(&rp, false)).await
+            && !cached.is_empty()
+        {
+            return Ok((cached, file_hint, mime_hint));
+        }
+    }
+
+    let dec = tokio::time::timeout(
+        Duration::from_secs(30),
+        eng.download_and_decrypt_attachment(att, meta),
+    )
+    .await
+    .map_err(|_| "Таймаут загрузки медиавложения".to_string())?
+    .map_err(|e| e.to_string())?;
+
+    if !is_e2ee && !clean_rel.is_empty() && !dec.bytes.is_empty() {
+        let dc = disk_cache.clone();
+        let rp = clean_rel;
+        let copy = dec.bytes.clone();
+        tokio::task::spawn_blocking(move || dc.put(&rp, false, &copy));
+    }
+    Ok((dec.bytes, dec.file_name, Some(dec.mime_type)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_voice_note_load(
+    eng: AstraSessionEngine,
+    disk_cache: Arc<DiskMediaCache>,
+    sem: Arc<tokio::sync::Semaphore>,
+    tx_c: async_channel::Sender<DesktopCoreEvent>,
+    cache_key: String,
+    att: NexusAttachment,
+    meta: Option<E2eeAttachmentMetaItem>,
+    autoplay: bool,
+) {
+    let Ok(_permit) = sem.acquire_owned().await else {
+        let _ = tx_c
+            .send(DesktopCoreEvent::VoiceNoteFailed {
+                cache_key,
+                error: "Отменено".into(),
+            })
+            .await;
+        return;
+    };
+    let fetched =
+        fetch_attachment_bytes_with_disk_cache(&eng, &disk_cache, &att, meta.as_ref()).await;
+    let res = match fetched {
+        Ok((bytes, fname, mime)) => tokio::task::spawn_blocking(move || {
+            decode_audio_attachment_bytes(&bytes, &fname, mime.as_deref()).map(Arc::new)
+        })
+        .await
+        .map_err(|e| format!("Ошибка потока декодирования ГС: {e}"))
+        .and_then(|r| r),
+        Err(err) => Err(err),
+    };
+    match res {
+        Ok(audio) => {
+            let _ = tx_c
+                .send(DesktopCoreEvent::VoiceNoteLoaded {
+                    cache_key,
+                    audio,
+                    autoplay,
+                })
+                .await;
+        }
+        Err(error) => {
+            let _ = tx_c
+                .send(DesktopCoreEvent::VoiceNoteFailed { cache_key, error })
+                .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_video_note_load(
+    eng: AstraSessionEngine,
+    disk_cache: Arc<DiskMediaCache>,
+    sem: Arc<tokio::sync::Semaphore>,
+    tx_c: async_channel::Sender<DesktopCoreEvent>,
+    cache_key: String,
+    att: NexusAttachment,
+    meta: Option<E2eeAttachmentMetaItem>,
+    autoplay: bool,
+) {
+    let Ok(_permit) = sem.acquire_owned().await else {
+        let _ = tx_c
+            .send(DesktopCoreEvent::VideoNoteFailed {
+                cache_key,
+                error: "Отменено".into(),
+            })
+            .await;
+        return;
+    };
+    let fetched =
+        fetch_attachment_bytes_with_disk_cache(&eng, &disk_cache, &att, meta.as_ref()).await;
+    let res = match fetched {
+        Ok((bytes, fname, mime)) => tokio::task::spawn_blocking(move || {
+            let decoded = decode_video_note_attachment_bytes(&bytes, &fname, mime.as_deref())?;
+            let mut frames = Vec::with_capacity(decoded.frames.len());
+            for frame in decoded.frames {
+                if let Some(ri) = bgra_to_render_image(frame.width, frame.height, frame.bgra) {
+                    frames.push((frame.timestamp_ms, ri));
+                }
+            }
+            if frames.is_empty() {
+                return Err("Не удалось подготовить кадры кружка".into());
+            }
+            Ok((decoded.duration_sec, frames, decoded.audio.map(Arc::new)))
+        })
+        .await
+        .map_err(|e| format!("Ошибка потока декодирования кружка: {e}"))
+        .and_then(|r| r),
+        Err(err) => Err(err),
+    };
+    match res {
+        Ok((duration_sec, frames, audio)) => {
+            let _ = tx_c
+                .send(DesktopCoreEvent::VideoNoteLoaded {
+                    cache_key,
+                    duration_sec,
+                    frames,
+                    audio,
+                    autoplay,
+                })
+                .await;
+        }
+        Err(error) => {
+            let _ = tx_c
+                .send(DesktopCoreEvent::VideoNoteFailed { cache_key, error })
+                .await;
+        }
+    }
+}
+
+fn voice_speaking_glow() -> Vec<BoxShadow> {
+    vec![BoxShadow::new(px(0.0), px(0.0), rgba(0x10b98166).into()).blur_radius(px(16.0))]
+}
+
+fn resolve_voice_participant_user<'a>(
+    identity: &str,
+    display_name: &str,
+    users: &'a HashMap<String, NexusUser>,
+) -> Option<&'a NexusUser> {
+    users.get(identity).or_else(|| {
+        users.values().find(|u| {
+            u.id == identity
+                || u.username.eq_ignore_ascii_case(identity)
+                || (!display_name.is_empty() && u.effective_display_name() == display_name)
+        })
+    })
+}
+
+fn render_voice_avatar_halo(
+    seed: &str,
+    raw_avatar: &str,
+    display_name: &str,
+    cached_avatar: Option<Arc<Image>>,
+    speaking: bool,
+) -> gpui::Div {
+    div()
+        .p(px(3.0))
+        .rounded_full()
+        .border_2()
+        .border_color(if speaking {
+            AstraTheme::online()
+        } else {
+            rgba(0xffffff18)
+        })
+        .when(speaking, |ring| ring.shadow(voice_speaking_glow()))
+        .child(render_nexus_avatar(
+            64.0,
+            seed,
+            raw_avatar,
+            display_name,
+            cached_avatar,
+            false,
+            true,
+            speaking,
+        ))
+}
+
+fn render_voice_mic_badge(speaking: bool, muted: bool, idle_label: &'static str) -> gpui::Div {
+    let (bg, border, text_color, label) = if muted {
+        (
+            AstraTheme::danger_soft_bg(),
+            AstraTheme::accent_danger(),
+            AstraTheme::danger_text(),
+            "🔇 Микрофон выкл.",
+        )
+    } else if speaking {
+        (
+            AstraTheme::emerald_soft_bg(),
+            AstraTheme::online(),
+            AstraTheme::emerald_text(),
+            "🎙️ Говорит",
+        )
+    } else {
+        (
+            AstraTheme::input_recessed(),
+            AstraTheme::divider(),
+            AstraTheme::text_muted(),
+            idle_label,
+        )
+    };
+    div()
+        .px_2()
+        .py(px(2.0))
+        .rounded_full()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .text_xs()
+        .font_weight(if speaking {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(text_color)
+        .when(speaking && !muted, |el| {
+            el.child(div().size(px(7.0)).rounded_full().bg(AstraTheme::online()))
+        })
+        .child(label)
+}
+
+pub(crate) fn lookup_cached_avatar(
+    user: Option<&NexusUser>,
+    fallback_raw: &str,
+    avatar_cache: &HashMap<String, Arc<Image>>,
+) -> Option<Arc<Image>> {
+    if let Some(u) = user
+        && let Some(ref custom) = u.custom_avatar_url
+        && custom.starts_with("local-avatar://")
+        && let Some(img) = avatar_cache.get(custom)
+    {
+        return Some(img.clone());
+    }
+    resolve_avatar_url(user, fallback_raw).and_then(|url| avatar_cache.get(&url).cloned())
+}
+
+fn compute_media_preview_box(width: Option<u32>, height: Option<u32>) -> (f32, f32) {
+    const MAX_W: f32 = 340.0;
+    const MAX_H: f32 = 260.0;
+    const MIN_W: f32 = 140.0;
+    const MIN_H: f32 = 96.0;
+    match (width.filter(|&w| w > 0), height.filter(|&h| h > 0)) {
+        (Some(w), Some(h)) => {
+            let fw = w as f32;
+            let fh = h as f32;
+            let scale = (MAX_W / fw).min(MAX_H / fh).min(1.0);
+            (
+                (fw * scale).clamp(MIN_W, MAX_W),
+                (fh * scale).clamp(MIN_H, MAX_H),
+            )
+        }
+        _ => (340.0, 220.0),
+    }
+}
+
+fn is_near_timeline_bottom(offset_y: f32, max_offset_y: f32, threshold_px: f32) -> bool {
+    max_offset_y <= 1.0 || (max_offset_y + offset_y) <= threshold_px
+}
+
+fn format_short_hhmm(ms: i64) -> String {
+    let (_, _, _, hh, mm, _) = unix_ms_to_utc_ymdhms(ms);
+    format!("{hh:02}:{mm:02}")
+}
+
+fn format_header_timestamp(msg_ms: i64, now_ms: i64) -> String {
+    let (y, m, d, hh, mm, _) = unix_ms_to_utc_ymdhms(msg_ms);
+    let msg_day = msg_ms.div_euclid(86_400_000);
+    let now_day = now_ms.div_euclid(86_400_000);
+    if msg_day == now_day {
+        format!("Сегодня, {hh:02}:{mm:02}")
+    } else if msg_day + 1 == now_day {
+        format!("Вчера, {hh:02}:{mm:02}")
+    } else {
+        format!("{d:02}.{m:02}.{y} {hh:02}:{mm:02}")
+    }
+}
+
+fn format_day_divider(msg_ms: i64, now_ms: i64) -> String {
+    let msg_day = msg_ms.div_euclid(86_400_000);
+    let now_day = now_ms.div_euclid(86_400_000);
+    if msg_day == now_day {
+        return "Сегодня".to_string();
+    }
+    if msg_day + 1 == now_day {
+        return "Вчера".to_string();
+    }
+    let (y, m, d, _, _, _) = unix_ms_to_utc_ymdhms(msg_ms);
+    let month_name = match m {
+        1 => "января",
+        2 => "февраля",
+        3 => "марта",
+        4 => "апреля",
+        5 => "мая",
+        6 => "июня",
+        7 => "июля",
+        8 => "августа",
+        9 => "сентября",
+        10 => "октября",
+        11 => "ноября",
+        _ => "декабря",
+    };
+    format!("{d} {month_name} {y}")
+}
+
+fn should_group_message(prev: Option<&NexusMessage>, curr: &NexusMessage) -> bool {
+    let Some(prev) = prev else {
+        return false;
+    };
+    if prev.user_id != curr.user_id
+        || curr.reply_to.is_some()
+        || curr.forwarded_from.is_some()
+        || curr.call_info.is_some()
+        || curr.poll.is_some()
+        || prev.call_info.is_some()
+    {
+        return false;
+    }
+    if (curr.timestamp - prev.timestamp).abs() > 5 * 60 * 1000 {
+        return false;
+    }
+    let (py, pm, pd, _, _, _) = unix_ms_to_utc_ymdhms(prev.timestamp);
+    let (cy, cm, cd, _, _, _) = unix_ms_to_utc_ymdhms(curr.timestamp);
+    (py, pm, pd) == (cy, cm, cd)
+}
+
+pub(crate) fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} Б")
     } else if bytes < 1024 * 1024 {
@@ -5716,9 +11146,306 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn unix_now_ms() -> i64 {
+pub(crate) fn compact_origin_display(origin: &str) -> String {
+    let trimmed = origin.trim();
+    trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+pub(crate) const REALTIME_RECONNECT_GRACE_MS: i64 = 10_000;
+
+pub(crate) fn stabilized_realtime_status(
+    connected: bool,
+    raw_transport: &str,
+    last_connected_ms: Option<i64>,
+    last_transport: &str,
+    now_ms: i64,
+) -> (bool, String) {
+    let trimmed = raw_transport.trim();
+    if connected {
+        return (
+            true,
+            if trimmed.is_empty() {
+                "online".to_string()
+            } else {
+                trimmed.to_string()
+            },
+        );
+    }
+    if trimmed.starts_with("connecting") || trimmed.starts_with("reconnecting") {
+        if last_connected_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) <= REALTIME_RECONNECT_GRACE_MS)
+        {
+            let fallback = if last_transport.trim().is_empty() {
+                "polling"
+            } else {
+                last_transport.trim()
+            };
+            return (true, fallback.to_string());
+        }
+        return (false, "Переподключение…".to_string());
+    }
+    (false, "Оффлайн".to_string())
+}
+
+pub(crate) fn should_suppress_structured_body_text(
+    body_text: &str,
+    poll: Option<&NexusPoll>,
+    has_game: bool,
+) -> bool {
+    let clean = body_text.trim().trim_start_matches(['📊', '🎮']).trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let lower = clean.to_lowercase();
+    if let Some(p) = poll {
+        if lower.starts_with("опрос:")
+            || lower.starts_with("poll:")
+            || lower == "опрос"
+            || lower == "poll"
+        {
+            return true;
+        }
+        let q_lower = p.question.trim().to_lowercase();
+        if !q_lower.is_empty() && lower == q_lower {
+            return true;
+        }
+    }
+    has_game && (lower.starts_with("крестики-нолики") || lower.starts_with("tic-tac-toe"))
+}
+
+pub(crate) fn short_transport_badge(
+    probe_in_flight: bool,
+    capped: bool,
+    rt_transport: &str,
+) -> &'static str {
+    if probe_in_flight {
+        "Поиск..."
+    } else if capped {
+        "Anti-TSPU 16KB"
+    } else if rt_transport.eq_ignore_ascii_case("polling") {
+        "Polling"
+    } else {
+        "Alt-TLS"
+    }
+}
+
+pub(crate) fn unix_now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_msg(id: &str, user_id: &str, ts: i64) -> NexusMessage {
+        NexusMessage {
+            id: id.into(),
+            user_id: user_id.into(),
+            timestamp: ts,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn image_format_strips_query_and_detects_gifcache() {
+        assert_eq!(
+            image_format_from_mime_or_name("", "/uploads/cat.gif?preview=1"),
+            Some(ImageFormat::Gif)
+        );
+        assert_eq!(
+            image_format_from_mime_or_name("", "/gifcache/abc123?size=small#top"),
+            Some(ImageFormat::Gif)
+        );
+        assert_eq!(
+            image_format_from_mime_or_name("", "/gifcache/abc123.mp4"),
+            None
+        );
+        assert_eq!(
+            image_format_from_mime_or_name("image/webp; charset=binary", "/uploads/blob"),
+            Some(ImageFormat::Webp)
+        );
+    }
+
+    #[test]
+    fn detect_image_format_from_magic_headers() {
+        assert_eq!(
+            detect_image_format_from_bytes(b"GIF89a\x01\x00\x01\x00"),
+            Some(ImageFormat::Gif)
+        );
+        assert_eq!(
+            detect_image_format_from_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+            Some(ImageFormat::Png)
+        );
+        assert_eq!(
+            detect_image_format_from_bytes(b"\xFF\xD8\xFF\xE0\x00\x10JFIF"),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(
+            detect_image_format_from_bytes(b"RIFF\x24\x00\x00\x00WEBP"),
+            Some(ImageFormat::Webp)
+        );
+    }
+
+    #[test]
+    fn grouping_respects_author_window_day_and_replies() {
+        let base_ts = 1_797_325_000_000i64;
+        let a1 = dummy_msg("m1", "u1", base_ts);
+        let a2 = dummy_msg("m2", "u1", base_ts + 60_000);
+        assert!(should_group_message(Some(&a1), &a2));
+
+        let mut a3_reply = dummy_msg("m3", "u1", base_ts + 90_000);
+        a3_reply.reply_to = Some(ReplyToInfo::default());
+        assert!(!should_group_message(Some(&a1), &a3_reply));
+
+        let a4_late = dummy_msg("m4", "u1", base_ts + 6 * 60_000);
+        assert!(!should_group_message(Some(&a1), &a4_late));
+
+        let b1 = dummy_msg("m5", "u2", base_ts + 30_000);
+        assert!(!should_group_message(Some(&a1), &b1));
+    }
+
+    #[test]
+    fn compact_origin_and_short_badge_stay_single_line() {
+        assert_eq!(
+            compact_origin_display("https://arlekin.com.ru:8443/"),
+            "arlekin.com.ru:8443"
+        );
+        assert!(!compact_origin_display("https://arlekin.com.ru:8443").contains('\n'));
+        assert_eq!(short_transport_badge(false, true, "ws"), "Anti-TSPU 16KB");
+    }
+
+    #[test]
+    fn media_preview_box_reserves_stable_height_with_and_without_dims() {
+        assert_eq!(compute_media_preview_box(None, None), (340.0, 220.0));
+        assert_eq!(
+            compute_media_preview_box(Some(0), Some(100)),
+            (340.0, 220.0)
+        );
+        let (w_land, h_land) = compute_media_preview_box(Some(1920), Some(1080));
+        assert!((w_land - 340.0).abs() < 0.01);
+        assert!((h_land - 191.25).abs() < 0.01);
+        let (w_port, h_port) = compute_media_preview_box(Some(500), Some(1000));
+        assert!((h_port - 260.0).abs() < 0.01);
+        assert!((w_port - 140.0).abs() < 0.01); // min width clamp
+    }
+
+    #[test]
+    fn sticky_bottom_detects_bottom_vs_scrolled_up() {
+        assert!(is_near_timeline_bottom(0.0, 0.0, 64.0));
+        assert!(is_near_timeline_bottom(-980.0, 1000.0, 64.0));
+        assert!(!is_near_timeline_bottom(-500.0, 1000.0, 64.0));
+    }
+
+    #[test]
+    fn realtime_hysteresis_smooths_brief_reconnect_drops() {
+        let now = 50_000;
+        assert_eq!(
+            stabilized_realtime_status(true, "polling", Some(40_000), "polling", now),
+            (true, "polling".to_string())
+        );
+        // Brief reconnect under 10s grace keeps last stable transport
+        assert_eq!(
+            stabilized_realtime_status(
+                false,
+                "reconnecting (network timeout)",
+                Some(45_000),
+                "polling",
+                now
+            ),
+            (true, "polling".to_string())
+        );
+        // Stale reconnect beyond 10s surfaces reconnecting state cleanly
+        assert_eq!(
+            stabilized_realtime_status(false, "connecting", Some(30_000), "polling", now),
+            (false, "Переподключение…".to_string())
+        );
+        assert_eq!(
+            stabilized_realtime_status(false, "disconnected", Some(49_000), "polling", now),
+            (false, "Оффлайн".to_string())
+        );
+    }
+
+    #[test]
+    fn structured_body_text_suppression_hides_poll_and_game_duplicates() {
+        let poll = NexusPoll {
+            question: "Куда идём?".into(),
+            ..Default::default()
+        };
+        assert!(should_suppress_structured_body_text(
+            "Опрос: Куда идём?",
+            Some(&poll),
+            false
+        ));
+        assert!(should_suppress_structured_body_text(
+            "📊 Опрос: Куда идём?",
+            Some(&poll),
+            false
+        ));
+        assert!(should_suppress_structured_body_text(
+            "Куда идём?",
+            Some(&poll),
+            false
+        ));
+        assert!(!should_suppress_structured_body_text(
+            "Выберите вариант выше",
+            Some(&poll),
+            false
+        ));
+        assert!(should_suppress_structured_body_text(
+            "Крестики-нолики: Arlekin вызывает на дуэль!",
+            None,
+            true
+        ));
+        assert!(!should_suppress_structured_body_text(
+            "Крестики-нолики отличная игра",
+            None,
+            false
+        ));
+    }
+
+    #[test]
+    fn media_preview_target_strips_thumb_preview_query_and_respects_e2ee() {
+        let mut att = NexusAttachment {
+            url: "/uploads/gifcache/FtNmILM2m2QAAAAM__dog-cute-dog.gif".into(),
+            thumb_url: Some(
+                "/uploads/gifcache/FtNmILM2m2QAAAAM__dog-cute-dog.gif?preview=1".into(),
+            ),
+            file_name: Some("dog.gif".into()),
+            file_type: Some("image/gif".into()),
+            size: Some(728_996),
+            ..Default::default()
+        };
+        assert_eq!(
+            normalize_media_preview_target(&att, true, false),
+            (
+                "/uploads/gifcache/FtNmILM2m2QAAAAM__dog-cute-dog.gif".to_string(),
+                true
+            )
+        );
+        // E2EE never uses plaintext ?preview=1
+        assert_eq!(
+            normalize_media_preview_target(&att, true, true),
+            (
+                "/uploads/gifcache/FtNmILM2m2QAAAAM__dog-cute-dog.gif".to_string(),
+                false
+            )
+        );
+        // Even without thumbUrl, GIF uses ?preview=1 cleanly
+        att.thumb_url = None;
+        assert_eq!(
+            normalize_media_preview_target(&att, true, false),
+            (
+                "/uploads/gifcache/FtNmILM2m2QAAAAM__dog-cute-dog.gif".to_string(),
+                true
+            )
+        );
+    }
 }

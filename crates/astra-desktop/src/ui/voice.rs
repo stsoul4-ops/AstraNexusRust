@@ -18,6 +18,8 @@ pub struct VoiceUiState {
     pub show_voice_stage: bool,
     pub show_audio_picker: bool,
     pub show_screen_picker: bool,
+    pub last_room_id: Option<String>,
+    pub last_enable_camera: bool,
     pub capture_sources: Vec<ScreenCaptureSource>,
     pub selected_capture_source_id: Option<String>,
     pub capture_process_audio: bool,
@@ -37,6 +39,8 @@ impl Default for VoiceUiState {
             show_voice_stage: false,
             show_audio_picker: false,
             show_screen_picker: false,
+            last_room_id: None,
+            last_enable_camera: false,
             capture_sources: Vec::new(),
             selected_capture_source_id: None,
             capture_process_audio: true,
@@ -57,6 +61,10 @@ impl VoiceUiState {
             | VoiceConnectionState::Connected { room_id, .. } => Some(room_id.as_str()),
             _ => None,
         }
+    }
+
+    pub fn active_or_failed_room_id(&self) -> Option<&str> {
+        self.connected_room_id().or(self.last_room_id.as_deref())
     }
 
     /// Replaces the frame for `(identity, kind)` and immediately frees the previous `RenderImage`
@@ -84,5 +92,41 @@ impl VoiceUiState {
         for (_, old) in self.video_frames.drain() {
             cx.drop_image(old, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_or_failed_room_id_persists_across_connecting_connected_and_failed() {
+        let mut ui = VoiceUiState::default();
+        assert!(!ui.is_active());
+        assert_eq!(ui.active_or_failed_room_id(), None);
+
+        ui.last_room_id = Some("voice-lobby".into());
+        ui.connection = VoiceConnectionState::Connecting {
+            room_id: "voice-lobby".into(),
+        };
+        assert!(ui.is_active());
+        assert_eq!(ui.active_or_failed_room_id(), Some("voice-lobby"));
+
+        ui.connection = VoiceConnectionState::Connected {
+            room_id: "voice-lobby".into(),
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            screen_share_on: false,
+            noise_suppression: true,
+            ping_ms: 25,
+        };
+        assert!(ui.is_active());
+        assert_eq!(ui.active_or_failed_room_id(), Some("voice-lobby"));
+
+        ui.connection = VoiceConnectionState::Failed("timeout".into());
+        assert!(ui.is_active());
+        assert_eq!(ui.connected_room_id(), None);
+        assert_eq!(ui.active_or_failed_room_id(), Some("voice-lobby"));
     }
 }

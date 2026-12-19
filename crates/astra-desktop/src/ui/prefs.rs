@@ -1,0 +1,909 @@
+use gpui::{Background, Context, KeyDownEvent, linear_color_stop, linear_gradient, rgb};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use astra_core::models::NexusUser;
+use astra_core::store::LocalStore;
+
+use crate::ui::avatar::is_staff_role;
+
+pub const KEY_APPEARANCE: &str = "desktop.appearance.v1";
+pub const KEY_VOICE_DSP: &str = "desktop.voice_dsp.v1";
+pub const KEY_PROFILE_DRAFT: &str = "desktop.profile_draft.v1";
+pub const KEY_FEEDBACK_LOCAL: &str = "desktop.feedback_local.v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AccentColorId {
+    #[default]
+    Violet,
+    Sapphire,
+    Emerald,
+    Rose,
+    Amber,
+    Cyan,
+}
+
+impl AccentColorId {
+    pub fn all() -> &'static [AccentColorId] {
+        &[
+            AccentColorId::Violet,
+            AccentColorId::Sapphire,
+            AccentColorId::Emerald,
+            AccentColorId::Rose,
+            AccentColorId::Amber,
+            AccentColorId::Cyan,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AccentColorId::Violet => "Фиолет",
+            AccentColorId::Sapphire => "Сапфир",
+            AccentColorId::Emerald => "Изумруд",
+            AccentColorId::Rose => "Рубин",
+            AccentColorId::Amber => "Янтарь",
+            AccentColorId::Cyan => "Неон",
+        }
+    }
+
+    pub fn hex_u32(self) -> u32 {
+        match self {
+            AccentColorId::Violet => 0x7c3aed,
+            AccentColorId::Sapphire => 0x3b82f6,
+            AccentColorId::Emerald => 0x10b981,
+            AccentColorId::Rose => 0xec4899,
+            AccentColorId::Amber => 0xf59e0b,
+            AccentColorId::Cyan => 0x06b6d4,
+        }
+    }
+
+    pub fn hover_u32(self) -> u32 {
+        match self {
+            AccentColorId::Violet => 0x8b5cf6,
+            AccentColorId::Sapphire => 0x60a5fa,
+            AccentColorId::Emerald => 0x34d399,
+            AccentColorId::Rose => 0xf472b6,
+            AccentColorId::Amber => 0xfbbf24,
+            AccentColorId::Cyan => 0x22d3ee,
+        }
+    }
+
+    pub fn light_u32(self) -> u32 {
+        match self {
+            AccentColorId::Violet => 0xc4b5fd,
+            AccentColorId::Sapphire => 0x93c5fd,
+            AccentColorId::Emerald => 0x6ee7b7,
+            AccentColorId::Rose => 0xf9a8d4,
+            AccentColorId::Amber => 0xfde68a,
+            AccentColorId::Cyan => 0x67e8f9,
+        }
+    }
+
+    pub fn gradient_end_u32(self) -> u32 {
+        match self {
+            AccentColorId::Violet => 0x4f46e5,
+            AccentColorId::Sapphire => 0x1d4ed8,
+            AccentColorId::Emerald => 0x059669,
+            AccentColorId::Rose => 0xbe185d,
+            AccentColorId::Amber => 0xd97706,
+            AccentColorId::Cyan => 0x0284c7,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum GlassPresetId {
+    #[default]
+    AstraSignature,
+    CrystalClear,
+    VelvetMatte,
+    ArcticIce,
+}
+
+impl GlassPresetId {
+    pub fn all() -> &'static [GlassPresetId] {
+        &[
+            GlassPresetId::AstraSignature,
+            GlassPresetId::CrystalClear,
+            GlassPresetId::VelvetMatte,
+            GlassPresetId::ArcticIce,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GlassPresetId::AstraSignature => "Astra Signature",
+            GlassPresetId::CrystalClear => "Кристалл",
+            GlassPresetId::VelvetMatte => "Бархат Matte",
+            GlassPresetId::ArcticIce => "Арктический лёд",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatWallpaperId {
+    #[default]
+    None,
+    Stars,
+    CyberGrid,
+    Nebula,
+    Aurora,
+}
+
+impl ChatWallpaperId {
+    pub fn all() -> &'static [ChatWallpaperId] {
+        &[
+            ChatWallpaperId::None,
+            ChatWallpaperId::Stars,
+            ChatWallpaperId::CyberGrid,
+            ChatWallpaperId::Nebula,
+            ChatWallpaperId::Aurora,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatWallpaperId::None => "Без обоев",
+            ChatWallpaperId::Stars => "Звёзды",
+            ChatWallpaperId::CyberGrid => "Кибер-сетка",
+            ChatWallpaperId::Nebula => "Туманность",
+            ChatWallpaperId::Aurora => "Аврора",
+        }
+    }
+
+    pub fn emoji(self) -> &'static str {
+        match self {
+            ChatWallpaperId::None => "🌑",
+            ChatWallpaperId::Stars => "✨",
+            ChatWallpaperId::CyberGrid => "🔷",
+            ChatWallpaperId::Nebula => "🌌",
+            ChatWallpaperId::Aurora => "🌠",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearancePrefs {
+    pub accent: AccentColorId,
+    pub amoled_black: bool,
+    pub glass_preset: GlassPresetId,
+    pub matte_mode: bool,
+    pub clarity_pct: u8,
+    pub blur_pct: u8,
+    pub font_scale_pct: u16,
+    pub chat_wallpaper: ChatWallpaperId,
+}
+
+impl Default for AppearancePrefs {
+    fn default() -> Self {
+        Self {
+            accent: AccentColorId::Violet,
+            amoled_black: false,
+            glass_preset: GlassPresetId::AstraSignature,
+            matte_mode: false,
+            clarity_pct: 68,
+            blur_pct: 65,
+            font_scale_pct: 100,
+            chat_wallpaper: ChatWallpaperId::None,
+        }
+    }
+}
+
+impl AppearancePrefs {
+    pub fn apply_preset(&mut self, preset: GlassPresetId) {
+        self.glass_preset = preset;
+        match preset {
+            GlassPresetId::AstraSignature => {
+                self.matte_mode = false;
+                self.clarity_pct = 68;
+                self.blur_pct = 65;
+            }
+            GlassPresetId::CrystalClear => {
+                self.matte_mode = false;
+                self.clarity_pct = 88;
+                self.blur_pct = 45;
+            }
+            GlassPresetId::VelvetMatte => {
+                self.matte_mode = true;
+                self.clarity_pct = 42;
+                self.blur_pct = 85;
+            }
+            GlassPresetId::ArcticIce => {
+                self.matte_mode = false;
+                self.clarity_pct = 76;
+                self.blur_pct = 80;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum EqPresetId {
+    Studio,
+    WarmBass,
+    Crystal,
+    #[default]
+    Flat,
+}
+
+impl EqPresetId {
+    pub fn all() -> &'static [EqPresetId] {
+        &[
+            EqPresetId::Studio,
+            EqPresetId::WarmBass,
+            EqPresetId::Crystal,
+            EqPresetId::Flat,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EqPresetId::Studio => "🎙️ Студия",
+            EqPresetId::WarmBass => "📻 Тёплый бас",
+            EqPresetId::Crystal => "✨ Кристальный",
+            EqPresetId::Flat => "⚖️ Сброс",
+        }
+    }
+
+    pub fn bands(self) -> (i8, i8, i8) {
+        match self {
+            EqPresetId::Studio => (2, 1, 3),
+            EqPresetId::WarmBass => (5, 0, -1),
+            EqPresetId::Crystal => (-1, 2, 5),
+            EqPresetId::Flat => (0, 0, 0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceDspPrefs {
+    pub selected_input_id: Option<String>,
+    pub selected_output_id: Option<String>,
+    pub selected_camera_id: Option<String>,
+    pub noise_suppression: bool,
+    pub ns_strength_pct: u8,
+    pub voice_gate_pct: u8,
+    pub echo_cancellation: bool,
+    pub auto_gain_control: bool,
+    pub eq_preset: EqPresetId,
+    pub eq_low_db: i8,
+    pub eq_mid_db: i8,
+    pub eq_high_db: i8,
+}
+
+impl Default for VoiceDspPrefs {
+    fn default() -> Self {
+        Self {
+            selected_input_id: None,
+            selected_output_id: None,
+            selected_camera_id: None,
+            noise_suppression: true,
+            ns_strength_pct: 65,
+            voice_gate_pct: 10,
+            echo_cancellation: true,
+            auto_gain_control: true,
+            eq_preset: EqPresetId::Flat,
+            eq_low_db: 0,
+            eq_mid_db: 0,
+            eq_high_db: 0,
+        }
+    }
+}
+
+impl VoiceDspPrefs {
+    pub fn apply_eq_preset(&mut self, preset: EqPresetId) {
+        let (low, mid, high) = preset.bands();
+        self.eq_preset = preset;
+        self.eq_low_db = low;
+        self.eq_mid_db = mid;
+        self.eq_high_db = high;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProfileOverrides {
+    pub display_name: Option<String>,
+    pub avatar_emoji: Option<String>,
+    pub custom_avatar_url: Option<String>,
+    pub banner_preset_id: Option<String>,
+    pub status_emoji: Option<String>,
+    pub status_text: Option<String>,
+    pub custom_title: Option<String>,
+    pub custom_title_color: Option<String>,
+    pub hide_role_badge: Option<bool>,
+}
+
+impl LocalProfileOverrides {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_to_user(&self, user: &mut NexusUser) {
+        if let Some(ref name) = self.display_name {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                user.display_name = trimmed.to_string();
+            }
+        }
+        if let Some(ref av_url) = self.custom_avatar_url {
+            let trimmed = av_url.trim();
+            if trimmed.is_empty() {
+                user.custom_avatar_url = None;
+            } else {
+                user.custom_avatar_url = Some(trimmed.to_string());
+            }
+        }
+        if let Some(ref em) = self.avatar_emoji {
+            let trimmed = em.trim();
+            if !trimmed.is_empty() {
+                user.avatar = trimmed.to_string();
+            }
+        }
+        if let Some(ref banner) = self.banner_preset_id
+            && !banner.trim().is_empty()
+        {
+            user.banner_preset_id = Some(banner.trim().to_string());
+        }
+        if let Some(ref st_em) = self.status_emoji {
+            user.status_emoji = Some(st_em.trim().to_string());
+        }
+        if let Some(ref st_tx) = self.status_text {
+            let clean = st_tx.trim();
+            user.status_text = (!clean.is_empty()).then(|| clean.to_string());
+        }
+        if let Some(ref title) = self.custom_title {
+            let clean = title.trim();
+            user.custom_title = (!clean.is_empty()).then(|| clean.to_string());
+        }
+        if let Some(ref color) = self.custom_title_color {
+            let clean = color.trim();
+            user.custom_title_color = (!clean.is_empty()).then(|| clean.to_string());
+        }
+        if let Some(hide) = self.hide_role_badge {
+            user.hide_role_badge = Some(hide);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum FeedbackCategory {
+    #[default]
+    Idea,
+    Bug,
+    Other,
+}
+
+impl FeedbackCategory {
+    pub fn all() -> &'static [FeedbackCategory] {
+        &[
+            FeedbackCategory::Idea,
+            FeedbackCategory::Bug,
+            FeedbackCategory::Other,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FeedbackCategory::Idea => "💡 Пожелание",
+            FeedbackCategory::Bug => "🐛 Баг",
+            FeedbackCategory::Other => "💬 Другое",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum FeedbackStatus {
+    #[default]
+    Open,
+    Answered,
+    Resolved,
+}
+
+impl FeedbackStatus {
+    pub fn all() -> &'static [FeedbackStatus] {
+        &[
+            FeedbackStatus::Open,
+            FeedbackStatus::Answered,
+            FeedbackStatus::Resolved,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FeedbackStatus::Open => "Открыто",
+            FeedbackStatus::Answered => "Дан ответ",
+            FeedbackStatus::Resolved => "Исправлено",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFeedbackReply {
+    pub id: String,
+    pub author_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub avatar: String,
+    pub is_developer: bool,
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<astra_core::models::NexusAttachment>,
+    pub timestamp: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFeedbackTicket {
+    pub id: String,
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub avatar: String,
+    pub category: FeedbackCategory,
+    pub status: FeedbackStatus,
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<astra_core::models::NexusAttachment>,
+    pub replies: Vec<LocalFeedbackReply>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub unread_by_user: bool,
+    pub unread_by_dev: bool,
+}
+
+impl FeedbackCategory {
+    pub fn to_core(self) -> astra_core::models::FeedbackCategory {
+        match self {
+            FeedbackCategory::Idea => astra_core::models::FeedbackCategory::Idea,
+            FeedbackCategory::Bug => astra_core::models::FeedbackCategory::Bug,
+            FeedbackCategory::Other => astra_core::models::FeedbackCategory::Other,
+        }
+    }
+}
+
+impl From<astra_core::models::FeedbackCategory> for FeedbackCategory {
+    fn from(value: astra_core::models::FeedbackCategory) -> Self {
+        match value {
+            astra_core::models::FeedbackCategory::Idea => FeedbackCategory::Idea,
+            astra_core::models::FeedbackCategory::Bug => FeedbackCategory::Bug,
+            astra_core::models::FeedbackCategory::Other => FeedbackCategory::Other,
+        }
+    }
+}
+
+impl FeedbackStatus {
+    pub fn to_core(self) -> astra_core::models::FeedbackStatus {
+        match self {
+            FeedbackStatus::Open => astra_core::models::FeedbackStatus::Open,
+            FeedbackStatus::Answered => astra_core::models::FeedbackStatus::Answered,
+            FeedbackStatus::Resolved => astra_core::models::FeedbackStatus::Resolved,
+        }
+    }
+}
+
+impl From<astra_core::models::FeedbackStatus> for FeedbackStatus {
+    fn from(value: astra_core::models::FeedbackStatus) -> Self {
+        match value {
+            astra_core::models::FeedbackStatus::Open => FeedbackStatus::Open,
+            astra_core::models::FeedbackStatus::Answered => FeedbackStatus::Answered,
+            astra_core::models::FeedbackStatus::Resolved => FeedbackStatus::Resolved,
+        }
+    }
+}
+
+impl From<astra_core::models::FeedbackReply> for LocalFeedbackReply {
+    fn from(r: astra_core::models::FeedbackReply) -> Self {
+        Self {
+            id: r.id,
+            author_id: r.author_id,
+            username: r.username,
+            display_name: r.display_name,
+            avatar: r.avatar,
+            is_developer: r.is_developer,
+            text: r.text,
+            attachments: r.attachments,
+            timestamp: r.timestamp,
+        }
+    }
+}
+
+impl From<astra_core::models::FeedbackTicket> for LocalFeedbackTicket {
+    fn from(t: astra_core::models::FeedbackTicket) -> Self {
+        Self {
+            id: t.id,
+            user_id: t.user_id,
+            username: t.username,
+            display_name: t.display_name,
+            avatar: t.avatar,
+            category: t.category.into(),
+            status: t.status.into(),
+            text: t.text,
+            attachments: t.attachments,
+            replies: t
+                .replies
+                .into_iter()
+                .map(LocalFeedbackReply::from)
+                .collect(),
+            created_at: t.created_at,
+            updated_at: t.updated_at,
+            unread_by_user: t.unread_by_user,
+            unread_by_dev: t.unread_by_dev,
+        }
+    }
+}
+
+pub struct DesktopPrefsStore;
+
+impl DesktopPrefsStore {
+    pub fn load_json<T: DeserializeOwned>(store: &LocalStore, key: &str) -> Option<T> {
+        let raw = store.get_meta(key).ok().flatten()?;
+        serde_json::from_str::<T>(&raw).ok()
+    }
+
+    pub fn save_json<T: Serialize>(store: &LocalStore, key: &str, value: &T) -> Result<(), String> {
+        let encoded = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        store.set_meta(key, &encoded).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BannerPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub from_hex: u32,
+    pub to_hex: u32,
+}
+
+pub const PROFILE_BANNERS: &[BannerPreset] = &[
+    BannerPreset {
+        id: "monarch",
+        name: "Монарх Теней",
+        from_hex: 0x4c1d95,
+        to_hex: 0x0f172a,
+    },
+    BannerPreset {
+        id: "cyber",
+        name: "Кибер Неон",
+        from_hex: 0x0ea5e9,
+        to_hex: 0x3b0764,
+    },
+    BannerPreset {
+        id: "crimson",
+        name: "Алый Клинок",
+        from_hex: 0xe11d48,
+        to_hex: 0x18091c,
+    },
+    BannerPreset {
+        id: "emerald",
+        name: "Изумруд",
+        from_hex: 0x10b981,
+        to_hex: 0x0b132b,
+    },
+    BannerPreset {
+        id: "aurora",
+        name: "Аврора",
+        from_hex: 0x14b8a6,
+        to_hex: 0x1e1b4b,
+    },
+    BannerPreset {
+        id: "obsidian",
+        name: "Обсидиан",
+        from_hex: 0x1e1b4b,
+        to_hex: 0x020617,
+    },
+];
+
+pub fn banner_gradient(preset_id: Option<&str>, role: &str) -> Background {
+    if let Some(id) = preset_id {
+        if id == "sunset" {
+            return linear_gradient(
+                135.0,
+                linear_color_stop(rgb(0xd97706), 0.0),
+                linear_color_stop(rgb(0x2e1065), 1.0),
+            );
+        }
+        if let Some(found) = PROFILE_BANNERS.iter().find(|b| b.id == id) {
+            return linear_gradient(
+                135.0,
+                linear_color_stop(rgb(found.from_hex), 0.0),
+                linear_color_stop(rgb(found.to_hex), 1.0),
+            );
+        }
+    }
+    if is_staff_role(role) {
+        return linear_gradient(
+            135.0,
+            linear_color_stop(rgb(0x7c3aed), 0.0),
+            linear_color_stop(rgb(0x1e1b4b), 1.0),
+        );
+    }
+    linear_gradient(
+        135.0,
+        linear_color_stop(rgb(PROFILE_BANNERS[0].from_hex), 0.0),
+        linear_color_stop(rgb(PROFILE_BANNERS[0].to_hex), 1.0),
+    )
+}
+
+pub fn unix_ms_to_utc_ymdhms(ms: i64) -> (i32, u32, u32, u32, u32, u32) {
+    let total_secs = ms.div_euclid(1000);
+    let secs_of_day = total_secs.rem_euclid(86_400) as u32;
+    let days = total_secs.div_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as i32, m, d, hour, minute, second)
+}
+
+pub fn ru_month_genitive(month: u32) -> &'static str {
+    match month {
+        1 => "января",
+        2 => "февраля",
+        3 => "марта",
+        4 => "апреля",
+        5 => "мая",
+        6 => "июня",
+        7 => "июля",
+        8 => "августа",
+        9 => "сентября",
+        10 => "октября",
+        11 => "ноября",
+        _ => "декабря",
+    }
+}
+
+pub fn format_last_seen_label(online: bool, last_seen: Option<i64>, now_ms: i64) -> String {
+    if online {
+        return "В сети".to_string();
+    }
+    let Some(ts) = last_seen.filter(|&v| v > 0) else {
+        return "Не в сети".to_string();
+    };
+    let diff_sec = (now_ms - ts).max(0) / 1000;
+    if diff_sec < 60 {
+        "Был(а) только что".to_string()
+    } else if diff_sec < 3_600 {
+        format!("Был(а) {} мин. назад", diff_sec / 60)
+    } else if diff_sec < 86_400 {
+        format!("Был(а) {} ч. назад", diff_sec / 3_600)
+    } else {
+        let (y, m, d, hh, mm, _) = unix_ms_to_utc_ymdhms(ts);
+        format!("Был(а) {d:02}.{m:02}.{y} {hh:02}:{mm:02}")
+    }
+}
+
+pub fn format_registration_date(created_at: Option<i64>) -> String {
+    let Some(ts) = created_at.filter(|&v| v > 0) else {
+        return "Участник Astra Nexus".to_string();
+    };
+    let (y, m, d, _, _, _) = unix_ms_to_utc_ymdhms(ts);
+    format!("{d} {} {y} г.", ru_month_genitive(m))
+}
+
+/// Shared single-line/multi-line safe keyboard editor for modal/page inputs (backspace, Ctrl/Cmd+V, printable chars).
+pub fn edit_text_on_key_down<V: 'static>(
+    target: &mut String,
+    event: &KeyDownEvent,
+    max_len: usize,
+    allow_newline: bool,
+    cx: &mut Context<V>,
+) -> bool {
+    let key = event.keystroke.key.as_str();
+    let mods = event.keystroke.modifiers;
+
+    if (mods.platform || mods.control) && key.eq_ignore_ascii_case("v") {
+        if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let clean = if allow_newline {
+                clip.replace('\r', "")
+            } else {
+                clip.replace(['\r', '\n'], " ")
+            };
+            if !clean.is_empty() {
+                for ch in clean.chars() {
+                    if target.chars().count() >= max_len {
+                        break;
+                    }
+                    target.push(ch);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if mods.platform || mods.control || mods.alt {
+        return false;
+    }
+
+    match key {
+        "backspace" => target.pop().is_some(),
+        "enter" if allow_newline => {
+            if target.chars().count() < max_len {
+                target.push('\n');
+                true
+            } else {
+                false
+            }
+        }
+        "space" => {
+            if target.chars().count() < max_len {
+                target.push(' ');
+                true
+            } else {
+                false
+            }
+        }
+        _ => {
+            if let Some(ref ch_str) = event.keystroke.key_char
+                && !ch_str.chars().any(char::is_control)
+            {
+                let mut changed = false;
+                for ch in ch_str.chars() {
+                    if target.chars().count() >= max_len {
+                        break;
+                    }
+                    target.push(ch);
+                    changed = true;
+                }
+                changed
+            } else {
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_prefs_roundtrip_persists_appearance_and_voice_dsp() {
+        let store = LocalStore::open_in_memory().expect("in-memory store");
+        let app = AppearancePrefs {
+            accent: AccentColorId::Emerald,
+            amoled_black: true,
+            matte_mode: true,
+            clarity_pct: 45,
+            blur_pct: 80,
+            font_scale_pct: 112,
+            glass_preset: GlassPresetId::VelvetMatte,
+            chat_wallpaper: ChatWallpaperId::Aurora,
+        };
+        DesktopPrefsStore::save_json(&store, KEY_APPEARANCE, &app).expect("save appearance");
+        let loaded_app: AppearancePrefs =
+            DesktopPrefsStore::load_json(&store, KEY_APPEARANCE).expect("load appearance");
+        assert_eq!(loaded_app, app);
+
+        let mut voice = VoiceDspPrefs::default();
+        voice.apply_eq_preset(EqPresetId::Studio);
+        voice.voice_gate_pct = 24;
+        DesktopPrefsStore::save_json(&store, KEY_VOICE_DSP, &voice).expect("save voice dsp");
+        let loaded_voice: VoiceDspPrefs =
+            DesktopPrefsStore::load_json(&store, KEY_VOICE_DSP).expect("load voice dsp");
+        assert_eq!(loaded_voice.eq_preset, EqPresetId::Studio);
+        assert_eq!(
+            (
+                loaded_voice.eq_low_db,
+                loaded_voice.eq_mid_db,
+                loaded_voice.eq_high_db
+            ),
+            (2, 1, 3)
+        );
+        assert_eq!(loaded_voice.voice_gate_pct, 24);
+    }
+
+    #[test]
+    fn registration_and_last_seen_formatting_work() {
+        // 2026-11-08 10:00:00 UTC -> 1794132000000 ms (or let's use exact known UTC epoch)
+        let (y, m, d, _, _, _) = unix_ms_to_utc_ymdhms(1_794_136_457_519);
+        assert_eq!(y, 2026);
+        assert_eq!(m, 11);
+        assert_eq!(d, 8);
+        assert_eq!(
+            format_registration_date(Some(1_794_136_457_519)),
+            "8 ноября 2026 г."
+        );
+        assert_eq!(format_registration_date(None), "Участник Astra Nexus");
+        assert_eq!(format_last_seen_label(true, None, 1_000_000), "В сети");
+        assert_eq!(
+            format_last_seen_label(false, Some(1_000_000), 1_000_000 + 5 * 60_000),
+            "Был(а) 5 мин. назад"
+        );
+    }
+
+    #[test]
+    fn banner_and_profile_overrides_behave_deterministically() {
+        let _ = banner_gradient(Some("aurora"), "user");
+        let _ = banner_gradient(None, "developer");
+
+        let mut user = NexusUser {
+            id: "u1".into(),
+            username: "arlekin".into(),
+            display_name: "Arlekin".into(),
+            avatar: "/uploads/avatars/a.webp".into(),
+            ..Default::default()
+        };
+        let ov = LocalProfileOverrides {
+            display_name: Some("Creator".into()),
+            avatar_emoji: Some("🦊".into()),
+            custom_avatar_url: Some("   ".into()),
+            banner_preset_id: Some("cyber".into()),
+            status_emoji: Some("💻".into()),
+            status_text: Some("Coding".into()),
+            ..Default::default()
+        };
+        ov.apply_to_user(&mut user);
+        assert_eq!(user.display_name, "Creator");
+        assert_eq!(user.avatar, "🦊");
+        assert_eq!(user.custom_avatar_url, None);
+        assert_eq!(user.banner_preset_id.as_deref(), Some("cyber"));
+        assert_eq!(user.status_text.as_deref(), Some("Coding"));
+        let _ = banner_gradient(Some("sunset"), "user");
+        assert_eq!(PROFILE_BANNERS.len(), 6);
+        assert!(PROFILE_BANNERS.iter().all(|b| b.id != "sunset"));
+    }
+
+    #[test]
+    fn core_feedback_conversion_preserves_attachments_and_enums() {
+        let core_ticket = astra_core::models::FeedbackTicket {
+            id: "fb_99".into(),
+            user_id: "u1".into(),
+            username: "arlekin".into(),
+            display_name: "Arlekin".into(),
+            avatar: String::new(),
+            category: astra_core::models::FeedbackCategory::Bug,
+            status: astra_core::models::FeedbackStatus::Answered,
+            text: "Test ticket".into(),
+            attachments: vec![astra_core::models::NexusAttachment {
+                url: "/uploads/a.png".into(),
+                file_name: Some("a.png".into()),
+                ..Default::default()
+            }],
+            replies: vec![astra_core::models::FeedbackReply {
+                id: "rep_1".into(),
+                author_id: "u0".into(),
+                username: "dev".into(),
+                display_name: "Dev".into(),
+                avatar: String::new(),
+                is_developer: true,
+                text: "Fixed".into(),
+                attachments: Vec::new(),
+                timestamp: 123,
+            }],
+            created_at: 100,
+            updated_at: 123,
+            unread_by_user: true,
+            unread_by_dev: false,
+        };
+        let local = LocalFeedbackTicket::from(core_ticket);
+        assert_eq!(local.category, FeedbackCategory::Bug);
+        assert_eq!(local.status, FeedbackStatus::Answered);
+        assert_eq!(local.attachments.len(), 1);
+        assert_eq!(local.replies.len(), 1);
+        assert_eq!(
+            local.category.to_core(),
+            astra_core::models::FeedbackCategory::Bug
+        );
+        assert_eq!(
+            local.status.to_core(),
+            astra_core::models::FeedbackStatus::Answered
+        );
+    }
+}

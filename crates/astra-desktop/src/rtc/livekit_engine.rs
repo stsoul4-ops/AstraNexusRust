@@ -34,6 +34,11 @@ use crate::rtc::{
     VoiceJoinConfig, VoiceParticipantView, bgra_to_render_image,
 };
 
+const LIVEKIT_SIGNAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const LIVEKIT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(12);
+const LIVEKIT_TOTAL_JOIN_TIMEOUT: Duration = Duration::from_secs(24);
+const LIVEKIT_PUBLISH_MIC_TIMEOUT: Duration = Duration::from_secs(6);
+
 struct ActiveSession {
     room: Option<Room>,
     room_id: String,
@@ -98,6 +103,7 @@ pub struct LiveKitVoiceEngine {
 
 impl LiveKitVoiceEngine {
     pub fn new() -> Self {
+        astra_core::net::tls::ensure_rustls_provider();
         let (events_tx, _) = broadcast::channel(128);
         let (gen_tx, _) = watch::channel(0u64);
         Self {
@@ -115,9 +121,257 @@ impl LiveKitVoiceEngine {
         }
     }
 
+    async fn join_room_with_timeouts(
+        &self,
+        config: VoiceJoinConfig,
+        signal_timeout: Duration,
+        attempt_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Result<(), String> {
+        astra_core::net::tls::ensure_rustls_provider();
+        let my_gen = self.bump_generation();
+        let mut gen_rx = self.gen_tx.subscribe();
+        self.teardown_active_session().await;
+        self.participants.write().clear();
+        self.mixer.clear();
+        if !self.is_generation_current(my_gen) {
+            return Err("Подключение отменено".into());
+        }
+
+        let connecting = VoiceConnectionState::Connecting {
+            room_id: config.room_id.clone(),
+        };
+        *self.state.write() = connecting.clone();
+        self.emit_event(VoiceEngineEvent::StateChanged(connecting));
+
+        let ice_servers = parse_ice_servers(&config.ice_servers_json);
+        let raw_urls = if config.urls.is_empty() {
+            vec![config.ws_url.clone()]
+        } else {
+            config.urls.clone()
+        };
+        let mut urls = Vec::new();
+        for raw in raw_urls {
+            let clean = raw.trim().trim_end_matches('/').to_string();
+            if !clean.is_empty() && !urls.iter().any(|existing: &String| existing == &clean) {
+                urls.push(clean);
+            }
+        }
+        if urls.is_empty() {
+            let msg = "Сервер не вернул адрес LiveKit".to_string();
+            if self.is_generation_current(my_gen) {
+                let failed = VoiceConnectionState::Failed(msg.clone());
+                *self.state.write() = failed.clone();
+                self.emit_event(VoiceEngineEvent::StateChanged(failed));
+            }
+            return Err(msg);
+        }
+
+        // Try ICE `All` first, then fall back to `Relay` (Coturn :3478/:5349) across mirror URLs.
+        let transport_modes = if config.force_relay_ice {
+            vec![IceTransportsType::Relay]
+        } else {
+            vec![IceTransportsType::All, IceTransportsType::Relay]
+        };
+
+        let mut connected_pair = None;
+        let mut last_err = "no LiveKit URLs available".to_string();
+        let mut attempts = 0usize;
+        let mut timed_out = false;
+        let connect_start = Instant::now();
+        let overall_deadline = tokio::time::Instant::now() + total_timeout;
+
+        'outer: for transport in transport_modes {
+            for ws_url in &urls {
+                if !self.is_generation_current(my_gen) {
+                    return Err("Подключение отменено".into());
+                }
+                let remaining =
+                    overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    timed_out = true;
+                    break 'outer;
+                }
+                attempts += 1;
+                let per_attempt = remaining.min(attempt_timeout);
+
+                let mut opts = RoomOptions::default();
+                opts.auto_subscribe = true;
+                opts.join_retries = 0;
+                opts.connect_timeout = signal_timeout.min(per_attempt);
+                opts.rtc_config.ice_servers = ice_servers.clone();
+                opts.rtc_config.ice_transport_type = transport;
+
+                let connect_res = tokio::select! {
+                    biased;
+                    _ = wait_generation_changed(&mut gen_rx, my_gen) => {
+                        return Err("Подключение отменено".into());
+                    }
+                    res = tokio::time::timeout(
+                        per_attempt,
+                        Room::connect(ws_url, &config.jwt_token, opts),
+                    ) => res,
+                };
+                match connect_res {
+                    Ok(Ok(pair)) => {
+                        connected_pair = Some(pair);
+                        break 'outer;
+                    }
+                    Ok(Err(err)) => {
+                        let err_str = err.to_string();
+                        tracing::warn!(ws_url, ?transport, %err, "LiveKit connect attempt failed");
+                        last_err = err_str.clone();
+                        if is_auth_rejection(&err_str) {
+                            break 'outer;
+                        }
+                    }
+                    Err(_elapsed) => {
+                        timed_out = true;
+                        tracing::warn!(ws_url, ?transport, "LiveKit connect attempt timed out");
+                        last_err = format!("таймаут подключения к {ws_url}");
+                    }
+                }
+            }
+        }
+
+        let Some((room, room_events)) = connected_pair else {
+            let msg = format_livekit_connect_error(&last_err, timed_out, attempts, total_timeout);
+            if self.is_generation_current(my_gen) {
+                let failed = VoiceConnectionState::Failed(msg.clone());
+                *self.state.write() = failed.clone();
+                self.emit_event(VoiceEngineEvent::StateChanged(failed));
+            }
+            return Err(msg);
+        };
+
+        if !self.is_generation_current(my_gen) {
+            let _ = room.close().await;
+            return Err("Подключение отменено".into());
+        }
+
+        let initial_ping_ms = (connect_start.elapsed().as_millis() as u32).clamp(4, 999);
+        let stop_signal = Arc::new(AtomicBool::new(false));
+
+        // Seed existing remote participants
+        {
+            let mut map = self.participants.write();
+            map.clear();
+            for (_sid, p) in room.remote_participants() {
+                let id = p.identity().to_string();
+                let name = if p.name().is_empty() {
+                    id.clone()
+                } else {
+                    p.name()
+                };
+                map.insert(
+                    id.clone(),
+                    VoiceParticipantView {
+                        identity: id.clone(),
+                        display_name: name,
+                        is_speaking: p.is_speaking(),
+                        is_muted: false,
+                        has_video: false,
+                        has_screen: false,
+                        volume: self.mixer.participant_volume(&id),
+                    },
+                );
+            }
+        }
+
+        // Publish local microphone track backed by NativeAudioSource + cpal + nnnoiseless RNNoise/VAD
+        let audio_source = NativeAudioSource::new(
+            AudioSourceOptions {
+                echo_cancellation: true,
+                noise_suppression: true,
+                auto_gain_control: true,
+            },
+            VOICE_SAMPLE_RATE,
+            1,
+            100,
+        );
+        let local_mic = LocalAudioTrack::create_audio_track(
+            "mic",
+            RtcAudioSource::Native(audio_source.clone()),
+        );
+        let pub_opts = TrackPublishOptions {
+            source: TrackSource::Microphone,
+            audio_encoding: Some(AudioEncoding {
+                max_bitrate: u64::from(config.opus_bitrate_bps),
+            }),
+            dtx: true,
+            red: true,
+            ..Default::default()
+        };
+        let local_participant = room.local_participant();
+        let pub_res = tokio::select! {
+            biased;
+            _ = wait_generation_changed(&mut gen_rx, my_gen) => {
+                let _ = room.close().await;
+                return Err("Подключение отменено".into());
+            }
+            res = tokio::time::timeout(
+                LIVEKIT_PUBLISH_MIC_TIMEOUT,
+                local_participant.publish_track(LocalTrack::Audio(local_mic), pub_opts),
+            ) => res,
+        };
+        match pub_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(%err, "Failed to publish local microphone track");
+            }
+            Err(_elapsed) => {
+                tracing::warn!("Timed out publishing local microphone track");
+            }
+        }
+
+        if !self.is_generation_current(my_gen) {
+            let _ = room.close().await;
+            return Err("Подключение отменено".into());
+        }
+
+        let (pcm_tx, mut pcm_rx) = mpsc::channel::<([i16; RNNOISE_FRAME_SIZE], bool)>(32);
+        let input_guard = self.start_input_device_thread(pcm_tx);
+        let output_guard = self.start_output_device_thread();
+
+        // Pump captured 10 ms 48 kHz RNNoise frames into LiveKit NativeAudioSource + emit VAD speaking events
+        let stop_mic = stop_signal.clone();
+        let ev_tx_mic = self.events_tx.clone();
+        tokio::spawn(async move {
+            let mut prev_speaking = false;
+            while !stop_mic.load(Ordering::Relaxed) {
+                let Some((pcm, speaking)) = pcm_rx.recv().await else {
+                    break;
+                };
+                if speaking != prev_speaking {
+                    prev_speaking = speaking;
+                    let _ = ev_tx_mic.send(VoiceEngineEvent::LocalSpeakingChanged(speaking));
+                }
+                let frame = AudioFrame {
+                    data: Cow::Borrowed(&pcm),
+                    sample_rate: VOICE_SAMPLE_RATE,
+                    num_channels: 1,
+                    samples_per_channel: RNNOISE_FRAME_SIZE as u32,
+                };
+                let _ = audio_source.capture_frame(&frame).await;
+            }
+        });
+
+        self.activate_session_and_spawn_events(
+            Some(my_gen),
+            Some(room),
+            room_events,
+            config.room_id,
+            initial_ping_ms,
+            input_guard,
+            output_guard,
+            stop_signal,
+        )
+        .await
+    }
+
     fn bump_generation(&self) -> u64 {
         let next = self.join_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.gen_tx.send(next);
+        let _ = self.gen_tx.send_replace(next);
         next
     }
 
@@ -619,191 +873,11 @@ impl VoiceEngine for LiveKitVoiceEngine {
     }
 
     async fn join_room(&self, config: VoiceJoinConfig) -> Result<(), String> {
-        let my_gen = self.bump_generation();
-        let mut gen_rx = self.gen_tx.subscribe();
-        self.teardown_active_session().await;
-        self.participants.write().clear();
-        self.mixer.clear();
-        if !self.is_generation_current(my_gen) {
-            return Err("Подключение отменено".into());
-        }
-
-        let connecting = VoiceConnectionState::Connecting {
-            room_id: config.room_id.clone(),
-        };
-        *self.state.write() = connecting.clone();
-        self.emit_event(VoiceEngineEvent::StateChanged(connecting));
-
-        let ice_servers = parse_ice_servers(&config.ice_servers_json);
-        let urls = if config.urls.is_empty() {
-            vec![config.ws_url.clone()]
-        } else {
-            config.urls.clone()
-        };
-
-        // Try ICE `All` first, then immediately fall back to `Relay` (Coturn :3478/:5349) across mirror URLs.
-        let transport_modes = if config.force_relay_ice {
-            vec![IceTransportsType::Relay]
-        } else {
-            vec![IceTransportsType::All, IceTransportsType::Relay]
-        };
-
-        let mut connected_pair = None;
-        let mut last_err = "no LiveKit URLs available".to_string();
-        let connect_start = Instant::now();
-
-        'outer: for transport in transport_modes {
-            for ws_url in &urls {
-                if !self.is_generation_current(my_gen) {
-                    return Err("Подключение отменено".into());
-                }
-                let mut opts = RoomOptions::default();
-                opts.auto_subscribe = true;
-                opts.connect_timeout = Duration::from_secs(10);
-                opts.rtc_config.ice_servers = ice_servers.clone();
-                opts.rtc_config.ice_transport_type = transport;
-                let connect_res = tokio::select! {
-                    biased;
-                    _ = wait_generation_changed(&mut gen_rx, my_gen) => {
-                        return Err("Подключение отменено".into());
-                    }
-                    res = Room::connect(ws_url, &config.jwt_token, opts) => res,
-                };
-                match connect_res {
-                    Ok(pair) => {
-                        connected_pair = Some(pair);
-                        break 'outer;
-                    }
-                    Err(err) => {
-                        tracing::warn!(ws_url, ?transport, %err, "LiveKit connect attempt failed");
-                        last_err = err.to_string();
-                    }
-                }
-            }
-        }
-
-        let Some((room, room_events)) = connected_pair else {
-            if self.is_generation_current(my_gen) {
-                let failed = VoiceConnectionState::Failed(last_err.clone());
-                *self.state.write() = failed.clone();
-                self.emit_event(VoiceEngineEvent::StateChanged(failed));
-            }
-            return Err(last_err);
-        };
-
-        if !self.is_generation_current(my_gen) {
-            let _ = room.close().await;
-            return Err("Подключение отменено".into());
-        }
-
-        let initial_ping_ms = (connect_start.elapsed().as_millis() as u32).clamp(4, 999);
-        let stop_signal = Arc::new(AtomicBool::new(false));
-
-        // Seed existing remote participants
-        {
-            let mut map = self.participants.write();
-            map.clear();
-            for (_sid, p) in room.remote_participants() {
-                let id = p.identity().to_string();
-                let name = if p.name().is_empty() {
-                    id.clone()
-                } else {
-                    p.name()
-                };
-                map.insert(
-                    id.clone(),
-                    VoiceParticipantView {
-                        identity: id.clone(),
-                        display_name: name,
-                        is_speaking: p.is_speaking(),
-                        is_muted: false,
-                        has_video: false,
-                        has_screen: false,
-                        volume: self.mixer.participant_volume(&id),
-                    },
-                );
-            }
-        }
-
-        // Publish local microphone track backed by NativeAudioSource + cpal + nnnoiseless RNNoise/VAD
-        let audio_source = NativeAudioSource::new(
-            AudioSourceOptions {
-                echo_cancellation: true,
-                noise_suppression: true,
-                auto_gain_control: true,
-            },
-            VOICE_SAMPLE_RATE,
-            1,
-            100,
-        );
-        let local_mic = LocalAudioTrack::create_audio_track(
-            "mic",
-            RtcAudioSource::Native(audio_source.clone()),
-        );
-        let pub_opts = TrackPublishOptions {
-            source: TrackSource::Microphone,
-            audio_encoding: Some(AudioEncoding {
-                max_bitrate: u64::from(config.opus_bitrate_bps),
-            }),
-            dtx: true,
-            red: true,
-            ..Default::default()
-        };
-        let local_participant = room.local_participant();
-        let pub_res = tokio::select! {
-            biased;
-            _ = wait_generation_changed(&mut gen_rx, my_gen) => {
-                let _ = room.close().await;
-                return Err("Подключение отменено".into());
-            }
-            res = local_participant
-                .publish_track(LocalTrack::Audio(local_mic), pub_opts) => res,
-        };
-        if let Err(err) = pub_res {
-            tracing::warn!(%err, "Failed to publish local microphone track");
-        }
-
-        if !self.is_generation_current(my_gen) {
-            let _ = room.close().await;
-            return Err("Подключение отменено".into());
-        }
-
-        let (pcm_tx, mut pcm_rx) = mpsc::channel::<([i16; RNNOISE_FRAME_SIZE], bool)>(32);
-        let input_guard = self.start_input_device_thread(pcm_tx);
-        let output_guard = self.start_output_device_thread();
-
-        // Pump captured 10 ms 48 kHz RNNoise frames into LiveKit NativeAudioSource + emit VAD speaking events
-        let stop_mic = stop_signal.clone();
-        let ev_tx_mic = self.events_tx.clone();
-        tokio::spawn(async move {
-            let mut prev_speaking = false;
-            while !stop_mic.load(Ordering::Relaxed) {
-                let Some((pcm, speaking)) = pcm_rx.recv().await else {
-                    break;
-                };
-                if speaking != prev_speaking {
-                    prev_speaking = speaking;
-                    let _ = ev_tx_mic.send(VoiceEngineEvent::LocalSpeakingChanged(speaking));
-                }
-                let frame = AudioFrame {
-                    data: Cow::Borrowed(&pcm),
-                    sample_rate: VOICE_SAMPLE_RATE,
-                    num_channels: 1,
-                    samples_per_channel: RNNOISE_FRAME_SIZE as u32,
-                };
-                let _ = audio_source.capture_frame(&frame).await;
-            }
-        });
-
-        self.activate_session_and_spawn_events(
-            Some(my_gen),
-            Some(room),
-            room_events,
-            config.room_id,
-            initial_ping_ms,
-            input_guard,
-            output_guard,
-            stop_signal,
+        self.join_room_with_timeouts(
+            config,
+            LIVEKIT_SIGNAL_CONNECT_TIMEOUT,
+            LIVEKIT_ATTEMPT_TIMEOUT,
+            LIVEKIT_TOTAL_JOIN_TIMEOUT,
         )
         .await
     }
@@ -1200,6 +1274,45 @@ async fn wait_generation_changed(rx: &mut watch::Receiver<u64>, expected: u64) {
     }
 }
 
+fn is_auth_rejection(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("no permissions")
+        || lower.contains("invalid token")
+        || lower.contains("tokenformat")
+        || lower.contains("access token has invalid")
+}
+
+fn truncate_char_safe(s: &str, max_chars: usize) -> String {
+    if s.chars().count() > max_chars {
+        let truncated: String = s.chars().take(max_chars).collect();
+        format!("{truncated}...")
+    } else {
+        s.to_string()
+    }
+}
+
+fn format_livekit_connect_error(
+    last_err: &str,
+    timed_out: bool,
+    attempts: usize,
+    total_timeout: Duration,
+) -> String {
+    let detail = truncate_char_safe(last_err.trim(), 160);
+    if is_auth_rejection(last_err) {
+        format!("Сервер отклонил токен голосового канала: {detail}")
+    } else if timed_out {
+        let secs = total_timeout.as_secs().max(1);
+        format!(
+            "Таймаут подключения к голосовому серверу ({secs} с, попыток: {attempts}): {detail}"
+        )
+    } else {
+        format!("Не удалось подключиться к голосовому серверу: {detail}")
+    }
+}
+
 fn parse_ice_servers(raw: &[serde_json::Value]) -> Vec<IceServer> {
     let mut out = Vec::new();
     for item in raw {
@@ -1445,5 +1558,59 @@ mod tests {
             engine.session.lock().await.is_none(),
             "early Disconnected event must tear down ActiveSession"
         );
+    }
+
+    #[tokio::test]
+    async fn join_room_times_out_promptly_and_emits_failed_state() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let engine = Arc::new(LiveKitVoiceEngine::new());
+        let mut events_rx = engine.subscribe_events();
+        let ws_url = format!("ws://{addr}");
+        let cfg = VoiceJoinConfig {
+            room_id: "voice-timeout-test".into(),
+            ws_url: ws_url.clone(),
+            urls: vec![ws_url.clone(), format!("{ws_url}/")],
+            jwt_token: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig".into(),
+            ice_servers_json: Vec::new(),
+            force_relay_ice: false,
+            opus_bitrate_bps: 96_000,
+        };
+
+        let res = tokio::time::timeout(
+            Duration::from_millis(1500),
+            engine.join_room_with_timeouts(
+                cfg,
+                Duration::from_millis(120),
+                Duration::from_millis(220),
+                Duration::from_millis(550),
+            ),
+        )
+        .await
+        .expect("join_room_with_timeouts must not hang past total_timeout");
+        assert!(res.is_err());
+
+        assert!(
+            matches!(engine.state(), VoiceConnectionState::Failed(_)),
+            "expected Failed state after timeout (res={res:?}, gen={}), got {:?}",
+            engine.join_gen.load(Ordering::SeqCst),
+            engine.state()
+        );
+
+        let mut saw_failed_event = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if let VoiceEngineEvent::StateChanged(VoiceConnectionState::Failed(_)) = ev {
+                saw_failed_event = true;
+            }
+        }
+        assert!(saw_failed_event, "expected StateChanged(Failed) event");
+        server.abort();
     }
 }

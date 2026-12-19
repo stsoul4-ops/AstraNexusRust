@@ -69,7 +69,7 @@ cpal = "0.18"
 nnnoiseless = { version = "0.5", default-features = false }
 image = { version = "0.25", default-features = false }
 smallvec = "1"
-livekit = { version = "0.13", default-features = false, features = ["native", "rustls-tls-webpki-roots"] }
+livekit = { version = "0.13", default-features = false, features = ["native", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

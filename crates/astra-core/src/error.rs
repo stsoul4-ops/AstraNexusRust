@@ -65,6 +65,54 @@ pub enum CoreError {
     InvalidArgument(String),
 }
 
+impl CoreError {
+    /// Extracts a human-readable server error message (JSON `error` / `message`) for UI display,
+    /// falling back gracefully to standard `Display` formatting when the body isn't JSON.
+    pub fn api_error_message(&self) -> String {
+        match self {
+            CoreError::HttpStatus { status, body } => {
+                if let Some(msg) = extract_json_error_text(body) {
+                    msg
+                } else if !body.trim().is_empty() && !body.trim_start().starts_with('<') {
+                    format!("HTTP {status}: {}", body.trim())
+                } else {
+                    format!("Ошибка сервера (HTTP {status})")
+                }
+            }
+            CoreError::RateLimited {
+                retry_after_secs,
+                body,
+            } => {
+                if let Some(msg) = extract_json_error_text(body) {
+                    msg
+                } else if let Some(secs) = retry_after_secs {
+                    format!("Слишком много запросов. Подождите {secs} сек.")
+                } else {
+                    "Слишком много запросов. Подождите немного.".to_string()
+                }
+            }
+            CoreError::Unauthorized => "Сессия истекла или не авторизована".to_string(),
+            CoreError::Banned(reason) => reason.clone(),
+            other => other.to_string(),
+        }
+    }
+}
+
+fn extract_json_error_text(body: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(body).ok()?;
+    for key in ["error", "message"] {
+        if let Some(text) = val
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(text.to_string());
+        }
+    }
+    None
+}
+
 fn sanitize_reqwest_error(err: reqwest::Error) -> String {
     let sanitized_url = err.url().map(|u| {
         let mut clean = u.clone();
