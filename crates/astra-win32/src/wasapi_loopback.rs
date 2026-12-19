@@ -6,13 +6,13 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
-    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync,
-    IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
-    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
-    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-    WAVEFORMATEX,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+    IAudioCaptureClient, IAudioClient, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -263,11 +263,20 @@ fn run_process_loopback_thread(
             if got.is_err() {
                 break;
             }
-            let sample_count = (num_frames as usize) * usize::from(TARGET_CHANNELS);
-            if !data_ptr.is_null() && sample_count > 0 {
-                let pcm_i16 =
-                    unsafe { std::slice::from_raw_parts(data_ptr as *const i16, sample_count) }
-                        .to_vec();
+            let sample_count = (num_frames as usize).saturating_mul(usize::from(TARGET_CHANNELS));
+            let silent_flag = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
+            let pcm_opt = if sample_count == 0 {
+                None
+            } else if (flags & silent_flag) != 0 {
+                crate::decode_wasapi_pcm_packet(None, crate::WASAPI_BUFFERFLAG_SILENT, sample_count)
+            } else if !data_ptr.is_null() {
+                let byte_len = sample_count.saturating_mul(2);
+                let raw = unsafe { std::slice::from_raw_parts(data_ptr.cast_const(), byte_len) };
+                crate::decode_wasapi_pcm_packet(Some(raw), flags, sample_count)
+            } else {
+                None
+            };
+            if let Some(pcm_i16) = pcm_opt {
                 match frame_tx.try_send(CapturedAudioFrame {
                     sample_rate: TARGET_SAMPLE_RATE,
                     channels: TARGET_CHANNELS,
