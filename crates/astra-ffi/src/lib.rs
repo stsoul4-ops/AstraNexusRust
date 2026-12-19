@@ -9,7 +9,7 @@ use astra_core::auth::{
     AuthManager, PasswordLoginOutcome, SECRET_KEY_AUTH_TOKEN, SecretReadResult, SecretStore,
     SessionRestoreOutcome,
 };
-use astra_core::config::is_trusted_static_backend_host;
+use astra_core::config::{MAX_UPLOAD_BYTES, is_trusted_static_backend_host};
 use astra_core::crypto::{
     AttachmentEncryptInput, E2eeIdentity, compute_safety_fingerprint, decrypt_attachment_bytes,
     encrypt_attachment_bytes,
@@ -23,6 +23,8 @@ use astra_core::net::{AstraHttpClient, ChunkedUploadRequest, VerifySessionStrict
 use astra_core::store::LocalStore;
 
 uniffi::setup_scaffolding!();
+
+static TMP_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug, Error, uniffi::Error)]
 pub enum FfiError {
@@ -967,12 +969,26 @@ impl AstraCoreHandle {
         };
 
         match self.http.verify_session_strict(&token).await {
-            VerifySessionStrictResult::Valid { user_json, .. } => {
+            VerifySessionStrictResult::Valid { user, user_json } => {
                 self.http.set_bearer_token(Some(token));
                 let store = self.store.clone();
                 let u_clone = user_json.clone();
+                let user_for_db = *user;
                 let _ = tokio::task::spawn_blocking(move || {
+                    let prev_uid = store
+                        .get_meta("current_user_json")
+                        .ok()
+                        .flatten()
+                        .and_then(|raw| serde_json::from_str::<NexusUser>(&raw).ok())
+                        .map(|u| u.id);
+                    if prev_uid
+                        .as_deref()
+                        .is_some_and(|prev| !prev.is_empty() && prev != user_for_db.id)
+                    {
+                        let _ = store.wipe_sensitive_session_data();
+                    }
                     let _ = store.set_meta("current_user_json", &u_clone);
+                    let _ = store.upsert_users(std::slice::from_ref(&user_for_db));
                 })
                 .await;
                 Ok(FfiVerifySessionOutcome::Valid { user_json })
@@ -1066,24 +1082,66 @@ impl AstraCoreHandle {
         view_once: bool,
         encrypt_e2ee: bool,
     ) -> Result<FfiChunkUploadResult, FfiError> {
+        let meta = tokio::fs::metadata(&file_path)
+            .await
+            .map_err(|e| FfiError::Storage {
+                msg: format!("failed to inspect upload file '{file_path}': {e}"),
+            })?;
+        let file_len = meta.len();
+        if file_len == 0 {
+            return Err(FfiError::InvalidArgument {
+                msg: "cannot upload empty file".to_string(),
+            });
+        }
+        let max_allowed = MAX_UPLOAD_BYTES.saturating_sub(if encrypt_e2ee { 16 } else { 0 });
+        if file_len > max_allowed as u64 {
+            return Err(CoreError::SizeLimitExceeded {
+                actual: usize::try_from(file_len).unwrap_or(usize::MAX),
+                limit: max_allowed,
+            }
+            .into());
+        }
+
         let raw_bytes = tokio::fs::read(&file_path)
             .await
             .map_err(|e| FfiError::Storage {
                 msg: format!("failed to read upload file '{file_path}': {e}"),
             })?;
+        if raw_bytes.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "cannot upload empty file".to_string(),
+            });
+        }
+        if raw_bytes.len() > max_allowed {
+            return Err(CoreError::SizeLimitExceeded {
+                actual: raw_bytes.len(),
+                limit: max_allowed,
+            }
+            .into());
+        }
 
         let (upload_bytes, wire_name, wire_mime, e2ee_key_b64, e2ee_iv_b64) = if encrypt_e2ee {
-            let enc = encrypt_attachment_bytes(
-                &raw_bytes,
-                AttachmentEncryptInput {
-                    mime: Some(mime_type.clone()),
-                    name: Some(file_name.clone()),
-                    width: None,
-                    height: None,
-                    blur: None,
-                    spoiler: false,
-                },
-            )?;
+            let mime_for_enc = mime_type.clone();
+            let name_for_enc = file_name.clone();
+            let enc = tokio::task::spawn_blocking(move || {
+                let res = encrypt_attachment_bytes(
+                    &raw_bytes,
+                    AttachmentEncryptInput {
+                        mime: Some(mime_for_enc),
+                        name: Some(name_for_enc),
+                        width: None,
+                        height: None,
+                        blur: None,
+                        spoiler: false,
+                    },
+                );
+                drop(raw_bytes);
+                res
+            })
+            .await
+            .map_err(|e| FfiError::Crypto {
+                msg: format!("attachment encryption task failed: {e}"),
+            })??;
             (
                 enc.ciphertext,
                 "encrypted.bin".to_string(),
@@ -1136,19 +1194,19 @@ impl AstraCoreHandle {
         {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
-        let tmp_path = format!("{dest_path}.astra_ffi_tmp");
-        tokio::fs::write(&tmp_path, &dl.bytes)
-            .await
-            .map_err(|e| FfiError::Storage {
-                msg: format!("failed to write media temp file: {e}"),
-            })?;
-        if tokio::fs::rename(&tmp_path, &dest_path).await.is_err() {
-            tokio::fs::write(&dest_path, &dl.bytes)
-                .await
-                .map_err(|e| FfiError::Storage {
-                    msg: format!("failed to persist media file '{dest_path}': {e}"),
-                })?;
+        let seq = TMP_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = format!("{dest_path}.astra_ffi_tmp.{}_{}", std::process::id(), seq);
+        if let Err(e) = tokio::fs::write(&tmp_path, &dl.bytes).await {
             let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(FfiError::Storage {
+                msg: format!("failed to write media temp file: {e}"),
+            });
+        }
+        if let Err(e) = tokio::fs::rename(&tmp_path, &dest_path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(FfiError::Storage {
+                msg: format!("failed to persist media file '{dest_path}': {e}"),
+            });
         }
         Ok(FfiMediaDownloadResult {
             file_path: dest_path,
@@ -1798,5 +1856,286 @@ mod tests {
             res,
             FfiSessionRestoreOutcome::TransientSecretStoreError { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn verify_session_wipes_previous_user_sqlite_data_on_account_switch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"success":true,"user":{"id":"usr_b","username":"bob","displayName":"Bob"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let handle = AstraCoreHandle::new(
+            ":memory:".into(),
+            format!("http://{addr}"),
+            Box::new(MemSecrets(Mutex::new(HashMap::new()))),
+            Box::new(FixedClock(1_730_000_000_000)),
+        )
+        .expect("handle");
+
+        // Populate SQLite with User A's cached session data
+        handle
+            .set_meta(
+                "current_user_json".into(),
+                r#"{"id":"usr_a","username":"alice","displayName":"Alice"}"#.into(),
+            )
+            .unwrap();
+        handle
+            .upsert_channels_batch_json(
+                r#"[{"id":"dm:usr_a_usr_z","name":"Secret DM","type":"dm"}]"#.into(),
+            )
+            .unwrap();
+        handle
+            .upsert_messages_batch_json(
+                r#"[{"id":"m_a1","channelId":"dm:usr_a_usr_z","userId":"usr_a","displayName":"Alice","text":"Alice private message","timestamp":1730000001000}]"#.into(),
+            )
+            .unwrap();
+        handle
+            .queue_outbox_message(
+                "tmp_a1".into(),
+                "dm:usr_a_usr_z".into(),
+                "Queued by Alice".into(),
+                r#"{"clientTempId":"tmp_a1"}"#.into(),
+                false,
+                None,
+            )
+            .unwrap();
+
+        let outcome = handle
+            .verify_session(Some("token_bob".into()))
+            .await
+            .expect("verify_session");
+        assert!(matches!(outcome, FfiVerifySessionOutcome::Valid { .. }));
+
+        assert!(
+            handle.list_channels().unwrap().is_empty(),
+            "User A's channels must be wiped when verify_session switches to User B"
+        );
+        assert!(
+            handle
+                .list_messages("dm:usr_a_usr_z".into(), 50)
+                .unwrap()
+                .is_empty(),
+            "User A's messages must be wiped when verify_session switches to User B"
+        );
+        assert!(
+            handle.list_outbox_fifo().unwrap().is_empty(),
+            "User A's outbox must be wiped when verify_session switches to User B"
+        );
+        let cur_user = handle
+            .get_meta("current_user_json".into())
+            .unwrap()
+            .unwrap();
+        assert!(cur_user.contains("usr_b"));
+        let users = handle.list_users_json().unwrap();
+        assert!(
+            users.iter().any(|u| u.contains("usr_b")),
+            "User B must be upserted into SQLite users table"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_file_chunked_rejects_empty_and_oversized_files_before_reading() {
+        use astra_core::config::MAX_UPLOAD_BYTES;
+
+        let handle = AstraCoreHandle::new(
+            ":memory:".into(),
+            "http://127.0.0.1:1".into(),
+            Box::new(MemSecrets(Mutex::new(HashMap::new()))),
+            Box::new(FixedClock(1_730_000_000_000)),
+        )
+        .expect("handle");
+
+        let base = std::env::temp_dir().join(format!(
+            "astra_ffi_upload_size_test_{}_{}",
+            std::process::id(),
+            1_730_000_000_000u64
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Empty 0-byte file must be rejected as InvalidArgument before hitting auth/network
+        let empty_path = base.join("empty.bin");
+        std::fs::File::create(&empty_path).unwrap();
+        let empty_res = handle
+            .upload_file_chunked(
+                empty_path.to_string_lossy().into_owned(),
+                "empty.bin".into(),
+                "application/octet-stream".into(),
+                false,
+                false,
+            )
+            .await;
+        assert!(
+            matches!(empty_res, Err(FfiError::InvalidArgument { .. })),
+            "expected InvalidArgument for empty file before auth/network, got: {empty_res:?}"
+        );
+
+        // 2. Sparse file > MAX_UPLOAD_BYTES must fail with SizeLimitExceeded BEFORE reading or auth
+        let oversized_path = base.join("oversized.bin");
+        let f_over = std::fs::File::create(&oversized_path).unwrap();
+        f_over.set_len((MAX_UPLOAD_BYTES + 1) as u64).unwrap();
+        let over_res = handle
+            .upload_file_chunked(
+                oversized_path.to_string_lossy().into_owned(),
+                "oversized.bin".into(),
+                "video/mp4".into(),
+                false,
+                false,
+            )
+            .await;
+        assert!(
+            matches!(over_res, Err(FfiError::Network { ref msg }) if msg.contains("size limit exceeded")),
+            "expected SizeLimitExceeded before reading oversized file, got: {over_res:?}"
+        );
+
+        // 3. Sparse file of exact MAX_UPLOAD_BYTES with encrypt_e2ee=true exceeds limit due to 16B GCM tag
+        let exact_e2ee_path = base.join("exact_e2ee.bin");
+        let f_exact = std::fs::File::create(&exact_e2ee_path).unwrap();
+        f_exact.set_len(MAX_UPLOAD_BYTES as u64).unwrap();
+        let e2ee_res = handle
+            .upload_file_chunked(
+                exact_e2ee_path.to_string_lossy().into_owned(),
+                "exact_e2ee.bin".into(),
+                "video/mp4".into(),
+                false,
+                true,
+            )
+            .await;
+        assert!(
+            matches!(e2ee_res, Err(FfiError::Network { ref msg }) if msg.contains("size limit exceeded")),
+            "expected SizeLimitExceeded accounting for 16B AES-GCM tag before reading, got: {e2ee_res:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn download_media_chunked_to_file_uses_unique_temp_files_and_cleans_up() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload: Arc<Vec<u8>> = Arc::new((0..32_768usize).map(|i| (i % 251) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let p_srv = payload.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = p_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let query = target.split('?').nth(1).unwrap_or("");
+                    let mut offset = 0usize;
+                    let mut len = data.len();
+                    for pair in query.split('&') {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            if k == "offset" {
+                                offset = v.parse().unwrap_or(0);
+                            } else if k == "len" {
+                                len = v.parse().unwrap_or(data.len());
+                            }
+                        }
+                    }
+                    let end = (offset + len).min(data.len());
+                    let slice = &data[offset..end];
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Total-Size: {}\r\nX-Mime-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                });
+            }
+        });
+
+        let handle = AstraCoreHandle::new(
+            ":memory:".into(),
+            format!("http://{addr}"),
+            Box::new(MemSecrets(Mutex::new(HashMap::new()))),
+            Box::new(FixedClock(1_730_000_000_000)),
+        )
+        .expect("handle");
+
+        let base = std::env::temp_dir().join(format!(
+            "astra_ffi_dl_tmp_test_{}_{}",
+            std::process::id(),
+            1_730_000_000_001u64
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let dest = base.join("media.bin");
+        let dest_str = dest.to_string_lossy().into_owned();
+
+        // 1. Pre-existing fixed `.astra_ffi_tmp` collision must NOT break downloads
+        //    (proves each download uses a per-call unique temp filename).
+        let legacy_fixed_tmp = base.join("media.bin.astra_ffi_tmp");
+        std::fs::create_dir_all(&legacy_fixed_tmp).unwrap();
+
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let h = handle.clone();
+            let d = dest_str.clone();
+            tasks.push(tokio::spawn(async move {
+                h.download_media_chunked_to_file("/uploads/test_media.bin".into(), d, false, 0)
+                    .await
+            }));
+        }
+        for t in tasks {
+            let res = t.await.unwrap().expect("concurrent download must succeed");
+            assert_eq!(res.bytes_written, payload.len() as u64);
+        }
+        assert_eq!(std::fs::read(&dest).unwrap(), *payload);
+
+        // 2. When rename fails (dest is a directory), download returns Err and leaves no `.astra_ffi_tmp.*` behind.
+        let dir_dest = base.join("cannot_overwrite_dir");
+        std::fs::create_dir_all(&dir_dest).unwrap();
+        let err = handle
+            .download_media_chunked_to_file(
+                "/uploads/test_media.bin".into(),
+                dir_dest.to_string_lossy().into_owned(),
+                false,
+                0,
+            )
+            .await;
+        assert!(matches!(err, Err(FfiError::Storage { .. })));
+
+        for entry in std::fs::read_dir(&base).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".astra_ffi_tmp."),
+                "unexpected leftover temp file: {name}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+        srv.abort();
     }
 }
