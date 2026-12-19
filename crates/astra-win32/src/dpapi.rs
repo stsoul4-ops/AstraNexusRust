@@ -71,12 +71,28 @@ pub fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
     Ok(res)
 }
 
+pub fn get_dpapi_map_secret_status(
+    store_path: &Path,
+    key: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let raw = match std::fs::read_to_string(store_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("failed to read DPAPI secret store: {err}")),
+    };
+    let map: HashMap<String, String> = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse DPAPI secret store: {e}"))?;
+    let Some(b64) = map.get(key) else {
+        return Ok(None);
+    };
+    let cipher = BASE64
+        .decode(b64.as_bytes())
+        .map_err(|e| format!("failed to decode DPAPI secret entry: {e}"))?;
+    unprotect_bytes(&cipher).map(Some)
+}
+
 pub fn get_dpapi_map_secret(store_path: &Path, key: &str) -> Option<Vec<u8>> {
-    let raw = std::fs::read_to_string(store_path).ok()?;
-    let map: HashMap<String, String> = serde_json::from_str(&raw).ok()?;
-    let b64 = map.get(key)?;
-    let cipher = BASE64.decode(b64.as_bytes()).ok()?;
-    unprotect_bytes(&cipher).ok()
+    get_dpapi_map_secret_status(store_path, key).ok().flatten()
 }
 
 pub fn set_dpapi_map_secret(store_path: &Path, key: &str, value: &[u8]) -> Result<(), String> {
@@ -84,10 +100,12 @@ pub fn set_dpapi_map_secret(store_path: &Path, key: &str, value: &[u8]) -> Resul
     if let Some(parent) = store_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let mut map: HashMap<String, String> = std::fs::read_to_string(store_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut map: HashMap<String, String> = match std::fs::read_to_string(store_path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse DPAPI secret store: {e}"))?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+        Err(err) => return Err(format!("failed to read DPAPI secret store: {err}")),
+    };
     map.insert(key.to_string(), BASE64.encode(cipher));
     let tmp = store_path.with_extension("tmp");
     let data = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;

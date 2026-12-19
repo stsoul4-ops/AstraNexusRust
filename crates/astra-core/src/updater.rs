@@ -501,12 +501,15 @@ impl AntiTspuUpdater {
                 .timeout(manifest_timeout)
                 .send()
                 .await
-                && resp.status().is_success()
-                && let Ok(text) = resp.text().await
-                && let Some(mf) = parse_version_json_manifest(&text)
-                && manifest_has_hash(&mf, self.is_portable)
             {
-                return Ok(Some(mf));
+                ensure_trusted_update_response_url(origin, resp.url())?;
+                if resp.status().is_success()
+                    && let Ok(text) = resp.text().await
+                    && let Some(mf) = parse_version_json_manifest(&text)
+                    && manifest_has_hash(&mf, self.is_portable)
+                {
+                    return Ok(Some(mf));
+                }
             }
         }
 
@@ -530,6 +533,7 @@ impl AntiTspuUpdater {
                 manifest_bytes.clear();
                 break;
             };
+            ensure_trusted_update_response_url(origin, resp.url())?;
             if !resp.status().is_success() {
                 manifest_bytes.clear();
                 break;
@@ -576,12 +580,15 @@ impl AntiTspuUpdater {
             .timeout(manifest_timeout)
             .send()
             .await
-            && resp.status().is_success()
-            && let Ok(text) = resp.text().await
-            && let Some(mf) = parse_latest_yml_manifest(&text)
-            && manifest_has_hash(&mf, self.is_portable)
         {
-            return Ok(Some(mf));
+            ensure_trusted_update_response_url(origin, resp.url())?;
+            if resp.status().is_success()
+                && let Ok(text) = resp.text().await
+                && let Some(mf) = parse_latest_yml_manifest(&text)
+                && manifest_has_hash(&mf, self.is_portable)
+            {
+                return Ok(Some(mf));
+            }
         }
 
         Ok(None)
@@ -605,6 +612,13 @@ impl AntiTspuUpdater {
             return Err(CoreError::UntrustedHost(format!(
                 "refusing disallowed installer path: {}",
                 artifact.installer_path
+            )));
+        }
+        let canonical_url = format!("{trusted_origin}{}", artifact.installer_path);
+        if artifact.download_url.trim() != canonical_url {
+            return Err(CoreError::UntrustedHost(format!(
+                "refusing mismatched update download_url: {} != {canonical_url}",
+                artifact.download_url
             )));
         }
         if artifact.sha256.is_none() && artifact.sha512.is_none() {
@@ -638,11 +652,12 @@ impl AntiTspuUpdater {
                 total_bytes: artifact.expected_size.unwrap_or(0),
                 stage_label: "Этап 2/3: Проба прямого потока 32 КБ...".into(),
             });
-            match self.probe_range_32kb(&artifact.download_url).await {
+            match self.probe_range_32kb(&trusted_origin, &canonical_url).await {
                 Ok(Some(total)) => {
                     total_bytes = Some(total);
                     used_anti_tspu_chunks = false;
                 }
+                Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
                 _ => {
                     // Automatic step-down to 9.8 KB anti-TSPU chunk mode
                     used_anti_tspu_chunks = true;
@@ -664,7 +679,10 @@ impl AntiTspuUpdater {
                     progress_cb.clone(),
                 )
                 .await;
-            if fast_res.is_err() {
+            if let Err(err) = fast_res {
+                if matches!(err, CoreError::UntrustedHost(_)) {
+                    return Err(err);
+                }
                 used_anti_tspu_chunks = true;
             }
         }
@@ -731,7 +749,11 @@ impl AntiTspuUpdater {
         Ok(verified)
     }
 
-    async fn probe_range_32kb(&self, download_url: &str) -> CoreResult<Option<u64>> {
+    async fn probe_range_32kb(
+        &self,
+        expected_origin: &str,
+        download_url: &str,
+    ) -> CoreResult<Option<u64>> {
         let resp = self
             .http
             .pooled_client()
@@ -742,6 +764,7 @@ impl AntiTspuUpdater {
             .send()
             .await?;
 
+        ensure_trusted_update_response_url(expected_origin, resp.url())?;
         if resp.status().as_u16() != 206 {
             return Ok(None);
         }
@@ -782,6 +805,7 @@ impl AntiTspuUpdater {
             .timeout(Duration::from_secs(6))
             .send()
             .await?;
+        ensure_trusted_update_response_url(origin, resp.url())?;
         if !resp.status().is_success() {
             return Err(CoreError::HttpStatus {
                 status: resp.status().as_u16(),
@@ -870,13 +894,14 @@ impl AntiTspuUpdater {
             } else {
                 self.http.pooled_client()
             };
+            let expected_origin = origin.to_string();
             let url = if use_media_chunk_api {
                 format!(
                     "{origin}/api/media/chunk?path={}&offset={offset}&len={expected_len}&close=1",
                     urlencoding_path(&artifact.installer_path)
                 )
             } else {
-                artifact.download_url.clone()
+                format!("{origin}{}", artifact.installer_path)
             };
             let file_ref = file.clone();
             let done_ref = done.clone();
@@ -918,6 +943,7 @@ impl AntiTspuUpdater {
                     };
                     match req.send().await {
                         Ok(resp) => {
+                            ensure_trusted_update_response_url(&expected_origin, resp.url())?;
                             let status = resp.status();
                             // In Range mode require strictly HTTP 206 Partial Content so a proxy/server
                             // ignoring Range never streams the entire 100 MB installer into RAM!
@@ -938,8 +964,18 @@ impl AntiTspuUpdater {
                             } else {
                                 match resp.bytes().await {
                                     Ok(bytes) if bytes.len() == expected_len => {
+                                        if cancel_c.load(std::sync::atomic::Ordering::Acquire) {
+                                            return Err(CoreError::Network(
+                                                "update download cancelled".into(),
+                                            ));
+                                        }
                                         {
                                             let mut f = file_ref.lock();
+                                            if cancel_c.load(std::sync::atomic::Ordering::Acquire) {
+                                                return Err(CoreError::Network(
+                                                    "update download cancelled".into(),
+                                                ));
+                                            }
                                             f.seek(SeekFrom::Start(offset))?;
                                             f.write_all(&bytes)?;
                                         }
@@ -952,25 +988,31 @@ impl AntiTspuUpdater {
                                                     || d.len() == total_chunks,
                                             )
                                         };
-                                        if should_save {
+                                        if should_save
+                                            && !cancel_c.load(std::sync::atomic::Ordering::Acquire)
+                                        {
                                             let _meta_guard = meta_lock_ref.lock();
-                                            let snapshot: Vec<usize> = {
-                                                let d = done_ref.lock();
-                                                let mut v: Vec<usize> = d.iter().copied().collect();
-                                                v.sort_unstable();
-                                                v
-                                            };
-                                            save_resume_meta(
-                                                &meta_path_buf,
-                                                &ResumeMeta {
-                                                    installer_path,
-                                                    total_bytes,
-                                                    step_len,
-                                                    sha256: sha256_c,
-                                                    sha512: sha512_c,
-                                                    done: snapshot,
-                                                },
-                                            );
+                                            if !cancel_c.load(std::sync::atomic::Ordering::Acquire)
+                                            {
+                                                let snapshot: Vec<usize> = {
+                                                    let d = done_ref.lock();
+                                                    let mut v: Vec<usize> =
+                                                        d.iter().copied().collect();
+                                                    v.sort_unstable();
+                                                    v
+                                                };
+                                                save_resume_meta(
+                                                    &meta_path_buf,
+                                                    &ResumeMeta {
+                                                        installer_path,
+                                                        total_bytes,
+                                                        step_len,
+                                                        sha256: sha256_c,
+                                                        sha512: sha512_c,
+                                                        done: snapshot,
+                                                    },
+                                                );
+                                            }
                                         }
                                         let dl_bytes = ((done_count as u64) * (step_len as u64))
                                             .min(total_bytes);
@@ -1022,6 +1064,7 @@ impl AntiTspuUpdater {
             if let Err(err) = res {
                 cancel.store(true, std::sync::atomic::Ordering::Release);
                 join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
                 return Err(err);
             }
             if next_pos < pending_indices.len() {
@@ -1101,6 +1144,21 @@ pub fn verify_downloaded_artifact(
     }
 
     Ok((actual_sha256, total))
+}
+
+fn ensure_trusted_update_response_url(expected_origin: &str, response_url: &Url) -> CoreResult<()> {
+    validate_trusted_static_update_origin(response_url.as_str())?;
+    if let Ok(expected) = Url::parse(expected_origin)
+        && expected.host_str().is_some_and(is_loopback_host)
+        && (response_url.scheme() != expected.scheme()
+            || response_url.host_str() != expected.host_str()
+            || response_url.port_or_known_default() != expected.port_or_known_default())
+    {
+        return Err(CoreError::UntrustedHost(format!(
+            "refusing cross-origin update redirect from {expected_origin} to {response_url}"
+        )));
+    }
+    Ok(())
 }
 
 fn manifest_has_hash(mf: &ParsedUpdateManifest, is_portable: bool) -> bool {
@@ -1404,5 +1462,348 @@ mod tests {
         );
         let mf2 = parse_version_json_manifest(&raw_with_win_sha).expect("manifest 2");
         assert_eq!(mf2.setup_sha256.as_deref(), Some(win_sha.as_str()));
+    }
+
+    #[tokio::test]
+    async fn download_and_verify_rejects_mismatched_download_url_without_contacting_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let mut payload = vec![0x5Au8; 40_000];
+        payload[0] = b'M';
+        payload[1] = b'Z';
+        let expected_sha256 = encode_hex_lower(&Sha256::digest(&payload));
+
+        // Trusted origin listener (not expected to be used because download_url is tampered)
+        let trusted_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trusted_addr = trusted_listener.local_addr().unwrap();
+
+        // Rogue server that MUST NEVER receive any HTTP request
+        let rogue_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rogue_addr = rogue_listener.local_addr().unwrap();
+        let rogue_hits = Arc::new(AtomicUsize::new(0));
+        let rogue_hits_srv = rogue_hits.clone();
+        let payload_arc = Arc::new(payload);
+        let rogue_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = rogue_listener.accept().await else {
+                    break;
+                };
+                rogue_hits_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                let data = payload_arc.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len() - 1,
+                        data.len(),
+                        data.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let _ = sock.write_all(&data).await;
+                });
+            }
+        });
+
+        let trusted_origin = format!("http://{trusted_addr}");
+        let http = AstraHttpClient::new(&trusted_origin).unwrap();
+        let updater = AntiTspuUpdater::with_custom_origins(
+            http,
+            vec![trusted_origin.clone()],
+            "1.4.19",
+            true,
+        )
+        .unwrap();
+
+        let tampered_artifact = UpdateArtifactInfo {
+            version: "1.5.0".into(),
+            origin: trusted_origin,
+            installer_path: "/uploads/win/AstraNexus-Portable-1.5.0.exe".into(),
+            download_url: format!("http://{rogue_addr}/uploads/win/AstraNexus-Portable-1.5.0.exe"),
+            sha256: Some(expected_sha256),
+            sha512: None,
+            expected_size: Some(40_000),
+            is_portable: true,
+            notes: None,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "astra_upd_tampered_url_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let res = updater
+            .download_and_verify(&tampered_artifact, &tmp_dir, true, |_| {})
+            .await;
+
+        assert!(
+            matches!(res, Err(CoreError::UntrustedHost(_))),
+            "expected CoreError::UntrustedHost for mismatched download_url, got: {res:?}"
+        );
+        assert_eq!(
+            rogue_hits.load(AtomicOrdering::SeqCst),
+            0,
+            "rogue download_url must never be contacted"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        rogue_srv.abort();
+        drop(trusted_listener);
+    }
+
+    #[tokio::test]
+    async fn check_for_update_rejects_redirect_to_untrusted_origin() {
+        let fake_sha = "a".repeat(64);
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let fake_sha_srv = fake_sha.clone();
+        let target_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = target_listener.accept().await else {
+                    break;
+                };
+                let sha = fake_sha_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = format!(
+                        r#"{{"windows":{{"version":"9.9.9","portableSha256":"{sha}","size":42000}}}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = redirect_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/api/app-versions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let origin = format!("http://{redirect_addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let updater =
+            AntiTspuUpdater::with_custom_origins(http, vec![origin], "1.4.19", true).unwrap();
+
+        let res = updater.check_for_update().await;
+        assert!(
+            res.is_err(),
+            "check_for_update must reject manifest delivered via untrusted cross-origin redirect, got: {res:?}"
+        );
+
+        assert!(
+            ensure_trusted_update_response_url(
+                "https://arlekin.com.ru:8443",
+                &Url::parse("https://evil.trycloudflare.com/api/app-versions").unwrap(),
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_trusted_update_response_url(
+                "https://arlekin.com.ru:8443",
+                &Url::parse("http://arlekin.com.ru/api/app-versions").unwrap(),
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_trusted_update_response_url(
+                "https://arlekin.com.ru:8443",
+                &Url::parse("https://www.arlekin.com.ru/api/app-versions").unwrap(),
+            )
+            .is_ok()
+        );
+
+        redirect_srv.abort();
+        target_srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stage2a_abort_drains_inflight_workers_before_stage2b_fallback() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use tokio::sync::Notify;
+
+        // 2 direct 128 KB chunks + extra bytes so Stage 2a spawns concurrent chunks
+        let mut payload = vec![0x3Cu8; MEDIA_CHUNK_SIZE_DIRECT + 40_000];
+        payload[0] = b'M';
+        payload[1] = b'Z';
+        let expected_sha256 = encode_hex_lower(&Sha256::digest(&payload));
+        let payload_arc = Arc::new(payload);
+
+        let chunk0_in_progress = Arc::new(Notify::new());
+        let cb_entered = Arc::new(AtomicBool::new(false));
+        let worker_active = Arc::new(AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let p_srv = payload_arc.clone();
+        let notify_srv = chunk0_in_progress.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = p_srv.clone();
+                let notify = notify_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    if target.starts_with("/api/media/chunk") {
+                        let query = target.split('?').nth(1).unwrap_or("");
+                        let mut offset = 0usize;
+                        let mut len = MEDIA_CHUNK_SIZE_ANTI_TSPU;
+                        for pair in query.split('&') {
+                            if let Some((k, v)) = pair.split_once('=') {
+                                if k == "offset" {
+                                    offset = v.parse().unwrap_or(0);
+                                } else if k == "len" {
+                                    len = v.parse().unwrap_or(MEDIA_CHUNK_SIZE_ANTI_TSPU);
+                                }
+                            }
+                        }
+                        let end = (offset + len).min(data.len());
+                        let slice = &data[offset..end];
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Total-Size: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                        return;
+                    }
+
+                    let range_hdr = req_str
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .unwrap_or("");
+                    if let Some((_, spec)) = range_hdr.split_once("bytes=")
+                        && let Some((s, e)) = spec.trim().split_once('-')
+                        && let (Ok(start), Ok(end_inc)) = (s.parse::<usize>(), e.parse::<usize>())
+                    {
+                        if start == 0 {
+                            let end = (end_inc + 1).min(data.len());
+                            let slice = &data[start..end];
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                end - 1,
+                                data.len(),
+                                slice.len()
+                            );
+                            let _ = sock.write_all(header.as_bytes()).await;
+                            let _ = sock.write_all(slice).await;
+                            return;
+                        }
+                        // Wait until chunk 0 is actively executing inside its worker before failing chunk 1
+                        let _ = tokio::time::timeout(Duration::from_millis(200), notify.notified())
+                            .await;
+                    }
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let updater =
+            AntiTspuUpdater::with_custom_origins(http, vec![origin.clone()], "1.4.19", true)
+                .unwrap();
+
+        let installer_path = "/uploads/win/AstraNexus-Portable-1.5.0.exe".to_string();
+        let artifact = UpdateArtifactInfo {
+            version: "1.5.0".into(),
+            origin: origin.clone(),
+            download_url: format!("{origin}{installer_path}"),
+            installer_path,
+            sha256: Some(expected_sha256.clone()),
+            sha512: None,
+            expected_size: Some(payload_arc.len() as u64),
+            is_portable: true,
+            notes: None,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "astra_upd_drain_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let part_path = tmp_dir.join("test.resume.part");
+        let meta_path = tmp_dir.join("test.resume.json");
+
+        // 1. Direct Stage 2a failure must drain every spawned worker before returning Err.
+        // Relay the wakeup through a non-Tokio OS thread so it enters Tokio's global queue
+        // rather than getting trapped in the sleeping worker's non-stealable LIFO slot.
+        let (tx_entered, rx_entered) = std::sync::mpsc::channel::<()>();
+        let notify_relay = chunk0_in_progress.clone();
+        let relay_thread = std::thread::spawn(move || {
+            if rx_entered.recv().is_ok() {
+                notify_relay.notify_one();
+            }
+        });
+        let entered_cb = cb_entered.clone();
+        let active_cb = worker_active.clone();
+        let tx_cb = Mutex::new(Some(tx_entered));
+        let stage2a_res = updater
+            .download_resumable_chunks(
+                &origin,
+                &artifact,
+                &part_path,
+                &meta_path,
+                payload_arc.len() as u64,
+                MEDIA_CHUNK_SIZE_DIRECT,
+                false,
+                Arc::new(move |_| {
+                    entered_cb.store(true, AtomicOrdering::SeqCst);
+                    active_cb.store(true, AtomicOrdering::SeqCst);
+                    if let Some(tx) = tx_cb.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                    active_cb.store(false, AtomicOrdering::SeqCst);
+                }),
+            )
+            .await;
+        let _ = relay_thread.join();
+        assert!(stage2a_res.is_err());
+        assert!(
+            cb_entered.load(AtomicOrdering::SeqCst),
+            "chunk 0 worker must have entered progress callback before chunk 1 failed: {stage2a_res:?}"
+        );
+        assert!(
+            !worker_active.load(AtomicOrdering::SeqCst),
+            "Stage 2a returned Err while a spawned worker was still active and holding file handles"
+        );
+
+        // 2. End-to-end download_and_verify cleanly falls back from failed Stage 2a to Stage 2b 9.8 KB
+        let verified = updater
+            .download_and_verify(&artifact, &tmp_dir, true, |_| {})
+            .await
+            .expect("Stage 2a -> Stage 2b fallback must succeed with valid SHA-256");
+        assert!(verified.used_anti_tspu_chunks);
+        assert_eq!(verified.sha256_hex, expected_sha256);
+        assert_eq!(verified.size_bytes, payload_arc.len() as u64);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        srv.abort();
     }
 }

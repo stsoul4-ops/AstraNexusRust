@@ -133,6 +133,7 @@ impl SecretStore for PlatformSecretStoreAdapter {
 
 /// Shared 0600-permission atomic JSON dev-fallback store used when OS Keychain/DPAPI is unavailable
 /// (for instance unsigned dev builds or headless test environments).
+#[cfg(any(not(target_os = "windows"), test))]
 pub(crate) fn read_dev_secret_file(path: &Path, key: &str) -> Option<Vec<u8>> {
     let raw = std::fs::read_to_string(path).ok()?;
     let map: HashMap<String, String> = serde_json::from_str(&raw).ok()?;
@@ -175,6 +176,109 @@ fn atomic_write_private_json(path: &Path, map: &HashMap<String, String>) -> Resu
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn read_dev_secret_file_status(path: &Path, key: &str) -> SecretReadResult {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return SecretReadResult::NotFound;
+        }
+        Err(err) => {
+            return SecretReadResult::TransientError(format!(
+                "failed to read dev secret file: {err}"
+            ));
+        }
+    };
+    let map: HashMap<String, String> = match serde_json::from_str(&raw) {
+        Ok(map) => map,
+        Err(err) => {
+            return SecretReadResult::TransientError(format!(
+                "failed to parse dev secret file: {err}"
+            ));
+        }
+    };
+    let Some(b64) = map.get(key) else {
+        return SecretReadResult::NotFound;
+    };
+    match BASE64.decode(b64.as_bytes()) {
+        Ok(bytes) => SecretReadResult::Found(bytes),
+        Err(err) => {
+            SecretReadResult::TransientError(format!("failed to decode dev secret entry: {err}"))
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn read_encrypted_secret_map_status<F>(
+    store_path: &Path,
+    dev_fallback_path: &Path,
+    key: &str,
+    unprotect: F,
+) -> SecretReadResult
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+{
+    match std::fs::read_to_string(store_path) {
+        Ok(raw) => {
+            let map: HashMap<String, String> = match serde_json::from_str(&raw) {
+                Ok(map) => map,
+                Err(err) => {
+                    return SecretReadResult::TransientError(format!(
+                        "failed to parse DPAPI secret store: {err}"
+                    ));
+                }
+            };
+            if let Some(b64) = map.get(key) {
+                let cipher = match BASE64.decode(b64.as_bytes()) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        return SecretReadResult::TransientError(format!(
+                            "failed to decode DPAPI secret entry: {err}"
+                        ));
+                    }
+                };
+                return match unprotect(&cipher) {
+                    Ok(plain) => SecretReadResult::Found(plain),
+                    Err(err) => {
+                        SecretReadResult::TransientError(format!("DPAPI unprotect failed: {err}"))
+                    }
+                };
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return SecretReadResult::TransientError(format!(
+                "failed to read DPAPI secret store: {err}"
+            ));
+        }
+    }
+    read_dev_secret_file_status(dev_fallback_path, key)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn write_encrypted_secret_map<F>(
+    store_path: &Path,
+    key: &str,
+    value: &[u8],
+    protect: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+{
+    let cipher = protect(value)?;
+    if let Some(parent) = store_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut map: HashMap<String, String> = match std::fs::read_to_string(store_path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse DPAPI secret store: {e}"))?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+        Err(err) => return Err(format!("failed to read DPAPI secret store: {err}")),
+    };
+    map.insert(key.to_string(), BASE64.encode(cipher));
+    atomic_write_private_json(store_path, &map)
+}
+
+#[cfg(any(target_os = "windows", test))]
 pub(crate) const WINDOWS_PORTABLE_UPDATE_SCRIPT: &str = concat!(
     "@echo off\r\n",
     "setlocal DisableDelayedExpansion\r\n",
@@ -183,6 +287,7 @@ pub(crate) const WINDOWS_PORTABLE_UPDATE_SCRIPT: &str = concat!(
     "set \"OLD_PID=%~1\"\r\n",
     "set \"TARGET=%~2\"\r\n",
     "set \"SOURCE=%~3\"\r\n",
+    "set \"STAGING=%~2.new\"\r\n",
     "set \"BACKUP=%~2.bak\"\r\n",
     "\r\n",
     "if \"%OLD_PID%\"==\"\" goto :cleanup\r\n",
@@ -200,12 +305,18 @@ pub(crate) const WINDOWS_PORTABLE_UPDATE_SCRIPT: &str = concat!(
     "goto :wait_pid\r\n",
     "\r\n",
     ":replace_init\r\n",
+    "set \"MOVED_TO_BACKUP=0\"\r\n",
     "set /a COPY_TRIES=0\r\n",
     ":try_replace\r\n",
-    "if exist \"%BACKUP%\" del /F /Q \"%BACKUP%\" >nul 2>&1\r\n",
-    "if exist \"%TARGET%\" move /Y \"%TARGET%\" \"%BACKUP%\" >nul 2>&1\r\n",
-    "if exist \"%TARGET%\" goto :retry_replace\r\n",
-    "copy /B /Y \"%SOURCE%\" \"%TARGET%\" >nul 2>&1\r\n",
+    "if exist \"%STAGING%\" del /F /Q \"%STAGING%\" >nul 2>&1\r\n",
+    "copy /B /Y \"%SOURCE%\" \"%STAGING%\" >nul 2>&1\r\n",
+    "if errorlevel 1 goto :cleanup_staging_and_retry\r\n",
+    "if not exist \"%STAGING%\" goto :cleanup_staging_and_retry\r\n",
+    "if \"%MOVED_TO_BACKUP%\"==\"0\" if exist \"%BACKUP%\" del /F /Q \"%BACKUP%\" >nul 2>&1\r\n",
+    "if \"%MOVED_TO_BACKUP%\"==\"0\" if exist \"%TARGET%\" move /Y \"%TARGET%\" \"%BACKUP%\" >nul 2>&1\r\n",
+    "if exist \"%TARGET%\" goto :cleanup_staging_and_retry\r\n",
+    "if exist \"%BACKUP%\" set \"MOVED_TO_BACKUP=1\"\r\n",
+    "move /Y \"%STAGING%\" \"%TARGET%\" >nul 2>&1\r\n",
     "if errorlevel 1 goto :restore_and_retry\r\n",
     "if not exist \"%TARGET%\" goto :restore_and_retry\r\n",
     "del /F /Q \"%SOURCE%\" >nul 2>&1\r\n",
@@ -215,7 +326,11 @@ pub(crate) const WINDOWS_PORTABLE_UPDATE_SCRIPT: &str = concat!(
     "goto :cleanup\r\n",
     "\r\n",
     ":restore_and_retry\r\n",
-    "if exist \"%BACKUP%\" if not exist \"%TARGET%\" move /Y \"%BACKUP%\" \"%TARGET%\" >nul 2>&1\r\n",
+    "if \"%MOVED_TO_BACKUP%\"==\"1\" if exist \"%BACKUP%\" if exist \"%TARGET%\" del /F /Q \"%TARGET%\" >nul 2>&1\r\n",
+    "if \"%MOVED_TO_BACKUP%\"==\"1\" if exist \"%BACKUP%\" if not exist \"%TARGET%\" move /Y \"%BACKUP%\" \"%TARGET%\" >nul 2>&1\r\n",
+    "if \"%MOVED_TO_BACKUP%\"==\"1\" if exist \"%TARGET%\" if not exist \"%BACKUP%\" set \"MOVED_TO_BACKUP=0\"\r\n",
+    ":cleanup_staging_and_retry\r\n",
+    "if exist \"%STAGING%\" del /F /Q \"%STAGING%\" >nul 2>&1\r\n",
     ":retry_replace\r\n",
     "set /a COPY_TRIES+=1\r\n",
     "if %COPY_TRIES% GEQ 20 goto :fallback_launch\r\n",
@@ -223,7 +338,9 @@ pub(crate) const WINDOWS_PORTABLE_UPDATE_SCRIPT: &str = concat!(
     "goto :try_replace\r\n",
     "\r\n",
     ":fallback_launch\r\n",
-    "if exist \"%BACKUP%\" if not exist \"%TARGET%\" move /Y \"%BACKUP%\" \"%TARGET%\" >nul 2>&1\r\n",
+    "if exist \"%STAGING%\" del /F /Q \"%STAGING%\" >nul 2>&1\r\n",
+    "if \"%MOVED_TO_BACKUP%\"==\"1\" if exist \"%BACKUP%\" if exist \"%TARGET%\" del /F /Q \"%TARGET%\" >nul 2>&1\r\n",
+    "if \"%MOVED_TO_BACKUP%\"==\"1\" if exist \"%BACKUP%\" if not exist \"%TARGET%\" move /Y \"%BACKUP%\" \"%TARGET%\" >nul 2>&1\r\n",
     "if exist \"%SOURCE%\" start \"\" \"%SOURCE%\"\r\n",
     ":cleanup\r\n",
     "(goto) 2>nul & del /F /Q \"%~f0\" >nul 2>&1\r\n",
@@ -335,7 +452,7 @@ mod tests {
         assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains("\r\n"));
         assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains("chcp 65001"));
         assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains("tasklist /FI \"PID eq %OLD_PID%\""));
-        assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains("copy /B /Y \"%SOURCE%\" \"%TARGET%\""));
+        assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains("copy /B /Y \"%SOURCE%\" \"%STAGING%\""));
         assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains("del /F /Q \"%~f0\""));
 
         assert!(is_windows_setup_installer(Path::new(
@@ -386,5 +503,135 @@ mod tests {
         std::fs::write(&tmp_pe, b"NOPE").unwrap();
         assert!(verify_windows_pe_executable(&tmp_pe).is_err());
         let _ = std::fs::remove_file(&tmp_pe);
+    }
+
+    #[test]
+    fn windows_portable_update_script_stages_copy_and_preserves_backup_on_partial_failure() {
+        let script = WINDOWS_PORTABLE_UPDATE_SCRIPT;
+        let copy_staging_pos = script
+            .find("copy /B /Y \"%SOURCE%\" \"%STAGING%\"")
+            .expect("must stage copy into %STAGING% before touching %TARGET%");
+        let move_backup_pos = script
+            .find("move /Y \"%TARGET%\" \"%BACKUP%\"")
+            .expect("must move %TARGET% to %BACKUP%");
+        let swap_pos = script
+            .find("move /Y \"%STAGING%\" \"%TARGET%\"")
+            .expect("must swap %STAGING% into %TARGET%");
+        assert!(
+            copy_staging_pos < move_backup_pos && move_backup_pos < swap_pos,
+            "staging copy must occur before moving %TARGET% to %BACKUP% and swapping into %TARGET%"
+        );
+        assert!(
+            !script.contains("copy /B /Y \"%SOURCE%\" \"%TARGET%\""),
+            "must never copy directly over %TARGET% after moving it to %BACKUP%"
+        );
+        assert!(
+            !script.contains("\r\nif exist \"%BACKUP%\" del /F /Q \"%BACKUP%\""),
+            "must not unconditionally delete %BACKUP% at top of retry loop"
+        );
+        let restore_section = script
+            .split("\r\n:restore_and_retry\r\n")
+            .nth(1)
+            .expect("restore section");
+        assert!(
+            restore_section.contains("del /F /Q \"%TARGET%\""),
+            "rollback must delete partial/corrupt %TARGET% before restoring %BACKUP%"
+        );
+    }
+
+    #[test]
+    fn encrypted_secret_map_reports_transient_errors_and_never_wipes_on_read_failure() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "astra_dpapi_status_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let store = base_dir.join("secrets.dpapi");
+        let dev = base_dir.join(".dev_secrets.json");
+
+        // 1. Missing store + missing dev file -> genuine NotFound.
+        assert!(matches!(
+            read_encrypted_secret_map_status(
+                &store,
+                &dev,
+                "astra_e2ee_priv_u1",
+                |b| Ok(b.to_vec())
+            ),
+            SecretReadResult::NotFound
+        ));
+
+        // 2. Roundtrip write + read preserves sibling keys and returns NotFound for missing key.
+        write_encrypted_secret_map(&store, "astra_e2ee_priv_u1", b"priv_key_bytes", |b| {
+            Ok(b.to_vec())
+        })
+        .unwrap();
+        write_encrypted_secret_map(
+            &store,
+            "astra_session_token",
+            b"tok_123",
+            |b| Ok(b.to_vec()),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_encrypted_secret_map_status(&store, &dev, "astra_e2ee_priv_u1", |b| Ok(
+                b.to_vec()
+            )),
+            SecretReadResult::Found(ref bytes) if bytes == b"priv_key_bytes"
+        ));
+        assert!(matches!(
+            read_encrypted_secret_map_status(&store, &dev, "missing_key", |b| Ok(b.to_vec())),
+            SecretReadResult::NotFound
+        ));
+
+        // 3. DPAPI unprotect failure MUST return TransientError (never NotFound).
+        assert!(matches!(
+            read_encrypted_secret_map_status(&store, &dev, "astra_e2ee_priv_u1", |_| Err(
+                "Win32 CryptUnprotectData failed".to_string()
+            )),
+            SecretReadResult::TransientError(_)
+        ));
+
+        // 4. Corrupt base64 entry MUST return TransientError (never NotFound).
+        let bad_b64_store = base_dir.join("bad_b64.dpapi");
+        std::fs::write(&bad_b64_store, r#"{"astra_e2ee_priv_u1":"%%%not-b64%%%"}"#).unwrap();
+        assert!(matches!(
+            read_encrypted_secret_map_status(&bad_b64_store, &dev, "astra_e2ee_priv_u1", |b| Ok(
+                b.to_vec()
+            )),
+            SecretReadResult::TransientError(_)
+        ));
+
+        // 5. Corrupt JSON in secrets.dpapi MUST return TransientError AND write MUST NOT wipe it.
+        let corrupt_store = base_dir.join("corrupt.dpapi");
+        std::fs::write(&corrupt_store, "{corrupt-json").unwrap();
+        assert!(matches!(
+            read_encrypted_secret_map_status(&corrupt_store, &dev, "astra_e2ee_priv_u1", |b| Ok(
+                b.to_vec()
+            )),
+            SecretReadResult::TransientError(_)
+        ));
+        assert!(
+            write_encrypted_secret_map(&corrupt_store, "astra_session_token", b"new", |b| Ok(
+                b.to_vec()
+            ))
+            .is_err(),
+            "must refuse to overwrite corrupt DPAPI store and wipe existing keys"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&corrupt_store).unwrap(),
+            "{corrupt-json"
+        );
+
+        // 6. Unreadable path (directory) MUST return TransientError (never NotFound).
+        let dir_store = base_dir.join("unreadable_dir.dpapi");
+        std::fs::create_dir_all(&dir_store).unwrap();
+        assert!(matches!(
+            read_encrypted_secret_map_status(&dir_store, &dev, "astra_e2ee_priv_u1", |b| Ok(
+                b.to_vec()
+            )),
+            SecretReadResult::TransientError(_)
+        ));
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

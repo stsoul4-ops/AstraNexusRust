@@ -2,6 +2,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use astra_core::auth::SecretReadResult;
 use astra_win32::dpapi;
 use astra_win32::hotkeys::WindowsGlobalHotkeyHook;
 use astra_win32::toast;
@@ -14,8 +15,8 @@ use tokio::sync::broadcast;
 use crate::platform::{
     DesktopPlatformHooks, PlatformEvent, ScreenCaptureCapability, ScreenCaptureSource,
     WINDOWS_PORTABLE_UPDATE_SCRIPT, build_windows_self_update_raw_arg, delete_dev_secret_file,
-    is_windows_setup_installer, read_dev_secret_file, verify_windows_pe_executable,
-    write_dev_secret_file,
+    is_windows_setup_installer, read_encrypted_secret_map_status, verify_windows_pe_executable,
+    write_dev_secret_file, write_encrypted_secret_map,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -227,12 +228,23 @@ impl DesktopPlatformHooks for WindowsPlatformHooks {
     }
 
     fn get_named_secret(&self, key: &str) -> Option<Vec<u8>> {
-        dpapi::get_dpapi_map_secret(&self.dpapi_store_path, key)
-            .or_else(|| read_dev_secret_file(&self.dev_fallback_path, key))
+        match self.get_named_secret_status(key) {
+            SecretReadResult::Found(bytes) => Some(bytes),
+            SecretReadResult::NotFound | SecretReadResult::TransientError(_) => None,
+        }
+    }
+
+    fn get_named_secret_status(&self, key: &str) -> SecretReadResult {
+        read_encrypted_secret_map_status(
+            &self.dpapi_store_path,
+            &self.dev_fallback_path,
+            key,
+            dpapi::unprotect_bytes,
+        )
     }
 
     fn set_named_secret(&self, key: &str, value: &[u8]) -> Result<(), String> {
-        match dpapi::set_dpapi_map_secret(&self.dpapi_store_path, key, value) {
+        match write_encrypted_secret_map(&self.dpapi_store_path, key, value, dpapi::protect_bytes) {
             Ok(()) => {
                 let _ = delete_dev_secret_file(&self.dev_fallback_path, key);
                 Ok(())
