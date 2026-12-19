@@ -176,6 +176,18 @@ struct CachedStagingTexture {
     texture: ID3D11Texture2D,
 }
 
+/// Wrapper marking the WinRT `IDirect3DDevice` (backed by a multithread-protected `ID3D11Device`
+/// created via `CreateDirect3D11DeviceFromDXGIDevice`) as `Send + Sync` for `FrameArrived`.
+struct SendDirect3DDevice(IDirect3DDevice);
+unsafe impl Send for SendDirect3DDevice {}
+unsafe impl Sync for SendDirect3DDevice {}
+
+impl SendDirect3DDevice {
+    fn as_device(&self) -> &IDirect3DDevice {
+        &self.0
+    }
+}
+
 impl WgcWindowCapture {
     pub fn start_for_window(
         hwnd_raw: isize,
@@ -249,7 +261,7 @@ impl WgcWindowCapture {
         let running_cb = running.clone();
         let staging_cache: Arc<Mutex<Option<CachedStagingTexture>>> = Arc::new(Mutex::new(None));
         let last_size = Arc::new(Mutex::new(init_size));
-        let winrt_device_cb = winrt_device.clone();
+        let winrt_device_cb = SendDirect3DDevice(winrt_device);
         let session_for_cb = session.clone();
 
         let frame_token = frame_pool
@@ -297,7 +309,7 @@ impl WgcWindowCapture {
                             && let Some(new_size) = recreate_to
                             && pool
                                 .Recreate(
-                                    &winrt_device_cb,
+                                    winrt_device_cb.as_device(),
                                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
                                     2,
                                     SizeInt32 {
