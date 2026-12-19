@@ -122,8 +122,16 @@ impl RealtimeClient {
         }
     }
 
-    /// Starts the background Socket.IO connection task (WebSocket or Anti-TSPU `polling`-only).
+    /// Starts the background Socket.IO connection task on the current Tokio runtime.
+    ///
+    /// Prefer [`Self::start_on`] when calling from a non-Tokio thread (such as a GUI/UI thread).
     pub fn start(&self) {
+        self.start_on(&tokio::runtime::Handle::current());
+    }
+
+    /// Starts the background Socket.IO connection task on the provided Tokio runtime `handle`.
+    /// Safe to call from threads without an entered Tokio runtime (e.g. GPUI/Win32 UI thread).
+    pub fn start_on(&self, handle: &tokio::runtime::Handle) {
         self.stop();
         self.prefer_polling_after_ws_fail
             .store(false, Ordering::Relaxed);
@@ -132,7 +140,7 @@ impl RealtimeClient {
         *self.shutdown_tx.lock() = Some(stop_tx);
 
         let me = self.clone();
-        tokio::spawn(async move {
+        handle.spawn(async move {
             me.run_connection_loop(stop_rx, my_gen).await;
         });
     }
@@ -912,5 +920,48 @@ mod tests {
         assert_eq!(ack, vec![json!({ "ok": true })]);
         assert_eq!(event_posts.load(Ordering::SeqCst), 2);
         rt.stop();
+    }
+
+    #[test]
+    fn start_on_from_non_tokio_thread_spawns_without_reactor_panic() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let http = AstraHttpClient::new("http://127.0.0.1:1").expect("http client");
+        let client = RealtimeClient::new(http, RealtimeTransportMode::PollingOnly);
+        let mut rx = client.subscribe();
+
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        client.start_on(rt.handle());
+
+        let reached_connecting = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match rx.recv().await {
+                        Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Connecting))
+                        | Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Reconnecting {
+                            ..
+                        })) => return true,
+                        Ok(_) => continue,
+                        Err(_) => return false,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false)
+        });
+        assert!(
+            reached_connecting,
+            "RealtimeClient::start_on must spawn the connection loop on the provided runtime"
+        );
+
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        client.stop();
+        rt.shutdown_timeout(Duration::from_secs(2));
     }
 }

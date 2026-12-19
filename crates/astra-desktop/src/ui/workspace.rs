@@ -375,7 +375,8 @@ impl AstraWorkspaceView {
         let offline_cached = bundle.offline_cached;
         let engine =
             AstraSessionEngine::from_bootstrap(self.http.clone(), self.store.clone(), bundle);
-        engine.start();
+        let rt_handle = cx.global::<TokioBridge>().handle();
+        engine.start_on(&rt_handle);
 
         // Forward `AstraSessionEngine` UI events into `TokioBridge` -> GPUI
         let mut engine_rx = engine.subscribe_ui();

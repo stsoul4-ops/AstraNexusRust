@@ -206,14 +206,23 @@ impl AstraSessionEngine {
         self.e2ee.public_key_base64()
     }
 
-    /// Starts the live Realtime connection, heartbeat/delta-sync watchdog, and Outbox worker.
+    /// Starts the live Realtime connection, heartbeat/delta-sync watchdog, and Outbox worker
+    /// on the current Tokio runtime.
+    ///
+    /// Prefer [`Self::start_on`] when calling from a non-Tokio thread (such as a GUI/UI thread).
     pub fn start(&self) {
+        self.start_on(&tokio::runtime::Handle::current());
+    }
+
+    /// Starts the live Realtime connection, heartbeat/delta-sync watchdog, and Outbox worker
+    /// on the provided Tokio runtime `handle` (safe from non-Tokio UI threads).
+    pub fn start_on(&self, handle: &tokio::runtime::Handle) {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
         // Subscribe BEFORE spawning the realtime connection loop so early Connected events are never missed.
         let rt_rx = self.realtime.subscribe();
-        self.realtime.start();
+        self.realtime.start_on(handle);
 
         let (rt_stop_tx, rt_stop_rx) = oneshot::channel();
         let (hb_stop_tx, hb_stop_rx) = oneshot::channel();
@@ -226,13 +235,13 @@ impl AstraSessionEngine {
         }
 
         let me_rt = self.clone();
-        tokio::spawn(async move { me_rt.run_realtime_consumer(rt_rx, rt_stop_rx).await });
+        handle.spawn(async move { me_rt.run_realtime_consumer(rt_rx, rt_stop_rx).await });
 
         let me_hb = self.clone();
-        tokio::spawn(async move { me_hb.run_heartbeat_and_sync_loop(hb_stop_rx).await });
+        handle.spawn(async move { me_hb.run_heartbeat_and_sync_loop(hb_stop_rx).await });
 
         let me_ob = self.clone();
-        tokio::spawn(async move { me_ob.run_outbox_worker(ob_stop_rx).await });
+        handle.spawn(async move { me_ob.run_outbox_worker(ob_stop_rx).await });
 
         self.outbox_notify.notify_one();
     }
@@ -3719,5 +3728,41 @@ mod tests {
             !dm_msgs.iter().any(|m| m.id == "tmp_orphan_e2ee"),
             "orphaned post-restart E2EE tmp_ row must be deleted from SQLite messages"
         );
+    }
+
+    #[test]
+    fn session_engine_start_on_from_non_tokio_thread_does_not_panic() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let http = AstraHttpClient::new("http://127.0.0.1:1").unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        let bundle = BootstrapBundle {
+            token: "tok_sync_start".into(),
+            user: NexusUser {
+                id: "usr_a".into(),
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            },
+            e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+            initial_data: crate::models::InitialDataResponse::default(),
+            contacts: vec![],
+            offline_cached: false,
+        };
+
+        let engine = AstraSessionEngine::from_bootstrap(http, store, bundle);
+        assert!(tokio::runtime::Handle::try_current().is_err());
+
+        engine.start_on(rt.handle());
+        assert!(tokio::runtime::Handle::try_current().is_err());
+
+        engine.stop();
+        rt.shutdown_timeout(std::time::Duration::from_secs(2));
     }
 }
