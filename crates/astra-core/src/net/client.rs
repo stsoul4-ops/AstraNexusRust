@@ -417,6 +417,17 @@ impl AstraHttpClient {
         Ok(())
     }
 
+    /// Clears the DNS cache and rebuilds the keep-alive pool on transport reconnects
+    /// without forcing `route_16k_capped = true` on uncapped direct origins.
+    pub fn refresh_connections_on_reconnect(&self) -> CoreResult<()> {
+        self.dns_resolver.clear_cache();
+        let loopback_now =
+            self.force_no_proxy || is_loopback_origin_url(&self.state.read().active_origin);
+        let fresh_pooled = Self::build_pooled_client(self.dns_resolver.clone(), loopback_now)?;
+        *self.pooled.write() = fresh_pooled;
+        Ok(())
+    }
+
     pub fn pooled_client(&self) -> reqwest::Client {
         self.pooled.read().clone()
     }
@@ -590,6 +601,7 @@ impl AstraHttpClient {
         let default_list = default_mirror_candidates(dynamic.as_deref());
         let list = custom_candidates.unwrap_or(&default_list);
 
+        self.dns_resolver.clear_cache();
         let res =
             discover_best_mirror(&self.ephemeral, list, stage1_timeout, stage2_timeout).await?;
         self.apply_discovered_mirror(&res);
@@ -646,6 +658,7 @@ impl AstraHttpClient {
             }
         }
 
+        self.dns_resolver.clear_cache();
         match discover_best_mirror(
             &self.ephemeral,
             &other_candidates,

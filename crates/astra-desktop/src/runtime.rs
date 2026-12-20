@@ -73,8 +73,14 @@ pub enum DesktopCoreEvent {
     SessionRestoreFinished(Result<SessionRestoreOutcome, String>),
     PasswordLoginFinished(Result<PasswordLoginOutcome, String>),
     RegisterFinished(Result<Box<BootstrapBundle>, String>),
-    QrSessionStarted(Result<(QrInitResponse, SharedQrCancelGuard), String>),
-    QrApprovalUpdate(QrApprovalOutcome),
+    QrSessionStarted {
+        session_gen: u64,
+        res: Result<(QrInitResponse, SharedQrCancelGuard), String>,
+    },
+    QrApprovalUpdate {
+        session_gen: u64,
+        outcome: QrApprovalOutcome,
+    },
     QrBootstrapFinished(Result<Box<BootstrapBundle>, String>),
     EngineStateChanged,
     SessionRevoked(String),

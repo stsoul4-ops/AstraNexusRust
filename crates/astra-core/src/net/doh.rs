@@ -58,8 +58,22 @@ impl AstraDnsResolver {
         self.vpn_active.store(active, Ordering::Relaxed);
     }
 
+    pub fn is_vpn_active(&self) -> bool {
+        self.vpn_active.load(Ordering::Relaxed)
+    }
+
+    pub fn cache_len(&self) -> usize {
+        self.cache.read().len()
+    }
+
     pub fn clear_cache(&self) {
         self.cache.write().clear();
+        tracing::debug!("Cleared AstraDnsResolver cache");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_cache_entry(&self, host: &str, ip: IpAddr) {
+        store_dns_cache(&self.cache, &host.to_ascii_lowercase(), &[ip]);
     }
 
     pub async fn resolve_host(&self, host: &str) -> CoreResult<Vec<IpAddr>> {

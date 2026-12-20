@@ -48,6 +48,30 @@ impl QrMatrixRender {
     }
 }
 
+pub struct QrInitCancelGuard {
+    cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl QrInitCancelGuard {
+    pub fn new(cancel_tx: tokio::sync::oneshot::Sender<()>) -> Self {
+        Self {
+            cancel_tx: Some(cancel_tx),
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for QrInitCancelGuard {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 pub struct LoginScreenState {
     pub tab: LoginTab,
     pub active_field: LoginField,
@@ -66,6 +90,8 @@ pub struct LoginScreenState {
     pub qr_matrix: Option<QrMatrixRender>,
     pub qr_status_text: String,
     pub qr_cancel_guard: Option<Arc<Mutex<Option<QrCancelGuard>>>>,
+    pub qr_session_gen: u64,
+    pub qr_init_cancel_guard: Option<QrInitCancelGuard>,
 }
 
 impl Default for LoginScreenState {
@@ -88,6 +114,8 @@ impl Default for LoginScreenState {
             qr_matrix: None,
             qr_status_text: "Нажмите «Обновить QR», чтобы сгенерировать код входа".to_string(),
             qr_cancel_guard: None,
+            qr_session_gen: 0,
+            qr_init_cancel_guard: None,
         }
     }
 }
@@ -102,12 +130,32 @@ pub enum LoginKeyOutcome {
 
 impl LoginScreenState {
     pub fn cancel_qr(&mut self) {
+        self.qr_session_gen = self.qr_session_gen.wrapping_add(1);
+        if let Some(mut guard) = self.qr_init_cancel_guard.take() {
+            guard.cancel();
+        }
         if let Some(guard_arc) = self.qr_cancel_guard.take()
             && let Some(mut g) = guard_arc.lock().take()
         {
             g.cancel();
         }
         self.qr_loading = false;
+    }
+
+    pub fn begin_qr_init(&mut self) -> (u64, tokio::sync::oneshot::Receiver<()>) {
+        self.cancel_qr();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.qr_init_cancel_guard = Some(QrInitCancelGuard::new(tx));
+        self.qr_loading = true;
+        self.qr_payload = None;
+        self.qr_matrix = None;
+        self.qr_status_text = "Генерация QR-кода и подписка на комнату qr:<id>...".into();
+        self.error_message = None;
+        (self.qr_session_gen, rx)
+    }
+
+    pub fn is_active_qr_generation(&self, session_gen: u64) -> bool {
+        self.tab == LoginTab::QrCode && self.qr_session_gen == session_gen
     }
 
     pub fn reset_2fa(&mut self) {
@@ -434,5 +482,34 @@ mod tests {
         assert!(!login.requires_2fa);
         assert!(login.temp_token.is_none());
         assert!(login.totp_code.is_empty());
+    }
+
+    #[test]
+    fn canceling_qr_during_init_fires_cancel_channel_bumps_generation_and_rejects_stale_events() {
+        let mut login = LoginScreenState {
+            tab: LoginTab::QrCode,
+            ..Default::default()
+        };
+        let (gen1, mut rx1) = login.begin_qr_init();
+        assert!(login.qr_loading);
+        assert!(login.is_active_qr_generation(gen1));
+
+        // Switching to Password tab mid-init cancels in-flight QR init and bumps generation
+        login.cancel_qr();
+        login.tab = LoginTab::Password;
+        assert!(!login.qr_loading);
+        assert!(rx1.try_recv().is_ok());
+        assert!(!login.is_active_qr_generation(gen1));
+
+        // Starting QR again yields a strictly newer generation while old generation remains rejected
+        login.tab = LoginTab::QrCode;
+        let (gen2, mut rx2) = login.begin_qr_init();
+        assert_ne!(gen1, gen2);
+        assert!(!login.is_active_qr_generation(gen1));
+        assert!(login.is_active_qr_generation(gen2));
+
+        // Dropping LoginScreenState guarantees pending init/polling cancellation
+        drop(login);
+        assert!(rx2.try_recv().is_ok());
     }
 }

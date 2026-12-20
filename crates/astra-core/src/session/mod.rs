@@ -212,13 +212,18 @@ impl AstraSessionEngine {
         // Hydrate cached SQLite messages WITHOUT incrementing unread counters or rewriting rows
         if let Ok(stored_channels) = store.list_channels() {
             for row in stored_channels {
-                app_state
-                    .last_activity_by_channel
-                    .entry(row.channel.id.clone())
-                    .and_modify(|cur| *cur = (*cur).max(row.last_activity_ms))
-                    .or_insert(row.last_activity_ms);
-                if let Ok(msgs) = store.list_messages(&row.channel.id, 60) {
-                    let decrypted: Vec<NexusMessage> = msgs
+                let cached_msgs = store.list_messages(&row.channel.id, 60).unwrap_or_default();
+                if row.last_activity_ms > 0
+                    && (bundle.offline_cached || !row.channel.is_dm() || !cached_msgs.is_empty())
+                {
+                    app_state
+                        .last_activity_by_channel
+                        .entry(row.channel.id.clone())
+                        .and_modify(|cur| *cur = (*cur).max(row.last_activity_ms))
+                        .or_insert(row.last_activity_ms);
+                }
+                if !cached_msgs.is_empty() {
+                    let decrypted: Vec<NexusMessage> = cached_msgs
                         .into_iter()
                         .map(|m| decrypt_with_state_keys(&bundle.e2ee_identity, &app_state, &m))
                         .collect();
@@ -585,6 +590,45 @@ impl AstraSessionEngine {
             let _ = self.ui_tx.send(SessionUiEvent::MirrorSwitched(res.clone()));
         }
         self.notify_ui();
+    }
+
+    /// Flushes DNS/connection pools after OS network/VPN changes, updates transport status,
+    /// and immediately restarts `RealtimeClient` if the session is running.
+    pub fn on_network_changed(&self, vpn_active: bool) -> CoreResult<()> {
+        self.http.on_network_changed(vpn_active)?;
+        let origin = self.http.active_origin();
+        let capped = self.http.is_route_16k_capped();
+        let label = if capped {
+            "16 KB Anti-TSPU (Slice + Polling)".to_string()
+        } else {
+            "Direct Alt-TLS".to_string()
+        };
+        {
+            let mut st = self.state.write();
+            reduce(
+                &mut st,
+                CoreAction::UpdateTransportStatus {
+                    origin,
+                    route_16k_capped: capped,
+                    label,
+                },
+            );
+        }
+        let _ = self
+            .store
+            .set_meta(META_KEY_ROUTE_16K_CAPPED, if capped { "1" } else { "0" });
+
+        if self.running.load(Ordering::Acquire)
+            && let Some(handle) = self
+                .rt_handle
+                .lock()
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok())
+        {
+            self.realtime.start_on(&handle);
+        }
+        self.notify_ui();
+        Ok(())
     }
 
     async fn run_origin_switch_watcher(
@@ -4207,7 +4251,7 @@ impl AstraSessionEngine {
                         .store
                         .upsert_read_receipt(&channel_id, &user_id, timestamp_ms);
                     if user_id == self.current_user.id {
-                        let (msg_id, unread, mentions) = {
+                        let (msg_id, unread, mentions, last_act) = {
                             let st = self.state.read();
                             (
                                 st.last_read_message_ids.get(&channel_id).cloned(),
@@ -4216,6 +4260,10 @@ impl AstraSessionEngine {
                                     .get(&channel_id)
                                     .cloned()
                                     .unwrap_or_default(),
+                                st.last_activity_by_channel
+                                    .get(&channel_id)
+                                    .copied()
+                                    .unwrap_or(0),
                             )
                         };
                         let _ = self.store.upsert_account_read_cursor(
@@ -4226,7 +4274,7 @@ impl AstraSessionEngine {
                         );
                         let _ = self.store.update_channel_activity(
                             &channel_id,
-                            timestamp_ms,
+                            last_act,
                             Some(unread),
                             Some(&mentions),
                         );
@@ -9110,5 +9158,197 @@ mod tests {
             .await
             .expect_err("second open must fail");
         assert!(matches!(err, CoreError::HttpStatus { status: 410, .. }));
+    }
+
+    #[tokio::test]
+    async fn first_channel_keeps_unreads_after_bootstrap_and_empty_dm_never_promotes() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let e2ee = Arc::new(E2eeIdentity::generate().unwrap());
+        let me = NexusUser {
+            id: "usr_me".into(),
+            username: "me".into(),
+            display_name: "Me".into(),
+            ..Default::default()
+        };
+        let alice = NexusUser {
+            id: "usr_alice".into(),
+            username: "alice".into(),
+            display_name: "Алиса".into(),
+            ..Default::default()
+        };
+        let bob = NexusUser {
+            id: "usr_bob".into(),
+            username: "bob".into(),
+            display_name: "Боб".into(),
+            ..Default::default()
+        };
+        let general = NexusChannel {
+            id: "general".into(),
+            name: "Основной".into(),
+            kind: "text".into(),
+            ..Default::default()
+        };
+        let dm_alice = crate::models::make_dm_channel_id("usr_me", "usr_alice");
+        let dm_bob = crate::models::make_dm_channel_id("usr_me", "usr_bob");
+        let channels = vec![
+            general.clone(),
+            NexusChannel {
+                id: dm_alice.clone(),
+                name: "Алиса".into(),
+                kind: "dm".into(),
+                member_ids: vec!["usr_me".into(), "usr_alice".into()],
+                ..Default::default()
+            },
+            NexusChannel {
+                id: dm_bob.clone(),
+                name: "Боб".into(),
+                kind: "dm".into(),
+                member_ids: vec!["usr_me".into(), "usr_bob".into()],
+                ..Default::default()
+            },
+        ];
+        // Pre-populate read cursor for the FIRST channel (`general`) up to ts=1000
+        store.upsert_channels(&channels).unwrap();
+        store
+            .upsert_account_read_cursor("usr_me", "general", 1_000, Some("g_1"))
+            .unwrap();
+
+        let bootstrap_msgs = vec![
+            NexusMessage {
+                id: "g_2".into(),
+                channel_id: "general".into(),
+                user_id: "usr_alice".into(),
+                text: "New unread in first channel".into(),
+                timestamp: 2_000,
+                ..Default::default()
+            },
+            NexusMessage {
+                id: "a_1".into(),
+                channel_id: dm_alice.clone(),
+                user_id: "usr_alice".into(),
+                text: "Real DM message".into(),
+                timestamp: 5_000,
+                ..Default::default()
+            },
+        ];
+        let http1 = AstraHttpClient::new("http://127.0.0.1:1").unwrap();
+        let engine1 = AstraSessionEngine::from_bootstrap(
+            http1,
+            store.clone(),
+            BootstrapBundle {
+                token: "tok_1".into(),
+                user: me.clone(),
+                e2ee_identity: e2ee.clone(),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me.clone()),
+                    channels: channels.clone(),
+                    messages: bootstrap_msgs.clone(),
+                    ..Default::default()
+                },
+                contacts: vec![alice.clone(), bob.clone()],
+                offline_cached: false,
+            },
+        );
+
+        let st1 = engine1.snapshot_state();
+        assert_eq!(st1.active_channel_id, None);
+        assert_eq!(st1.unread_counts.get("general"), Some(&1));
+
+        // Explicitly select the empty DM (`dm_bob`) -> must NOT persist activity or promote it above Alice
+        engine1.select_channel(&dm_bob).await;
+        let stored_after_empty = store.list_channels().unwrap();
+        let bob_row = stored_after_empty
+            .iter()
+            .find(|r| r.channel.id == dm_bob)
+            .expect("bob row");
+        assert_eq!(bob_row.last_activity_ms, 0);
+
+        let order1: Vec<String> = engine1
+            .snapshot_state()
+            .sorted_dm_channels()
+            .into_iter()
+            .map(|c| c.id.clone())
+            .collect();
+        assert_eq!(order1, vec![dm_alice.clone(), dm_bob.clone()]);
+
+        // Restart from the same SQLite store: Alice still sorts ahead of empty Bob DM
+        let http2 = AstraHttpClient::new("http://127.0.0.1:1").unwrap();
+        let engine2 = AstraSessionEngine::from_bootstrap(
+            http2,
+            store,
+            BootstrapBundle {
+                token: "tok_2".into(),
+                user: me.clone(),
+                e2ee_identity: e2ee,
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me),
+                    channels,
+                    messages: bootstrap_msgs,
+                    ..Default::default()
+                },
+                contacts: vec![alice, bob],
+                offline_cached: false,
+            },
+        );
+        let order2: Vec<String> = engine2
+            .snapshot_state()
+            .sorted_dm_channels()
+            .into_iter()
+            .map(|c| c.id.clone())
+            .collect();
+        assert_eq!(order2, vec![dm_alice, dm_bob]);
+
+        // Only explicit user selection clears `general`'s unread count
+        engine2.select_channel("general").await;
+        assert_eq!(
+            engine2.snapshot_state().unread_counts.get("general"),
+            Some(&0)
+        );
+    }
+
+    #[tokio::test]
+    async fn session_on_network_changed_flushes_dns_and_updates_transport_state() {
+        use std::net::IpAddr;
+
+        let store = LocalStore::open_in_memory().unwrap();
+        let e2ee = Arc::new(E2eeIdentity::generate().unwrap());
+        let http = AstraHttpClient::new("https://example.invalid:8443").unwrap();
+        http.set_route_16k_capped(false);
+        http.dns_resolver().insert_test_cache_entry(
+            "example.invalid",
+            "93.184.216.34".parse::<IpAddr>().unwrap(),
+        );
+        assert_eq!(http.dns_resolver().cache_len(), 1);
+
+        let engine = AstraSessionEngine::from_bootstrap(
+            http.clone(),
+            store.clone(),
+            BootstrapBundle {
+                token: "tok_net".into(),
+                user: NexusUser {
+                    id: "usr_me".into(),
+                    username: "me".into(),
+                    ..Default::default()
+                },
+                e2ee_identity: e2ee,
+                initial_data: Default::default(),
+                contacts: vec![],
+                offline_cached: false,
+            },
+        );
+        assert!(!engine.snapshot_state().route_16k_capped);
+
+        engine.on_network_changed(true).unwrap();
+
+        assert_eq!(http.dns_resolver().cache_len(), 0);
+        assert!(http.dns_resolver().is_vpn_active());
+        assert!(engine.snapshot_state().route_16k_capped);
+        assert_eq!(
+            store
+                .get_meta(META_KEY_ROUTE_16K_CAPPED)
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
     }
 }

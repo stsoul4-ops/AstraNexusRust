@@ -55,6 +55,7 @@ pub enum PlatformEvent {
     PushToTalkPressed(bool),
     HotkeyToggleMute,
     HotkeyToggleDeafen,
+    NetworkChanged,
 }
 
 /// Isolated OS integration boundary keeping GPUI views 100% free of Win32 / AppKit specifics.

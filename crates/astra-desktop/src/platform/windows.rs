@@ -1,10 +1,15 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
 
 use astra_core::auth::SecretReadResult;
 use astra_win32::dpapi;
 use astra_win32::hotkeys::WindowsGlobalHotkeyHook;
+use astra_win32::network::{
+    DEFAULT_NETWORK_CHANGE_DEBOUNCE, NetworkChangeDebouncer, WindowsNetworkChangeWatcher,
+};
 use astra_win32::toast;
 use astra_win32::tray::WindowsTrayController;
 use astra_win32::wgc;
@@ -37,8 +42,10 @@ pub struct WindowsPlatformHooks {
     dev_fallback_path: PathBuf,
     tray: Mutex<Option<WindowsTrayController>>,
     hotkey_hook: Mutex<Option<WindowsGlobalHotkeyHook>>,
+    network_watcher: Mutex<Option<WindowsNetworkChangeWatcher>>,
     tray_bridge: Mutex<Option<std::thread::JoinHandle<()>>>,
     hotkey_bridge: Mutex<Option<std::thread::JoinHandle<()>>>,
+    network_bridge: Mutex<Option<std::thread::JoinHandle<()>>>,
     events_tx: broadcast::Sender<PlatformEvent>,
 }
 
@@ -56,10 +63,16 @@ impl WindowsPlatformHooks {
         if let Some(mut hook) = self.hotkey_hook.lock().take() {
             hook.stop();
         }
+        if let Some(mut watcher) = self.network_watcher.lock().take() {
+            watcher.stop();
+        }
         if let Some(h) = self.tray_bridge.lock().take() {
             let _ = h.join();
         }
         if let Some(h) = self.hotkey_bridge.lock().take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.network_bridge.lock().take() {
             let _ = h.join();
         }
     }
@@ -130,6 +143,45 @@ impl WindowsPlatformHooks {
             }
         };
 
+        let mut network_bridge = None;
+        let network_watcher = match WindowsNetworkChangeWatcher::start() {
+            Ok((watcher, rx)) => {
+                let tx = events_tx.clone();
+                network_bridge = std::thread::Builder::new()
+                    .name("astra-network-bridge".into())
+                    .spawn(move || {
+                        let mut debouncer =
+                            NetworkChangeDebouncer::new(DEFAULT_NETWORK_CHANGE_DEBOUNCE);
+                        while rx.recv().is_ok() {
+                            // Coalesce multi-step Windows link/DHCP notifications (and exit at once
+                            // if the watcher channel closes on shutdown).
+                            let settle_deadline = Instant::now() + Duration::from_millis(250);
+                            loop {
+                                let wait =
+                                    settle_deadline.saturating_duration_since(Instant::now());
+                                if wait.is_zero() {
+                                    break;
+                                }
+                                match rx.recv_timeout(wait) {
+                                    Ok(()) => continue,
+                                    Err(RecvTimeoutError::Timeout) => break,
+                                    Err(RecvTimeoutError::Disconnected) => return,
+                                }
+                            }
+                            if debouncer.should_emit(Instant::now()) {
+                                let _ = tx.send(PlatformEvent::NetworkChanged);
+                            }
+                        }
+                    })
+                    .ok();
+                Some(watcher)
+            }
+            Err(err) => {
+                tracing::warn!(%err, "Windows IP interface change watcher skipped");
+                None
+            }
+        };
+
         Self {
             dpapi_store_path: data_dir.join("secrets.dpapi"),
             #[cfg(debug_assertions)]
@@ -137,8 +189,10 @@ impl WindowsPlatformHooks {
             data_dir,
             tray: Mutex::new(tray),
             hotkey_hook: Mutex::new(hotkey_hook),
+            network_watcher: Mutex::new(network_watcher),
             tray_bridge: Mutex::new(tray_bridge),
             hotkey_bridge: Mutex::new(hotkey_bridge),
+            network_bridge: Mutex::new(network_bridge),
             events_tx,
         }
     }

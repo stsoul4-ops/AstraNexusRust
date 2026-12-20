@@ -1140,6 +1140,7 @@ pub(crate) struct LiveWorkspaceState {
     pub(crate) backup_notice: Option<(bool, String)>,
     pub(crate) last_realtime_connected_ms: Option<i64>,
     pub(crate) last_realtime_transport: String,
+    pub(crate) realtime_grace_timer_gen: u64,
     // --- Stage 4 Chat Parity & E2EE Safety Number ---
     pub(crate) replying_to: Option<ReplyToInfo>,
     pub(crate) editing_message: Option<EditingMessageState>,
@@ -1281,6 +1282,7 @@ impl LiveWorkspaceState {
             backup_notice: None,
             last_realtime_connected_ms: None,
             last_realtime_transport: String::new(),
+            realtime_grace_timer_gen: 0,
             replying_to: None,
             editing_message: None,
             confirm_delete_message: None,
@@ -2138,8 +2140,11 @@ impl AstraWorkspaceView {
                     }
                 }
             },
-            DesktopCoreEvent::QrSessionStarted(res) => {
-                if let AppScreen::Login(ref mut login) = self.screen {
+            DesktopCoreEvent::QrSessionStarted { session_gen, res } => {
+                if let AppScreen::Login(ref mut login) = self.screen
+                    && login.is_active_qr_generation(session_gen)
+                {
+                    login.qr_init_cancel_guard = None;
                     login.qr_loading = false;
                     match res {
                         Ok((info, guard)) => {
@@ -2155,41 +2160,56 @@ impl AstraWorkspaceView {
                             login.error_message = Some(err);
                         }
                     }
+                } else if let Ok((_, guard_arc)) = res
+                    && let Some(mut g) = guard_arc.lock().take()
+                {
+                    g.cancel();
                 }
             }
-            DesktopCoreEvent::QrApprovalUpdate(outcome) => match outcome {
-                QrApprovalOutcome::Approved { token, user } => {
-                    if let AppScreen::Login(ref mut login) = self.screen {
-                        login.qr_status_text = format!(
-                            "Подтверждено ({})! Загрузка чатов...",
-                            user.effective_display_name()
-                        );
+            DesktopCoreEvent::QrApprovalUpdate {
+                session_gen,
+                outcome,
+            } => {
+                if matches!(
+                    self.screen,
+                    AppScreen::Login(ref login) if login.is_active_qr_generation(session_gen)
+                ) {
+                    match outcome {
+                        QrApprovalOutcome::Approved { token, user } => {
+                            if let AppScreen::Login(ref mut login) = self.screen {
+                                login.qr_status_text = format!(
+                                    "Подтверждено ({})! Загрузка чатов...",
+                                    user.effective_display_name()
+                                );
+                            }
+                            let auth = self.auth.clone();
+                            let tx = cx.global::<TokioBridge>().sender();
+                            cx.global::<TokioBridge>().spawn(async move {
+                                let res = auth
+                                    .complete_login_bootstrap(token, *user)
+                                    .await
+                                    .map(Box::new)
+                                    .map_err(|e| e.api_error_message());
+                                let _ = tx.send(DesktopCoreEvent::QrBootstrapFinished(res)).await;
+                            });
+                        }
+                        QrApprovalOutcome::Expired => {
+                            if let AppScreen::Login(ref mut login) = self.screen {
+                                login.cancel_qr();
+                                login.qr_status_text =
+                                    "Срок действия QR-кода истёк (150 с). Нажмите «Обновить QR»."
+                                        .into();
+                            }
+                        }
+                        QrApprovalOutcome::Cancelled => {}
+                        QrApprovalOutcome::Error(err) => {
+                            if let AppScreen::Login(ref mut login) = self.screen {
+                                login.error_message = Some(err);
+                            }
+                        }
                     }
-                    let auth = self.auth.clone();
-                    let tx = cx.global::<TokioBridge>().sender();
-                    cx.global::<TokioBridge>().spawn(async move {
-                        let res = auth
-                            .complete_login_bootstrap(token, *user)
-                            .await
-                            .map(Box::new)
-                            .map_err(|e| e.api_error_message());
-                        let _ = tx.send(DesktopCoreEvent::QrBootstrapFinished(res)).await;
-                    });
                 }
-                QrApprovalOutcome::Expired => {
-                    if let AppScreen::Login(ref mut login) = self.screen {
-                        login.cancel_qr();
-                        login.qr_status_text =
-                            "Срок действия QR-кода истёк (150 с). Нажмите «Обновить QR».".into();
-                    }
-                }
-                QrApprovalOutcome::Cancelled => {}
-                QrApprovalOutcome::Error(err) => {
-                    if let AppScreen::Login(ref mut login) = self.screen {
-                        login.error_message = Some(err);
-                    }
-                }
-            },
+            }
             DesktopCoreEvent::QrBootstrapFinished(res) => match res {
                 Ok(bundle) => {
                     self.enter_workspace(*bundle, cx);
@@ -2204,8 +2224,10 @@ impl AstraWorkspaceView {
             },
             DesktopCoreEvent::EngineStateChanged => {
                 let mut start_call_timer = false;
+                let mut grace_timer_to_schedule: Option<u64> = None;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     let prev_active_ch = ws.snapshot.active_channel_id.clone();
+                    let prev_rt_connected = ws.snapshot.realtime_connected;
                     ws.snapshot = ws.engine.snapshot_state();
                     if ws.snapshot.active_channel_id != prev_active_ch {
                         ws.trim_chat_image_cache(24, cx);
@@ -2278,11 +2300,22 @@ impl AstraWorkspaceView {
                             ws.confirm_delete_message = None;
                         }
                     }
-                    if ws.snapshot.realtime_connected {
-                        ws.last_realtime_connected_ms = Some(unix_now_ms());
-                        if !ws.snapshot.realtime_transport.trim().is_empty() {
-                            ws.last_realtime_transport = ws.snapshot.realtime_transport.clone();
-                        }
+                    let now_ms = unix_now_ms();
+                    let now_rt_connected = ws.snapshot.realtime_connected;
+                    ws.last_realtime_connected_ms = next_realtime_connected_anchor(
+                        prev_rt_connected,
+                        now_rt_connected,
+                        ws.last_realtime_connected_ms,
+                        now_ms,
+                    );
+                    if now_rt_connected && !ws.snapshot.realtime_transport.trim().is_empty() {
+                        ws.last_realtime_transport = ws.snapshot.realtime_transport.clone();
+                    }
+                    if prev_rt_connected && !now_rt_connected {
+                        ws.realtime_grace_timer_gen = ws.realtime_grace_timer_gen.wrapping_add(1);
+                        grace_timer_to_schedule = Some(ws.realtime_grace_timer_gen);
+                    } else if !prev_rt_connected && now_rt_connected {
+                        ws.realtime_grace_timer_gen = ws.realtime_grace_timer_gen.wrapping_add(1);
                     }
                     if ws.voice_ui.preview_mode.is_none() {
                         let ringing_key = ws
@@ -2319,6 +2352,24 @@ impl AstraWorkspaceView {
                 }
                 if start_call_timer {
                     self.ensure_call_timer_loop(cx);
+                }
+                if let Some(grace_gen) = grace_timer_to_schedule {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(
+                                REALTIME_RECONNECT_GRACE_MS as u64 + 150,
+                            ))
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            if let AppScreen::Workspace(ref ws) = view.screen
+                                && ws.realtime_grace_timer_gen == grace_gen
+                                && !ws.snapshot.realtime_connected
+                            {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
             DesktopCoreEvent::SessionRevoked(reason) => {
@@ -2838,6 +2889,20 @@ impl AstraWorkspaceView {
                     let _ = self.platform.set_push_to_talk_hotkey(None);
                     self.clear_workspace_gpu_assets(cx);
                     cx.quit();
+                }
+                PlatformEvent::NetworkChanged => {
+                    tracing::info!(
+                        "OS network change detected; flushing DNS/sockets and re-probing mirrors"
+                    );
+                    if let AppScreen::Workspace(ref mut ws) = self.screen {
+                        if let Err(err) = ws.engine.on_network_changed(false) {
+                            tracing::warn!(%err, "Session engine network-change reset failed");
+                        }
+                        ws.snapshot = ws.engine.snapshot_state();
+                    } else if let Err(err) = self.http.on_network_changed(false) {
+                        tracing::warn!(%err, "HTTP client network-change reset failed");
+                    }
+                    self.trigger_mirror_probe(cx);
                 }
             },
             DesktopCoreEvent::LocalSearchCompleted {
@@ -4320,6 +4385,7 @@ impl AstraWorkspaceView {
         let http = self.http.clone();
         bridge.spawn(async move {
             let _ = tx.send(DesktopCoreEvent::MirrorProbeStarted).await;
+            http.dns_resolver().clear_cache();
             let res = http
                 .discover_and_select_mirror(None)
                 .await
@@ -4425,33 +4491,51 @@ impl AstraWorkspaceView {
         let AppScreen::Login(ref mut login) = self.screen else {
             return;
         };
-        login.cancel_qr();
-        login.qr_loading = true;
-        login.qr_payload = None;
-        login.qr_matrix = None;
-        login.qr_status_text = "Генерация QR-кода и подписка на комнату qr:<id>...".into();
-        login.error_message = None;
+        let (session_gen, mut init_cancel_rx) = login.begin_qr_init();
 
         let auth = self.auth.clone();
         let device_info = format!("Astra Nexus Desktop ({})", self.platform.platform_name());
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
-            match auth.start_qr_login(&device_info).await {
+            let init_res = tokio::select! {
+                biased;
+                _ = &mut init_cancel_rx => return,
+                res = auth.start_qr_login(&device_info) => res,
+            };
+            if !matches!(
+                init_cancel_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ) {
+                if let Ok(mut handle) = init_res {
+                    handle.cancel_guard.cancel();
+                }
+                return;
+            }
+            match init_res {
                 Ok(handle) => {
                     let (info, result_rx, cancel_guard) = handle.split();
                     let guard_arc = Arc::new(Mutex::new(Some(cancel_guard)));
                     let _ = tx
-                        .send(DesktopCoreEvent::QrSessionStarted(Ok((info, guard_arc))))
+                        .send(DesktopCoreEvent::QrSessionStarted {
+                            session_gen,
+                            res: Ok((info, guard_arc)),
+                        })
                         .await;
                     if let Ok(outcome) = result_rx.await {
-                        let _ = tx.send(DesktopCoreEvent::QrApprovalUpdate(outcome)).await;
+                        let _ = tx
+                            .send(DesktopCoreEvent::QrApprovalUpdate {
+                                session_gen,
+                                outcome,
+                            })
+                            .await;
                     }
                 }
                 Err(err) => {
                     let _ = tx
-                        .send(DesktopCoreEvent::QrSessionStarted(Err(
-                            err.api_error_message()
-                        )))
+                        .send(DesktopCoreEvent::QrSessionStarted {
+                            session_gen,
+                            res: Err(err.api_error_message()),
+                        })
                         .await;
                 }
             }
@@ -13821,6 +13905,36 @@ impl AstraWorkspaceView {
                             );
                         }
 
+                        if active_ch.is_none() {
+                            timeline_nodes.push(
+                                div()
+                                    .flex_1()
+                                    .min_h(px(260.0))
+                                    .px_6()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(26.0))
+                                            .text_color(AstraTheme::text_muted())
+                                            .child("💬"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::text_secondary())
+                                            .child(
+                                                "Выберите канал или диалог слева, чтобы открыть переписку",
+                                            ),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+
                         el.child(
                             div()
                                 .id("message-timeline-scroll")
@@ -14260,6 +14374,8 @@ impl AstraWorkspaceView {
                                             .child({
                                                 let placeholder = if is_editing {
                                                     "Введите изменённый текст (Enter — сохранить, Esc — отмена)..."
+                                                } else if active_ch.is_none() {
+                                                    "Выберите канал или диалог слева..."
                                                 } else if pending_att_info.is_some()
                                                     && pending_view_once
                                                 {
@@ -18878,6 +18994,19 @@ pub(crate) fn compact_origin_display(origin: &str) -> String {
 
 pub(crate) const REALTIME_RECONNECT_GRACE_MS: i64 = 10_000;
 
+pub(crate) fn next_realtime_connected_anchor(
+    prev_connected: bool,
+    now_connected: bool,
+    prev_anchor_ms: Option<i64>,
+    now_ms: i64,
+) -> Option<i64> {
+    if now_connected || prev_connected {
+        Some(now_ms)
+    } else {
+        prev_anchor_ms
+    }
+}
+
 pub(crate) fn stabilized_realtime_status(
     connected: bool,
     raw_transport: &str,
@@ -19090,6 +19219,50 @@ mod tests {
         assert_eq!(
             stabilized_realtime_status(false, "disconnected", Some(49_000), "polling", now),
             (false, "Оффлайн".to_string())
+        );
+    }
+
+    #[test]
+    fn realtime_hysteresis_anchors_drop_after_long_idle_and_expires_after_grace() {
+        // Connected while active, then 2 hours of idle with no state events (anchor = 1_000).
+        let anchor_idle = next_realtime_connected_anchor(false, true, None, 1_000);
+        assert_eq!(anchor_idle, Some(1_000));
+
+        // Brief ping/reconnect drop after 2 hours idle: true -> false transition anchors NOW
+        // so the 10s grace window starts at the drop rather than instantly failing on stale 1_000.
+        let drop_time = 7_200_000;
+        let anchor_on_drop = next_realtime_connected_anchor(true, false, anchor_idle, drop_time);
+        assert_eq!(anchor_on_drop, Some(drop_time));
+        assert_eq!(
+            stabilized_realtime_status(
+                false,
+                "reconnecting (ping timeout)",
+                anchor_on_drop,
+                "ws",
+                drop_time + 300,
+            ),
+            (true, "ws".to_string())
+        );
+
+        // Subsequent reconnect error while still dropped preserves the initial drop anchor.
+        let anchor_retry =
+            next_realtime_connected_anchor(false, false, anchor_on_drop, drop_time + 4_000);
+        assert_eq!(anchor_retry, Some(drop_time));
+        assert_eq!(
+            stabilized_realtime_status(false, "connecting", anchor_retry, "ws", drop_time + 4_000,),
+            (true, "ws".to_string())
+        );
+
+        // Once grace expires (>10s since drop), indicator cleanly shows Reconnecting.
+        assert_eq!(
+            stabilized_realtime_status(
+                false,
+                "reconnecting (dns)",
+                anchor_retry,
+                "ws",
+                drop_time + REALTIME_RECONNECT_GRACE_MS + 150,
+            ),
+            (false, "Переподключение…".to_string())
         );
     }
 

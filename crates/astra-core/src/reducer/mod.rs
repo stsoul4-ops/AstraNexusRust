@@ -504,11 +504,6 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             if let Some(ts) = init.server_time {
                 state.last_sync_ms = state.last_sync_ms.max(ts);
             }
-            if state.active_channel_id.is_none()
-                && let Some(first) = state.channels.first()
-            {
-                state.active_channel_id = Some(first.id.clone());
-            }
             if let Some(friends_state) = init.friends_state {
                 apply_friends_state_to_app(state, friends_state);
             }
@@ -582,8 +577,12 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             }
         }
 
-        CoreAction::SetActiveChannel { channel_id, now_ms } => {
+        CoreAction::SetActiveChannel {
+            channel_id,
+            now_ms: _,
+        } => {
             let canon = canonicalize_channel_id(&channel_id);
+            ensure_dm_channel_exists(state, &canon);
             state.active_channel_id = Some(canon.clone());
             state.unread_counts.insert(canon.clone(), 0);
             state.unread_mentions.remove(&canon);
@@ -602,7 +601,7 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             let latest_ts = latest_msg
                 .as_ref()
                 .map(|(ts, _)| *ts)
-                .unwrap_or_else(|| if activity_ts > 0 { activity_ts } else { now_ms });
+                .unwrap_or(activity_ts);
             let effective_ts = prev_ts.max(latest_ts);
             if effective_ts > 0
                 && let Some(ref me) = state.current_user_id
@@ -3064,5 +3063,152 @@ mod tests {
         assert_eq!(me.display_name, "Alice New");
         assert_eq!(me.hide_notification_preview, Some(true));
         assert_eq!(me.muted_channel_ids, vec!["dm:usr_z_usr_a".to_string()]);
+    }
+
+    #[test]
+    fn bootstrap_does_not_auto_select_first_channel_or_clear_its_unreads() {
+        let mut state = AppState {
+            current_user_id: Some("usr_me".into()),
+            ..Default::default()
+        };
+        state
+            .read_receipts
+            .entry("general".into())
+            .or_default()
+            .insert("usr_me".into(), 1_000);
+
+        let bootstrap_effs = reduce(
+            &mut state,
+            CoreAction::Bootstrap(Box::new(InitialDataResponse {
+                user: Some(NexusUser {
+                    id: "usr_me".into(),
+                    username: "me".into(),
+                    ..Default::default()
+                }),
+                channels: vec![
+                    NexusChannel {
+                        id: "general".into(),
+                        name: "Основной".into(),
+                        kind: "text".into(),
+                        ..Default::default()
+                    },
+                    NexusChannel {
+                        id: "random".into(),
+                        name: "Флуд".into(),
+                        kind: "text".into(),
+                        ..Default::default()
+                    },
+                ],
+                messages: vec![NexusMessage {
+                    id: "m_new".into(),
+                    channel_id: "general".into(),
+                    user_id: "usr_alice".into(),
+                    text: "Unread in first channel".into(),
+                    timestamp: 2_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+        );
+        let finalize_effs = reduce(&mut state, CoreAction::FinalizeBootstrapReadState);
+
+        assert_eq!(state.active_channel_id, None);
+        assert_eq!(state.unread_counts.get("general"), Some(&1));
+        assert_eq!(state.read_receipts["general"]["usr_me"], 1_000);
+        assert!(
+            !bootstrap_effs
+                .iter()
+                .chain(finalize_effs.iter())
+                .any(|e| matches!(e, CoreEffect::SendReadReceipt { .. }))
+        );
+        assert!(!finalize_effs.iter().any(|e| matches!(
+            e,
+            CoreEffect::PersistReadReceipt {
+                channel_id,
+                timestamp_ms,
+                ..
+            } if channel_id == "general" && *timestamp_ms > 1_000
+        )));
+
+        let select_effs = reduce(
+            &mut state,
+            CoreAction::SetActiveChannel {
+                channel_id: "general".into(),
+                now_ms: 3_000,
+            },
+        );
+        assert_eq!(state.active_channel_id.as_deref(), Some("general"));
+        assert_eq!(state.unread_counts.get("general"), Some(&0));
+        assert_eq!(state.read_receipts["general"]["usr_me"], 2_000);
+        assert!(select_effs.iter().any(|e| matches!(
+            e,
+            CoreEffect::SendReadReceipt {
+                channel_id,
+                timestamp_ms: 2_000
+            } if channel_id == "general"
+        )));
+    }
+
+    #[test]
+    fn selecting_empty_dm_does_not_bump_activity_or_raise_it_above_active_dms() {
+        let mut state = AppState {
+            current_user_id: Some("usr_me".into()),
+            active_channel_id: Some("dm:usr_alice_usr_me".into()),
+            channels: vec![
+                NexusChannel {
+                    id: "dm:usr_alice_usr_me".into(),
+                    name: "Алиса".into(),
+                    kind: "dm".into(),
+                    ..Default::default()
+                },
+                NexusChannel {
+                    id: "dm:usr_bob_usr_me".into(),
+                    name: "Боб".into(),
+                    kind: "dm".into(),
+                    ..Default::default()
+                },
+                NexusChannel {
+                    id: "dm:usr_charlie_usr_me".into(),
+                    name: "Чарли".into(),
+                    kind: "dm".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        state
+            .last_activity_by_channel
+            .insert("dm:usr_alice_usr_me".into(), 2_000);
+        state
+            .last_activity_by_channel
+            .insert("dm:usr_bob_usr_me".into(), 1_000);
+
+        let effs = reduce(
+            &mut state,
+            CoreAction::SetActiveChannel {
+                channel_id: "dm:usr_charlie_usr_me".into(),
+                now_ms: 999_999,
+            },
+        );
+
+        assert!(effs.is_empty());
+        assert!(
+            !state
+                .last_activity_by_channel
+                .contains_key("dm:usr_charlie_usr_me")
+        );
+        let order: Vec<&str> = state
+            .sorted_dm_channels()
+            .into_iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "dm:usr_alice_usr_me",
+                "dm:usr_bob_usr_me",
+                "dm:usr_charlie_usr_me",
+            ]
+        );
     }
 }

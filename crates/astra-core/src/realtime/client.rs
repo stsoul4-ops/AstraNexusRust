@@ -235,7 +235,7 @@ impl RealtimeClient {
     /// Starts the background Socket.IO connection task on the provided Tokio runtime `handle`.
     /// Safe to call from threads without an entered Tokio runtime (e.g. GPUI/Win32 UI thread).
     pub fn start_on(&self, handle: &tokio::runtime::Handle) {
-        self.stop();
+        self.stop_internal(false);
         self.clear_ws_cooldown();
         let my_gen = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let (stop_tx, stop_rx) = oneshot::channel();
@@ -248,13 +248,19 @@ impl RealtimeClient {
     }
 
     pub fn stop(&self) {
+        self.stop_internal(true);
+    }
+
+    fn stop_internal(&self, emit_disconnected: bool) {
         self.session_gen.fetch_add(1, Ordering::SeqCst);
         if let Some(tx) = self.shutdown_tx.lock().take() {
             let _ = tx.send(());
         }
         *self.outbound_tx.write() = None;
         self.pending_acks.lock().clear();
-        self.set_status(RealtimeStatus::Disconnected);
+        if emit_disconnected {
+            self.set_status(RealtimeStatus::Disconnected);
+        }
     }
 
     /// Emits a `ClientEvent` over the live Socket.IO session, or falls back to HTTP
@@ -378,6 +384,7 @@ impl RealtimeClient {
 
     async fn run_connection_loop(self, mut stop_rx: oneshot::Receiver<()>, my_gen: u64) {
         let mut backoff_ms = 500u64;
+        let mut consecutive_errors = 0usize;
         loop {
             if stop_rx.try_recv().is_ok() || self.session_gen.load(Ordering::Acquire) != my_gen {
                 break;
@@ -447,6 +454,7 @@ impl RealtimeClient {
 
             if started_at.elapsed() >= Duration::from_secs(15) {
                 backoff_ms = 500;
+                consecutive_errors = 0;
             }
 
             match res {
@@ -470,7 +478,20 @@ impl RealtimeClient {
                     break;
                 }
                 Err(err) => {
-                    tracing::warn!(%err, backoff_ms, "Realtime transport dropped; reconnecting");
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    tracing::warn!(
+                        %err,
+                        backoff_ms,
+                        consecutive_errors,
+                        "Realtime transport dropped; flushing sockets/DNS and reconnecting"
+                    );
+                    if consecutive_errors >= 2 {
+                        let _ = self
+                            .http
+                            .on_network_changed(self.http.dns_resolver().is_vpn_active());
+                    } else {
+                        let _ = self.http.refresh_connections_on_reconnect();
+                    }
                     self.set_status(RealtimeStatus::Reconnecting {
                         reason: err.to_string(),
                     });
@@ -2025,6 +2046,73 @@ mod tests {
         assert!(retry_path.contains("sid=same_sid_123"));
         assert_eq!(open_count.load(Ordering::SeqCst), 1);
         assert!(poll_get_attempts.load(Ordering::SeqCst) >= 2);
+        rt.stop();
+    }
+
+    #[tokio::test]
+    async fn start_on_restart_skips_disconnected_status_and_drop_flushes_dns_cache() {
+        use std::net::IpAddr;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let head = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(head.as_bytes()).await;
+                });
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.dns_resolver()
+            .insert_test_cache_entry("cdn.example.invalid", "1.2.3.4".parse::<IpAddr>().unwrap());
+        assert_eq!(http.dns_resolver().cache_len(), 1);
+
+        let rt = RealtimeClient::new(http.clone(), RealtimeTransportMode::PollingOnly);
+        let mut rx = rt.subscribe();
+        let handle = tokio::runtime::Handle::current();
+
+        // First start emits Connecting, NOT Disconnected; then 503 triggers reconnect + DNS flush.
+        rt.start_on(&handle);
+        let first_status = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("first status")
+            .unwrap();
+        assert!(matches!(
+            first_status,
+            RealtimeNotification::StatusChanged(RealtimeStatus::Connecting)
+        ));
+
+        let second_status = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("reconnect status")
+            .unwrap();
+        assert!(matches!(
+            second_status,
+            RealtimeNotification::StatusChanged(RealtimeStatus::Reconnecting { .. })
+        ));
+        assert_eq!(http.dns_resolver().cache_len(), 0);
+
+        // Restarting while active must go straight to Connecting without emitting Disconnected.
+        rt.start_on(&handle);
+        let mut saw_disconnected_before_connecting = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(RealtimeNotification::StatusChanged(st))) =
+                tokio::time::timeout(Duration::from_millis(400), rx.recv()).await
+            {
+                match st {
+                    RealtimeStatus::Disconnected => saw_disconnected_before_connecting = true,
+                    RealtimeStatus::Connecting => break,
+                    _ => {}
+                }
+            }
+        }
+        assert!(!saw_disconnected_before_connecting);
         rt.stop();
     }
 }

@@ -18,6 +18,7 @@ pub mod dpapi;
 pub mod hotkeys;
 #[cfg(target_os = "windows")]
 pub mod media_decode;
+pub mod network;
 #[cfg(target_os = "windows")]
 pub mod registry;
 #[cfg(target_os = "windows")]
