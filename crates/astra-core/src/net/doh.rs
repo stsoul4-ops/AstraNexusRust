@@ -13,15 +13,21 @@ use crate::config::{DOH_ENDPOINTS, is_loopback_host};
 use crate::error::{CoreError, CoreResult};
 
 const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
+const OS_DNS_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_DNS_CACHE_ENTRIES: usize = 256;
+
+type DnsCache = Arc<RwLock<HashMap<String, (Instant, Vec<IpAddr>)>>>;
 
 /// Resilient DNS resolver wired into `AstraHttpClient`:
 /// - Uses OS DNS first when VPN is active (preserving TUN/FakeIP routing), falling back to DoH.
 /// - When VPN is NOT active, filters stale VPN FakeIPs (`198.18.0.0/15`) and races DoH
-///   (`1.1.1.1`, `8.8.8.8`, `9.9.9.9:5053`) if OS DNS fails or returns only FakeIPs.
-/// - Exposes `clear_cache()` and `set_vpn_active()` for instant recovery on Wi-Fi <-> Cellular / VPN switches.
+///   (`1.1.1.1`, `8.8.8.8`, `9.9.9.9:5053`) if OS DNS fails, times out, or returns only FakeIPs.
+/// - Caches resolved IPs in `Arc<RwLock<...>>` for `DNS_CACHE_TTL` (300s) and exposes
+///   `clear_cache()` and `set_vpn_active()` for instant recovery on Wi-Fi <-> Cellular / VPN switches.
 pub struct AstraDnsResolver {
     doh_client: reqwest::Client,
-    cache: RwLock<HashMap<String, (Instant, Vec<IpAddr>)>>,
+    doh_endpoints: Vec<String>,
+    cache: DnsCache,
     vpn_active: AtomicBool,
 }
 
@@ -29,7 +35,21 @@ impl AstraDnsResolver {
     pub fn new(doh_client: reqwest::Client) -> Arc<Self> {
         Arc::new(Self {
             doh_client,
-            cache: RwLock::new(HashMap::new()),
+            doh_endpoints: DOH_ENDPOINTS.iter().map(|s| (*s).to_string()).collect(),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            vpn_active: AtomicBool::new(false),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_doh_endpoints(
+        doh_client: reqwest::Client,
+        doh_endpoints: Vec<String>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            doh_client,
+            doh_endpoints,
+            cache: Arc::new(RwLock::new(HashMap::new())),
             vpn_active: AtomicBool::new(false),
         })
     }
@@ -41,78 +61,139 @@ impl AstraDnsResolver {
     pub fn clear_cache(&self) {
         self.cache.write().clear();
     }
+
+    pub async fn resolve_host(&self, host: &str) -> CoreResult<Vec<IpAddr>> {
+        resolve_host_inner(
+            host.to_string(),
+            self.doh_client.clone(),
+            self.doh_endpoints.clone(),
+            self.cache.clone(),
+            self.vpn_active.load(Ordering::Relaxed),
+        )
+        .await
+        .map_err(|e| CoreError::Network(e.to_string()))
+    }
+}
+
+fn store_dns_cache(cache: &DnsCache, host: &str, ips: &[IpAddr]) {
+    if ips.is_empty() {
+        return;
+    }
+    let mut map = cache.write();
+    if map.len() >= MAX_DNS_CACHE_ENTRIES {
+        map.retain(|_, (ts, _)| ts.elapsed() < DNS_CACHE_TTL);
+        if map.len() >= MAX_DNS_CACHE_ENTRIES {
+            map.clear();
+        }
+    }
+    map.insert(host.to_string(), (Instant::now(), ips.to_vec()));
+}
+
+async fn resolve_host_inner(
+    raw_host: String,
+    doh_client: reqwest::Client,
+    doh_endpoints: Vec<String>,
+    cache: DnsCache,
+    vpn_active: bool,
+) -> Result<Vec<IpAddr>, std::io::Error> {
+    let host = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
+
+    if is_loopback_host(&host) {
+        let lookup =
+            tokio::time::timeout(OS_DNS_TIMEOUT, tokio::net::lookup_host((host.as_str(), 0)))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("loopback DNS lookup timed out for {host}"),
+                    )
+                })??;
+        let ips: Vec<IpAddr> = lookup.map(|sa| sa.ip()).collect();
+        return if ips.is_empty() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no addresses for loopback host {host}"),
+            ))
+        } else {
+            Ok(ips)
+        };
+    }
+
+    if let Some((ts, ips)) = cache.read().get(&host).cloned()
+        && ts.elapsed() < DNS_CACHE_TTL
+        && !ips.is_empty()
+    {
+        return Ok(ips);
+    }
+
+    let os_ips: Vec<IpAddr> = match tokio::time::timeout(
+        OS_DNS_TIMEOUT,
+        tokio::net::lookup_host((host.as_str(), 0)),
+    )
+    .await
+    {
+        Ok(Ok(iter)) => iter.map(|sa| sa.ip()).collect(),
+        Ok(Err(_)) => Vec::new(),
+        Err(_) => {
+            tracing::warn!(host = %host, "OS DNS lookup timed out after 2s; falling back to DoH");
+            Vec::new()
+        }
+    };
+
+    if vpn_active && !os_ips.is_empty() {
+        store_dns_cache(&cache, &host, &os_ips);
+        return Ok(os_ips);
+    }
+
+    let public_os = filter_public_ips(os_ips.iter().copied());
+    if !public_os.is_empty() {
+        store_dns_cache(&cache, &host, &public_os);
+        return Ok(public_os);
+    }
+
+    // OS DNS failed, timed out, or returned only FakeIP/private addresses (e.g. stale 198.18.0.0/15)
+    let endpoint_refs: Vec<&str> = doh_endpoints.iter().map(String::as_str).collect();
+    if let Ok(doh_ips) =
+        resolve_host_doh_with_endpoints(&doh_client, &host, &endpoint_refs, Duration::from_secs(4))
+            .await
+        && !doh_ips.is_empty()
+    {
+        store_dns_cache(&cache, &host, &doh_ips);
+        return Ok(doh_ips);
+    }
+
+    // Preserve private/LAN self-hosted servers when DoH has no public record
+    if !os_ips.is_empty() {
+        store_dns_cache(&cache, &host, &os_ips);
+        return Ok(os_ips);
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("DNS resolution failed for {host}"),
+    ))
 }
 
 impl Resolve for AstraDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().trim().to_ascii_lowercase();
+        let host = name.as_str().to_string();
         let doh_client = self.doh_client.clone();
+        let doh_endpoints = self.doh_endpoints.clone();
+        let cache = self.cache.clone();
         let vpn_active = self.vpn_active.load(Ordering::Relaxed);
 
-        // Fast-path IP literals & loopback
-        if let Ok(ip) = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-        {
-            let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
-            return Box::pin(async move { Ok(addrs) });
-        }
-
-        // Fast-path fresh cache hit
-        if let Some((ts, ips)) = self.cache.read().get(&host).cloned()
-            && ts.elapsed() < DNS_CACHE_TTL
-            && !ips.is_empty()
-        {
-            let addrs: Addrs = Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
-            return Box::pin(async move { Ok(addrs) });
-        }
-
-        // Note: we can't move `&self` into `'static` Resolving future, so we resolve without mutating cache
-        // unless using Arc — let's provide a separate Arc-backed wrapper or resolve cleanly here!
         Box::pin(async move {
-            if is_loopback_host(&host) {
-                let iter = tokio::net::lookup_host((host.as_str(), 0))
-                    .await
-                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-                let addrs: Addrs = Box::new(iter.collect::<Vec<_>>().into_iter());
-                return Ok(addrs);
-            }
-
-            let os_ips: Vec<IpAddr> = match tokio::net::lookup_host((host.as_str(), 0)).await {
-                Ok(iter) => iter.map(|sa| sa.ip()).collect(),
-                Err(_) => Vec::new(),
-            };
-
-            if vpn_active && !os_ips.is_empty() {
-                let addrs: Addrs = Box::new(os_ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
-                return Ok(addrs);
-            }
-
-            let public_os = filter_public_ips(os_ips.iter().copied());
-            if !public_os.is_empty() {
-                let addrs: Addrs = Box::new(public_os.into_iter().map(|ip| SocketAddr::new(ip, 0)));
-                return Ok(addrs);
-            }
-
-            // OS DNS failed or returned only FakeIP/private addresses (e.g. stale 198.18.0.0/15 after VPN off)
-            if let Ok(doh_ips) = resolve_host_doh(&doh_client, &host, Duration::from_secs(4)).await
-                && !doh_ips.is_empty()
-            {
-                let addrs: Addrs = Box::new(doh_ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
-                return Ok(addrs);
-            }
-
-            // Preserve private/LAN self-hosted servers when DoH has no public record
-            if !os_ips.is_empty() {
-                let addrs: Addrs = Box::new(os_ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
-                return Ok(addrs);
-            }
-
-            Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("DNS resolution failed for {host}"),
-            )) as Box<dyn std::error::Error + Send + Sync>)
+            let ips =
+                resolve_host_inner(host, doh_client, doh_endpoints, cache, vpn_active).await?;
+            let addrs: Addrs = Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+            Ok(addrs)
         })
     }
 }
@@ -431,5 +512,74 @@ mod tests {
         .await
         .expect("ipv6-only DoH must succeed");
         assert_eq!(v6_only, vec![expected_v6]);
+    }
+
+    #[tokio::test]
+    async fn resolve_host_falls_back_to_doh_and_caches_result() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+
+        let accept_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hits_inner = hits_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    hits_inner.fetch_add(1, Ordering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or_default();
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let body = if path.contains("type=A") && !path.contains("type=AAAA") {
+                        r#"{"Status":0,"Answer":[{"type":1,"data":"31.57.13.130"}]}"#
+                    } else {
+                        r#"{"Status":0,"Answer":[]}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let endpoint = format!("http://{addr}/dns-query");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .http1_only()
+            .build()
+            .unwrap();
+        let resolver = AstraDnsResolver::with_doh_endpoints(client, vec![endpoint]);
+
+        let expected: IpAddr = "31.57.13.130".parse().unwrap();
+        let first = resolver
+            .resolve_host("cache-test.invalid")
+            .await
+            .expect("DoH fallback for .invalid domain");
+        assert_eq!(first, vec![expected]);
+        let hits_after_first = hits.load(Ordering::SeqCst);
+        assert!(hits_after_first >= 1);
+
+        // Shut down mock DoH server: second lookup must be served straight from Arc<RwLock<...>> cache.
+        accept_task.abort();
+        let second = resolver
+            .resolve_host("CACHE-TEST.INVALID")
+            .await
+            .expect("cached entry must survive after DoH server stops");
+        assert_eq!(second, vec![expected]);
+        assert_eq!(hits.load(Ordering::SeqCst), hits_after_first);
+
+        resolver.clear_cache();
+        assert!(resolver.cache.read().is_empty());
+        assert!(resolver.resolve_host("cache-test.invalid").await.is_err());
     }
 }

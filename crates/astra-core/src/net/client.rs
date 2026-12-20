@@ -96,6 +96,139 @@ fn first_env_var(names: &[&str]) -> Option<String> {
     None
 }
 
+fn parse_cidr_match(ip: std::net::IpAddr, cidr: &str) -> bool {
+    let Some((net_s, prefix_s)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(net_ip) = net_s
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+    else {
+        return false;
+    };
+    let Ok(prefix) = prefix_s.trim().parse::<u32>() else {
+        return false;
+    };
+    match (ip, net_ip) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) if prefix <= 128 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn host_matches_no_proxy(host: &str, port: Option<u16>, no_proxy: Option<&str>) -> bool {
+    let clean_host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if is_loopback_host(&clean_host) {
+        return true;
+    }
+    let Some(list) = no_proxy else {
+        return false;
+    };
+    let host_ip = clean_host.parse::<std::net::IpAddr>().ok();
+    for raw_entry in list.split(',') {
+        let entry = raw_entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        if entry.contains('/') {
+            if let Some(ip) = host_ip
+                && parse_cidr_match(ip, entry)
+            {
+                return true;
+            }
+            continue;
+        }
+        let (pat_host_raw, pat_port): (&str, Option<u16>) = if let Some(rest) =
+            entry.strip_prefix('[')
+            && let Some((inside, after)) = rest.split_once(']')
+        {
+            let p = after.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
+            (inside, p)
+        } else if entry.parse::<std::net::IpAddr>().is_ok() {
+            (entry, None)
+        } else if let Some((h, p_s)) = entry.rsplit_once(':')
+            && let Ok(p) = p_s.parse::<u16>()
+        {
+            (h, Some(p))
+        } else {
+            (entry, None)
+        };
+        if pat_port.is_some() && pat_port != port {
+            continue;
+        }
+        let pat = pat_host_raw
+            .trim()
+            .strip_prefix("*.")
+            .unwrap_or(pat_host_raw.trim())
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if clean_host == pat || clean_host.ends_with(&format!(".{pat}")) {
+            return true;
+        }
+        if let (Some(ip_a), Ok(ip_b)) = (host_ip, pat.parse::<std::net::IpAddr>())
+            && ip_a == ip_b
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn resolve_proxy_url_for_target_with_env(
+    target_url: &str,
+    force_no_proxy: bool,
+    is_cgi: bool,
+    all_proxy: Option<&str>,
+    http_proxy: Option<&str>,
+    https_proxy: Option<&str>,
+    no_proxy: Option<&str>,
+) -> Option<String> {
+    if force_no_proxy || is_cgi {
+        return None;
+    }
+    let parsed = url::Url::parse(target_url).ok()?;
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default();
+    if host_matches_no_proxy(host, port, no_proxy) {
+        return None;
+    }
+    match parsed.scheme() {
+        "https" | "wss" => https_proxy
+            .and_then(normalize_env_proxy_url)
+            .or_else(|| all_proxy.and_then(normalize_env_proxy_url)),
+        "http" | "ws" => http_proxy
+            .and_then(normalize_env_proxy_url)
+            .or_else(|| all_proxy.and_then(normalize_env_proxy_url)),
+        _ => all_proxy.and_then(normalize_env_proxy_url),
+    }
+}
+
 fn apply_proxy_env_values(
     builder: reqwest::ClientBuilder,
     force_no_proxy: bool,
@@ -269,6 +402,30 @@ impl AstraHttpClient {
 
     pub fn ephemeral_client(&self) -> &reqwest::Client {
         &self.ephemeral
+    }
+
+    pub fn dns_resolver(&self) -> Arc<AstraDnsResolver> {
+        self.dns_resolver.clone()
+    }
+
+    pub fn proxy_url_for(&self, target_url: &str) -> Option<String> {
+        if self.force_no_proxy {
+            return None;
+        }
+        let is_cgi = std::env::var_os("REQUEST_METHOD").is_some();
+        let all_proxy = first_env_var(&["ALL_PROXY", "all_proxy"]);
+        let http_proxy = first_env_var(&["HTTP_PROXY", "http_proxy"]);
+        let https_proxy = first_env_var(&["HTTPS_PROXY", "https_proxy"]);
+        let no_proxy = first_env_var(&["NO_PROXY", "no_proxy"]);
+        resolve_proxy_url_for_target_with_env(
+            target_url,
+            self.force_no_proxy,
+            is_cgi,
+            all_proxy.as_deref(),
+            http_proxy.as_deref(),
+            https_proxy.as_deref(),
+            no_proxy.as_deref(),
+        )
     }
 
     pub fn active_origin(&self) -> String {
@@ -3108,5 +3265,84 @@ mod tests {
         assert_eq!(recorded[1].0, "/api/games/ttt/create");
         assert_eq!(recorded[2].0, "/api/games/ttt");
         assert_eq!(recorded[2].1["channelId"], "general");
+    }
+
+    #[test]
+    fn proxy_url_resolution_matches_scheme_and_respects_no_proxy_and_loopback() {
+        assert_eq!(
+            resolve_proxy_url_for_target_with_env(
+                "wss://arlekin.com.ru:8443/socket.io/",
+                false,
+                false,
+                Some("socks5://127.0.0.1:1080"),
+                Some("127.0.0.1:2080"),
+                Some("http://127.0.0.1:2081"),
+                None,
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:2081")
+        );
+        assert_eq!(
+            resolve_proxy_url_for_target_with_env(
+                "ws://arlekin.com.ru:8080/socket.io/",
+                false,
+                false,
+                Some("socks5://127.0.0.1:1080"),
+                Some("127.0.0.1:2080"),
+                Some("http://127.0.0.1:2081"),
+                None,
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:2080")
+        );
+        assert_eq!(
+            resolve_proxy_url_for_target_with_env(
+                "wss://arlekin.com.ru:8443/socket.io/",
+                false,
+                false,
+                Some("socks5://127.0.0.1:1080"),
+                None,
+                None,
+                Some(".example.com, *.internal"),
+            )
+            .as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+        assert_eq!(
+            resolve_proxy_url_for_target_with_env(
+                "wss://sub.arlekin.com.ru:8443/socket.io/",
+                false,
+                false,
+                None,
+                None,
+                Some("http://127.0.0.1:2080"),
+                Some(".arlekin.com.ru"),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_proxy_url_for_target_with_env(
+                "ws://127.0.0.1:12345/socket.io/",
+                false,
+                false,
+                Some("http://127.0.0.1:2080"),
+                Some("http://127.0.0.1:2080"),
+                Some("http://127.0.0.1:2080"),
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_proxy_url_for_target_with_env(
+                "wss://31.57.13.130:8443/socket.io/",
+                true,
+                false,
+                Some("http://127.0.0.1:2080"),
+                None,
+                Some("http://127.0.0.1:2080"),
+                None,
+            ),
+            None
+        );
     }
 }

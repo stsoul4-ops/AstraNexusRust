@@ -1,22 +1,32 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::BackgroundSyncPayload;
 use crate::net::AstraHttpClient;
+use crate::net::doh::AstraDnsResolver;
 use crate::net::tls::build_astra_tls_config;
 use crate::realtime::events::{ClientEvent, ServerEvent};
 use crate::realtime::protocol::{
     EngineIoPacket, SocketIoPacket, decode_polling_payload, encode_default_polling_batches,
 };
+
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const WS_SIO_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const WS_AUTO_COOLDOWN: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RealtimeTransportMode {
@@ -64,8 +74,10 @@ pub struct RealtimeClient {
     pending_acks: Arc<Mutex<HashMap<u64, oneshot::Sender<Vec<Value>>>>>,
     next_ack_id: Arc<AtomicU64>,
     session_gen: Arc<AtomicU64>,
-    prefer_polling_after_ws_fail: Arc<AtomicBool>,
+    ws_cooldown_until: Arc<RwLock<Option<Instant>>>,
     shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    #[cfg(test)]
+    test_proxy_override: Arc<RwLock<Option<String>>>,
 }
 
 impl RealtimeClient {
@@ -80,9 +92,38 @@ impl RealtimeClient {
             pending_acks: Arc::new(Mutex::new(HashMap::new())),
             next_ack_id: Arc::new(AtomicU64::new(1)),
             session_gen: Arc::new(AtomicU64::new(0)),
-            prefer_polling_after_ws_fail: Arc::new(AtomicBool::new(false)),
+            ws_cooldown_until: Arc::new(RwLock::new(None)),
             shutdown_tx: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            test_proxy_override: Arc::new(RwLock::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_proxy_override(&self, proxy: Option<String>) {
+        *self.test_proxy_override.write() = proxy;
+    }
+
+    fn effective_proxy_url(&self, target_url: &str) -> Option<String> {
+        #[cfg(test)]
+        if let Some(ref overridden) = *self.test_proxy_override.read() {
+            return Some(overridden.clone());
+        }
+        self.http.proxy_url_for(target_url)
+    }
+
+    fn is_ws_in_cooldown(&self) -> bool {
+        self.ws_cooldown_until
+            .read()
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn set_ws_cooldown(&self, duration: Duration) {
+        *self.ws_cooldown_until.write() = Some(Instant::now() + duration);
+    }
+
+    fn clear_ws_cooldown(&self) {
+        *self.ws_cooldown_until.write() = None;
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<RealtimeNotification> {
@@ -100,20 +141,17 @@ impl RealtimeClient {
 
     pub fn set_transport_mode(&self, mode: RealtimeTransportMode) {
         *self.mode.write() = mode;
-        self.prefer_polling_after_ws_fail
-            .store(false, Ordering::Release);
+        self.clear_ws_cooldown();
     }
 
     /// Resolves effective transport mode, forcing `PollingOnly` on 16 KB TSPU-capped / `:443` / Cloudflare routes
-    /// or after a WebSocket failure in `Auto` mode.
+    /// or while WebSocket cooldown is active in `Auto` mode.
     pub fn effective_transport_mode(&self) -> RealtimeTransportMode {
         match *self.mode.read() {
             RealtimeTransportMode::PollingOnly => RealtimeTransportMode::PollingOnly,
             RealtimeTransportMode::WebSocket => RealtimeTransportMode::WebSocket,
             RealtimeTransportMode::Auto => {
-                if self.http.is_route_16k_capped()
-                    || self.prefer_polling_after_ws_fail.load(Ordering::Acquire)
-                {
+                if self.http.is_route_16k_capped() || self.is_ws_in_cooldown() {
                     RealtimeTransportMode::PollingOnly
                 } else {
                     RealtimeTransportMode::WebSocket
@@ -133,8 +171,7 @@ impl RealtimeClient {
     /// Safe to call from threads without an entered Tokio runtime (e.g. GPUI/Win32 UI thread).
     pub fn start_on(&self, handle: &tokio::runtime::Handle) {
         self.stop();
-        self.prefer_polling_after_ws_fail
-            .store(false, Ordering::Relaxed);
+        self.clear_ws_cooldown();
         let my_gen = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let (stop_tx, stop_rx) = oneshot::channel();
         *self.shutdown_tx.lock() = Some(stop_tx);
@@ -244,6 +281,7 @@ impl RealtimeClient {
     ) -> bool {
         match pkt {
             EngineIoPacket::Ping(data) => {
+                tracing::debug!(data = %data, "Engine.IO Ping received -> queuing Pong");
                 let _ = tx.send(OutboundFrame {
                     packet: EngineIoPacket::Pong(data),
                 });
@@ -287,21 +325,45 @@ impl RealtimeClient {
                     self.run_websocket_session(&mut stop_rx, my_gen).await
                 }
                 RealtimeTransportMode::Auto => {
-                    if self.http.is_route_16k_capped()
-                        || self.prefer_polling_after_ws_fail.load(Ordering::Acquire)
-                    {
+                    if self.http.is_route_16k_capped() || self.is_ws_in_cooldown() {
                         self.run_polling_session(&mut stop_rx, my_gen).await
                     } else {
-                        match self.run_websocket_session(&mut stop_rx, my_gen).await {
+                        let ws_start = Instant::now();
+                        let mut ws_res = self.run_websocket_session(&mut stop_rx, my_gen).await;
+                        if let Err(ref first_err) = ws_res
+                            && ws_start.elapsed() < Duration::from_secs(4)
+                            && stop_rx.try_recv().is_err()
+                            && self.session_gen.load(Ordering::Acquire) == my_gen
+                        {
+                            tracing::debug!(
+                                err = %first_err,
+                                "WS realtime attempt 1 failed quickly; retrying WS once"
+                            );
+                            let mut cancelled = false;
+                            tokio::select! {
+                                _ = &mut stop_rx => cancelled = true,
+                                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                            }
+                            if cancelled {
+                                ws_res = Ok(());
+                            } else if self.session_gen.load(Ordering::Acquire) == my_gen {
+                                ws_res = self.run_websocket_session(&mut stop_rx, my_gen).await;
+                            }
+                        }
+                        match ws_res {
                             Ok(()) => Ok(()),
                             Err(err) => {
-                                tracing::warn!(
-                                    %err,
-                                    "WS realtime failed; locking Auto to polling-only"
-                                );
-                                self.prefer_polling_after_ws_fail
-                                    .store(true, Ordering::Release);
-                                self.run_polling_session(&mut stop_rx, my_gen).await
+                                if ws_start.elapsed() < Duration::from_secs(15) {
+                                    tracing::warn!(
+                                        %err,
+                                        cooldown_secs = WS_AUTO_COOLDOWN.as_secs(),
+                                        "WS realtime failed; falling back to polling for 60s cooldown"
+                                    );
+                                    self.set_ws_cooldown(WS_AUTO_COOLDOWN);
+                                    self.run_polling_session(&mut stop_rx, my_gen).await
+                                } else {
+                                    Err(err)
+                                }
                             }
                         }
                     }
@@ -340,29 +402,32 @@ impl RealtimeClient {
         }
     }
 
-    /// Mandatory Anti-TSPU Engine.IO v4 HTTP long-polling transport:
-    /// ephemeral `Connection: close` requests + `<= 9000 B` `\x1e`-delimited POST batches.
-    /// Runs long-poll GET and outbound POST flush concurrently so outbound traffic NEVER cancels
-    /// an in-flight long-poll GET or drops server events.
+    /// Engine.IO v4 HTTP long-polling transport:
+    /// uses `ephemeral_client()` + `Connection: close` when `route_16k_capped == true`, or
+    /// `pooled_client()` with HTTP keep-alive on direct/uncapped routes.
     async fn run_polling_session(
         &self,
         stop_rx: &mut oneshot::Receiver<()>,
         my_gen: u64,
     ) -> CoreResult<()> {
         let origin = self.http.active_origin();
-        let cli = self.http.ephemeral_client().clone();
+        let capped = self.http.is_route_16k_capped();
+        let cli = if capped {
+            self.http.ephemeral_client().clone()
+        } else {
+            self.http.pooled_client()
+        };
         let token = self.http.bearer_token();
 
         // 1. Engine.IO Open handshake
         let open_url =
             with_eio_cache_buster(&format!("{origin}/socket.io/?EIO=4&transport=polling"), 0);
+        let open_req = maybe_connection_close(cli.get(&open_url), capped)
+            .timeout(Duration::from_secs(12))
+            .send();
         let open_resp = tokio::select! {
             _ = &mut *stop_rx => return Ok(()),
-            res = cli
-                .get(&open_url)
-                .header("Connection", "close")
-                .timeout(Duration::from_secs(12))
-                .send() => res?,
+            res = open_req => res?,
         };
         if !open_resp.status().is_success() {
             return Err(CoreError::HttpStatus {
@@ -383,20 +448,24 @@ impl RealtimeClient {
         let poll_timeout = Duration::from_millis(
             (open_info.ping_interval + open_info.ping_timeout).clamp(15_000, 60_000),
         );
+        let sid_keepalive_window =
+            Duration::from_millis(open_info.ping_timeout.clamp(10_000, 30_000));
 
         // 2. Socket.IO namespace Connect (`40{"token":"..."}`)
         let auth_val = token.as_ref().map(|t| json!({ "token": t }));
         let connect_pkt = EngineIoPacket::Message(SocketIoPacket::Connect(auth_val));
         let poll_url = format!("{origin}/socket.io/?EIO=4&transport=polling&sid={sid}");
+        let post_req = maybe_connection_close(
+            cli.post(&poll_url)
+                .header("Content-Type", "text/plain;charset=UTF-8"),
+            capped,
+        )
+        .body(connect_pkt.encode())
+        .timeout(Duration::from_secs(12))
+        .send();
         let post_resp = tokio::select! {
             _ = &mut *stop_rx => return Ok(()),
-            res = cli
-                .post(&poll_url)
-                .header("Content-Type", "text/plain;charset=UTF-8")
-                .header("Connection", "close")
-                .body(connect_pkt.encode())
-                .timeout(Duration::from_secs(12))
-                .send() => res?,
+            res = post_req => res?,
         };
         if !post_resp.status().is_success() {
             return Err(CoreError::HttpStatus {
@@ -443,15 +512,15 @@ impl RealtimeClient {
                         }
                         let seq = post_nonce.fetch_add(1, Ordering::Relaxed);
                         let timed_post_url = with_eio_cache_buster(&post_url_owned, seq);
-                        let resp = match post_cli
-                            .post(&timed_post_url)
-                            .header("Content-Type", "text/plain;charset=UTF-8")
-                            .header("Connection", "close")
-                            .body(batch.clone())
-                            .timeout(Duration::from_secs(12))
-                            .send()
-                            .await
-                        {
+                        let req = maybe_connection_close(
+                            post_cli
+                                .post(&timed_post_url)
+                                .header("Content-Type", "text/plain;charset=UTF-8"),
+                            capped,
+                        )
+                        .body(batch.clone())
+                        .timeout(Duration::from_secs(12));
+                        let resp = match req.send().await {
                             Ok(r) => r,
                             Err(e) => {
                                 if retries_net < 2 {
@@ -490,6 +559,8 @@ impl RealtimeClient {
 
         let mut alive = true;
         let mut consecutive_empty_polls = 0u32;
+        let mut get_net_retries = 0u8;
+        let mut last_server_activity = Instant::now();
         let result: CoreResult<()> = loop {
             if !alive {
                 break Err(CoreError::Network(
@@ -498,9 +569,7 @@ impl RealtimeClient {
             }
             let get_seq = poll_nonce.fetch_add(1, Ordering::Relaxed);
             let timed_get_url = with_eio_cache_buster(&poll_url, get_seq);
-            let get_fut = cli
-                .get(&timed_get_url)
-                .header("Connection", "close")
+            let get_fut = maybe_connection_close(cli.get(&timed_get_url), capped)
                 .timeout(poll_timeout)
                 .send();
 
@@ -515,7 +584,31 @@ impl RealtimeClient {
                 poll_res = get_fut => {
                     let resp = match poll_res {
                         Ok(r) => r,
-                        Err(e) => break Err(CoreError::Network(e.to_string())),
+                        Err(e) => {
+                            if get_net_retries < 2
+                                && last_server_activity.elapsed() < sid_keepalive_window
+                            {
+                                get_net_retries += 1;
+                                let delay_ms = 250 * u64::from(get_net_retries);
+                                tracing::debug!(
+                                    retry = get_net_retries,
+                                    delay_ms,
+                                    err = %e,
+                                    sid = %sid,
+                                    "long-poll GET network error; retrying same sid"
+                                );
+                                tokio::select! {
+                                    _ = &mut *stop_rx => break Ok(()),
+                                    post_err = &mut post_err_rx => match post_err {
+                                        Ok(pe) => break Err(pe),
+                                        Err(_) => break Err(CoreError::Network("polling POST task stopped".into())),
+                                    },
+                                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                                }
+                                continue;
+                            }
+                            break Err(CoreError::Network(e.to_string()));
+                        }
                     };
                     let status = resp.status().as_u16();
                     if status == 429 {
@@ -535,8 +628,34 @@ impl RealtimeClient {
                     }
                     let body = match resp.text().await {
                         Ok(b) => b,
-                        Err(e) => break Err(CoreError::Network(e.to_string())),
+                        Err(e) => {
+                            if get_net_retries < 2
+                                && last_server_activity.elapsed() < sid_keepalive_window
+                            {
+                                get_net_retries += 1;
+                                let delay_ms = 250 * u64::from(get_net_retries);
+                                tracing::debug!(
+                                    retry = get_net_retries,
+                                    delay_ms,
+                                    err = %e,
+                                    sid = %sid,
+                                    "long-poll GET body read error; retrying same sid"
+                                );
+                                tokio::select! {
+                                    _ = &mut *stop_rx => break Ok(()),
+                                    post_err = &mut post_err_rx => match post_err {
+                                        Ok(pe) => break Err(pe),
+                                        Err(_) => break Err(CoreError::Network("polling POST task stopped".into())),
+                                    },
+                                    _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                                }
+                                continue;
+                            }
+                            break Err(CoreError::Network(e.to_string()));
+                        }
                     };
+                    get_net_retries = 0;
+                    last_server_activity = Instant::now();
                     let pkts = match decode_polling_payload(&body) {
                         Ok(p) => p,
                         Err(e) => break Err(e),
@@ -571,7 +690,68 @@ impl RealtimeClient {
         result
     }
 
-    /// Direct Engine.IO v4 WebSocket transport with custom `AstraDirectIpCertVerifier` TLS pinning.
+    async fn dial_ws_tcp_stream(&self, ws_url: &str) -> CoreResult<TcpStream> {
+        let parsed =
+            url::Url::parse(ws_url).map_err(|e| CoreError::InvalidUrl(format!("{ws_url}: {e}")))?;
+        let target_host = parsed
+            .host_str()
+            .ok_or_else(|| CoreError::InvalidUrl(ws_url.to_string()))?;
+        let default_port = if parsed.scheme().eq_ignore_ascii_case("wss") {
+            443
+        } else {
+            80
+        };
+        let target_port = parsed.port_or_known_default().unwrap_or(default_port);
+        let dns = self.http.dns_resolver();
+
+        if let Some(proxy_raw) = self.effective_proxy_url(ws_url)
+            && let Ok(proxy_parsed) = url::Url::parse(&proxy_raw)
+        {
+            match proxy_parsed.scheme().to_ascii_lowercase().as_str() {
+                "http" | "https" => {
+                    tracing::debug!(
+                        target_host,
+                        target_port,
+                        proxy = %proxy_parsed,
+                        "Dialing WS via HTTP CONNECT proxy"
+                    );
+                    return connect_tcp_via_http_proxy(
+                        &dns,
+                        &proxy_parsed,
+                        target_host,
+                        target_port,
+                    )
+                    .await;
+                }
+                "socks5" | "socks5h" => {
+                    tracing::debug!(
+                        target_host,
+                        target_port,
+                        proxy = %proxy_parsed,
+                        "Dialing WS via SOCKS5 proxy"
+                    );
+                    return connect_tcp_via_socks5_proxy(
+                        &dns,
+                        &proxy_parsed,
+                        target_host,
+                        target_port,
+                    )
+                    .await;
+                }
+                other => {
+                    tracing::warn!(
+                        scheme = other,
+                        "Unsupported WS proxy scheme; falling back to direct DNS dial"
+                    );
+                }
+            }
+        }
+
+        connect_tcp_via_dns(&dns, target_host, target_port).await
+    }
+
+    /// Direct or proxied Engine.IO v4 WebSocket transport with `AstraDirectIpCertVerifier` TLS pinning
+    /// and full Socket.IO v4 namespace Connect (`40{...}`) handshake verification.
     async fn run_websocket_session(
         &self,
         stop_rx: &mut oneshot::Receiver<()>,
@@ -589,19 +769,22 @@ impl RealtimeClient {
         let tls_cfg = Arc::new(build_astra_tls_config(true)?);
         let connector = tokio_tungstenite::Connector::Rustls(tls_cfg);
 
-        // Bounded 6s connect timeout raced against stop_rx so TSPU blackholes fail over fast.
+        // Bounded 6s connect timeout raced against stop_rx so TSPU blackholes fail over fast,
+        // routing TCP via unified HTTPS_PROXY/ALL_PROXY + AstraDnsResolver.
+        let connect_fut = async {
+            let tcp = self.dial_ws_tcp_stream(&ws_url).await?;
+            tokio_tungstenite::client_async_tls_with_config(&ws_url, tcp, None, Some(connector))
+                .await
+                .map_err(|e| CoreError::Network(format!("WS connect failed: {e}")))
+        };
         let connect_res = tokio::select! {
             _ = &mut *stop_rx => return Ok(()),
-            res = tokio::time::timeout(
-                Duration::from_secs(6),
-                tokio_tungstenite::connect_async_tls_with_config(&ws_url, None, false, Some(connector)),
-            ) => res,
+            res = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_fut) => res,
         };
         let (mut ws_stream, _) = connect_res
-            .map_err(|_| CoreError::Network("WS connect timed out after 6s".into()))?
-            .map_err(|e| CoreError::Network(format!("WS connect failed: {e}")))?;
+            .map_err(|_| CoreError::Network("WS connect timed out after 6s".into()))??;
 
-        // Expect Engine.IO Open `0{...}`
+        // 1. Expect Engine.IO Open `0{...}`
         let first_msg = tokio::select! {
             _ = &mut *stop_rx => {
                 let _ = ws_stream.close(None).await;
@@ -629,13 +812,104 @@ impl RealtimeClient {
             (open_info.ping_interval + open_info.ping_timeout + 5_000).clamp(20_000, 70_000),
         );
 
-        // Send Socket.IO Connect `40{"token":"..."}`
+        // 2. Send Socket.IO Connect `40{"token":"..."}` and wait for server ack `40{...}`
         let auth_val = self.http.bearer_token().map(|t| json!({ "token": t }));
         let connect_wire = EngineIoPacket::Message(SocketIoPacket::Connect(auth_val)).encode();
         ws_stream
             .send(WsMessage::Text(connect_wire.into()))
             .await
             .map_err(|e| CoreError::Network(e.to_string()))?;
+
+        let connect_deadline = tokio::time::Instant::now() + WS_SIO_CONNECT_TIMEOUT;
+        let mut early_packets = Vec::new();
+        loop {
+            tokio::select! {
+                _ = &mut *stop_rx => {
+                    let _ = ws_stream.close(None).await;
+                    return Ok(());
+                }
+                _ = tokio::time::sleep_until(connect_deadline) => {
+                    let _ = ws_stream.close(None).await;
+                    return Err(CoreError::Network(
+                        "Socket.IO Connect ack timed out after 8s".into(),
+                    ));
+                }
+                maybe_msg = ws_stream.next() => {
+                    match maybe_msg {
+                        Some(Ok(WsMessage::Text(txt))) => {
+                            let pkt = EngineIoPacket::decode(&txt)?;
+                            match pkt {
+                                EngineIoPacket::Message(SocketIoPacket::Connect(payload)) => {
+                                    tracing::debug!(
+                                        ?payload,
+                                        sid = %sid,
+                                        "Socket.IO WS Connect ack received"
+                                    );
+                                    break;
+                                }
+                                EngineIoPacket::Message(SocketIoPacket::ConnectError(val)) => {
+                                    tracing::warn!(
+                                        ?val,
+                                        "Socket.IO WS ConnectError during handshake"
+                                    );
+                                    let _ = ws_stream.close(None).await;
+                                    return Err(CoreError::Network(format!(
+                                        "Socket.IO connect error: {val}"
+                                    )));
+                                }
+                                EngineIoPacket::Ping(data) => {
+                                    tracing::trace!(
+                                        data = %data,
+                                        "Engine.IO WS handshake Ping -> Pong"
+                                    );
+                                    let pong = EngineIoPacket::Pong(data).encode();
+                                    ws_stream
+                                        .send(WsMessage::Text(pong.into()))
+                                        .await
+                                        .map_err(|e| CoreError::Network(e.to_string()))?;
+                                }
+                                EngineIoPacket::Close
+                                | EngineIoPacket::Message(SocketIoPacket::Disconnect) => {
+                                    return Err(CoreError::Network(
+                                        "WS closed before Socket.IO Connect ack".into(),
+                                    ));
+                                }
+                                other => {
+                                    early_packets.push(other);
+                                }
+                            }
+                        }
+                        Some(Ok(WsMessage::Ping(p))) => {
+                            ws_stream
+                                .send(WsMessage::Pong(p))
+                                .await
+                                .map_err(|e| CoreError::Network(e.to_string()))?;
+                        }
+                        Some(Ok(WsMessage::Pong(_))) => {}
+                        Some(Ok(WsMessage::Close(frame))) => {
+                            let detail = format_ws_close_error(frame.as_ref());
+                            tracing::warn!(
+                                close_frame = ?frame,
+                                "WS closed before Socket.IO Connect ack"
+                            );
+                            return Err(CoreError::Network(detail));
+                        }
+                        None => {
+                            tracing::warn!("WS stream ended (EOF) before Socket.IO Connect ack");
+                            return Err(CoreError::Network(
+                                "WS closed before Socket.IO Connect ack (EOF)".into(),
+                            ));
+                        }
+                        Some(Err(e)) => {
+                            return Err(CoreError::Network(format!(
+                                "WS handshake read failed: {e}"
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
 
         if self.session_gen.load(Ordering::Acquire) != my_gen {
             let _ = ws_stream.close(None).await;
@@ -648,6 +922,11 @@ impl RealtimeClient {
             transport: "websocket",
             sid,
         });
+        for pkt in early_packets {
+            if !self.dispatch_incoming_packet(pkt, &out_tx) {
+                return Err(CoreError::Network("WS session closed by server".into()));
+            }
+        }
 
         // Watchdog lives OUTSIDE the loop and ONLY resets on valid incoming server frames!
         let watchdog = tokio::time::sleep(heartbeat_timeout);
@@ -668,6 +947,7 @@ impl RealtimeClient {
                     match maybe_out {
                         Some(frame) => {
                             let wire = frame.packet.encode();
+                            tracing::trace!(wire = %wire, "WS outbound frame sent");
                             ws_stream
                                 .send(WsMessage::Text(wire.into()))
                                 .await
@@ -699,8 +979,14 @@ impl RealtimeClient {
                                 .as_mut()
                                 .reset(tokio::time::Instant::now() + heartbeat_timeout);
                         }
-                        Some(Ok(WsMessage::Close(_))) | None => {
-                            return Err(CoreError::Network("WS closed".into()));
+                        Some(Ok(WsMessage::Close(frame))) => {
+                            let detail = format_ws_close_error(frame.as_ref());
+                            tracing::warn!(close_frame = ?frame, "WS received Close frame");
+                            return Err(CoreError::Network(detail));
+                        }
+                        None => {
+                            tracing::warn!("WS stream ended without Close frame (EOF)");
+                            return Err(CoreError::Network("WS closed (EOF)".into()));
                         }
                         Some(Err(e)) => {
                             return Err(CoreError::Network(e.to_string()));
@@ -711,6 +997,255 @@ impl RealtimeClient {
             }
         }
     }
+}
+
+fn maybe_connection_close(req: reqwest::RequestBuilder, capped: bool) -> reqwest::RequestBuilder {
+    if capped {
+        req.header("Connection", "close")
+    } else {
+        req
+    }
+}
+
+fn format_ws_close_error(frame: Option<&CloseFrame>) -> String {
+    match frame {
+        Some(cf) => format!("WS closed (code={}, reason='{}')", cf.code, cf.reason),
+        None => "WS closed (no CloseFrame)".to_string(),
+    }
+}
+
+async fn connect_tcp_via_dns(
+    dns: &AstraDnsResolver,
+    host: &str,
+    port: u16,
+) -> CoreResult<TcpStream> {
+    let ips = dns.resolve_host(host).await?;
+    let mut last_err = None;
+    for ip in ips {
+        let sa = SocketAddr::new(ip, port);
+        match TcpStream::connect(sa).await {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(CoreError::Network(match last_err {
+        Some(e) => format!("TCP connect to {host}:{port} failed: {e}"),
+        None => format!("DNS resolved zero addresses for {host}"),
+    }))
+}
+
+async fn connect_tcp_via_http_proxy(
+    dns: &AstraDnsResolver,
+    proxy_url: &url::Url,
+    target_host: &str,
+    target_port: u16,
+) -> CoreResult<TcpStream> {
+    let proxy_host = proxy_url
+        .host_str()
+        .ok_or_else(|| CoreError::InvalidUrl(proxy_url.to_string()))?;
+    let proxy_port = proxy_url.port_or_known_default().unwrap_or(8080);
+    let mut stream = connect_tcp_via_dns(dns, proxy_host, proxy_port).await?;
+
+    let authority = if target_host.contains(':') && !target_host.starts_with('[') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+    let mut req = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
+    );
+    if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
+        let creds = format!(
+            "{}:{}",
+            proxy_url.username(),
+            proxy_url.password().unwrap_or("")
+        );
+        let b64 = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
+        req.push_str(&format!("Proxy-Authorization: Basic {b64}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| CoreError::Network(format!("WS proxy CONNECT write failed: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| CoreError::Network(format!("WS proxy CONNECT flush failed: {e}")))?;
+
+    // Read 1 byte at a time so zero TLS ClientHello/ServerHello bytes are over-read into the header buffer.
+    let mut resp_buf = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream
+            .read(&mut byte)
+            .await
+            .map_err(|e| CoreError::Network(format!("WS proxy CONNECT read failed: {e}")))?;
+        if n == 0 {
+            return Err(CoreError::Network(
+                "WS proxy CONNECT closed before response headers".into(),
+            ));
+        }
+        resp_buf.push(byte[0]);
+        if resp_buf.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if resp_buf.len() >= 8192 {
+            return Err(CoreError::Network(
+                "WS proxy CONNECT headers exceeded 8 KB".into(),
+            ));
+        }
+    }
+
+    let head = String::from_utf8_lossy(&resp_buf);
+    let status_line = head.lines().next().unwrap_or("").trim();
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        return Err(CoreError::Network(format!(
+            "WS proxy CONNECT rejected: {status_line}"
+        )));
+    }
+    Ok(stream)
+}
+
+async fn connect_tcp_via_socks5_proxy(
+    dns: &AstraDnsResolver,
+    proxy_url: &url::Url,
+    target_host: &str,
+    target_port: u16,
+) -> CoreResult<TcpStream> {
+    let proxy_host = proxy_url
+        .host_str()
+        .ok_or_else(|| CoreError::InvalidUrl(proxy_url.to_string()))?;
+    let proxy_port = proxy_url.port_or_known_default().unwrap_or(1080);
+    let mut stream = connect_tcp_via_dns(dns, proxy_host, proxy_port).await?;
+
+    let has_creds = !proxy_url.username().is_empty() || proxy_url.password().is_some();
+    if has_creds {
+        stream
+            .write_all(&[0x05, 0x02, 0x00, 0x02])
+            .await
+            .map_err(|e| CoreError::Network(format!("SOCKS5 greeting failed: {e}")))?;
+    } else {
+        stream
+            .write_all(&[0x05, 0x01, 0x00])
+            .await
+            .map_err(|e| CoreError::Network(format!("SOCKS5 greeting failed: {e}")))?;
+    }
+    let mut method_resp = [0u8; 2];
+    stream
+        .read_exact(&mut method_resp)
+        .await
+        .map_err(|e| CoreError::Network(format!("SOCKS5 method read failed: {e}")))?;
+    if method_resp[0] != 0x05 {
+        return Err(CoreError::Network("SOCKS5 invalid version".into()));
+    }
+    match method_resp[1] {
+        0x00 => {}
+        0x02 if has_creds => {
+            let user = proxy_url.username().as_bytes();
+            let pass = proxy_url.password().unwrap_or("").as_bytes();
+            if user.len() > 255 || pass.len() > 255 {
+                return Err(CoreError::Network("SOCKS5 credentials too long".into()));
+            }
+            let mut auth = Vec::with_capacity(3 + user.len() + pass.len());
+            auth.push(0x01);
+            auth.push(user.len() as u8);
+            auth.extend_from_slice(user);
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass);
+            stream
+                .write_all(&auth)
+                .await
+                .map_err(|e| CoreError::Network(format!("SOCKS5 auth write failed: {e}")))?;
+            let mut auth_resp = [0u8; 2];
+            stream
+                .read_exact(&mut auth_resp)
+                .await
+                .map_err(|e| CoreError::Network(format!("SOCKS5 auth read failed: {e}")))?;
+            if auth_resp[1] != 0x00 {
+                return Err(CoreError::Network("SOCKS5 authentication failed".into()));
+            }
+        }
+        other => {
+            return Err(CoreError::Network(format!(
+                "SOCKS5 proxy rejected auth method: 0x{other:02x}"
+            )));
+        }
+    }
+
+    let clean_host = target_host.trim_start_matches('[').trim_end_matches(']');
+    let mut req = Vec::with_capacity(8 + clean_host.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                req.push(0x01);
+                req.extend_from_slice(&v4.octets());
+            }
+            std::net::IpAddr::V6(v6) => {
+                req.push(0x04);
+                req.extend_from_slice(&v6.octets());
+            }
+        }
+    } else {
+        if clean_host.len() > 255 {
+            return Err(CoreError::Network("SOCKS5 target hostname too long".into()));
+        }
+        req.push(0x03);
+        req.push(clean_host.len() as u8);
+        req.extend_from_slice(clean_host.as_bytes());
+    }
+    req.extend_from_slice(&target_port.to_be_bytes());
+
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|e| CoreError::Network(format!("SOCKS5 CONNECT write failed: {e}")))?;
+    let mut hdr = [0u8; 4];
+    stream
+        .read_exact(&mut hdr)
+        .await
+        .map_err(|e| CoreError::Network(format!("SOCKS5 CONNECT read failed: {e}")))?;
+    if hdr[0] != 0x05 || hdr[1] != 0x00 {
+        return Err(CoreError::Network(format!(
+            "SOCKS5 CONNECT failed with code 0x{:02x}",
+            hdr[1]
+        )));
+    }
+    let skip_len = match hdr[3] {
+        0x01 => 4 + 2,
+        0x04 => 16 + 2,
+        0x03 => {
+            let mut l = [0u8; 1];
+            stream
+                .read_exact(&mut l)
+                .await
+                .map_err(|e| CoreError::Network(format!("SOCKS5 domain len read failed: {e}")))?;
+            usize::from(l[0]) + 2
+        }
+        other => {
+            return Err(CoreError::Network(format!(
+                "SOCKS5 unknown ATYP 0x{other:02x}"
+            )));
+        }
+    };
+    let mut trash = vec![0u8; skip_len];
+    stream
+        .read_exact(&mut trash)
+        .await
+        .map_err(|e| CoreError::Network(format!("SOCKS5 bound addr read failed: {e}")))?;
+    Ok(stream)
 }
 
 fn with_eio_cache_buster(base_url: &str, seq: u64) -> String {
@@ -988,5 +1523,339 @@ mod tests {
         assert!(tokio::runtime::Handle::try_current().is_err());
         client.stop();
         rt.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn ws_handshake_waits_for_socketio_connect_ack_and_handles_ping() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (saw_pong_tx, saw_pong_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            ws.send(WsMessage::Text(
+                r#"0{"sid":"ws_sid_ok","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            let msg = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            assert!(msg.starts_with("40"), "expected 40 connect, got {msg}");
+
+            // Send Ping BEFORE Connect ack and wait until Connected must not fire prematurely!
+            ws.send(WsMessage::Text("2".into())).await.unwrap();
+            let pong = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(pong, "3");
+
+            // Give client a short moment to ensure it hasn't reported Connected yet, then send 40 ack.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            ws.send(WsMessage::Text(r#"40{"sid":"ns_1"}"#.into()))
+                .await
+                .unwrap();
+
+            // Send runtime Ping and verify Pong
+            ws.send(WsMessage::Text("2probe".into())).await.unwrap();
+            let runtime_pong = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(runtime_pong, "3probe");
+            let _ = saw_pong_tx.send(());
+
+            // Keep connection open until test drops
+            let _ = tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_ws_1".into()));
+        let rt = RealtimeClient::new(http, RealtimeTransportMode::WebSocket);
+        let mut rx = rt.subscribe();
+        rt.start();
+
+        let status = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(RealtimeNotification::StatusChanged(
+                    st @ RealtimeStatus::Connected { .. },
+                )) = rx.recv().await
+                {
+                    break st;
+                }
+            }
+        })
+        .await
+        .expect("WS must reach Connected after 40 ack");
+        assert_eq!(
+            status,
+            RealtimeStatus::Connected {
+                transport: "websocket",
+                sid: "ws_sid_ok".into(),
+            }
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), saw_pong_rx)
+            .await
+            .expect("WS Ping -> Pong must complete")
+            .expect("pong signal");
+        rt.stop();
+    }
+
+    #[tokio::test]
+    async fn ws_handshake_rejects_connect_error_without_reporting_connected() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((sock, _)) = listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await
+            {
+                let _ = ws
+                    .send(WsMessage::Text(
+                        r#"0{"sid":"ws_err","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#
+                            .into(),
+                    ))
+                    .await;
+                let _ = ws.next().await;
+                let _ = ws
+                    .send(WsMessage::Text(r#"44{"message":"unauthorized"}"#.into()))
+                    .await;
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let rt = RealtimeClient::new(http, RealtimeTransportMode::WebSocket);
+        let mut rx = rt.subscribe();
+        rt.start();
+
+        let saw_reconnecting_without_connected =
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match rx.recv().await {
+                        Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Connected {
+                            ..
+                        })) => {
+                            panic!("must NEVER emit Connected when server sends 44 ConnectError");
+                        }
+                        Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Reconnecting {
+                            reason,
+                        })) => {
+                            assert!(
+                                reason.contains("connect error") || reason.contains("unauthorized")
+                            );
+                            return true;
+                        }
+                        Ok(_) => continue,
+                        Err(_) => return false,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false);
+
+        assert!(saw_reconnecting_without_connected);
+        rt.stop();
+    }
+
+    #[tokio::test]
+    async fn ws_connect_tunnels_through_http_connect_proxy() {
+        // Upstream WS server
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            ws.send(WsMessage::Text(
+                r#"0{"sid":"proxy_ws_1","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let msg = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            assert!(msg.starts_with("40"));
+            ws.send(WsMessage::Text(r#"40{"sid":"ns_p"}"#.into()))
+                .await
+                .unwrap();
+            let _ = tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        // Mock HTTP CONNECT proxy forwarding to ws_addr
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let seen_connect_req = Arc::new(AtomicBool::new(false));
+        let seen_c = seen_connect_req.clone();
+        tokio::spawn(async move {
+            let (mut client_sock, _) = proxy_listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                let n = client_sock.read(&mut b).await.unwrap();
+                assert!(n > 0);
+                buf.push(b[0]);
+                if buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let hdr = String::from_utf8_lossy(&buf);
+            assert!(
+                hdr.starts_with(&format!("CONNECT {ws_addr} HTTP/1.1")),
+                "unexpected CONNECT request: {hdr}"
+            );
+            seen_c.store(true, Ordering::SeqCst);
+
+            let mut upstream = TcpStream::connect(ws_addr).await.unwrap();
+            client_sock
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client_sock, &mut upstream).await;
+        });
+
+        let origin = format!("http://{ws_addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let rt = RealtimeClient::new(http, RealtimeTransportMode::WebSocket);
+        rt.set_test_proxy_override(Some(format!("http://{proxy_addr}")));
+        let mut rx = rt.subscribe();
+        rt.start();
+
+        let status = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(RealtimeNotification::StatusChanged(
+                    st @ RealtimeStatus::Connected { .. },
+                )) = rx.recv().await
+                {
+                    break st;
+                }
+            }
+        })
+        .await
+        .expect("WS through HTTP CONNECT proxy must reach Connected");
+
+        assert!(seen_connect_req.load(Ordering::SeqCst));
+        assert_eq!(
+            status,
+            RealtimeStatus::Connected {
+                transport: "websocket",
+                sid: "proxy_ws_1".into(),
+            }
+        );
+        rt.stop();
+    }
+
+    #[test]
+    fn auto_mode_ws_cooldown_expires_back_to_websocket() {
+        let http = AstraHttpClient::new("https://arlekin.com.ru:8443").unwrap();
+        assert!(!http.is_route_16k_capped());
+        let rt = RealtimeClient::new(http, RealtimeTransportMode::Auto);
+        assert_eq!(
+            rt.effective_transport_mode(),
+            RealtimeTransportMode::WebSocket
+        );
+
+        rt.set_ws_cooldown(Duration::from_millis(60));
+        assert_eq!(
+            rt.effective_transport_mode(),
+            RealtimeTransportMode::PollingOnly
+        );
+
+        std::thread::sleep(Duration::from_millis(90));
+        assert_eq!(
+            rt.effective_transport_mode(),
+            RealtimeTransportMode::WebSocket
+        );
+    }
+
+    #[tokio::test]
+    async fn polling_get_retries_transient_error_preserving_same_sid() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let poll_get_attempts = Arc::new(AtomicUsize::new(0));
+        let poll_get_c = poll_get_attempts.clone();
+        let open_count = Arc::new(AtomicUsize::new(0));
+        let open_c = open_count.clone();
+        let (event_tx, event_rx) = oneshot::channel::<String>();
+        let event_tx_shared = Arc::new(Mutex::new(Some(event_tx)));
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let p_att = poll_get_c.clone();
+                let o_cnt = open_c.clone();
+                let ev_tx = event_tx_shared.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                    };
+                    let hdr = String::from_utf8_lossy(&buf[..header_end]);
+                    let mut first = hdr.lines().next().unwrap_or_default().split_whitespace();
+                    let method = first.next().unwrap_or("GET").to_string();
+                    let path = first.next().unwrap_or("/").to_string();
+
+                    if method == "GET" && !path.contains("sid=") {
+                        o_cnt.fetch_add(1, Ordering::SeqCst);
+                        let body = br#"0{"sid":"same_sid_123","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                        return;
+                    }
+                    if method == "POST" {
+                        let head =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        return;
+                    }
+                    let attempt = p_att.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        // Drop TCP stream cleanly without HTTP response -> triggers transient GET retry.
+                        drop(sock);
+                        return;
+                    }
+                    if attempt == 1 && path.contains("sid=same_sid_123") {
+                        if let Some(tx) = ev_tx.lock().take() {
+                            let _ = tx.send(path);
+                        }
+                        let body = br#"42["ping_ok",{}]"#;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let head = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n6";
+                    let _ = sock.write_all(head.as_bytes()).await;
+                });
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let rt = RealtimeClient::new(http, RealtimeTransportMode::PollingOnly);
+        rt.start();
+
+        let retry_path = tokio::time::timeout(Duration::from_secs(3), event_rx)
+            .await
+            .expect("long-poll GET must retry on transient drop preserving same sid")
+            .expect("retry path");
+        assert!(retry_path.contains("sid=same_sid_123"));
+        assert_eq!(open_count.load(Ordering::SeqCst), 1);
+        assert!(poll_get_attempts.load(Ordering::SeqCst) >= 2);
+        rt.stop();
     }
 }

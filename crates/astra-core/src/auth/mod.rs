@@ -259,7 +259,31 @@ impl AuthManager {
             return Ok(SessionRestoreOutcome::NeedsLogin);
         }
 
-        match self.http.verify_session_strict(&clean_token).await {
+        let verify_res = {
+            const MAX_VERIFY_ATTEMPTS: usize = 3;
+            let mut attempt = 0usize;
+            loop {
+                attempt += 1;
+                let res = self.http.verify_session_strict(&clean_token).await;
+                match &res {
+                    VerifySessionStrictResult::TransientNetwork(err)
+                        if attempt < MAX_VERIFY_ATTEMPTS =>
+                    {
+                        let backoff_ms = 300 * (attempt as u64);
+                        tracing::debug!(
+                            attempt,
+                            backoff_ms,
+                            %err,
+                            "verify_session_strict transient error; retrying"
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    }
+                    _ => break res,
+                }
+            }
+        };
+
+        match verify_res {
             VerifySessionStrictResult::Valid { user, .. } => {
                 let bundle = self.complete_login_bootstrap(clean_token, *user).await?;
                 Ok(SessionRestoreOutcome::Restored(Box::new(bundle)))
@@ -1480,5 +1504,64 @@ mod tests {
         auth.wipe_store_if_account_or_server_changed("usr_2");
         assert!(store.list_outbox_fifo().unwrap().is_empty());
         assert!(store.load_draft("general").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn restore_session_retries_transient_verify_session_failure_and_recovers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let verify_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = verify_hits.clone();
+        let origin = spawn_auth_mock(move |_method, path, _body| {
+            let hits = hits_c.clone();
+            async move {
+                match path.as_str() {
+                    "/api/auth/verify-session" => {
+                        let attempt = hits.fetch_add(1, Ordering::SeqCst);
+                        if attempt < 2 {
+                            (503, br#"{"error":"temporary gateway hiccup"}"#.to_vec())
+                        } else {
+                            (
+                                200,
+                                r#"{"success":true,"user":{"id":"usr_1","username":"alice","displayName":"Alice","avatar":"🦊","role":"user"}}"#
+                                    .as_bytes()
+                                    .to_vec(),
+                            )
+                        }
+                    }
+                    "/api/user/e2ee-key" => (200, br#"{"ok":true}"#.to_vec()),
+                    "/api/initial-data" => (
+                        200,
+                        r#"{"serverName":"Astra","channels":[{"id":"general","name":"общий","type":"text"}],"users":[{"id":"usr_1","username":"alice","displayName":"Alice","avatar":"🦊","role":"user"}]}"#
+                            .as_bytes()
+                            .to_vec(),
+                    ),
+                    "/api/contacts" => (200, br#"{"contacts":[]}"#.to_vec()),
+                    _ => (404, br#"{"error":"not found"}"#.to_vec()),
+                }
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        let secrets = Arc::new(MemorySecretStore::default());
+        secrets
+            .set_secret(SECRET_KEY_AUTH_TOKEN, b"tok_retry_ok")
+            .unwrap();
+        let auth = AuthManager::new(http, store, secrets);
+
+        let outcome = auth
+            .restore_session()
+            .await
+            .expect("restore_session should retry transient verify-session errors");
+        assert_eq!(verify_hits.load(Ordering::SeqCst), 3);
+        match outcome {
+            SessionRestoreOutcome::Restored(bundle) => {
+                assert!(!bundle.offline_cached);
+                assert_eq!(bundle.user.id, "usr_1");
+            }
+            other => panic!("expected online Restored after retries, got {other:?}"),
+        }
     }
 }
