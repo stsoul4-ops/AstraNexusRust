@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    BoxShadow, Context, FontWeight, KeyDownEvent, MouseButton, SharedString, div, prelude::*, px,
-    rgb, rgba,
+    BoxShadow, Context, FontWeight, KeyDownEvent, LineCap, LineJoin, MouseButton, PathBuilder,
+    PathStyle, Rgba, SharedString, StrokeOptions, div, point, prelude::*, px, rgb, rgba,
 };
 
 use astra_core::models::{ActiveSessionRecord, NexusUser, TwoFactorSetupPayload, TwoFactorStatus};
@@ -29,6 +29,10 @@ use crate::ui::workspace::{
     AppScreen, AstraWorkspaceView, LiveWorkspaceState, UpdaterUiState, compact_origin_display,
     format_bytes, short_transport_badge, stabilized_realtime_status, unix_now_ms,
 };
+
+const SETTINGS_MODAL_RADIUS_PX: f32 = 24.0;
+const SETTINGS_SIDEBAR_PAD_PX: f32 = 12.0;
+const SETTINGS_LOGOUT_RADIUS_PX: f32 = SETTINGS_MODAL_RADIUS_PX - SETTINGS_SIDEBAR_PAD_PX;
 
 const AVATAR_EMOJIS: &[&str] = &[
     "🦊", "⚡", "🐺", "🐲", "🦁", "🦉", "👾", "🦅", "🦇", "🔥", "🔮", "❄️",
@@ -941,13 +945,13 @@ pub fn render_settings_modal(
                 )
                 .w(px(780.0))
                 .h(px(620.0))
-                .rounded(px(24.0))
+                .rounded(px(SETTINGS_MODAL_RADIUS_PX))
                 .shadow(AstraTheme::center_island_shadows())
                 .overflow_hidden()
                 .flex()
                 .flex_col()
                 .child(AstraTheme::glass_backdrop_layer(
-                    gpui::Corners::all(px(24.0)),
+                    gpui::Corners::all(px(SETTINGS_MODAL_RADIUS_PX)),
                     AstraTheme::modal_glass_params(),
                 ))
                 // Header
@@ -1029,7 +1033,7 @@ pub fn render_settings_modal(
                                 .flex_shrink_0()
                                 .border_r_1()
                                 .border_color(AstraTheme::divider())
-                                .p_3()
+                                .p(px(SETTINGS_SIDEBAR_PAD_PX))
                                 .flex()
                                 .flex_col()
                                 .justify_between()
@@ -1094,19 +1098,56 @@ pub fn render_settings_modal(
                                 .child(
                                     div()
                                         .id("btn-settings-logout")
+                                        .w_full()
                                         .px_3()
-                                        .py(px(8.0))
-                                        .rounded(px(10.0))
+                                        .py(px(9.0))
+                                        .rounded(px(SETTINGS_LOGOUT_RADIUS_PX))
                                         .cursor_pointer()
-                                        .bg(AstraTheme::danger_soft_bg())
-                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .bg(rgba(0xff5c6c1e))
+                                        .border_1()
+                                        .border_color(rgba(0xff5c6c38))
+                                        .shadow(vec![
+                                            BoxShadow::new(
+                                                px(0.0),
+                                                px(1.0),
+                                                rgba(0xffb4bc18).into(),
+                                            )
+                                            .blur_radius(px(1.0))
+                                            .inset(),
+                                        ])
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_2()
+                                        .whitespace_nowrap()
                                         .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(AstraTheme::danger_text())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgba(0xff8a93f0))
+                                        .hover(|s| {
+                                            s.bg(rgba(0xff5c6c38))
+                                                .border_color(rgba(0xff5c6c75))
+                                                .text_color(rgb(0xffb4bc))
+                                                .shadow(vec![
+                                                    BoxShadow::new(
+                                                        px(0.0),
+                                                        px(1.0),
+                                                        rgba(0xffd0d52a).into(),
+                                                    )
+                                                    .blur_radius(px(1.5))
+                                                    .inset(),
+                                                    BoxShadow::new(
+                                                        px(0.0),
+                                                        px(0.0),
+                                                        rgba(0xff5c6c3d).into(),
+                                                    )
+                                                    .blur_radius(px(14.0)),
+                                                ])
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.trigger_logout(cx);
                                         }))
-                                        .child("🚪 Выйти из аккаунта"),
+                                        .child(render_logout_vector_icon(14.0, rgba(0xff8a93e6)))
+                                        .child(div().whitespace_nowrap().child("Выйти из аккаунта")),
                                 ),
                         )
                         .child(
@@ -4315,9 +4356,75 @@ fn render_server_audit_tab(
         .child(render_server_health_section("set-srv", ws, cx))
 }
 
+fn build_logout_icon_paths(origin_x: f32, origin_y: f32, size_px: f32) -> Vec<gpui::Path> {
+    let scale = size_px / 24.0;
+    let pt = |vx: f32, vy: f32| point(px(origin_x + vx * scale), px(origin_y + vy * scale));
+    let stroke_width = 1.55;
+    let make_pb = || {
+        PathBuilder::stroke(px(stroke_width)).with_style(PathStyle::Stroke(StrokeOptions {
+            line_width: stroke_width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        }))
+    };
+
+    let mut door = make_pb();
+    door.move_to(pt(9.0, 21.0));
+    door.line_to(pt(5.0, 21.0));
+    door.curve_to(pt(3.0, 19.0), pt(3.0, 21.0));
+    door.line_to(pt(3.0, 5.0));
+    door.curve_to(pt(5.0, 3.0), pt(3.0, 3.0));
+    door.line_to(pt(9.0, 3.0));
+
+    let mut shaft = make_pb();
+    shaft.move_to(pt(10.0, 12.0));
+    shaft.line_to(pt(21.0, 12.0));
+
+    let mut head = make_pb();
+    head.move_to(pt(16.0, 7.0));
+    head.line_to(pt(21.0, 12.0));
+    head.line_to(pt(16.0, 17.0));
+
+    [door, shaft, head]
+        .into_iter()
+        .filter_map(|pb| pb.build().ok())
+        .collect()
+}
+
+fn render_logout_vector_icon(size_px: f32, color: Rgba) -> gpui::Canvas<()> {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let draw_size = f32::from(bounds.size.width).min(f32::from(bounds.size.height));
+            let ox = f32::from(bounds.left()) + (f32::from(bounds.size.width) - draw_size) * 0.5;
+            let oy = f32::from(bounds.top()) + (f32::from(bounds.size.height) - draw_size) * 0.5;
+            for path in build_logout_icon_paths(ox, oy, draw_size) {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(size_px))
+    .flex_shrink_0()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{i32_to_slider_ratio, slider_ratio_to_i32};
+    use super::{
+        SETTINGS_LOGOUT_RADIUS_PX, SETTINGS_MODAL_RADIUS_PX, SETTINGS_SIDEBAR_PAD_PX,
+        build_logout_icon_paths, i32_to_slider_ratio, slider_ratio_to_i32,
+    };
+
+    #[test]
+    fn settings_logout_corner_is_concentric_and_vector_icon_builds() {
+        assert!(
+            (SETTINGS_MODAL_RADIUS_PX - SETTINGS_SIDEBAR_PAD_PX - SETTINGS_LOGOUT_RADIUS_PX).abs()
+                < 0.001
+        );
+        assert_eq!(SETTINGS_LOGOUT_RADIUS_PX, 12.0);
+        let paths = build_logout_icon_paths(10.0, 10.0, 14.0);
+        assert_eq!(paths.len(), 3);
+    }
 
     #[test]
     fn slider_ratio_maps_and_clamps_ranges_cleanly() {
