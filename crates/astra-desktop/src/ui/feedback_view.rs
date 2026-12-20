@@ -461,7 +461,7 @@ pub fn render_feedback_hub(
         .flex()
         .flex_col()
         .gap_3()
-        .when(!embedded_in_modal, |el| el.p_5())
+        .when(!embedded_in_modal, |el| el.p_5().pt(px(58.0)))
         .id(if embedded_in_modal {
             "feedback-hub-embedded-scroll"
         } else {

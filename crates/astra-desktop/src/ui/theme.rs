@@ -36,8 +36,8 @@ fn lerp_u32(a: u32, b: u32, t: f32) -> u32 {
 pub(crate) fn compute_glass_alpha(prefs: &AppearancePrefs) -> f32 {
     let blur_f = f32::from(prefs.blur_pct.clamp(0, 100)) / 100.0;
     if prefs.matte_mode || prefs.glass_preset == GlassPresetId::VelvetMatte {
-        let clarity_adj = (100.0 - f32::from(prefs.clarity_pct.clamp(25, 95))) * 0.0005;
-        return (0.92 + clarity_adj + blur_f * 0.03).clamp(0.90, 0.98);
+        let clarity_adj = (100.0 - f32::from(prefs.clarity_pct.clamp(25, 95))) * 0.0004;
+        return (0.96 + clarity_adj + blur_f * 0.02).clamp(0.95, 0.99);
     }
     let c = f32::from(prefs.clarity_pct.clamp(25, 95)) / 100.0;
     let raw = 0.14 + 0.78 * (1.0 - c).powf(1.25);
@@ -46,7 +46,7 @@ pub(crate) fn compute_glass_alpha(prefs: &AppearancePrefs) -> f32 {
         GlassPresetId::CrystalClear => (raw * 0.68 + blur_frost).clamp(0.18, 0.88),
         GlassPresetId::ArcticIce => (raw * 0.78 + blur_frost).clamp(0.24, 0.90),
         GlassPresetId::AstraSignature => (raw * 0.92 + blur_frost).clamp(0.28, 0.92),
-        GlassPresetId::VelvetMatte => 0.94,
+        GlassPresetId::VelvetMatte => 0.97,
     }
 }
 
@@ -57,9 +57,9 @@ fn surface_palette(prefs: &AppearancePrefs) -> (u32, u32, u32, f32, u32) {
         let (top, bot) = if prefs.amoled_black {
             (0x07060b, 0x020204)
         } else {
-            (0x110e1c, 0x080710)
+            (0x161224, 0x0d0a16)
         };
-        return (top, bot, prefs.accent.hover_u32(), 0.14, 0xffffff);
+        return (top, bot, prefs.accent.hover_u32(), 0.20, 0xffffff);
     }
     match prefs.glass_preset {
         GlassPresetId::CrystalClear => {
@@ -318,6 +318,19 @@ impl AstraTheme {
         ]
     }
 
+    pub fn top_nav_tab_glow() -> Vec<BoxShadow> {
+        let prefs = appearance_lock().read();
+        vec![
+            BoxShadow::new(
+                px(0.0),
+                px(0.0),
+                rgba_u32_alpha(prefs.accent.hover_u32(), 0.42).into(),
+            )
+            .blur_radius(px(8.0))
+            .spread_radius(px(-1.0)),
+        ]
+    }
+
     pub fn active_channel_glow() -> Vec<BoxShadow> {
         let prefs = appearance_lock().read();
         vec![
@@ -545,6 +558,100 @@ impl AstraTheme {
     pub fn border_subtle() -> Rgba {
         Self::glass_contour()
     }
+
+    pub fn top_nav_glass_params() -> gpui::LiquidGlassParams {
+        let prefs = appearance_lock().read();
+        let is_matte = prefs.matte_mode || prefs.glass_preset == GlassPresetId::VelvetMatte;
+        let clarity = (f32::from(prefs.clarity_pct.clamp(10, 100)) / 100.0).clamp(0.0, 1.0);
+        let blur_f = (f32::from(prefs.blur_pct.clamp(0, 100)) / 100.0).clamp(0.0, 1.0);
+        let blur_strength = if is_matte || prefs.blur_pct == 0 {
+            0.0
+        } else if prefs.glass_preset == GlassPresetId::CrystalClear {
+            (blur_f * 1.15).clamp(0.0, 1.0)
+        } else {
+            blur_f
+        };
+
+        let tint_hex = if prefs.amoled_black {
+            if is_matte { 0x08070d } else { 0x06050a }
+        } else if is_matte {
+            0x181328
+        } else {
+            match prefs.glass_preset {
+                GlassPresetId::ArcticIce => 0x0f172a,
+                GlassPresetId::CrystalClear => 0x0b0817,
+                GlassPresetId::AstraSignature | GlassPresetId::VelvetMatte => 0x110c21,
+            }
+        };
+
+        let tint_alpha = if is_matte {
+            (0.965 + (1.0 - clarity) * 0.03).clamp(0.96, 0.995)
+        } else {
+            let base = match prefs.glass_preset {
+                GlassPresetId::CrystalClear => 0.06 + (1.0 - clarity) * 0.34,
+                GlassPresetId::ArcticIce => 0.14 + (1.0 - clarity) * 0.44,
+                _ => 0.12 + (1.0 - clarity) * 0.46,
+            };
+            if prefs.amoled_black {
+                (base + 0.18).clamp(0.18, 0.82)
+            } else {
+                base.clamp(0.06, 0.72)
+            }
+        };
+
+        let rim_hex = if is_matte {
+            0xcbd5e1
+        } else {
+            match prefs.glass_preset {
+                GlassPresetId::ArcticIce => 0xcffafe,
+                GlassPresetId::CrystalClear => 0xf8fafc,
+                _ => prefs.accent.light_u32(),
+            }
+        };
+        let rim_alpha = if is_matte {
+            0.22
+        } else {
+            match prefs.glass_preset {
+                GlassPresetId::CrystalClear => 0.60,
+                GlassPresetId::ArcticIce => 0.50,
+                _ => 0.44,
+            }
+        };
+
+        let (refraction, dispersion, rim_strength) = if is_matte {
+            (0.0, 0.0, 0.25)
+        } else {
+            let r_base = match prefs.glass_preset {
+                GlassPresetId::CrystalClear => 1.75,
+                GlassPresetId::ArcticIce => 1.25,
+                _ => 1.45,
+            };
+            let d_base = match prefs.glass_preset {
+                GlassPresetId::CrystalClear => 1.35,
+                GlassPresetId::ArcticIce => 0.85,
+                _ => 1.05,
+            };
+            let rim_s = match prefs.glass_preset {
+                GlassPresetId::CrystalClear => 1.30,
+                GlassPresetId::ArcticIce => 1.10,
+                _ => 1.05,
+            };
+            (r_base * (0.55 + clarity * 0.55), d_base, rim_s)
+        };
+
+        gpui::LiquidGlassParams {
+            tint: rgba_u32_alpha(tint_hex, tint_alpha).into(),
+            rim_color: rgba_u32_alpha(rim_hex, rim_alpha).into(),
+            border_width: 1.15,
+            clarity,
+            blur_strength,
+            refraction,
+            dispersion,
+            rim_strength,
+            lights: [gpui::LiquidGlassLight::default(); gpui::MAX_LIQUID_GLASS_LIGHTS],
+            light_count: 0,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -584,6 +691,27 @@ mod tests {
         high_clarity.font_scale_pct = 125;
         AstraTheme::apply_appearance(&high_clarity);
         assert!((f32::from(AstraTheme::scaled_px(16.0)) - 20.0).abs() < 0.01);
+
+        // Verify Liquid Glass parameter mapping across presets and zero-blur matte mode.
+        AstraTheme::apply_appearance(&crystal);
+        let p_crystal = AstraTheme::top_nav_glass_params();
+        assert!(p_crystal.blur_strength > 0.3);
+        assert!(p_crystal.refraction > 1.0);
+        assert!(p_crystal.tint.a < 0.25);
+
+        AstraTheme::apply_appearance(&velvet);
+        let p_velvet = AstraTheme::top_nav_glass_params();
+        assert_eq!(p_velvet.blur_strength, 0.0);
+        assert_eq!(p_velvet.refraction, 0.0);
+        assert!(p_velvet.tint.a >= 0.95);
+
+        let zero_blur = AppearancePrefs {
+            blur_pct: 0,
+            ..Default::default()
+        };
+        AstraTheme::apply_appearance(&zero_blur);
+        assert_eq!(AstraTheme::top_nav_glass_params().blur_strength, 0.0);
+
         AstraTheme::apply_appearance(&AppearancePrefs::default());
     }
 }

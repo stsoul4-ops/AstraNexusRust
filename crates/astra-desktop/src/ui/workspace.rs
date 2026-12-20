@@ -164,6 +164,8 @@ pub(crate) struct LiveWorkspaceState {
     pub(crate) safety_modal: Option<DmSafetyInfo>,
     // --- Stage 5 Voice Messages & Video Notes ---
     pub(crate) media_notes: MediaNotesUiState,
+    // --- Stage 6 Liquid Glass cursor parallax throttling ---
+    pub(crate) last_parallax_mouse: Option<gpui::Point<gpui::Pixels>>,
 }
 
 impl Drop for LiveWorkspaceState {
@@ -236,6 +238,7 @@ impl LiveWorkspaceState {
             highlighted_message_id: None,
             safety_modal: None,
             media_notes: MediaNotesUiState::default(),
+            last_parallax_mouse: None,
         }
     }
 
@@ -4855,10 +4858,14 @@ impl AstraWorkspaceView {
             )
     }
 
-    fn render_workspace(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_workspace(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let now_ms = unix_now_ms();
         let AppScreen::Workspace(ref mut ws) = self.screen else {
-            return div();
+            return div().id("workspace-parallax-empty");
         };
 
         // Auto-load older messages when user scrolls to top, and maintain sticky-bottom without GIF scroll jump
@@ -5190,6 +5197,7 @@ impl AstraWorkspaceView {
         let appearance_snapshot = ws.appearance.clone();
 
         div()
+            .id("workspace-parallax-root")
             .relative()
             .flex()
             .size_full()
@@ -5197,6 +5205,23 @@ impl AstraWorkspaceView {
             .p(px(10.0))
             .gap(px(10.0))
             .text_color(AstraTheme::text_primary())
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
+                if let AppScreen::Workspace(ref mut w) = this.screen {
+                    let pos = ev.position;
+                    let moved = match w.last_parallax_mouse {
+                        None => true,
+                        Some(prev) => {
+                            let dx = f32::from(pos.x - prev.x).abs();
+                            let dy = f32::from(pos.y - prev.y).abs();
+                            dx >= 1.5 || dy >= 1.5
+                        }
+                    };
+                    if moved {
+                        w.last_parallax_mouse = Some(pos);
+                        cx.notify();
+                    }
+                }
+            }))
             .child(render_wallpaper_layer(&appearance_snapshot, true))
             // 1. Left Island (Sidebar, r=22px — no Discord server rail!)
             .child(self.render_sidebar_island(
@@ -5239,198 +5264,6 @@ impl AstraWorkspaceView {
                     .shadow(AstraTheme::center_island_shadows())
                     .overflow_hidden()
                     .child(render_wallpaper_layer(&appearance_snapshot, false))
-                    // Floating TopNavBar capsule
-                    .child(self.render_top_nav_bar(
-                        nav_section,
-                        me_is_staff,
-                        dm_unread_total,
-                        server_unread_total,
-                        fb_user_unread,
-                        fb_dev_unread,
-                        voice_active,
-                        &voice_room_label,
-                        cx,
-                    ))
-                    .when(!is_feedback_section, |el| {
-                        el.child(self.render_chat_header(
-                            &active_id,
-                            active_ch.as_ref(),
-                            is_dm_active,
-                            dm_peer_user.as_ref(),
-                            dm_peer_id.as_deref(),
-                            dm_peer_online,
-                            dm_peer_cached_avatar,
-                            dm_peer_has_e2ee,
-                            dm_safety_badge.as_ref(),
-                            voice_active,
-                            show_voice_stage,
-                            search_open,
-                            cx,
-                        ))
-                        // 3-Stage Anti-TSPU Auto-Updater banner (Available / Downloading / Verified SHA-256 Ready)
-                        .when(
-                            matches!(
-                                updater_state,
-                                UpdaterUiState::Available(_)
-                                    | UpdaterUiState::Downloading { .. }
-                                    | UpdaterUiState::Ready(_)
-                            ),
-                            |el| el.child(self.render_updater_banner(&updater_state, cx)),
-                        )
-                        // Local SQLite FTS5 Search bar + live hits dropdown
-                        .when(search_open, |el| {
-                            el.child(self.render_fts_search_panel(
-                                &search_query,
-                                search_all_channels,
-                                &search_results,
-                                cx,
-                            ))
-                        })
-                        // Pinned messages summary bar + expandable pins list
-                        .when(!show_voice_stage && !active_pins.is_empty(), |el| {
-                            el.child(self.render_pins_bar(
-                                &active_id,
-                                &active_pins,
-                                show_pins_panel,
-                                cx,
-                            ))
-                        })
-                        // E2EE Safety Number Verification Modal (6 emojis + 6x4 digits + e2ee_peer_pins)
-                        .when_some(safety_modal, |el, info| {
-                            el.child(self.render_safety_number_modal(&info, cx))
-                        })
-                    })
-                    // Incoming DM call banner
-                    .when_some(incoming_call, |el, banner| {
-                        let accept_audio = banner.clone();
-                        let accept_video = banner.clone();
-                        let decline_b = banner.clone();
-                        let title = if banner.with_video {
-                            format!("📹 Входящий видеозвонок от {}", banner.caller_name)
-                        } else {
-                            format!("📞 Входящий аудиозвонок от {}", banner.caller_name)
-                        };
-                        el.child(
-                            div()
-                                .px_5()
-                                .py_2()
-                                .bg(AstraTheme::bg_active_item())
-                                .border_b_1()
-                                .border_color(AstraTheme::accent_e2ee())
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(AstraTheme::text_primary())
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .id("btn-accept-audio-call")
-                                                .px_3()
-                                                .py_1()
-                                                .rounded_md()
-                                                .cursor_pointer()
-                                                .bg(AstraTheme::accent_e2ee())
-                                                .text_xs()
-                                                .text_color(AstraTheme::bg_rail())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.accept_incoming_call(
-                                                        accept_audio.clone(),
-                                                        false,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child("📞 Принять"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("btn-accept-video-call")
-                                                .px_3()
-                                                .py_1()
-                                                .rounded_md()
-                                                .cursor_pointer()
-                                                .bg(AstraTheme::accent_primary())
-                                                .text_xs()
-                                                .text_color(AstraTheme::text_primary())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.accept_incoming_call(
-                                                        accept_video.clone(),
-                                                        true,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child("📹 С видео"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("btn-decline-call")
-                                                .px_3()
-                                                .py_1()
-                                                .rounded_md()
-                                                .cursor_pointer()
-                                                .bg(AstraTheme::accent_danger())
-                                                .text_xs()
-                                                .text_color(AstraTheme::text_primary())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.decline_incoming_call(
-                                                        decline_b.clone(),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child("✕ Отклонить"),
-                                        ),
-                                ),
-                        )
-                    })
-                    // Outgoing DM call banner
-                    .when_some(outgoing_call, |el, banner| {
-                        let cancel_b = banner.clone();
-                        let label = if banner.with_video {
-                            "📹 Исходящий видеозвонок... ожидание ответа"
-                        } else {
-                            "📞 Исходящий аудиозвонок... ожидание ответа"
-                        };
-                        el.child(
-                            div()
-                                .px_5()
-                                .py_2()
-                                .bg(AstraTheme::bg_surface())
-                                .border_b_1()
-                                .border_color(AstraTheme::accent_primary())
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(AstraTheme::text_primary())
-                                        .child(label),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-cancel-outgoing-call")
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(AstraTheme::accent_danger())
-                                        .text_xs()
-                                        .text_color(AstraTheme::text_primary())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.cancel_outgoing_call(cancel_b.clone(), cx);
-                                        }))
-                                        .child("✕ Отменить"),
-                                ),
-                        )
-                    })
                     // Feedback / Suggestions / Fixes full-center workspace view
                     .when(is_feedback_section, |el| {
                         let fb_mode = if nav_section == NavSection::Fixes && me_is_staff {
@@ -6511,7 +6344,8 @@ impl AstraWorkspaceView {
                                 .track_scroll(&scroll_handle)
                                 .flex_1()
                                 .overflow_y_scroll()
-                                .py_3()
+                                .pt(px(114.0))
+                                .pb_3()
                                 .flex()
                                 .flex_col()
                                 .when(has_more && !active_id.is_empty(), |el| {
@@ -6745,6 +6579,7 @@ impl AstraWorkspaceView {
                                         div()
                                             .min_w_0()
                                             .flex_1()
+                                            .overflow_hidden()
                                             .px_3()
                                             .py(px(7.0))
                                             .rounded(px(14.0))
@@ -6758,13 +6593,24 @@ impl AstraWorkspaceView {
                                                 AstraTheme::text_primary()
                                             })
                                             .child(if composer_text.is_empty() {
-                                                if is_dm_active && dm_peer_has_e2ee {
-                                                    "🔒 Зашифрованное сообщение (Enter — отправить)...".to_string()
+                                                let placeholder = if is_dm_active && dm_peer_has_e2ee {
+                                                    "🔒 Зашифрованное сообщение (Enter — отправить)..."
                                                 } else {
-                                                    "Напишите сообщение (Enter — отправить)...".to_string()
-                                                }
+                                                    "Напишите сообщение (Enter — отправить)..."
+                                                };
+                                                div()
+                                                    .min_w_0()
+                                                    .w_full()
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .child(placeholder)
+                                                    .into_any_element()
                                             } else {
-                                                format!("{composer_text}▌")
+                                                div()
+                                                    .min_w_0()
+                                                    .w_full()
+                                                    .child(format!("{composer_text}▌"))
+                                                    .into_any_element()
                                             }),
                                     )
                                     .child(
@@ -6856,17 +6702,217 @@ impl AstraWorkspaceView {
                             &audio_devices,
                             cx,
                         ))
-                    }),
+                    })
+                    // Unified floating overlay stack: Liquid Glass TopNavBar capsule + ChatHeader + banners
+                    // Stacking them in one column ensures narrow viewports (e.g. 920px) push ChatHeader down cleanly instead of overlapping
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_top_nav_bar(
+                                nav_section,
+                                me_is_staff,
+                                dm_unread_total,
+                                server_unread_total,
+                                fb_user_unread,
+                                fb_dev_unread,
+                                voice_active,
+                                &voice_room_label,
+                                cx,
+                            ))
+                            .when(!is_feedback_section && !show_voice_stage, |el| {
+                                el.child(self.render_chat_header(
+                                    &active_id,
+                                    active_ch.as_ref(),
+                                    is_dm_active,
+                                    dm_peer_user.as_ref(),
+                                    dm_peer_id.as_deref(),
+                                    dm_peer_online,
+                                    dm_peer_cached_avatar,
+                                    dm_peer_has_e2ee,
+                                    dm_safety_badge.as_ref(),
+                                    voice_active,
+                                    show_voice_stage,
+                                    search_open,
+                                    cx,
+                                ))
+                                // 3-Stage Anti-TSPU Auto-Updater banner (Available / Downloading / Verified SHA-256 Ready)
+                                .when(
+                                    matches!(
+                                        updater_state,
+                                        UpdaterUiState::Available(_)
+                                            | UpdaterUiState::Downloading { .. }
+                                            | UpdaterUiState::Ready(_)
+                                    ),
+                                    |el| el.child(self.render_updater_banner(&updater_state, cx)),
+                                )
+                                // Local SQLite FTS5 Search bar + live hits dropdown
+                                .when(search_open, |el| {
+                                    el.child(self.render_fts_search_panel(
+                                        &search_query,
+                                        search_all_channels,
+                                        &search_results,
+                                        cx,
+                                    ))
+                                })
+                                // Pinned messages summary bar + expandable pins list
+                                .when(!active_pins.is_empty(), |el| {
+                                    el.child(self.render_pins_bar(
+                                        &active_id,
+                                        &active_pins,
+                                        show_pins_panel,
+                                        cx,
+                                    ))
+                                })
+                                // E2EE Safety Number Verification Modal (6 emojis + 6x4 digits + e2ee_peer_pins)
+                                .when_some(safety_modal, |el, info| {
+                                    el.child(self.render_safety_number_modal(&info, cx))
+                                })
+                            })
+                            // Incoming DM call banner
+                            .when_some(incoming_call, |el, banner| {
+                                let accept_audio = banner.clone();
+                                let accept_video = banner.clone();
+                                let decline_b = banner.clone();
+                                let title = if banner.with_video {
+                                    format!("📹 Входящий видеозвонок от {}", banner.caller_name)
+                                } else {
+                                    format!("📞 Входящий аудиозвонок от {}", banner.caller_name)
+                                };
+                                el.child(
+                                    div()
+                                        .px_5()
+                                        .py_2()
+                                        .bg(AstraTheme::bg_active_item())
+                                        .border_b_1()
+                                        .border_color(AstraTheme::accent_e2ee())
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(AstraTheme::text_primary())
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .id("btn-accept-audio-call")
+                                                        .px_3()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .bg(AstraTheme::accent_e2ee())
+                                                        .text_xs()
+                                                        .text_color(AstraTheme::bg_rail())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.accept_incoming_call(
+                                                                accept_audio.clone(),
+                                                                false,
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child("📞 Принять"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-accept-video-call")
+                                                        .px_3()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .bg(AstraTheme::accent_primary())
+                                                        .text_xs()
+                                                        .text_color(AstraTheme::text_primary())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.accept_incoming_call(
+                                                                accept_video.clone(),
+                                                                true,
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child("📹 С видео"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-decline-call")
+                                                        .px_3()
+                                                        .py_1()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .bg(AstraTheme::accent_danger())
+                                                        .text_xs()
+                                                        .text_color(AstraTheme::text_primary())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.decline_incoming_call(
+                                                                decline_b.clone(),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child("✕ Отклонить"),
+                                                ),
+                                        ),
+                                )
+                            })
+                            // Outgoing DM call banner
+                            .when_some(outgoing_call, |el, banner| {
+                                let cancel_b = banner.clone();
+                                let label = if banner.with_video {
+                                    "📹 Исходящий видеозвонок... ожидание ответа"
+                                } else {
+                                    "📞 Исходящий аудиозвонок... ожидание ответа"
+                                };
+                                el.child(
+                                    div()
+                                        .px_5()
+                                        .py_2()
+                                        .bg(AstraTheme::bg_surface())
+                                        .border_b_1()
+                                        .border_color(AstraTheme::accent_primary())
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(AstraTheme::text_primary())
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-cancel-outgoing-call")
+                                                .px_3()
+                                                .py_1()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .bg(AstraTheme::accent_danger())
+                                                .text_xs()
+                                                .text_color(AstraTheme::text_primary())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.cancel_outgoing_call(cancel_b.clone(), cx);
+                                                }))
+                                                .child("✕ Отменить"),
+                                        ),
+                                )
+                            }),
+                    ),
             )
-            // 3. Right Island (MembersList, r=22px — visible on Server tab matching DESIGN_SPEC.md)
-            .when(nav_section == NavSection::Server, |el| {
-                el.child(self.render_members_island(
-                    &me_user_id,
-                    &online_members,
-                    &avatar_cache_snapshot,
-                    cx,
-                ))
-            })
+            // 3. Right Island (MembersList, r=22px — always shown across all tabs matching App.tsx)
+            .child(self.render_members_island(
+                &me_user_id,
+                &online_members,
+                &avatar_cache_snapshot,
+                cx,
+            ))
             .when(
                 has_profile_modal
                     || has_settings_modal
@@ -7675,6 +7721,27 @@ impl AstraWorkspaceView {
         voice_room_label: &str,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let render_badge = |count: usize, bg: gpui::Rgba, text_color: gpui::Rgba| {
+            div()
+                .h(px(16.0))
+                .min_w(px(16.0))
+                .px(px(5.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(bg)
+                .text_size(px(10.0))
+                .line_height(px(10.0))
+                .font_weight(FontWeight::EXTRA_BOLD)
+                .text_color(text_color)
+                .child(if count > 99 {
+                    "99+".to_string()
+                } else {
+                    count.to_string()
+                })
+        };
+
         let mut dms_btn = div()
             .id("nav-dms")
             .flex_shrink_0()
@@ -7683,10 +7750,12 @@ impl AstraWorkspaceView {
             .gap(px(6.0))
             .whitespace_nowrap()
             .rounded_full()
-            .px(px(14.0))
-            .py(px(6.0))
+            .px(px(13.0))
+            .py(px(5.0))
             .cursor_pointer()
             .text_size(px(12.0))
+            .line_height(px(16.0))
+            .font_weight(FontWeight::SEMIBOLD)
             .on_click(cx.listener(|this, _, _, cx| {
                 if let AppScreen::Workspace(ref mut w) = this.screen {
                     w.nav_section = NavSection::DirectMessages;
@@ -7698,36 +7767,24 @@ impl AstraWorkspaceView {
         dms_btn = if nav_section == NavSection::DirectMessages {
             dms_btn
                 .bg(AstraTheme::accent_primary())
-                .shadow(AstraTheme::active_tab_glow())
-                .font_weight(FontWeight::BOLD)
+                .shadow(AstraTheme::top_nav_tab_glow())
                 .text_color(AstraTheme::text_primary())
         } else {
             dms_btn
-                .font_weight(FontWeight::MEDIUM)
                 .text_color(AstraTheme::text_secondary())
                 .hover(|s| s.bg(AstraTheme::pill_idle()))
         };
 
         let dms_btn = dms_btn.child("💬 Личные").when(dm_unread_total > 0, |el| {
-            el.child(
-                div()
-                    .rounded_full()
-                    .px(px(5.5))
-                    .py(px(1.5))
-                    .bg(if nav_section == NavSection::DirectMessages {
-                        rgba(0xffffff42)
-                    } else {
-                        AstraTheme::accent_danger()
-                    })
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::EXTRA_BOLD)
-                    .text_color(AstraTheme::text_primary())
-                    .child(if dm_unread_total > 99 {
-                        "99+".to_string()
-                    } else {
-                        dm_unread_total.to_string()
-                    }),
-            )
+            el.child(render_badge(
+                dm_unread_total as usize,
+                if nav_section == NavSection::DirectMessages {
+                    rgba(0xffffff42)
+                } else {
+                    AstraTheme::accent_danger()
+                },
+                AstraTheme::text_primary(),
+            ))
         });
 
         let mut srv_btn = div()
@@ -7738,10 +7795,12 @@ impl AstraWorkspaceView {
             .gap(px(6.0))
             .whitespace_nowrap()
             .rounded_full()
-            .px(px(14.0))
-            .py(px(6.0))
+            .px(px(13.0))
+            .py(px(5.0))
             .cursor_pointer()
             .text_size(px(12.0))
+            .line_height(px(16.0))
+            .font_weight(FontWeight::SEMIBOLD)
             .on_click(cx.listener(|this, _, _, cx| {
                 if let AppScreen::Workspace(ref mut w) = this.screen {
                     w.nav_section = NavSection::Server;
@@ -7753,12 +7812,10 @@ impl AstraWorkspaceView {
         srv_btn = if nav_section == NavSection::Server {
             srv_btn
                 .bg(AstraTheme::accent_primary())
-                .shadow(AstraTheme::active_tab_glow())
-                .font_weight(FontWeight::BOLD)
+                .shadow(AstraTheme::top_nav_tab_glow())
                 .text_color(AstraTheme::text_primary())
         } else {
             srv_btn
-                .font_weight(FontWeight::MEDIUM)
                 .text_color(AstraTheme::text_secondary())
                 .hover(|s| s.bg(AstraTheme::pill_idle()))
         };
@@ -7766,25 +7823,15 @@ impl AstraWorkspaceView {
         let srv_btn = srv_btn
             .child("✦ Сервер")
             .when(server_unread_total > 0, |el| {
-                el.child(
-                    div()
-                        .rounded_full()
-                        .px(px(5.5))
-                        .py(px(1.5))
-                        .bg(if nav_section == NavSection::Server {
-                            rgba(0xffffff42)
-                        } else {
-                            AstraTheme::accent_danger()
-                        })
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::EXTRA_BOLD)
-                        .text_color(AstraTheme::text_primary())
-                        .child(if server_unread_total > 99 {
-                            "99+".to_string()
-                        } else {
-                            server_unread_total.to_string()
-                        }),
-                )
+                el.child(render_badge(
+                    server_unread_total as usize,
+                    if nav_section == NavSection::Server {
+                        rgba(0xffffff42)
+                    } else {
+                        AstraTheme::accent_danger()
+                    },
+                    AstraTheme::text_primary(),
+                ))
             });
 
         let sug_active = nav_section == NavSection::Suggestions;
@@ -7797,9 +7844,11 @@ impl AstraWorkspaceView {
             .whitespace_nowrap()
             .rounded_full()
             .px(px(12.0))
-            .py(px(6.0))
+            .py(px(5.0))
             .cursor_pointer()
             .text_size(px(12.0))
+            .line_height(px(16.0))
+            .font_weight(FontWeight::SEMIBOLD)
             .on_click(cx.listener(|this, _, _, cx| {
                 if let AppScreen::Workspace(ref mut w) = this.screen {
                     w.nav_section = NavSection::Suggestions;
@@ -7811,41 +7860,29 @@ impl AstraWorkspaceView {
         sug_btn = if sug_active {
             sug_btn
                 .bg(AstraTheme::accent_primary())
-                .shadow(AstraTheme::active_tab_glow())
-                .font_weight(FontWeight::BOLD)
+                .shadow(AstraTheme::top_nav_tab_glow())
                 .text_color(AstraTheme::text_primary())
         } else {
             sug_btn
-                .font_weight(FontWeight::MEDIUM)
                 .text_color(AstraTheme::text_secondary())
                 .hover(|s| s.bg(AstraTheme::pill_idle()))
         };
         let sug_btn = sug_btn
             .child("💡 Предложка")
             .when(fb_user_unread > 0, |el| {
-                el.child(
-                    div()
-                        .rounded_full()
-                        .px(px(5.5))
-                        .py(px(1.5))
-                        .bg(if sug_active {
-                            rgba(0xffffff42)
-                        } else {
-                            AstraTheme::accent_e2ee()
-                        })
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::EXTRA_BOLD)
-                        .text_color(if sug_active {
-                            AstraTheme::text_primary()
-                        } else {
-                            AstraTheme::bg_void()
-                        })
-                        .child(if fb_user_unread > 99 {
-                            "99+".to_string()
-                        } else {
-                            fb_user_unread.to_string()
-                        }),
-                )
+                el.child(render_badge(
+                    fb_user_unread,
+                    if sug_active {
+                        rgba(0xffffff42)
+                    } else {
+                        AstraTheme::accent_e2ee()
+                    },
+                    if sug_active {
+                        AstraTheme::text_primary()
+                    } else {
+                        AstraTheme::bg_void()
+                    },
+                ))
             });
 
         let fixes_active = nav_section == NavSection::Fixes;
@@ -7858,9 +7895,11 @@ impl AstraWorkspaceView {
             .whitespace_nowrap()
             .rounded_full()
             .px(px(12.0))
-            .py(px(6.0))
+            .py(px(5.0))
             .cursor_pointer()
             .text_size(px(12.0))
+            .line_height(px(16.0))
+            .font_weight(FontWeight::SEMIBOLD)
             .on_click(cx.listener(|this, _, _, cx| {
                 if let AppScreen::Workspace(ref mut w) = this.screen {
                     w.nav_section = NavSection::Fixes;
@@ -7872,38 +7911,49 @@ impl AstraWorkspaceView {
         fixes_btn = if fixes_active {
             fixes_btn
                 .bg(AstraTheme::accent_primary())
-                .shadow(AstraTheme::active_tab_glow())
-                .font_weight(FontWeight::BOLD)
+                .shadow(AstraTheme::top_nav_tab_glow())
                 .text_color(AstraTheme::text_primary())
         } else {
             fixes_btn
-                .font_weight(FontWeight::MEDIUM)
                 .text_color(AstraTheme::text_secondary())
                 .hover(|s| s.bg(AstraTheme::pill_idle()))
         };
         let fixes_btn = fixes_btn
             .child("🛠️ Исправления")
             .when(fb_dev_unread > 0, |el| {
-                el.child(
-                    div()
-                        .rounded_full()
-                        .px(px(5.5))
-                        .py(px(1.5))
-                        .bg(if fixes_active {
-                            rgba(0xffffff42)
-                        } else {
-                            AstraTheme::accent_danger()
-                        })
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::EXTRA_BOLD)
-                        .text_color(AstraTheme::text_primary())
-                        .child(if fb_dev_unread > 99 {
-                            "99+".to_string()
-                        } else {
-                            fb_dev_unread.to_string()
-                        }),
-                )
+                el.child(render_badge(
+                    fb_dev_unread,
+                    if fixes_active {
+                        rgba(0xffffff42)
+                    } else {
+                        AstraTheme::accent_danger()
+                    },
+                    AstraTheme::text_primary(),
+                ))
             });
+
+        let active_tab_idx: usize = match nav_section {
+            NavSection::DirectMessages => 1,
+            NavSection::Server => 2,
+            NavSection::Suggestions => 3,
+            NavSection::Fixes => 4,
+        };
+        let accent_col = AstraTheme::accent_primary_hover();
+        let danger_col = AstraTheme::accent_danger();
+        let emerald_col = AstraTheme::online();
+        let unread_tabs: [(usize, bool); 4] = [
+            (1, dm_unread_total > 0),
+            (2, server_unread_total > 0),
+            (3, fb_user_unread > 0),
+            (4, is_staff && fb_dev_unread > 0),
+        ];
+        let voice_child_idx = if is_staff { 6usize } else { 4usize };
+        let light_slots: std::rc::Rc<std::cell::RefCell<Vec<gpui::LiquidGlassLight>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::with_capacity(
+                gpui::MAX_LIQUID_GLASS_LIGHTS,
+            )));
+        let light_slots_prepaint = light_slots.clone();
+        let light_slots_paint = light_slots;
 
         div()
             .w_full()
@@ -7912,15 +7962,78 @@ impl AstraWorkspaceView {
             .justify_center()
             .px_2()
             .pt(px(8.0))
-            .pb(px(4.0))
+            .pb(px(6.0))
             .child(
                 div()
-                    .rounded(px(18.0))
-                    .bg(AstraTheme::glass_bar_bg())
-                    .border_1()
-                    .border_color(AstraTheme::glass_bar_contour())
+                    .on_children_prepainted(move |children_bounds, _window, _cx| {
+                        let mut lights = Vec::with_capacity(gpui::MAX_LIQUID_GLASS_LIGHTS);
+                        let active_valid = active_tab_idx != 4 || is_staff;
+                        if active_valid && let Some(b) = children_bounds.get(active_tab_idx) {
+                            let cx_px = f32::from(b.origin.x) + f32::from(b.size.width) * 0.5;
+                            let cy_px = f32::from(b.origin.y) + f32::from(b.size.height) * 0.5;
+                            let rad_px = (f32::from(b.size.width) * 0.85).max(66.0);
+                            lights.push(gpui::LiquidGlassLight {
+                                pos_radius_intensity: [cx_px, cy_px, rad_px, 0.95],
+                                color: [accent_col.r, accent_col.g, accent_col.b, 1.0],
+                            });
+                        }
+                        for &(idx, has_unread) in &unread_tabs {
+                            if lights.len() >= gpui::MAX_LIQUID_GLASS_LIGHTS {
+                                break;
+                            }
+                            if has_unread
+                                && idx != active_tab_idx
+                                && let Some(b) = children_bounds.get(idx)
+                            {
+                                let bx = (f32::from(b.origin.x) + f32::from(b.size.width) - 16.0)
+                                    .max(f32::from(b.origin.x));
+                                let by = f32::from(b.origin.y) + f32::from(b.size.height) * 0.5;
+                                lights.push(gpui::LiquidGlassLight {
+                                    pos_radius_intensity: [bx, by, 56.0, 0.90],
+                                    color: [danger_col.r, danger_col.g, danger_col.b, 1.0],
+                                });
+                            }
+                        }
+                        if voice_active
+                            && lights.len() < gpui::MAX_LIQUID_GLASS_LIGHTS
+                            && let Some(b) = children_bounds.get(voice_child_idx)
+                        {
+                            let vx = f32::from(b.origin.x) + f32::from(b.size.width) * 0.5;
+                            let vy = f32::from(b.origin.y) + f32::from(b.size.height) * 0.5;
+                            let vrad = (f32::from(b.size.width) * 0.85).max(62.0);
+                            lights.push(gpui::LiquidGlassLight {
+                                pos_radius_intensity: [vx, vy, vrad, 0.85],
+                                color: [emerald_col.r, emerald_col.g, emerald_col.b, 1.0],
+                            });
+                        }
+                        *light_slots_prepaint.borrow_mut() = lights;
+                    })
+                    .id("top-nav-glass-capsule")
+                    .relative()
+                    .overflow_hidden()
+                    .rounded(px(22.0))
                     .shadow(AstraTheme::island_shadows())
-                    .p(px(4.0))
+                    .on_mouse_move(cx.listener(|_, _, _, cx| cx.notify()))
+                    .px(px(6.0))
+                    .py(px(6.0))
+                    .child(
+                        gpui::canvas(
+                            |_bounds, _window, _cx| {},
+                            move |bounds, _, window, _cx| {
+                                let mut params = AstraTheme::top_nav_glass_params();
+                                let stored = light_slots_paint.borrow();
+                                let count = stored.len().min(gpui::MAX_LIQUID_GLASS_LIGHTS);
+                                for (idx, light) in stored.iter().take(count).enumerate() {
+                                    params.lights[idx] = *light;
+                                }
+                                params.light_count = count as u32;
+                                let radius = px((f32::from(bounds.size.height) * 0.5).min(22.0));
+                                window.paint_glass(bounds, gpui::Corners::all(radius), params);
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -7937,11 +8050,12 @@ impl AstraWorkspaceView {
                                 .whitespace_nowrap()
                                 .rounded_full()
                                 .px(px(12.0))
-                                .py(px(6.0))
+                                .py(px(5.0))
                                 .cursor_pointer()
                                 .bg(AstraTheme::pill_idle())
                                 .hover(|s| s.bg(AstraTheme::pill_hover()))
                                 .text_size(px(12.0))
+                                .line_height(px(16.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(AstraTheme::accent_primary_light())
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -7958,13 +8072,14 @@ impl AstraWorkspaceView {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                                .rounded(px(11.0))
+                                .rounded_full()
                                 .bg(AstraTheme::emerald_soft_bg())
                                 .hover(|s| s.bg(rgba(0x10b9814d)))
                                 .px_3()
-                                .py(px(6.0))
+                                .py(px(5.0))
                                 .cursor_pointer()
                                 .text_size(px(12.0))
+                                .line_height(px(16.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(AstraTheme::online())
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -8020,6 +8135,7 @@ impl AstraWorkspaceView {
         div()
             .px_4()
             .py_3()
+            .bg(rgba(0x0b08178c))
             .border_b_1()
             .border_color(AstraTheme::divider())
             .flex()
@@ -9229,6 +9345,7 @@ impl AstraWorkspaceView {
             .flex_1()
             .overflow_y_scroll()
             .p_5()
+            .pt(px(58.0))
             .flex()
             .flex_col()
             .gap_4()
@@ -10363,14 +10480,14 @@ impl AstraWorkspaceView {
 
 impl Render for AstraWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match &self.screen {
-            AppScreen::RestoringSession => self.render_restoring(),
+        let body: gpui::AnyElement = match &self.screen {
+            AppScreen::RestoringSession => self.render_restoring().into_any_element(),
             AppScreen::Login(login) => {
                 // Borrow clone-free via temporary screen check
                 let login_ref = login;
-                self.render_login(login_ref, cx)
+                self.render_login(login_ref, cx).into_any_element()
             }
-            AppScreen::Workspace(_) => self.render_workspace(window, cx),
+            AppScreen::Workspace(_) => self.render_workspace(window, cx).into_any_element(),
         };
 
         div()
