@@ -27,6 +27,20 @@ pub const META_KEY_LAST_SYNC_MS: &str = "last_sync_ms";
 pub const META_KEY_SERVER_NAME: &str = "server_name";
 
 const LOGOUT_NETWORK_TIMEOUT: Duration = Duration::from_millis(2_500);
+const VERIFY_SESSION_ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
+const VERIFY_SESSION_OFFLINE_PROBE_TIMEOUT: Duration = Duration::from_millis(1_800);
+const RESTORE_INITIAL_DATA_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn is_transient_bootstrap_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Network(_)
+        | CoreError::Tls(_)
+        | CoreError::SlicedEnvelope(_)
+        | CoreError::RateLimited { .. } => true,
+        CoreError::HttpStatus { status, .. } => *status >= 500 || *status == 408 || *status == 429,
+        _ => false,
+    }
+}
 
 pub fn e2ee_private_key_secret_name(user_id: &str) -> String {
     format!("astra_e2ee_priv_{}", user_id.trim())
@@ -232,6 +246,47 @@ impl AuthManager {
         &self,
         preferred_origin: Option<&str>,
     ) -> CoreResult<SessionRestoreOutcome> {
+        self.restore_session_impl(
+            preferred_origin,
+            3,
+            VERIFY_SESSION_ONLINE_TIMEOUT,
+            Some(RESTORE_INITIAL_DATA_TIMEOUT),
+        )
+        .await
+    }
+
+    /// Startup restore used after the fast mirror probe: if mirror discovery failed offline,
+    /// performs a single short verification attempt before immediately opening the cached SQLite workspace.
+    pub async fn restore_session_startup(
+        &self,
+        mirror_probe_failed: bool,
+    ) -> CoreResult<SessionRestoreOutcome> {
+        if mirror_probe_failed {
+            self.restore_session_impl(
+                None,
+                1,
+                VERIFY_SESSION_OFFLINE_PROBE_TIMEOUT,
+                Some(Duration::from_secs(6)),
+            )
+            .await
+        } else {
+            self.restore_session_impl(
+                None,
+                3,
+                VERIFY_SESSION_ONLINE_TIMEOUT,
+                Some(RESTORE_INITIAL_DATA_TIMEOUT),
+            )
+            .await
+        }
+    }
+
+    async fn restore_session_impl(
+        &self,
+        preferred_origin: Option<&str>,
+        max_verify_attempts: usize,
+        verify_timeout: Duration,
+        initial_data_timeout: Option<Duration>,
+    ) -> CoreResult<SessionRestoreOutcome> {
         if let Some(pref) = preferred_origin
             .map(str::trim)
             .map(|s| s.trim_end_matches('/'))
@@ -269,17 +324,18 @@ impl AuthManager {
             return Ok(SessionRestoreOutcome::NeedsLogin);
         }
 
+        let max_attempts = max_verify_attempts.max(1);
         let verify_res = {
-            const MAX_VERIFY_ATTEMPTS: usize = 3;
             let mut attempt = 0usize;
             loop {
                 attempt += 1;
-                let res = self.http.verify_session_strict(&clean_token).await;
+                let res = self
+                    .http
+                    .verify_session_strict_with_timeout(&clean_token, verify_timeout)
+                    .await;
                 match &res {
-                    VerifySessionStrictResult::TransientNetwork(err)
-                        if attempt < MAX_VERIFY_ATTEMPTS =>
-                    {
-                        let backoff_ms = 300 * (attempt as u64);
+                    VerifySessionStrictResult::TransientNetwork(err) if attempt < max_attempts => {
+                        let backoff_ms = 250 * (attempt as u64);
                         tracing::debug!(
                             attempt,
                             backoff_ms,
@@ -295,8 +351,36 @@ impl AuthManager {
 
         match verify_res {
             VerifySessionStrictResult::Valid { user, .. } => {
-                let bundle = self.complete_login_bootstrap(clean_token, *user).await?;
-                Ok(SessionRestoreOutcome::Restored(Box::new(bundle)))
+                let verified_user = (*user).clone();
+                match self
+                    .complete_login_bootstrap_with_timeout(
+                        clean_token.clone(),
+                        *user,
+                        initial_data_timeout,
+                    )
+                    .await
+                {
+                    Ok(bundle) => Ok(SessionRestoreOutcome::Restored(Box::new(bundle))),
+                    Err(CoreError::Unauthorized) => {
+                        self.wipe_local_session_keep_e2ee_key();
+                        Ok(SessionRestoreOutcome::NeedsLogin)
+                    }
+                    Err(CoreError::Banned(reason)) => {
+                        self.wipe_local_session_keep_e2ee_key();
+                        Ok(SessionRestoreOutcome::Banned(reason))
+                    }
+                    Err(CoreError::TransientSecretStore(msg)) => {
+                        Ok(SessionRestoreOutcome::TransientSecretStoreError(msg))
+                    }
+                    Err(err) if is_transient_bootstrap_error(&err) => {
+                        tracing::warn!(
+                            %err,
+                            "fetch_initial_data failed transiently after verify_session; falling back to offline SQLite cache"
+                        );
+                        self.build_offline_cached_restore(clean_token, Some(verified_user))
+                    }
+                    Err(err) => Err(err),
+                }
             }
             VerifySessionStrictResult::Banned(reason) => {
                 self.wipe_local_session_keep_e2ee_key();
@@ -307,46 +391,68 @@ impl AuthManager {
                 Ok(SessionRestoreOutcome::NeedsLogin)
             }
             VerifySessionStrictResult::TransientNetwork(_err) => {
-                // Offline fallback: open cached SQLite workspace if we have a cached user profile
-                if let Ok(Some(user_json)) = self.store.get_meta(META_KEY_CURRENT_USER_JSON)
-                    && let Ok(cached_user) = serde_json::from_str::<NexusUser>(&user_json)
-                {
-                    self.http.set_bearer_token(Some(clean_token.clone()));
-                    let e2ee_identity = match self.load_or_create_e2ee_identity(&cached_user.id) {
-                        Ok(id) => id,
-                        Err(CoreError::TransientSecretStore(msg)) => {
-                            return Ok(SessionRestoreOutcome::TransientSecretStoreError(msg));
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    let cached_channels: Vec<NexusChannel> = self
-                        .store
-                        .list_channels()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|r| r.channel)
-                        .collect();
-                    let cached_users = self.store.list_users().unwrap_or_default();
-                    let server_name = self.store.get_meta(META_KEY_SERVER_NAME).ok().flatten();
-                    let bundle = BootstrapBundle {
-                        token: clean_token,
-                        user: cached_user.clone(),
-                        e2ee_identity,
-                        initial_data: InitialDataResponse {
-                            server_name,
-                            user: Some(cached_user),
-                            channels: cached_channels,
-                            users: cached_users,
-                            ..Default::default()
-                        },
-                        contacts: Vec::new(),
-                        offline_cached: true,
-                    };
-                    return Ok(SessionRestoreOutcome::Restored(Box::new(bundle)));
-                }
-                Ok(SessionRestoreOutcome::NeedsLogin)
+                self.build_offline_cached_restore(clean_token, None)
             }
         }
+    }
+
+    fn build_offline_cached_restore(
+        &self,
+        clean_token: String,
+        verified_user: Option<NexusUser>,
+    ) -> CoreResult<SessionRestoreOutcome> {
+        if let Some(ref u) = verified_user {
+            self.wipe_store_if_account_or_server_changed(&u.id);
+        }
+        let cached_user = self
+            .store
+            .get_meta(META_KEY_CURRENT_USER_JSON)
+            .ok()
+            .flatten()
+            .and_then(|user_json| serde_json::from_str::<NexusUser>(&user_json).ok());
+        let effective_user = match (verified_user, cached_user) {
+            (Some(verified), _) => {
+                if let Ok(user_json) = serde_json::to_string(&verified) {
+                    let _ = self.store.set_meta(META_KEY_CURRENT_USER_JSON, &user_json);
+                }
+                verified
+            }
+            (None, Some(cached)) => cached,
+            (None, None) => return Ok(SessionRestoreOutcome::NeedsLogin),
+        };
+
+        self.http.set_bearer_token(Some(clean_token.clone()));
+        let e2ee_identity = match self.load_or_create_e2ee_identity(&effective_user.id) {
+            Ok(id) => id,
+            Err(CoreError::TransientSecretStore(msg)) => {
+                return Ok(SessionRestoreOutcome::TransientSecretStoreError(msg));
+            }
+            Err(err) => return Err(err),
+        };
+        let cached_channels: Vec<NexusChannel> = self
+            .store
+            .list_channels()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.channel)
+            .collect();
+        let cached_users = self.store.list_users().unwrap_or_default();
+        let server_name = self.store.get_meta(META_KEY_SERVER_NAME).ok().flatten();
+        let bundle = BootstrapBundle {
+            token: clean_token,
+            user: effective_user.clone(),
+            e2ee_identity,
+            initial_data: InitialDataResponse {
+                server_name,
+                user: Some(effective_user),
+                channels: cached_channels,
+                users: cached_users,
+                ..Default::default()
+            },
+            contacts: Vec::new(),
+            offline_cached: true,
+        };
+        Ok(SessionRestoreOutcome::Restored(Box::new(bundle)))
     }
 
     /// Password + optional 2FA/backup code login flow against `/api/auth/login`
@@ -641,6 +747,16 @@ impl AuthManager {
         token: String,
         user: NexusUser,
     ) -> CoreResult<BootstrapBundle> {
+        self.complete_login_bootstrap_with_timeout(token, user, None)
+            .await
+    }
+
+    async fn complete_login_bootstrap_with_timeout(
+        &self,
+        token: String,
+        user: NexusUser,
+        initial_data_timeout: Option<Duration>,
+    ) -> CoreResult<BootstrapBundle> {
         let prev_bearer = self.http.bearer_token();
         self.http.set_bearer_token(Some(token.clone()));
 
@@ -648,17 +764,38 @@ impl AuthManager {
             let e2ee_identity = self.load_or_create_e2ee_identity(&user.id)?;
 
             // Best-effort upload of our 65B uncompressed P-256 public key
-            if let Err(err) = self
+            let key_upload = self
                 .http
-                .upload_e2ee_public_key(e2ee_identity.public_key_base64())
-                .await
-            {
+                .upload_e2ee_public_key(e2ee_identity.public_key_base64());
+            let key_res = match initial_data_timeout {
+                Some(t) => {
+                    match tokio::time::timeout(t.min(Duration::from_secs(3)), key_upload).await {
+                        Ok(r) => r,
+                        Err(_) => Err(CoreError::Network("E2EE key upload timed out".into())),
+                    }
+                }
+                None => key_upload.await,
+            };
+            if let Err(err) = key_res {
                 tracing::warn!(%err, "Deferred E2EE public key upload");
             }
 
-            // Fetch initial-data and contacts concurrently
-            let (init_res, contacts_res) =
-                tokio::join!(self.http.fetch_initial_data(), self.http.fetch_contacts());
+            // Fetch initial-data and contacts concurrently, bounded when restoring startup
+            let (init_res, contacts_res) = match initial_data_timeout {
+                Some(t) => {
+                    let (ir, cr) = tokio::join!(
+                        self.http.fetch_initial_data_with_timeout(t),
+                        tokio::time::timeout(t, self.http.fetch_contacts())
+                    );
+                    let contacts = match cr {
+                        Ok(Ok(list)) => Ok(list),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => Err(CoreError::Network("contacts timed out".into())),
+                    };
+                    (ir, contacts)
+                }
+                None => tokio::join!(self.http.fetch_initial_data(), self.http.fetch_contacts()),
+            };
             let mut initial_data = init_res?;
             let contacts = contacts_res.unwrap_or_default();
 
@@ -2017,5 +2154,129 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn restore_session_falls_back_to_offline_sqlite_when_initial_data_fails_after_verify() {
+        let origin = spawn_auth_mock(|_method, path, _body| async move {
+            match path.as_str() {
+                "/api/auth/verify-session" => (
+                    200,
+                    r#"{"success":true,"user":{"id":"usr_1","username":"alice","displayName":"Alice","avatar":"🦊","role":"user"}}"#
+                        .as_bytes()
+                        .to_vec(),
+                ),
+                "/api/user/e2ee-key" => (200, br#"{"ok":true}"#.to_vec()),
+                "/api/initial-data" => (
+                    503,
+                    br#"{"error":"temporary upstream failure"}"#.to_vec(),
+                ),
+                "/api/contacts" => (200, br#"{"contacts":[]}"#.to_vec()),
+                _ => (404, br#"{"error":"not found"}"#.to_vec()),
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        store.set_meta(META_KEY_SERVER_NAME, "AstraCache").unwrap();
+        store
+            .upsert_channels(&[NexusChannel {
+                id: "general".into(),
+                name: "общий".into(),
+                kind: "text".into(),
+                ..Default::default()
+            }])
+            .unwrap();
+
+        let secrets = Arc::new(MemorySecretStore::default());
+        secrets
+            .set_secret(SECRET_KEY_AUTH_TOKEN, b"tok_verify_ok_init_fail")
+            .unwrap();
+        let auth = AuthManager::new(http, store, secrets.clone());
+
+        let outcome = auth
+            .restore_session()
+            .await
+            .expect("transient initial-data failure must fall back to SQLite offline workspace");
+        match outcome {
+            SessionRestoreOutcome::Restored(bundle) => {
+                assert!(bundle.offline_cached);
+                assert_eq!(bundle.user.id, "usr_1");
+                assert_eq!(
+                    bundle.initial_data.server_name.as_deref(),
+                    Some("AstraCache")
+                );
+                assert!(
+                    bundle
+                        .initial_data
+                        .channels
+                        .iter()
+                        .any(|c| c.id == "general")
+                );
+            }
+            other => panic!("expected Restored offline_cached bundle, got {other:?}"),
+        }
+        assert_eq!(
+            secrets.get_secret(SECRET_KEY_AUTH_TOKEN).as_deref(),
+            Some(b"tok_verify_ok_init_fail".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_session_startup_after_failed_probe_uses_fast_single_attempt_and_opens_offline_cache()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let verify_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = verify_hits.clone();
+        let origin = spawn_auth_mock(move |_method, path, _body| {
+            let hits = hits_c.clone();
+            async move {
+                if path == "/api/auth/verify-session" {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+                (503, br#"{"error":"offline"}"#.to_vec())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        store
+            .set_meta(
+                META_KEY_CURRENT_USER_JSON,
+                r#"{"id":"usr_1","username":"alice","displayName":"Alice","avatar":"🦊","role":"user"}"#,
+            )
+            .unwrap();
+        store
+            .upsert_channels(&[NexusChannel {
+                id: "general".into(),
+                name: "общий".into(),
+                kind: "text".into(),
+                ..Default::default()
+            }])
+            .unwrap();
+
+        let secrets = Arc::new(MemorySecretStore::default());
+        secrets
+            .set_secret(SECRET_KEY_AUTH_TOKEN, b"tok_offline_fast")
+            .unwrap();
+        let auth = AuthManager::new(http, store, secrets);
+
+        let started = std::time::Instant::now();
+        let outcome = auth
+            .restore_session_startup(true)
+            .await
+            .expect("offline fallback after failed mirror probe");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(verify_hits.load(Ordering::SeqCst), 1);
+        match outcome {
+            SessionRestoreOutcome::Restored(bundle) => {
+                assert!(bundle.offline_cached);
+                assert_eq!(bundle.user.id, "usr_1");
+            }
+            other => panic!("expected Restored offline bundle, got {other:?}"),
+        }
     }
 }

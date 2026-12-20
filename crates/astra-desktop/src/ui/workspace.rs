@@ -27,7 +27,9 @@ use astra_core::models::{
 };
 use astra_core::net::AstraHttpClient;
 use astra_core::reducer::AppState;
-use astra_core::session::{AstraSessionEngine, DmSafetyInfo, SessionUiEvent};
+use astra_core::session::{
+    AstraSessionEngine, DmSafetyInfo, IncomingMessageNotice, SessionUiEvent,
+};
 use astra_core::store::LocalStore;
 use astra_core::updater::{
     AntiTspuUpdater, UpdateArtifactInfo, UpdateCheckOutcome, UpdateDownloadProgress,
@@ -107,6 +109,72 @@ const MAX_CACHED_BANNER_IMAGES: usize = 12;
 const MAX_CHAT_MEDIA_RENDER_IMAGES: usize = 48;
 const TOAST_TOTAL_MS: u64 = TOAST_HOLD_MS + TOAST_FADE_MS;
 const E2EE_PIN_PREVIEW_PLACEHOLDER: &str = "🔒 Зашифрованное сообщение";
+
+fn should_show_message_toast(window_focused: bool, channel_muted: bool) -> bool {
+    !window_focused && !channel_muted
+}
+
+fn truncate_toast_preview(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = normalized.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn format_message_toast_content(
+    notice: &IncomingMessageNotice,
+    hide_preview_local: bool,
+) -> (String, String) {
+    let sender = if notice.sender_name.trim().is_empty() {
+        if notice.is_dm {
+            "Личное сообщение"
+        } else {
+            "Пользователь"
+        }
+    } else {
+        notice.sender_name.trim()
+    };
+    let title = if notice.is_dm {
+        sender.to_string()
+    } else {
+        let ch = notice.channel_name.trim();
+        if ch.is_empty() {
+            sender.to_string()
+        } else {
+            format!("{sender} • #{ch}")
+        }
+    };
+
+    let hide_preview = hide_preview_local || notice.hide_preview_from_account;
+    let body = if notice.is_view_once {
+        "🔥 Одноразовое сообщение".to_string()
+    } else if hide_preview || (notice.is_e2ee && notice.preview_text.is_none()) {
+        if notice.is_e2ee {
+            "🔒 Зашифрованное сообщение".to_string()
+        } else {
+            "Новое сообщение".to_string()
+        }
+    } else if let Some(ref preview) = notice.preview_text
+        && !preview.trim().is_empty()
+    {
+        truncate_toast_preview(preview, 140)
+    } else if let Some(ref att_hint) = notice.attachment_hint
+        && !att_hint.trim().is_empty()
+    {
+        att_hint.clone()
+    } else {
+        "Новое сообщение".to_string()
+    };
+
+    (title, body)
+}
 const TIMELINE_HEADER_CLEARANCE_PX: f32 = 114.0;
 const MSG_HIGHLIGHT_HOLD_MS: u64 = 1_350;
 const MSG_HIGHLIGHT_FADE_MS: u64 = 450;
@@ -1325,7 +1393,8 @@ impl AstraWorkspaceView {
         let http_clone = http.clone();
         bridge.spawn(async move {
             let _ = tx.send(DesktopCoreEvent::MirrorProbeStarted).await;
-            let probe_res = http_clone.discover_and_select_mirror(None).await;
+            let probe_res = http_clone.discover_and_select_mirror_fast(None).await;
+            let probe_failed = probe_res.is_err();
             match probe_res {
                 Ok(win) => {
                     let _ = tx
@@ -1339,7 +1408,7 @@ impl AstraWorkspaceView {
                 }
             }
             let restore_res = auth_clone
-                .restore_session()
+                .restore_session_startup(probe_failed)
                 .await
                 .map_err(|e| e.api_error_message());
             let _ = tx
@@ -1498,6 +1567,14 @@ impl AstraWorkspaceView {
                     Ok(SessionUiEvent::AccountBanned(reason)) => {
                         let _ = tx.send(DesktopCoreEvent::SessionRevoked(reason)).await;
                         break;
+                    }
+                    Ok(SessionUiEvent::IncomingMessageNotification(notice)) => {
+                        let _ = tx
+                            .send(DesktopCoreEvent::IncomingMessageToast(notice))
+                            .await;
+                    }
+                    Ok(SessionUiEvent::MirrorSwitched(res)) => {
+                        let _ = tx.send(DesktopCoreEvent::MirrorSwitched(res)).await;
                     }
                     Ok(SessionUiEvent::IncomingCall(banner)) => {
                         let _ = tx
@@ -1664,6 +1741,10 @@ impl AstraWorkspaceView {
                     "Direct Alt-TLS"
                 };
                 self.transport_badge = format!("{mode} • {} ms", res.latency_ms).into();
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.engine.apply_mirror_switch(&res, false);
+                    ws.snapshot = ws.engine.snapshot_state();
+                }
                 self.set_status_banner_with_level(
                     format!("Зеркало: {} ({} ms)", res.origin, res.latency_ms),
                     ToastLevel::Success,
@@ -3584,12 +3665,52 @@ impl AstraWorkspaceView {
                 }));
                 self.set_status_banner_with_level("Сессия завершена", ToastLevel::Info, cx);
             }
+            DesktopCoreEvent::IncomingMessageToast(notice) => {
+                if let AppScreen::Workspace(ref ws) = self.screen {
+                    let window_focused = self.is_window_focused_for_notifications(cx);
+                    let channel_muted = ws.snapshot.is_channel_muted(&notice.channel_id);
+                    if should_show_message_toast(window_focused, channel_muted) {
+                        let (title, body) = format_message_toast_content(
+                            &notice,
+                            ws.appearance.hide_notification_preview,
+                        );
+                        self.platform.show_desktop_notification(&title, &body);
+                    }
+                }
+            }
+            DesktopCoreEvent::MirrorSwitched(res) => {
+                self.active_origin = res.origin.clone();
+                self.route_16k_capped = res.route_16k_capped;
+                let mode = if res.route_16k_capped {
+                    "16 KB Anti-TSPU (Slice + Polling)"
+                } else {
+                    "Direct Alt-TLS"
+                };
+                self.transport_badge = format!("{mode} • {} ms", res.latency_ms).into();
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.snapshot = ws.engine.snapshot_state();
+                }
+                self.set_status_banner_with_level(
+                    format!(
+                        "Автопереключение на зеркало: {} ({} ms)",
+                        res.origin, res.latency_ms
+                    ),
+                    ToastLevel::Info,
+                    cx,
+                );
+            }
             DesktopCoreEvent::StatusNotice(msg) => {
                 self.set_status_banner(msg, cx);
             }
         }
         self.sync_call_tone();
         cx.notify();
+    }
+
+    fn is_window_focused_for_notifications(&self, cx: &Context<Self>) -> bool {
+        self.platform
+            .is_app_window_focused()
+            .unwrap_or_else(|| cx.active_window().is_some())
     }
 
     pub(crate) fn trigger_mirror_probe(&mut self, cx: &mut Context<Self>) {
@@ -17897,5 +18018,98 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn message_toast_gating_respects_focus_and_muted_channels() {
+        assert!(!should_show_message_toast(true, false));
+        assert!(!should_show_message_toast(true, true));
+        assert!(!should_show_message_toast(false, true));
+        assert!(should_show_message_toast(false, false));
+    }
+
+    #[test]
+    fn message_toast_formats_titles_and_redacts_private_or_encrypted_previews() {
+        let base = IncomingMessageNotice {
+            message_id: "m1".into(),
+            channel_id: "general".into(),
+            channel_name: "общий".into(),
+            is_dm: false,
+            sender_name: "Алиса".into(),
+            preview_text: Some("Привет!\nКак   дела?".into()),
+            is_e2ee: false,
+            is_view_once: false,
+            attachment_hint: None,
+            hide_preview_from_account: false,
+        };
+        assert_eq!(
+            format_message_toast_content(&base, false),
+            (
+                "Алиса • #общий".to_string(),
+                "Привет! Как дела?".to_string()
+            )
+        );
+
+        // Local or account preview-hiding replaces plaintext body
+        assert_eq!(
+            format_message_toast_content(&base, true),
+            ("Алиса • #общий".to_string(), "Новое сообщение".to_string())
+        );
+        let mut account_hidden = base.clone();
+        account_hidden.hide_preview_from_account = true;
+        assert_eq!(
+            format_message_toast_content(&account_hidden, false),
+            ("Алиса • #общий".to_string(), "Новое сообщение".to_string())
+        );
+
+        // View-once never exposes plaintext or attachment type
+        let mut view_once = base.clone();
+        view_once.is_view_once = true;
+        assert_eq!(
+            format_message_toast_content(&view_once, false).1,
+            "🔥 Одноразовое сообщение"
+        );
+
+        // DM title uses sender name; undecrypted E2EE is masked while decrypted E2EE honors hide_preview
+        let mut e2ee_locked = base.clone();
+        e2ee_locked.is_dm = true;
+        e2ee_locked.is_e2ee = true;
+        e2ee_locked.preview_text = None;
+        assert_eq!(
+            format_message_toast_content(&e2ee_locked, false),
+            (
+                "Алиса".to_string(),
+                "🔒 Зашифрованное сообщение".to_string()
+            )
+        );
+
+        let mut e2ee_dec = e2ee_locked.clone();
+        e2ee_dec.preview_text = Some("Секрет".into());
+        assert_eq!(
+            format_message_toast_content(&e2ee_dec, false),
+            ("Алиса".to_string(), "Секрет".to_string())
+        );
+        assert_eq!(
+            format_message_toast_content(&e2ee_dec, true),
+            (
+                "Алиса".to_string(),
+                "🔒 Зашифрованное сообщение".to_string()
+            )
+        );
+
+        // Attachment-only message falls back to media label & Cyrillic truncation stays char-safe
+        let mut att_only = base.clone();
+        att_only.preview_text = None;
+        att_only.attachment_hint = Some("🎤 Голосовое сообщение".into());
+        assert_eq!(
+            format_message_toast_content(&att_only, false).1,
+            "🎤 Голосовое сообщение"
+        );
+
+        let mut long_cyrillic = base;
+        long_cyrillic.preview_text = Some("Я".repeat(160));
+        let truncated = format_message_toast_content(&long_cyrillic, false).1;
+        assert_eq!(truncated.chars().count(), 141);
+        assert!(truncated.ends_with('…'));
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, oneshot};
 use uuid::Uuid;
 
-use crate::auth::{BootstrapBundle, META_KEY_CURRENT_USER_JSON, META_KEY_LAST_SYNC_MS};
+use crate::auth::{
+    BootstrapBundle, META_KEY_ACTIVE_ORIGIN, META_KEY_CURRENT_USER_JSON, META_KEY_LAST_SYNC_MS,
+    META_KEY_ROUTE_16K_CAPPED,
+};
 use crate::crypto::{
     AttachmentEncryptInput, E2EE_ATTACHMENT_FILENAME, E2EE_ATTACHMENT_MIME, E2eeIdentity,
     SafetyFingerprint, compute_safety_fingerprint, decrypt_attachment_bytes,
@@ -22,7 +25,7 @@ use crate::models::{
     SendMessageRequest, StickerPack, TicTacToeGame, UserCustomMeta, VoicePeerState,
     canonicalize_channel_id,
 };
-use crate::net::{AstraHttpClient, ChunkedUploadRequest};
+use crate::net::{AstraHttpClient, ChunkedUploadRequest, MirrorDiscoveryResult};
 use crate::realtime::{
     ClientEvent, RealtimeClient, RealtimeNotification, RealtimeStatus, RealtimeTransportMode,
     ServerEvent,
@@ -30,11 +33,27 @@ use crate::realtime::{
 use crate::reducer::{AppState, CoreAction, CoreEffect, reduce};
 use crate::store::{LocalStore, PeerKeyPinStatus};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingMessageNotice {
+    pub message_id: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub is_dm: bool,
+    pub sender_name: String,
+    pub preview_text: Option<String>,
+    pub is_e2ee: bool,
+    pub is_view_once: bool,
+    pub attachment_hint: Option<String>,
+    pub hide_preview_from_account: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum SessionUiEvent {
     StateChanged,
     SessionRevoked,
     AccountBanned(String),
+    IncomingMessageNotification(Box<IncomingMessageNotice>),
+    MirrorSwitched(MirrorDiscoveryResult),
     IncomingCall(Box<DmCallBanner>),
     CallAccepted {
         channel_id: String,
@@ -107,6 +126,8 @@ pub struct AstraSessionEngine {
     active_voice_muted: Arc<AtomicBool>,
     stop_txs: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
     last_typing_sent_ms: Arc<Mutex<HashMap<String, i64>>>,
+    rt_handle: Arc<Mutex<Option<tokio::runtime::Handle>>>,
+    notified_message_ids: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl AstraSessionEngine {
@@ -274,6 +295,8 @@ impl AstraSessionEngine {
             active_voice_muted: Arc::new(AtomicBool::new(false)),
             stop_txs: Arc::new(Mutex::new(Vec::new())),
             last_typing_sent_ms: Arc::new(Mutex::new(HashMap::new())),
+            rt_handle: Arc::new(Mutex::new(None)),
+            notified_message_ids: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
         }
     }
 
@@ -308,21 +331,25 @@ impl AstraSessionEngine {
     /// Starts the live Realtime connection, heartbeat/delta-sync watchdog, and Outbox worker
     /// on the provided Tokio runtime `handle` (safe from non-Tokio UI threads).
     pub fn start_on(&self, handle: &tokio::runtime::Handle) {
+        *self.rt_handle.lock() = Some(handle.clone());
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
         // Subscribe BEFORE spawning the realtime connection loop so early Connected events are never missed.
         let rt_rx = self.realtime.subscribe();
+        let origin_rx = self.http.subscribe_origin_changes();
         self.realtime.start_on(handle);
 
         let (rt_stop_tx, rt_stop_rx) = oneshot::channel();
         let (hb_stop_tx, hb_stop_rx) = oneshot::channel();
         let (ob_stop_tx, ob_stop_rx) = oneshot::channel();
+        let (or_stop_tx, or_stop_rx) = oneshot::channel();
         {
             let mut guard = self.stop_txs.lock();
             guard.push(rt_stop_tx);
             guard.push(hb_stop_tx);
             guard.push(ob_stop_tx);
+            guard.push(or_stop_tx);
         }
 
         let me_rt = self.clone();
@@ -333,6 +360,9 @@ impl AstraSessionEngine {
 
         let me_ob = self.clone();
         handle.spawn(async move { me_ob.run_outbox_worker(ob_stop_rx).await });
+
+        let me_or = self.clone();
+        handle.spawn(async move { me_or.run_origin_switch_watcher(origin_rx, or_stop_rx).await });
 
         self.outbox_notify.notify_one();
     }
@@ -347,6 +377,74 @@ impl AstraSessionEngine {
             let _ = tx.send(());
         }
         self.ram_e2ee_outbox.lock().clear();
+    }
+
+    /// Updates transport state + SQLite metadata and immediately restarts `RealtimeClient` onto `res.origin`.
+    pub fn apply_mirror_switch(&self, res: &MirrorDiscoveryResult, emit_ui_event: bool) {
+        self.http.apply_discovered_mirror(res);
+        let label = if res.route_16k_capped {
+            "16 KB Anti-TSPU (Slice + Polling)".to_string()
+        } else {
+            "Direct Alt-TLS".to_string()
+        };
+        {
+            let mut st = self.state.write();
+            reduce(
+                &mut st,
+                CoreAction::UpdateTransportStatus {
+                    origin: res.origin.clone(),
+                    route_16k_capped: res.route_16k_capped,
+                    label,
+                },
+            );
+        }
+        let _ = self
+            .store
+            .set_meta(META_KEY_ACTIVE_ORIGIN, res.origin.trim_end_matches('/'));
+        let _ = self.store.set_meta(
+            META_KEY_ROUTE_16K_CAPPED,
+            if res.route_16k_capped { "1" } else { "0" },
+        );
+
+        if self.running.load(Ordering::Acquire)
+            && let Some(handle) = self
+                .rt_handle
+                .lock()
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok())
+        {
+            self.realtime.start_on(&handle);
+            let eng = self.clone();
+            handle.spawn(async move {
+                let _ = eng.sync_delta_now().await;
+                eng.outbox_notify.notify_one();
+            });
+        }
+        if emit_ui_event {
+            let _ = self.ui_tx.send(SessionUiEvent::MirrorSwitched(res.clone()));
+        }
+        self.notify_ui();
+    }
+
+    async fn run_origin_switch_watcher(
+        self,
+        mut rx: broadcast::Receiver<MirrorDiscoveryResult>,
+        mut stop_rx: oneshot::Receiver<()>,
+    ) {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(res) => {
+                            self.apply_mirror_switch(&res, true);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
     }
 
     /// Selects a channel, resets unreads, sends read receipt + presence, and refreshes latest page from server.
@@ -1837,9 +1935,32 @@ impl AstraSessionEngine {
                 .collect();
         }
         let server_ts = payload.server_time;
-        let effs = {
+        let (effs, notices) = {
             let mut st = self.state.write();
-            reduce(&mut st, CoreAction::ApplyBackgroundSync(payload))
+            let brand_new_msgs: Vec<NexusMessage> = payload
+                .messages
+                .iter()
+                .filter(|msg| !message_exists_in_state(&st, msg))
+                .cloned()
+                .collect();
+            let effs = reduce(&mut st, CoreAction::ApplyBackgroundSync(payload));
+            let notices: Vec<IncomingMessageNotice> = brand_new_msgs
+                .into_iter()
+                .filter_map(|msg| {
+                    let canon = canonicalize_channel_id(&msg.channel_id);
+                    let own_read_ts = st
+                        .current_user_id
+                        .as_deref()
+                        .and_then(|me| {
+                            st.read_receipts
+                                .get(&canon)
+                                .and_then(|map| map.get(me).copied())
+                        })
+                        .unwrap_or(0);
+                    build_incoming_message_notice(&st, &msg, own_read_ts)
+                })
+                .collect();
+            (effs, notices)
         };
         if server_ts > 0 {
             let _ = self
@@ -1847,8 +1968,34 @@ impl AstraSessionEngine {
                 .set_meta(META_KEY_LAST_SYNC_MS, &server_ts.to_string());
         }
         self.apply_effects(effs).await;
+        let skip = notices.len().saturating_sub(3);
+        for (idx, notice) in notices.into_iter().enumerate() {
+            if self.mark_message_notified(&notice.message_id) && idx >= skip {
+                let _ = self
+                    .ui_tx
+                    .send(SessionUiEvent::IncomingMessageNotification(Box::new(
+                        notice,
+                    )));
+            }
+        }
         self.notify_ui();
         Ok(count)
+    }
+
+    fn mark_message_notified(&self, message_id: &str) -> bool {
+        let clean = message_id.trim();
+        if clean.is_empty() || clean.starts_with("tmp_") {
+            return false;
+        }
+        let mut guard = self.notified_message_ids.lock();
+        if guard.iter().any(|existing| existing == clean) {
+            return false;
+        }
+        if guard.len() >= 512 {
+            guard.pop_front();
+        }
+        guard.push_back(clean.to_string());
+        true
     }
 
     // --- Voice Channels & DM Call Signaling (100% compatible with server.js & LiveKit SFU) ---
@@ -2147,6 +2294,8 @@ impl AstraSessionEngine {
         mut stop_rx: oneshot::Receiver<()>,
     ) {
         let mut has_connected_once = false;
+        let mut consecutive_rt_drops = 0usize;
+        let mut last_rt_origin = self.http.active_origin();
 
         loop {
             tokio::select! {
@@ -2154,8 +2303,15 @@ impl AstraSessionEngine {
                 notif = rx.recv() => {
                     match notif {
                         Ok(RealtimeNotification::StatusChanged(status)) => {
+                            let cur_origin = self.http.active_origin();
+                            if !cur_origin.eq_ignore_ascii_case(&last_rt_origin) {
+                                last_rt_origin = cur_origin.clone();
+                                consecutive_rt_drops = 0;
+                            }
                             match status {
                                 RealtimeStatus::Connected { transport, .. } => {
+                                    consecutive_rt_drops = 0;
+                                    self.http.record_origin_success(&cur_origin);
                                     let is_reconnect = has_connected_once;
                                     has_connected_once = true;
                                     {
@@ -2182,13 +2338,31 @@ impl AstraSessionEngine {
                                     self.notify_ui();
                                 }
                                 RealtimeStatus::Reconnecting { reason } => {
-                                    let mut st = self.state.write();
-                                    reduce(&mut st, CoreAction::SetRealtimeConnection {
-                                        connected: false,
-                                        transport: format!("reconnecting ({reason})"),
-                                    });
-                                    drop(st);
+                                    {
+                                        let mut st = self.state.write();
+                                        reduce(&mut st, CoreAction::SetRealtimeConnection {
+                                            connected: false,
+                                            transport: format!("reconnecting ({reason})"),
+                                        });
+                                    }
                                     self.notify_ui();
+
+                                    consecutive_rt_drops += 1;
+                                    let http_count = self.http.record_origin_failure(&cur_origin);
+                                    if consecutive_rt_drops >= 3 || http_count >= 3 {
+                                        consecutive_rt_drops = 0;
+                                        if let Some(handle) = self
+                                            .rt_handle
+                                            .lock()
+                                            .clone()
+                                            .or_else(|| tokio::runtime::Handle::try_current().ok())
+                                        {
+                                            let http_c = self.http.clone();
+                                            handle.spawn(async move {
+                                                let _ = http_c.try_auto_failover().await;
+                                            });
+                                        }
+                                    }
                                 }
                                 RealtimeStatus::Disconnected => {
                                     let mut st = self.state.write();
@@ -2286,11 +2460,38 @@ impl AstraSessionEngine {
                         let st = self.state.read();
                         decrypt_with_state_keys(&self.e2ee, &st, &norm)
                     };
-                    let effs = {
+                    let canon = canonicalize_channel_id(&dec.channel_id);
+                    let msg_for_notice = dec.clone();
+                    let (effs, notice_opt) = {
                         let mut st = self.state.write();
-                        reduce(&mut st, CoreAction::ReceiveMessage(dec))
+                        let already_exists = message_exists_in_state(&st, &msg_for_notice);
+                        let own_read_ts = st
+                            .current_user_id
+                            .as_deref()
+                            .and_then(|me| {
+                                st.read_receipts
+                                    .get(&canon)
+                                    .and_then(|map| map.get(me).copied())
+                            })
+                            .unwrap_or(0);
+                        let effs = reduce(&mut st, CoreAction::ReceiveMessage(dec));
+                        let notice = if !already_exists {
+                            build_incoming_message_notice(&st, &msg_for_notice, own_read_ts)
+                        } else {
+                            None
+                        };
+                        (effs, notice)
                     };
                     self.apply_effects(effs).await;
+                    if let Some(notice) = notice_opt
+                        && self.mark_message_notified(&notice.message_id)
+                    {
+                        let _ =
+                            self.ui_tx
+                                .send(SessionUiEvent::IncomingMessageNotification(Box::new(
+                                    notice,
+                                )));
+                    }
                     self.notify_ui();
                 }
             }
@@ -3828,6 +4029,171 @@ fn decrypt_with_state_keys(
         .and_then(|u| u.e2ee_public_key.as_deref());
     e2ee.decrypt_message_if_needed(msg, me_id, peer_pub)
         .unwrap_or_else(|_| msg.clone())
+}
+
+fn message_exists_in_state(state: &AppState, msg: &NexusMessage) -> bool {
+    let canon = canonicalize_channel_id(&msg.channel_id);
+    state.messages_by_channel.get(&canon).is_some_and(|list| {
+        list.iter().any(|m| {
+            m.id == msg.id
+                || msg
+                    .client_temp_id
+                    .as_deref()
+                    .is_some_and(|tid| m.id == tid || m.client_temp_id.as_deref() == Some(tid))
+        })
+    })
+}
+
+fn classify_attachment_hint(msg: &NexusMessage) -> Option<String> {
+    let first_att = msg
+        .attachment
+        .as_ref()
+        .or_else(|| msg.attachments.as_ref().and_then(|v| v.first()))?;
+    let meta = msg.e2ee_att_meta.as_ref().and_then(|v| v.first());
+    let name_lower = meta
+        .map(|m| m.name.as_str())
+        .or(first_att.file_name.as_deref())
+        .unwrap_or(first_att.url.as_str())
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let url_lower = first_att
+        .url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&first_att.url)
+        .to_ascii_lowercase();
+    let mime_lower = meta
+        .map(|m| m.mime.as_str())
+        .or(first_att.file_type.as_deref())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    if name_lower.contains("sticker_") || url_lower.contains("/uploads/stickers/") {
+        return Some("🖼️ Стикер".to_string());
+    }
+    if name_lower.contains("videonote_") || url_lower.contains("videonote_") {
+        return Some("📹 Видеокружок".to_string());
+    }
+    if name_lower.contains("voice_")
+        || url_lower.contains("voice_")
+        || mime_lower.starts_with("audio/")
+        || [".m4a", ".mp3", ".ogg", ".wav", ".aac", ".opus"]
+            .iter()
+            .any(|ext| name_lower.ends_with(ext))
+    {
+        return Some("🎤 Голосовое сообщение".to_string());
+    }
+    if mime_lower.starts_with("video/")
+        || [".mp4", ".webm", ".mov", ".mkv"]
+            .iter()
+            .any(|ext| name_lower.ends_with(ext) || url_lower.ends_with(ext))
+    {
+        return Some("🎬 Видео".to_string());
+    }
+    if mime_lower.starts_with("image/")
+        || [".png", ".jpg", ".jpeg", ".webp", ".gif"]
+            .iter()
+            .any(|ext| name_lower.ends_with(ext) || url_lower.ends_with(ext))
+    {
+        return Some("🖼️ Изображение".to_string());
+    }
+    Some("📎 Вложение".to_string())
+}
+
+fn build_incoming_message_notice(
+    state: &AppState,
+    msg: &NexusMessage,
+    own_read_ts: i64,
+) -> Option<IncomingMessageNotice> {
+    let clean_id = msg.id.trim();
+    if clean_id.is_empty() || clean_id.starts_with("tmp_") {
+        return None;
+    }
+    if msg.silent.unwrap_or(false) {
+        return None;
+    }
+    if state.current_user_id.as_deref() == Some(msg.user_id.as_str()) {
+        return None;
+    }
+    let canon = canonicalize_channel_id(&msg.channel_id);
+    if canon.is_empty() || state.is_channel_muted(&canon) {
+        return None;
+    }
+    if own_read_ts > 0 && msg.timestamp > 0 && msg.timestamp <= own_read_ts {
+        return None;
+    }
+
+    let sender_name = if !msg.display_name.trim().is_empty() {
+        msg.display_name.trim().to_string()
+    } else if let Some(u) = state.users.get(&msg.user_id) {
+        u.effective_display_name().to_string()
+    } else if let Some(ref uname) = msg.username
+        && !uname.trim().is_empty()
+    {
+        uname.trim().to_string()
+    } else {
+        "Пользователь".to_string()
+    };
+
+    let is_dm = canon.starts_with("dm:");
+    let channel_name = if is_dm {
+        state
+            .dm_peer_for_channel(&canon)
+            .map(|u| u.effective_display_name().to_string())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| sender_name.clone())
+    } else {
+        state
+            .channels
+            .iter()
+            .find(|c| c.id == canon)
+            .map(|c| c.name.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| canon.clone())
+    };
+
+    let is_e2ee = msg.is_e2ee();
+    let is_view_once = msg.is_view_once();
+    let preview_text = if is_view_once {
+        None
+    } else if is_e2ee {
+        msg.decrypted_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    } else {
+        let raw = msg.display_text().trim();
+        if raw.is_empty() {
+            None
+        } else {
+            Some(raw.to_string())
+        }
+    };
+    let attachment_hint = if is_view_once {
+        None
+    } else {
+        classify_attachment_hint(msg)
+    };
+
+    Some(IncomingMessageNotice {
+        message_id: clean_id.to_string(),
+        channel_id: canon,
+        channel_name,
+        is_dm,
+        sender_name,
+        preview_text,
+        is_e2ee,
+        is_view_once,
+        attachment_hint,
+        hide_preview_from_account: state.hide_notification_preview,
+    })
 }
 
 fn extract_upload_rel_path(raw_url: &str) -> CoreResult<String> {
@@ -7070,5 +7436,295 @@ mod tests {
                 .unwrap()
                 .closed
         );
+    }
+
+    #[tokio::test]
+    async fn incoming_message_notice_emits_for_unmuted_skips_muted_self_and_duplicates_and_redacts_e2ee()
+     {
+        let origin = spawn_session_mock(|_method, _path, _body| async move {
+            (200, vec![], br#"{"ok":true}"#.to_vec())
+        })
+        .await;
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_toast".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let me = NexusUser {
+            id: "usr_me".into(),
+            username: "me".into(),
+            display_name: "Me".into(),
+            muted_channel_ids: vec!["muted_ch".into()],
+            hide_notification_preview: Some(false),
+            ..Default::default()
+        };
+        let bob = NexusUser {
+            id: "usr_bob".into(),
+            username: "bob".into(),
+            display_name: "Борис".into(),
+            ..Default::default()
+        };
+        let engine = AstraSessionEngine::from_bootstrap(
+            http,
+            store,
+            BootstrapBundle {
+                token: "tok_toast".into(),
+                user: me.clone(),
+                e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me),
+                    channels: vec![
+                        NexusChannel {
+                            id: "general".into(),
+                            name: "общий".into(),
+                            kind: "text".into(),
+                            ..Default::default()
+                        },
+                        NexusChannel {
+                            id: "muted_ch".into(),
+                            name: "тихий".into(),
+                            kind: "text".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    users: vec![bob],
+                    ..Default::default()
+                },
+                contacts: vec![],
+                offline_cached: false,
+            },
+        );
+        let mut rx = engine.subscribe_ui();
+
+        // 1. Own message must NOT emit a notification
+        engine
+            .handle_server_event(ServerEvent::ChatMessage(json!({
+                "id": "m_self",
+                "channelId": "general",
+                "userId": "usr_me",
+                "text": "сам себе",
+                "timestamp": 1000
+            })))
+            .await;
+
+        // 2. Muted channel message must NOT emit a notification
+        engine
+            .handle_server_event(ServerEvent::ChatMessage(json!({
+                "id": "m_muted",
+                "channelId": "muted_ch",
+                "userId": "usr_bob",
+                "text": "не беспокоить",
+                "timestamp": 1100
+            })))
+            .await;
+
+        // 3. Plain incoming message from Bob DOES emit a notification
+        engine
+            .handle_server_event(ServerEvent::ChatMessage(json!({
+                "id": "m_bob_1",
+                "channelId": "general",
+                "userId": "usr_bob",
+                "text": "Привет всем!",
+                "timestamp": 1200
+            })))
+            .await;
+
+        // 4. Duplicate of m_bob_1 must NOT emit twice
+        engine
+            .handle_server_event(ServerEvent::ChatMessage(json!({
+                "id": "m_bob_1",
+                "channelId": "general",
+                "userId": "usr_bob",
+                "text": "Привет всем!",
+                "timestamp": 1200
+            })))
+            .await;
+
+        // 5. Undecryptable E2EE DM must emit WITHOUT leaking ciphertext in preview_text
+        engine
+            .handle_server_event(ServerEvent::ChatMessage(json!({
+                "id": "m_bob_e2ee",
+                "channelId": "dm:usr_me_usr_bob",
+                "userId": "usr_bob",
+                "text": "RAW_CIPHER_DO_NOT_LEAK",
+                "e2ee": { "alg": "P256-AES256GCM", "iv": "AAAA", "ct": "BBBB" },
+                "timestamp": 1300
+            })))
+            .await;
+
+        let mut notices = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let SessionUiEvent::IncomingMessageNotification(n) = ev {
+                notices.push(*n);
+            }
+        }
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[0].message_id, "m_bob_1");
+        assert_eq!(notices[0].sender_name, "Борис");
+        assert_eq!(notices[0].channel_name, "общий");
+        assert_eq!(notices[0].preview_text.as_deref(), Some("Привет всем!"));
+        assert_eq!(notices[1].message_id, "m_bob_e2ee");
+        assert!(notices[1].is_e2ee);
+        assert!(notices[1].is_dm);
+        assert_eq!(notices[1].preview_text, None);
+    }
+
+    #[tokio::test]
+    async fn auto_failover_updates_session_origin_persists_meta_and_restarts_realtime_client() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mirror_a = spawn_session_mock(|_method, _path, _body| async move {
+            (
+                503,
+                vec![("Content-Type".into(), "application/json".into())],
+                br#"{"error":"mirror A down"}"#.to_vec(),
+            )
+        })
+        .await;
+
+        let b_polling_hits = Arc::new(AtomicUsize::new(0));
+        let b_hits_srv = b_polling_hits.clone();
+        let pad = "p".repeat(18_500);
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let mirror_b = format!("http://{addr_b}");
+        let srv_b = tokio::spawn(async move {
+            let sid = "sid_failover_b";
+            while let Ok((mut sock, _)) = listener_b.accept().await {
+                let hits = b_hits_srv.clone();
+                let pad_c = pad.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let hdr_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let first_line = hdr_str.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let (status, body) = if path.starts_with("/api/ping") {
+                        let body = if path.contains("probe=18k") {
+                            json!({ "ok": true, "serverName": "B", "pad": pad_c })
+                        } else {
+                            json!({ "ok": true, "serverName": "B" })
+                        };
+                        (200, serde_json::to_vec(&body).unwrap())
+                    } else if path.starts_with("/api/background/sync") {
+                        (
+                            200,
+                            serde_json::to_vec(&json!({ "serverTime": 5000, "messages": [] }))
+                                .unwrap(),
+                        )
+                    } else if path.starts_with("/socket.io/") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if method == "GET" && !path.contains("sid=") {
+                            let open = format!(
+                                "0{{\"sid\":\"{sid}\",\"upgrades\":[],\"pingInterval\":25000,\"pingTimeout\":20000}}"
+                            );
+                            (200, open.into_bytes())
+                        } else if method == "POST" {
+                            (200, b"ok".to_vec())
+                        } else {
+                            (200, b"40{\"sid\":\"ns_b\"}".to_vec())
+                        }
+                    } else {
+                        (200, br#"{"ok":true}"#.to_vec())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let http = AstraHttpClient::new(&mirror_a).unwrap();
+        http.set_bearer_token(Some("tok_fo".into()));
+        http.set_route_16k_capped(true);
+        http.set_failover_threshold(3);
+        http.set_failover_cooldown(Duration::ZERO);
+        http.set_failover_candidates_override(Some(vec![
+            crate::net::MirrorCandidate {
+                origin: mirror_a.clone(),
+                stagger_ms: 0,
+            },
+            crate::net::MirrorCandidate {
+                origin: mirror_b.clone(),
+                stagger_ms: 0,
+            },
+        ]));
+
+        let store = LocalStore::open_in_memory().unwrap();
+        let me = NexusUser {
+            id: "usr_fo".into(),
+            username: "fo".into(),
+            display_name: "Failover".into(),
+            ..Default::default()
+        };
+        let engine = AstraSessionEngine::from_bootstrap(
+            http.clone(),
+            store.clone(),
+            BootstrapBundle {
+                token: "tok_fo".into(),
+                user: me.clone(),
+                e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me),
+                    ..Default::default()
+                },
+                contacts: vec![],
+                offline_cached: false,
+            },
+        );
+        let mut rx = engine.subscribe_ui();
+        engine.start_on(&tokio::runtime::Handle::current());
+
+        // Trigger 3 consecutive 503 failures against Mirror A via sync_delta_now
+        for _ in 0..3 {
+            assert!(engine.sync_delta_now().await.is_err());
+        }
+
+        let switched = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                match rx.recv().await {
+                    Ok(SessionUiEvent::MirrorSwitched(res)) => break res,
+                    Ok(_) => continue,
+                    Err(e) => panic!("ui channel error: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("MirrorSwitched event must fire");
+
+        assert_eq!(switched.origin, mirror_b);
+        assert_eq!(engine.snapshot_state().active_origin, mirror_b);
+        assert_eq!(
+            store.get_meta(META_KEY_ACTIVE_ORIGIN).unwrap().as_deref(),
+            Some(mirror_b.as_str())
+        );
+
+        // Wait briefly for restarted RealtimeClient to hit Mirror B's /socket.io endpoint
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while b_polling_hits.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            b_polling_hits.load(Ordering::Acquire) > 0,
+            "restarted RealtimeClient must connect to newly selected Mirror B"
+        );
+
+        engine.stop();
+        srv_b.abort();
     }
 }

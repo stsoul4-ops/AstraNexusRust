@@ -5,9 +5,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowW, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
-    SetForegroundWindow, ShowWindow,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowW, GetForegroundWindow,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
 };
 
 use crate::window_title_matches_existing_instance;
@@ -161,6 +161,23 @@ pub fn acquire_or_focus_existing(
             Ok(None)
         }
     }
+}
+
+/// Returns `true` when the active foreground OS window belongs to the current process,
+/// is visible, and is not minimized (`IsIconic == 0`).
+pub fn is_current_process_window_foreground_and_visible() -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.is_null() {
+        return false;
+    }
+    if unsafe { IsWindowVisible(fg) } == 0 || unsafe { IsIconic(fg) } != 0 {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(fg, &mut pid);
+    }
+    pid != 0 && pid == unsafe { GetCurrentProcessId() }
 }
 
 #[cfg(test)]

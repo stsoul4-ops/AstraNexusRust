@@ -109,6 +109,11 @@ pub trait DesktopPlatformHooks: Send + Sync {
         };
         self.show_desktop_notification(caller_name, label);
     }
+
+    /// Returns `Some(true)` when this app's window is actively focused, visible, and not minimized.
+    fn is_app_window_focused(&self) -> Option<bool> {
+        None
+    }
 }
 
 pub fn create_platform_hooks() -> Arc<dyn DesktopPlatformHooks> {

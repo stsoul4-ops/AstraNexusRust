@@ -17,6 +17,7 @@ use astra_core::models::{
     TwoFactorSetupPayload, TwoFactorStatus,
 };
 use astra_core::net::MirrorDiscoveryResult;
+use astra_core::session::IncomingMessageNotice;
 use astra_core::updater::{UpdateCheckOutcome, UpdateDownloadProgress, VerifiedUpdateFile};
 
 use crate::platform::PlatformEvent;
@@ -60,6 +61,8 @@ pub enum DesktopCoreEvent {
     QrBootstrapFinished(Result<Box<BootstrapBundle>, String>),
     EngineStateChanged,
     SessionRevoked(String),
+    IncomingMessageToast(Box<IncomingMessageNotice>),
+    MirrorSwitched(MirrorDiscoveryResult),
     AttachmentPicked(Option<Result<PickedAttachmentFile, String>>),
     AttachmentUploadFinished(Result<(), String>),
     ImagePreviewReady {

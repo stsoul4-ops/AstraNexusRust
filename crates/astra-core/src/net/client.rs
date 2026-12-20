@@ -1,11 +1,13 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use reqwest::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 
 use crate::config::{
     DEFAULT_USER_AGENT, HEADER_ASTRA_SLICE, is_loopback_host, is_port_443_or_cloudflare_url,
@@ -307,6 +309,13 @@ pub struct AstraHttpClient {
     state: Arc<RwLock<TransportState>>,
     timeout: Duration,
     force_no_proxy: bool,
+    consecutive_failures: Arc<AtomicUsize>,
+    failover_threshold: Arc<AtomicUsize>,
+    failover_cooldown: Arc<RwLock<Duration>>,
+    failover_lock: Arc<tokio::sync::Mutex<()>>,
+    last_failover_attempt: Arc<Mutex<Option<Instant>>>,
+    failover_candidates_override: Arc<RwLock<Option<Vec<MirrorCandidate>>>>,
+    origin_changed_tx: broadcast::Sender<MirrorDiscoveryResult>,
 }
 
 impl AstraHttpClient {
@@ -365,6 +374,7 @@ impl AstraHttpClient {
         .build()?;
 
         let capped = is_port_443_or_cloudflare_url(&origin);
+        let (origin_changed_tx, _) = broadcast::channel(16);
         Ok(Self {
             pooled: Arc::new(RwLock::new(pooled)),
             ephemeral,
@@ -378,6 +388,13 @@ impl AstraHttpClient {
             })),
             timeout: Duration::from_secs(18),
             force_no_proxy,
+            consecutive_failures: Arc::new(AtomicUsize::new(0)),
+            failover_threshold: Arc::new(AtomicUsize::new(3)),
+            failover_cooldown: Arc::new(RwLock::new(Duration::from_secs(15))),
+            failover_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_failover_attempt: Arc::new(Mutex::new(None)),
+            failover_candidates_override: Arc::new(RwLock::new(None)),
+            origin_changed_tx,
         })
     }
 
@@ -442,6 +459,77 @@ impl AstraHttpClient {
         st.active_origin = clean;
     }
 
+    pub fn subscribe_origin_changes(&self) -> broadcast::Receiver<MirrorDiscoveryResult> {
+        self.origin_changed_tx.subscribe()
+    }
+
+    pub fn consecutive_origin_failures(&self) -> usize {
+        self.consecutive_failures.load(Ordering::Acquire)
+    }
+
+    pub fn set_failover_candidates_override(&self, candidates: Option<Vec<MirrorCandidate>>) {
+        *self.failover_candidates_override.write() = candidates;
+    }
+
+    pub fn set_failover_cooldown(&self, cooldown: Duration) {
+        *self.failover_cooldown.write() = cooldown;
+    }
+
+    pub fn set_failover_threshold(&self, threshold: usize) {
+        self.failover_threshold
+            .store(threshold.max(1), Ordering::Release);
+    }
+
+    pub fn apply_discovered_mirror(&self, res: &MirrorDiscoveryResult) {
+        let clean_origin = res.origin.trim_end_matches('/').to_string();
+        let origin_changed = {
+            let mut st = self.state.write();
+            let changed = !st.active_origin.eq_ignore_ascii_case(&clean_origin);
+            st.active_origin = clean_origin.clone();
+            st.route_16k_capped = res.route_16k_capped;
+            st.mirror_discovered = true;
+            if let Some(ref tun) = res.fallback_tunnel
+                && is_trusted_fallback_tunnel_origin(tun)
+            {
+                st.dynamic_tunnel_origin = Some(tun.trim_end_matches('/').to_string());
+            }
+            changed
+        };
+        if origin_changed
+            && let Ok(fresh_pooled) = Self::build_pooled_client(
+                self.dns_resolver.clone(),
+                self.force_no_proxy || is_loopback_origin_url(&clean_origin),
+            )
+        {
+            *self.pooled.write() = fresh_pooled;
+        }
+        self.consecutive_failures.store(0, Ordering::Release);
+    }
+
+    pub fn record_origin_success(&self, ok_origin: &str) {
+        if self
+            .state
+            .read()
+            .active_origin
+            .eq_ignore_ascii_case(ok_origin.trim_end_matches('/'))
+        {
+            self.consecutive_failures.store(0, Ordering::Release);
+        }
+    }
+
+    pub fn record_origin_failure(&self, failed_origin: &str) -> usize {
+        if self
+            .state
+            .read()
+            .active_origin
+            .eq_ignore_ascii_case(failed_origin.trim_end_matches('/'))
+        {
+            self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            self.consecutive_failures.load(Ordering::Acquire)
+        }
+    }
+
     pub fn bearer_token(&self) -> Option<String> {
         self.state.read().bearer_token.clone()
     }
@@ -469,31 +557,124 @@ impl AstraHttpClient {
         &self,
         custom_candidates: Option<&[MirrorCandidate]>,
     ) -> CoreResult<MirrorDiscoveryResult> {
+        // Adaptive timeouts tolerant of high-RTT cellular & VPN links (6.5s Stage 1, 8.5s Stage 2).
+        self.discover_and_select_mirror_with_timeouts(
+            custom_candidates,
+            Duration::from_millis(6_500),
+            Duration::from_millis(8_500),
+        )
+        .await
+    }
+
+    /// Fast startup mirror discovery (~4.2s worst-case across Stage 1 + Stage 2) so offline
+    /// startup enters cached workspace promptly without waiting 15+ seconds on the splash screen.
+    pub async fn discover_and_select_mirror_fast(
+        &self,
+        custom_candidates: Option<&[MirrorCandidate]>,
+    ) -> CoreResult<MirrorDiscoveryResult> {
+        self.discover_and_select_mirror_with_timeouts(
+            custom_candidates,
+            Duration::from_millis(2_200),
+            Duration::from_millis(2_000),
+        )
+        .await
+    }
+
+    pub async fn discover_and_select_mirror_with_timeouts(
+        &self,
+        custom_candidates: Option<&[MirrorCandidate]>,
+        stage1_timeout: Duration,
+        stage2_timeout: Duration,
+    ) -> CoreResult<MirrorDiscoveryResult> {
         let dynamic = self.state.read().dynamic_tunnel_origin.clone();
         let default_list = default_mirror_candidates(dynamic.as_deref());
         let list = custom_candidates.unwrap_or(&default_list);
 
-        // Adaptive timeouts tolerant of high-RTT cellular & VPN links (6.5s Stage 1, 8.5s Stage 2).
-        let res = discover_best_mirror(
-            &self.ephemeral,
-            list,
-            Duration::from_millis(6_500),
-            Duration::from_millis(8_500),
-        )
-        .await?;
+        let res =
+            discover_best_mirror(&self.ephemeral, list, stage1_timeout, stage2_timeout).await?;
+        self.apply_discovered_mirror(&res);
+        Ok(res)
+    }
 
+    /// Automatically switches to another live mirror after repeated active-origin network/5xx
+    /// failures, serialized by `failover_lock` + cooldown and guarded against unconfigured
+    /// loopback tests.
+    pub async fn try_auto_failover(&self) -> CoreResult<Option<MirrorDiscoveryResult>> {
+        let override_list = self.failover_candidates_override.read().clone();
+        if self.force_no_proxy && override_list.is_none() {
+            return Ok(None);
+        }
+
+        let _guard = self.failover_lock.lock().await;
+        let threshold = self.failover_threshold.load(Ordering::Acquire).max(1);
+        if self.consecutive_failures.load(Ordering::Acquire) < threshold {
+            return Ok(None);
+        }
+
+        let cooldown = *self.failover_cooldown.read();
+        if !cooldown.is_zero()
+            && self
+                .last_failover_attempt
+                .lock()
+                .is_some_and(|t| t.elapsed() < cooldown)
         {
-            let mut st = self.state.write();
-            st.active_origin = res.origin.clone();
-            st.route_16k_capped = res.route_16k_capped;
-            st.mirror_discovered = true;
-            if let Some(ref tun) = res.fallback_tunnel
-                && is_trusted_fallback_tunnel_origin(tun)
-            {
-                st.dynamic_tunnel_origin = Some(tun.trim_end_matches('/').to_string());
+            return Ok(None);
+        }
+        *self.last_failover_attempt.lock() = Some(Instant::now());
+
+        let (failed_origin, dynamic) = {
+            let st = self.state.read();
+            (st.active_origin.clone(), st.dynamic_tunnel_origin.clone())
+        };
+        let mut other_candidates: Vec<MirrorCandidate> = override_list
+            .unwrap_or_else(|| default_mirror_candidates(dynamic.as_deref()))
+            .into_iter()
+            .filter(|c| {
+                !c.origin
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(&failed_origin)
+            })
+            .collect();
+        if other_candidates.is_empty() {
+            return Ok(None);
+        }
+        if let Some(min_stagger) = other_candidates.iter().map(|c| c.stagger_ms).min()
+            && min_stagger > 0
+        {
+            for cand in &mut other_candidates {
+                cand.stagger_ms = cand.stagger_ms.saturating_sub(min_stagger);
             }
         }
-        Ok(res)
+
+        match discover_best_mirror(
+            &self.ephemeral,
+            &other_candidates,
+            Duration::from_millis(3_000),
+            Duration::from_millis(3_000),
+        )
+        .await
+        {
+            Ok(res) => {
+                tracing::info!(
+                    from_origin = %failed_origin,
+                    to_origin = %res.origin,
+                    latency_ms = res.latency_ms,
+                    route_16k_capped = res.route_16k_capped,
+                    "Auto mirror failover switched active origin"
+                );
+                self.apply_discovered_mirror(&res);
+                let _ = self.origin_changed_tx.send(res.clone());
+                Ok(Some(res))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    %failed_origin,
+                    "Auto mirror failover found no healthy alternative mirror"
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Runs the 2-stage `?probe=18k` -> `/api/ping` mirror race while prioritizing an optional
@@ -546,6 +727,20 @@ impl AstraHttpClient {
         include_auth: bool,
         extra_headers: &[(String, String)],
     ) -> CoreResult<RawHttpResponse> {
+        self.request_raw_with_timeout(method, path, body_json, include_auth, extra_headers, None)
+            .await
+    }
+
+    async fn request_raw_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        body_json: Option<&str>,
+        include_auth: bool,
+        extra_headers: &[(String, String)],
+        timeout_override: Option<Duration>,
+    ) -> CoreResult<RawHttpResponse> {
+        let effective_timeout = timeout_override.unwrap_or(self.timeout);
         let (state_origin, token, state_capped) = {
             let st = self.state.read();
             (
@@ -554,15 +749,17 @@ impl AstraHttpClient {
                 st.route_16k_capped,
             )
         };
-        let (url, effective_origin, use_anti_tspu) =
+        let (url, effective_origin, use_anti_tspu, is_active_origin_req) =
             if path.starts_with("http://") || path.starts_with("https://") {
                 let target_origin = url::Url::parse(path)
                     .ok()
                     .map(|u| u.origin().ascii_serialization())
                     .filter(|o| o != "null")
                     .unwrap_or_else(|| state_origin.clone());
-                let capped = state_capped || is_port_443_or_cloudflare_url(&target_origin);
-                (path.to_string(), target_origin, capped)
+                let matches_active = target_origin.eq_ignore_ascii_case(&state_origin);
+                let capped = (matches_active && state_capped)
+                    || is_port_443_or_cloudflare_url(&target_origin);
+                (path.to_string(), target_origin, capped, matches_active)
             } else {
                 let rel = if path.starts_with('/') {
                     path.to_string()
@@ -570,7 +767,12 @@ impl AstraHttpClient {
                     format!("/{path}")
                 };
                 let capped = state_capped || is_port_443_or_cloudflare_url(&state_origin);
-                (format!("{state_origin}{rel}"), state_origin, capped)
+                (
+                    format!("{state_origin}{rel}"),
+                    state_origin.clone(),
+                    capped,
+                    true,
+                )
             };
 
         let extra_bearer = extra_headers.iter().find_map(|(k, v)| {
@@ -601,7 +803,7 @@ impl AstraHttpClient {
             self.pooled_client()
         };
 
-        let mut req = client.request(method, &url).timeout(self.timeout);
+        let mut req = client.request(method, &url).timeout(effective_timeout);
         if include_auth
             && let Some(ref tok) = token
             && !tok.trim().is_empty()
@@ -624,49 +826,79 @@ impl AstraHttpClient {
                 .body(body.to_string());
         }
 
-        let resp = req.send().await?;
-        let status = resp.status().as_u16();
-        let retry_after = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let bytes = resp.bytes().await?.to_vec();
-        if (200..300).contains(&status)
-            && let Some(envelope) = try_parse_sliced_envelope(&bytes)
-        {
-            let reassembled = reassemble_sliced_response(
-                &self.ephemeral,
-                &effective_origin,
-                slice_bearer,
-                envelope,
-                self.timeout,
-            )
-            .await?;
-            return Ok(RawHttpResponse {
+        let outcome: CoreResult<RawHttpResponse> = async {
+            let resp = req.send().await?;
+            let status = resp.status().as_u16();
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let bytes = resp.bytes().await?.to_vec();
+            if (200..300).contains(&status)
+                && let Some(envelope) = try_parse_sliced_envelope(&bytes)
+            {
+                let reassembled = reassemble_sliced_response(
+                    &self.ephemeral,
+                    &effective_origin,
+                    slice_bearer,
+                    envelope,
+                    effective_timeout,
+                )
+                .await?;
+                return Ok(RawHttpResponse {
+                    status,
+                    bytes: reassembled,
+                    active_origin: effective_origin,
+                    via_slice: true,
+                    retry_after,
+                    content_type,
+                });
+            }
+            Ok(RawHttpResponse {
                 status,
-                bytes: reassembled,
+                bytes,
                 active_origin: effective_origin,
-                via_slice: true,
+                via_slice: false,
                 retry_after,
                 content_type,
-            });
+            })
         }
-        Ok(RawHttpResponse {
-            status,
-            bytes,
-            active_origin: effective_origin,
-            via_slice: false,
-            retry_after,
-            content_type,
-        })
+        .await;
+
+        if is_active_origin_req {
+            let failed = match &outcome {
+                Ok(raw) => raw.status >= 500,
+                Err(_) => true,
+            };
+            if failed {
+                let count = self.record_origin_failure(&state_origin);
+                let threshold = self.failover_threshold.load(Ordering::Acquire).max(1);
+                if count >= threshold
+                    && (!self.force_no_proxy || self.failover_candidates_override.read().is_some())
+                    && let Ok(guard) = self.failover_lock.try_lock()
+                {
+                    drop(guard);
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let cli = self.clone();
+                        handle.spawn(async move {
+                            let _ = cli.try_auto_failover().await;
+                        });
+                    }
+                }
+            } else {
+                self.record_origin_success(&state_origin);
+            }
+        }
+
+        outcome
     }
 
     /// Sends a JSON API request with automatic Anti-TSPU slicing (`X-Astra-Slice: 1` -> 4-worker `/api/slice`).
@@ -701,12 +933,30 @@ impl AstraHttpClient {
         path: &str,
         body: Option<&B>,
     ) -> CoreResult<Vec<u8>> {
+        self.request_bytes_with_timeout(method, path, body, None)
+            .await
+    }
+
+    async fn request_bytes_with_timeout<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        timeout_override: Option<Duration>,
+    ) -> CoreResult<Vec<u8>> {
         let body_json = match body {
             Some(b) => Some(serde_json::to_string(b)?),
             None => None,
         };
         let raw = self
-            .request_raw(method, path, body_json.as_deref(), true, &[])
+            .request_raw_with_timeout(
+                method,
+                path,
+                body_json.as_deref(),
+                true,
+                &[],
+                timeout_override,
+            )
             .await?;
         let status = raw.status;
         if status == 429 {
@@ -769,15 +1019,25 @@ impl AstraHttpClient {
     /// Strict captive-portal-safe session verification shared by `AuthManager::restore_session`
     /// and `AstraCoreHandle::verify_session`. Never treats HTML 401/403 or `200 OK {}` as invalid token!
     pub async fn verify_session_strict(&self, token: &str) -> VerifySessionStrictResult {
+        self.verify_session_strict_with_timeout(token, self.timeout)
+            .await
+    }
+
+    pub async fn verify_session_strict_with_timeout(
+        &self,
+        token: &str,
+        timeout: Duration,
+    ) -> VerifySessionStrictResult {
         let body = json!({ "token": token }).to_string();
         let headers = vec![("Authorization".to_string(), format!("Bearer {token}"))];
         let raw = match self
-            .request_raw_str(
-                "POST",
+            .request_raw_with_timeout(
+                Method::POST,
                 "/api/auth/verify-session",
                 Some(&body),
                 false,
                 &headers,
+                Some(timeout),
             )
             .await
         {
@@ -1216,9 +1476,18 @@ impl AstraHttpClient {
     }
 
     pub async fn fetch_initial_data(&self) -> CoreResult<InitialDataResponse> {
-        let mut data = self
-            .request_json::<InitialDataResponse, ()>(Method::GET, "/api/initial-data", None)
+        self.fetch_initial_data_with_timeout(self.timeout).await
+    }
+
+    pub async fn fetch_initial_data_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> CoreResult<InitialDataResponse> {
+        let raw = self
+            .request_bytes_with_timeout::<()>(Method::GET, "/api/initial-data", None, Some(timeout))
             .await?;
+        let mut data: InitialDataResponse =
+            serde_json::from_slice(&raw).map_err(|e| CoreError::Serialization(e.to_string()))?;
         data.messages = data
             .messages
             .into_iter()
@@ -3952,5 +4221,142 @@ mod tests {
 
         force_err.store(500, Ordering::Release);
         assert!(client.search_messages("fail", None, 10).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn auto_failover_switches_to_live_mirror_after_consecutive_5xx_and_network_errors() {
+        let pad = "a".repeat(18_500);
+        let pad_b = pad.clone();
+        let origin_bad = spawn_mock_server(move |_method, _path, _headers, _body| async move {
+            (
+                503,
+                vec![("Content-Type".into(), "application/json".into())],
+                br#"{"error":"upstream dead"}"#.to_vec(),
+            )
+        })
+        .await;
+        let origin_good = spawn_mock_server(move |_method, path, _headers, _body| {
+            let p = pad_b.clone();
+            async move {
+                if path.starts_with("/api/ping") {
+                    let body = if path.contains("probe=18k") {
+                        json!({ "ok": true, "serverName": "MirrorB", "pad": p })
+                    } else {
+                        json!({ "ok": true, "serverName": "MirrorB" })
+                    };
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&body).unwrap(),
+                    );
+                }
+                (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"contacts":[]}"#.to_vec(),
+                )
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin_bad).expect("http client");
+        client.set_bearer_token(Some("tok_f".into()));
+        client.set_failover_threshold(3);
+        client.set_failover_cooldown(Duration::ZERO);
+        client.set_failover_candidates_override(Some(vec![
+            MirrorCandidate {
+                origin: origin_bad.clone(),
+                stagger_ms: 0,
+            },
+            MirrorCandidate {
+                origin: origin_good.clone(),
+                stagger_ms: 0,
+            },
+        ]));
+
+        let mut origin_rx = client.subscribe_origin_changes();
+
+        // 2 consecutive 503s must stay on mirror A without failing over yet
+        assert!(client.fetch_contacts().await.is_err());
+        assert_eq!(client.consecutive_origin_failures(), 1);
+        assert_eq!(client.active_origin(), origin_bad);
+        assert!(client.fetch_contacts().await.is_err());
+        assert_eq!(client.consecutive_origin_failures(), 2);
+        assert_eq!(client.active_origin(), origin_bad);
+
+        // 3rd consecutive failure triggers automatic mirror failover to origin_good
+        assert!(client.fetch_contacts().await.is_err());
+        let switched = tokio::time::timeout(Duration::from_secs(4), origin_rx.recv())
+            .await
+            .expect("failover notification")
+            .expect("recv");
+        assert_eq!(switched.origin, origin_good);
+        assert!(!switched.route_16k_capped);
+        assert_eq!(client.active_origin(), origin_good);
+        assert_eq!(client.consecutive_origin_failures(), 0);
+        assert!(client.fetch_contacts().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_5xx_response_resets_consecutive_failure_counter() {
+        let mode = Arc::new(AtomicUsize::new(503));
+        let mode_srv = mode.clone();
+        let origin = spawn_mock_server(move |_method, _path, _headers, _body| {
+            let st = mode_srv.load(Ordering::Acquire);
+            async move {
+                if st == 503 {
+                    (
+                        503,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"error":"oops"}"#.to_vec(),
+                    )
+                } else {
+                    (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"contacts":[]}"#.to_vec(),
+                    )
+                }
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).expect("http client");
+        assert!(client.fetch_contacts().await.is_err());
+        assert!(client.fetch_contacts().await.is_err());
+        assert_eq!(client.consecutive_origin_failures(), 2);
+
+        mode.store(200, Ordering::Release);
+        assert!(client.fetch_contacts().await.is_ok());
+        assert_eq!(client.consecutive_origin_failures(), 0);
+    }
+
+    #[tokio::test]
+    async fn external_url_failures_do_not_increment_active_origin_failures() {
+        let active_origin = spawn_mock_server(|_method, _path, _headers, _body| async move {
+            (
+                200,
+                vec![("Content-Type".into(), "application/json".into())],
+                br#"{"contacts":[]}"#.to_vec(),
+            )
+        })
+        .await;
+        let external_origin = spawn_mock_server(|_method, _path, _headers, _body| async move {
+            (
+                503,
+                vec![("Content-Type".into(), "application/json".into())],
+                br#"{"error":"cdn blip"}"#.to_vec(),
+            )
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&active_origin).expect("http client");
+        let ext_url = format!("{external_origin}/giphy.gif");
+        let raw = client
+            .request_raw(Method::GET, &ext_url, None, false, &[])
+            .await
+            .expect("raw external request");
+        assert_eq!(raw.status, 503);
+        assert_eq!(client.consecutive_origin_failures(), 0);
     }
 }

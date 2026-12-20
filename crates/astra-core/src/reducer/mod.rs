@@ -48,9 +48,16 @@ pub struct AppState {
     pub friends_state: FriendsState,
     pub outbox: Vec<OutboxItem>,
     pub last_sync_ms: i64,
+    pub muted_channel_ids: HashSet<String>,
+    pub hide_notification_preview: bool,
 }
 
 impl AppState {
+    pub fn is_channel_muted(&self, channel_id: &str) -> bool {
+        let canon = canonicalize_channel_id(channel_id);
+        !canon.is_empty() && self.muted_channel_ids.contains(&canon)
+    }
+
     /// Returns DM channels sorted strictly by latest activity (`last_activity_ms DESC`).
     pub fn sorted_dm_channels(&self) -> Vec<&NexusChannel> {
         let mut dms: Vec<&NexusChannel> = self.channels.iter().filter(|c| c.is_dm()).collect();
@@ -398,6 +405,24 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                 && let Some(merged_me) = state.users.get(me_id).cloned()
             {
                 state.current_user = Some(merged_me);
+            }
+            state.muted_channel_ids.clear();
+            for ch in &init.muted_channel_ids {
+                let canon = canonicalize_channel_id(ch);
+                if !canon.is_empty() {
+                    state.muted_channel_ids.insert(canon);
+                }
+            }
+            if let Some(ref me) = state.current_user {
+                for ch in &me.muted_channel_ids {
+                    let canon = canonicalize_channel_id(ch);
+                    if !canon.is_empty() {
+                        state.muted_channel_ids.insert(canon);
+                    }
+                }
+                state.hide_notification_preview = me.hide_notification_preview.unwrap_or(false);
+            } else {
+                state.hide_notification_preview = false;
             }
 
             state.channels = init
@@ -1284,6 +1309,18 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
         CoreAction::UpsertUser(user) => {
             let is_me = state.current_user_id.as_deref() == Some(user.id.as_str());
             if is_me {
+                if let Some(hide) = user.hide_notification_preview {
+                    state.hide_notification_preview = hide;
+                }
+                if !user.muted_channel_ids.is_empty() {
+                    state.muted_channel_ids.clear();
+                    for ch in &user.muted_channel_ids {
+                        let canon = canonicalize_channel_id(ch);
+                        if !canon.is_empty() {
+                            state.muted_channel_ids.insert(canon);
+                        }
+                    }
+                }
                 state.current_user = Some(user.clone());
             }
             if user.is_banned {
@@ -1687,6 +1724,18 @@ fn merge_user_into_state(state: &mut AppState, incoming: NexusUser) {
         incoming
     };
     if state.current_user_id.as_deref() == Some(merged.id.as_str()) {
+        state.hide_notification_preview = merged
+            .hide_notification_preview
+            .unwrap_or(state.hide_notification_preview);
+        if !merged.muted_channel_ids.is_empty() {
+            state.muted_channel_ids.clear();
+            for ch in &merged.muted_channel_ids {
+                let canon = canonicalize_channel_id(ch);
+                if !canon.is_empty() {
+                    state.muted_channel_ids.insert(canon);
+                }
+            }
+        }
         state.current_user = Some(merged.clone());
     }
     if merged.is_banned {
@@ -1782,6 +1831,12 @@ fn merge_partial_user(existing: &NexusUser, mut incoming: NexusUser) -> NexusUse
     }
     if incoming.last_message_at.is_none() {
         incoming.last_message_at = existing.last_message_at;
+    }
+    if incoming.muted_channel_ids.is_empty() && !existing.muted_channel_ids.is_empty() {
+        incoming.muted_channel_ids = existing.muted_channel_ids.clone();
+    }
+    if incoming.hide_notification_preview.is_none() {
+        incoming.hide_notification_preview = existing.hide_notification_preview;
     }
     incoming
 }
@@ -2904,5 +2959,50 @@ mod tests {
             .any(|e| matches!(e, CoreEffect::RemoveOutbox { client_temp_id } if client_temp_id == "tmp_fail")));
         assert!(state.outbox.is_empty());
         assert!(state.messages_by_channel["general"].is_empty());
+    }
+
+    #[test]
+    fn bootstrap_and_partial_user_preserve_muted_channels_and_notification_privacy() {
+        let mut state = AppState::default();
+        let init = InitialDataResponse {
+            user: Some(NexusUser {
+                id: "usr_a".into(),
+                username: "alice".into(),
+                muted_channel_ids: vec!["dm:usr_z_usr_a".into()],
+                hide_notification_preview: Some(true),
+                ..Default::default()
+            }),
+            muted_channel_ids: vec!["general".into(), "   ".into()],
+            channels: vec![NexusChannel {
+                id: "general".into(),
+                name: "general".into(),
+                kind: "text".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        reduce(&mut state, CoreAction::Bootstrap(Box::new(init)));
+
+        assert!(state.hide_notification_preview);
+        assert!(state.is_channel_muted("general"));
+        assert!(state.is_channel_muted("dm:usr_a_usr_z"));
+        assert!(state.is_channel_muted("dm:usr_z_usr_a"));
+        assert!(!state.is_channel_muted("random"));
+
+        // Partial user merge omitting muted_channel_ids and hide_notification_preview must keep them
+        reduce(
+            &mut state,
+            CoreAction::MergePartialUser(NexusUser {
+                id: "usr_a".into(),
+                username: "alice".into(),
+                display_name: "Alice New".into(),
+                ..Default::default()
+            }),
+        );
+        assert!(state.hide_notification_preview);
+        let me = state.current_user.as_ref().expect("current_user");
+        assert_eq!(me.display_name, "Alice New");
+        assert_eq!(me.hide_notification_preview, Some(true));
+        assert_eq!(me.muted_channel_ids, vec!["dm:usr_z_usr_a".to_string()]);
     }
 }

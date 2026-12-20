@@ -390,6 +390,8 @@ pub struct AppearancePrefs {
     pub cursor_glow_custom_hex: Option<String>,
     #[serde(default)]
     pub ambient_glow_custom_hex: Option<String>,
+    #[serde(default)]
+    pub hide_notification_preview: bool,
 }
 
 impl Default for AppearancePrefs {
@@ -415,6 +417,7 @@ impl Default for AppearancePrefs {
             ambient_glow_color: GlowColorPreset::Auto,
             cursor_glow_custom_hex: None,
             ambient_glow_custom_hex: None,
+            hide_notification_preview: false,
         }
     }
 }
@@ -1681,6 +1684,7 @@ mod tests {
             ambient_glow_color: GlowColorPreset::Custom,
             cursor_glow_custom_hex: None,
             ambient_glow_custom_hex: Some("#F472B6".into()),
+            hide_notification_preview: false,
         };
         DesktopPrefsStore::save_json(&store, KEY_APPEARANCE, &app).expect("save appearance");
         let loaded_app: AppearancePrefs =

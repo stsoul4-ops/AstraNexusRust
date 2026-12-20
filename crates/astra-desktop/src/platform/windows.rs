@@ -321,4 +321,8 @@ impl DesktopPlatformHooks for WindowsPlatformHooks {
             self.show_desktop_notification(caller_name, label);
         }
     }
+
+    fn is_app_window_focused(&self) -> Option<bool> {
+        Some(astra_win32::single_instance::is_current_process_window_foreground_and_visible())
+    }
 }
