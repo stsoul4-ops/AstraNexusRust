@@ -17,7 +17,7 @@ use astra_core::models::{
     TwoFactorSetupPayload, TwoFactorStatus,
 };
 use astra_core::net::MirrorDiscoveryResult;
-use astra_core::session::IncomingMessageNotice;
+use astra_core::session::{E2eeBackupImportSummary, IncomingMessageNotice};
 use astra_core::updater::{UpdateCheckOutcome, UpdateDownloadProgress, VerifiedUpdateFile};
 
 use crate::platform::PlatformEvent;
@@ -198,6 +198,9 @@ pub enum DesktopCoreEvent {
     TwoFaSetupReady(Result<TwoFactorSetupPayload, String>),
     TwoFaEnabled(Result<TwoFactorStatus, String>),
     TwoFaDisabled(Result<String, String>),
+    E2eeBackupExportFinished(Option<Result<String, String>>),
+    E2eeBackupFilePicked(Option<Result<(String, Vec<u8>), String>>),
+    E2eeBackupImportFinished(Result<E2eeBackupImportSummary, String>),
     PollCreateFinished(Result<(), String>),
     TicTacToeCreateFinished(Result<(), String>),
     StickersLoaded(Result<Vec<StickerPack>, String>),

@@ -7,6 +7,7 @@ use gpui::{
     PathStyle, Rgba, SharedString, StrokeOptions, div, point, prelude::*, px, rgb, rgba,
 };
 
+use astra_core::crypto::E2EE_BACKUP_MIN_PASSPHRASE_CHARS;
 use astra_core::models::{ActiveSessionRecord, NexusUser, TwoFactorSetupPayload, TwoFactorStatus};
 
 use crate::rtc::VoiceConnectionState;
@@ -78,6 +79,17 @@ pub enum SettingsInputField {
     TwoFaEnableCode,
     TwoFaDisablePassword,
     TwoFaDisableCode,
+    E2eeExportPass,
+    E2eeExportConfirm,
+    E2eeImportPass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum E2eeBackupUiMode {
+    #[default]
+    Idle,
+    ExportForm,
+    ImportForm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -162,6 +174,16 @@ pub struct SettingsModalState {
     pub two_fa_disable_password: String,
     pub two_fa_disable_code: String,
     pub two_fa_notice: Option<(bool, String)>,
+    // Encrypted local E2EE key backup export / import
+    pub e2ee_backup_mode: E2eeBackupUiMode,
+    pub e2ee_export_pass: String,
+    pub e2ee_export_confirm: String,
+    pub e2ee_import_pass: String,
+    pub e2ee_import_file_name: Option<String>,
+    pub e2ee_import_file_bytes: Option<Vec<u8>>,
+    pub e2ee_import_confirmed: bool,
+    pub e2ee_backup_busy: bool,
+    pub e2ee_backup_notice: Option<(bool, String)>,
     // Push-to-Talk keybind capture
     pub capturing_ptt_hotkey: bool,
     pub ptt_capture_initial_capslock: Option<bool>,
@@ -218,6 +240,15 @@ impl Default for SettingsModalState {
             two_fa_disable_password: String::new(),
             two_fa_disable_code: String::new(),
             two_fa_notice: None,
+            e2ee_backup_mode: E2eeBackupUiMode::Idle,
+            e2ee_export_pass: String::new(),
+            e2ee_export_confirm: String::new(),
+            e2ee_import_pass: String::new(),
+            e2ee_import_file_name: None,
+            e2ee_import_file_bytes: None,
+            e2ee_import_confirmed: false,
+            e2ee_backup_busy: false,
+            e2ee_backup_notice: None,
             capturing_ptt_hotkey: false,
             ptt_capture_initial_capslock: None,
             ptt_capture_notice: None,
@@ -255,9 +286,25 @@ impl SettingsModalState {
         self.two_fa_enable_code.clear();
         self.two_fa_disable_password.clear();
         self.two_fa_disable_code.clear();
+        self.clear_e2ee_backup_secrets();
+        self.e2ee_backup_busy = false;
+        self.e2ee_backup_notice = None;
         if let Some(u) = me {
             self.sync_from_user(u);
         }
+    }
+
+    pub fn clear_e2ee_backup_secrets(&mut self) {
+        self.e2ee_backup_mode = E2eeBackupUiMode::Idle;
+        self.e2ee_export_pass.clear();
+        self.e2ee_export_confirm.clear();
+        self.e2ee_import_pass.clear();
+        self.e2ee_import_file_name = None;
+        if let Some(ref mut bytes) = self.e2ee_import_file_bytes {
+            bytes.fill(0);
+        }
+        self.e2ee_import_file_bytes = None;
+        self.e2ee_import_confirmed = false;
     }
 
     pub fn sync_from_user(&mut self, u: &NexusUser) {
@@ -303,6 +350,7 @@ impl SettingsModalState {
         self.suppress_next_backdrop_close = false;
         self.capturing_ptt_hotkey = false;
         self.ptt_capture_initial_capslock = None;
+        self.clear_e2ee_backup_secrets();
     }
 
     fn active_buffer_mut(&mut self) -> Option<(&mut String, usize)> {
@@ -328,6 +376,9 @@ impl SettingsModalState {
                 Some((&mut self.two_fa_disable_password, 128))
             }
             SettingsInputField::TwoFaDisableCode => Some((&mut self.two_fa_disable_code, 32)),
+            SettingsInputField::E2eeExportPass => Some((&mut self.e2ee_export_pass, 128)),
+            SettingsInputField::E2eeExportConfirm => Some((&mut self.e2ee_export_confirm, 128)),
+            SettingsInputField::E2eeImportPass => Some((&mut self.e2ee_import_pass, 128)),
         }
     }
 
@@ -396,6 +447,13 @@ impl SettingsModalState {
                     _ => SettingsInputField::ProfileDisplayName,
                 }),
                 SettingsTab::SecurityUpdates => Some(match self.active_input {
+                    Some(SettingsInputField::E2eeExportPass) => {
+                        SettingsInputField::E2eeExportConfirm
+                    }
+                    Some(SettingsInputField::E2eeExportConfirm) => {
+                        SettingsInputField::E2eeExportPass
+                    }
+                    Some(SettingsInputField::E2eeImportPass) => SettingsInputField::E2eeImportPass,
                     Some(SettingsInputField::SecurityQrCode) => SettingsInputField::SecurityCurPass,
                     Some(SettingsInputField::SecurityCurPass) => {
                         SettingsInputField::SecurityNewPass
@@ -3618,6 +3676,362 @@ fn render_notice_banner((ok, msg): &(bool, String)) -> gpui::Div {
         .child(msg.clone())
 }
 
+pub fn validate_e2ee_export_passphrases(pass: &str, confirm: &str) -> Result<(), &'static str> {
+    if pass.chars().count() < E2EE_BACKUP_MIN_PASSPHRASE_CHARS {
+        return Err("Парольная фраза должна содержать минимум 6 символов.");
+    }
+    if pass != confirm {
+        return Err("Пароли бэкапа не совпадают.");
+    }
+    Ok(())
+}
+
+pub fn validate_e2ee_import_inputs(
+    has_file: bool,
+    pass: &str,
+    confirmed: bool,
+) -> Result<(), &'static str> {
+    if !has_file {
+        return Err("Сначала выберите файл бэкапа ключей E2EE.");
+    }
+    if pass.is_empty() {
+        return Err("Введите парольную фразу для расшифровки бэкапа.");
+    }
+    if !confirmed {
+        return Err("Подтвердите замену текущего приватного ключа E2EE.");
+    }
+    Ok(())
+}
+
+fn render_e2ee_backup_card(
+    st: &SettingsModalState,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::Div {
+    let mut card = render_section_card("🔐 Резервное копирование ключей E2EE").child(
+        div()
+            .w_full()
+            .min_w_0()
+            .text_size(px(11.5))
+            .text_color(AstraTheme::text_secondary())
+            .child("Экспорт шифрует приватный ключ P-256 парольной фразой (PBKDF2-HMAC-SHA256 + AES-256-GCM) без записи открытого ключа на диск."),
+    );
+
+    card = match st.e2ee_backup_mode {
+        E2eeBackupUiMode::Idle => card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id("btn-sec-e2ee-open-export")
+                        .px_3()
+                        .py(px(7.0))
+                        .rounded(px(10.0))
+                        .cursor_pointer()
+                        .bg(AstraTheme::accent_primary())
+                        .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(AstraTheme::text_primary())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let AppScreen::Workspace(ref mut w) = this.screen
+                                && !w.settings_modal.e2ee_backup_busy
+                            {
+                                w.settings_modal.clear_e2ee_backup_secrets();
+                                w.settings_modal.e2ee_backup_notice = None;
+                                w.settings_modal.e2ee_backup_mode = E2eeBackupUiMode::ExportForm;
+                                w.settings_modal.active_input =
+                                    Some(SettingsInputField::E2eeExportPass);
+                                cx.notify();
+                            }
+                        }))
+                        .child("📤 Экспорт ключей E2EE"),
+                )
+                .child(
+                    div()
+                        .id("btn-sec-e2ee-open-import")
+                        .px_3()
+                        .py(px(7.0))
+                        .rounded(px(10.0))
+                        .cursor_pointer()
+                        .bg(AstraTheme::pill_idle())
+                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                        .border_1()
+                        .border_color(AstraTheme::divider())
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(AstraTheme::text_primary())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_pick_e2ee_backup_file(cx);
+                        }))
+                        .child(if st.e2ee_backup_busy {
+                            "⏳ Открытие..."
+                        } else {
+                            "📥 Импорт ключей E2EE"
+                        }),
+                ),
+        ),
+        E2eeBackupUiMode::ExportForm => card
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(render_security_input(
+                        "input-sec-e2ee-export-pass",
+                        SettingsInputField::E2eeExportPass,
+                        &st.e2ee_export_pass,
+                        "Пароль бэкапа (от 6 символов)",
+                        true,
+                        st.active_input,
+                        cx,
+                    ))
+                    .child(render_security_input(
+                        "input-sec-e2ee-export-confirm",
+                        SettingsInputField::E2eeExportConfirm,
+                        &st.e2ee_export_confirm,
+                        "Повторите пароль бэкапа",
+                        true,
+                        st.active_input,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("btn-sec-e2ee-cancel-export")
+                            .px_3()
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .cursor_pointer()
+                            .bg(AstraTheme::pill_idle())
+                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                            .text_xs()
+                            .text_color(AstraTheme::text_secondary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let AppScreen::Workspace(ref mut w) = this.screen
+                                    && !w.settings_modal.e2ee_backup_busy
+                                {
+                                    w.settings_modal.clear_e2ee_backup_secrets();
+                                    w.settings_modal.e2ee_backup_notice = None;
+                                    w.settings_modal.active_input = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Отмена"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-sec-e2ee-do-export")
+                            .px_3()
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .cursor_pointer()
+                            .bg(if st.e2ee_backup_busy {
+                                AstraTheme::pill_idle()
+                            } else {
+                                AstraTheme::accent_primary()
+                            })
+                            .hover(|s| {
+                                s.bg(if st.e2ee_backup_busy {
+                                    AstraTheme::pill_idle()
+                                } else {
+                                    AstraTheme::accent_primary_hover()
+                                })
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(AstraTheme::text_primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_export_e2ee_backup(cx);
+                            }))
+                            .child(if st.e2ee_backup_busy {
+                                "⏳ Шифрование..."
+                            } else {
+                                "💾 Сохранить бэкап..."
+                            }),
+                    ),
+            ),
+        E2eeBackupUiMode::ImportForm => {
+            let file_name = st
+                .e2ee_import_file_name
+                .as_deref()
+                .unwrap_or("файл не выбран");
+            let byte_len = st
+                .e2ee_import_file_bytes
+                .as_ref()
+                .map_or(0, |b| b.len() as u64);
+            card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p_2()
+                    .rounded(px(10.0))
+                    .bg(AstraTheme::input_recessed())
+                    .border_1()
+                    .border_color(AstraTheme::divider())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .text_color(AstraTheme::text_light())
+                            .child(format!("📄 {file_name} ({})", format_bytes(byte_len))),
+                    )
+                    .child(
+                        div()
+                            .id("btn-sec-e2ee-reselect-file")
+                            .flex_shrink_0()
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(AstraTheme::pill_idle())
+                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                            .text_size(px(10.5))
+                            .text_color(AstraTheme::text_primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_pick_e2ee_backup_file(cx);
+                            }))
+                            .child("Выбрать другой"),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(render_security_input(
+                        "input-sec-e2ee-import-pass",
+                        SettingsInputField::E2eeImportPass,
+                        &st.e2ee_import_pass,
+                        "Пароль от файла бэкапа",
+                        true,
+                        st.active_input,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(AstraTheme::warn_soft_bg())
+                    .text_size(px(11.0))
+                    .text_color(AstraTheme::warn_text())
+                    .child("⚠️ Импорт заменит текущий приватный ключ E2EE и перерасшифрует кэш сообщений."),
+            )
+            .child(render_toggle_pill(
+                "sec-e2ee-import-confirm-toggle",
+                "Подтверждаю замену текущего приватного ключа E2EE",
+                st.e2ee_import_confirmed,
+                |this, _, _, cx| {
+                    if let AppScreen::Workspace(ref mut w) = this.screen
+                        && !w.settings_modal.e2ee_backup_busy
+                    {
+                        w.settings_modal.e2ee_import_confirmed =
+                            !w.settings_modal.e2ee_import_confirmed;
+                        cx.notify();
+                    }
+                },
+                cx,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("btn-sec-e2ee-cancel-import")
+                            .px_3()
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .cursor_pointer()
+                            .bg(AstraTheme::pill_idle())
+                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                            .text_xs()
+                            .text_color(AstraTheme::text_secondary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let AppScreen::Workspace(ref mut w) = this.screen
+                                    && !w.settings_modal.e2ee_backup_busy
+                                {
+                                    w.settings_modal.clear_e2ee_backup_secrets();
+                                    w.settings_modal.e2ee_backup_notice = None;
+                                    w.settings_modal.active_input = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Отмена"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-sec-e2ee-do-import")
+                            .px_3()
+                            .py(px(7.0))
+                            .rounded(px(10.0))
+                            .cursor_pointer()
+                            .bg(if st.e2ee_backup_busy {
+                                AstraTheme::pill_idle()
+                            } else {
+                                AstraTheme::accent_primary()
+                            })
+                            .hover(|s| {
+                                s.bg(if st.e2ee_backup_busy {
+                                    AstraTheme::pill_idle()
+                                } else {
+                                    AstraTheme::accent_primary_hover()
+                                })
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(AstraTheme::text_primary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_import_e2ee_backup(cx);
+                            }))
+                            .child(if st.e2ee_backup_busy {
+                                "⏳ Восстановление..."
+                            } else {
+                                "🔑 Восстановить ключи"
+                            }),
+                    ),
+            )
+        }
+    };
+
+    if let Some(ref notice) = st.e2ee_backup_notice {
+        card = card.child(render_notice_banner(notice));
+    }
+    card
+}
+
 fn render_security_tab(
     view: &AstraWorkspaceView,
     ws: &LiveWorkspaceState,
@@ -4202,6 +4616,7 @@ fn render_security_tab(
                         .child(format!("🔑 P-256 E2EE ключ: {e2ee_short}")),
                 ),
         )
+        .child(render_e2ee_backup_card(st, cx))
         .child(
             render_section_card("📱 Подтверждение входа по QR (astra-qr:...)")
                 .child(
@@ -4719,5 +5134,43 @@ mod tests {
         assert!((i32_to_slider_ratio(0, -12, 12) - 0.5).abs() < 0.001);
         assert!((i32_to_slider_ratio(-12, -12, 12) - 0.0).abs() < 0.001);
         assert!((i32_to_slider_ratio(12, -12, 12) - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn e2ee_backup_validation_and_close_clears_sensitive_drafts() {
+        use super::{
+            E2eeBackupUiMode, SettingsModalState, validate_e2ee_export_passphrases,
+            validate_e2ee_import_inputs,
+        };
+
+        assert!(validate_e2ee_export_passphrases("12345", "12345").is_err());
+        assert!(validate_e2ee_export_passphrases("secret1", "secret2").is_err());
+        assert!(validate_e2ee_export_passphrases("secret1", "secret1").is_ok());
+
+        assert!(validate_e2ee_import_inputs(false, "secret1", true).is_err());
+        assert!(validate_e2ee_import_inputs(true, "", true).is_err());
+        assert!(validate_e2ee_import_inputs(true, "secret1", false).is_err());
+        assert!(validate_e2ee_import_inputs(true, "secret1", true).is_ok());
+
+        let mut modal = SettingsModalState {
+            open: true,
+            e2ee_backup_mode: E2eeBackupUiMode::ImportForm,
+            e2ee_export_pass: "passA".into(),
+            e2ee_export_confirm: "passA".into(),
+            e2ee_import_pass: "passB".into(),
+            e2ee_import_file_name: Some("backup.astra-e2ee".into()),
+            e2ee_import_file_bytes: Some(vec![1, 2, 3, 4]),
+            e2ee_import_confirmed: true,
+            ..Default::default()
+        };
+        modal.close();
+        assert!(!modal.open);
+        assert_eq!(modal.e2ee_backup_mode, E2eeBackupUiMode::Idle);
+        assert!(modal.e2ee_export_pass.is_empty());
+        assert!(modal.e2ee_export_confirm.is_empty());
+        assert!(modal.e2ee_import_pass.is_empty());
+        assert!(modal.e2ee_import_file_name.is_none());
+        assert!(modal.e2ee_import_file_bytes.is_none());
+        assert!(!modal.e2ee_import_confirmed);
     }
 }

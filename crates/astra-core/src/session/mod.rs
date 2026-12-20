@@ -10,12 +10,13 @@ use uuid::Uuid;
 
 use crate::auth::{
     BootstrapBundle, META_KEY_ACTIVE_ORIGIN, META_KEY_CURRENT_USER_JSON, META_KEY_LAST_SYNC_MS,
-    META_KEY_ROUTE_16K_CAPPED,
+    META_KEY_ROUTE_16K_CAPPED, SecretStore, e2ee_private_key_secret_name,
 };
 use crate::crypto::{
     AttachmentEncryptInput, E2EE_ATTACHMENT_FILENAME, E2EE_ATTACHMENT_MIME, E2eeIdentity,
     SafetyFingerprint, compute_safety_fingerprint, decrypt_attachment_bytes,
-    encrypt_attachment_bytes, format_payload_with_meta,
+    decrypt_e2ee_key_backup, encrypt_attachment_bytes, encrypt_e2ee_key_backup,
+    format_payload_with_meta,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
@@ -95,6 +96,13 @@ pub struct DecryptedAttachmentBytes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct E2eeBackupImportSummary {
+    pub public_key_b64: String,
+    pub redecrypted_messages: usize,
+    pub server_synced: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DmSafetyInfo {
     pub channel_id: String,
     pub peer_user_id: String,
@@ -113,7 +121,7 @@ pub struct AstraSessionEngine {
     http: AstraHttpClient,
     realtime: RealtimeClient,
     store: LocalStore,
-    e2ee: Arc<E2eeIdentity>,
+    e2ee: Arc<RwLock<Arc<E2eeIdentity>>>,
     current_user: NexusUser,
     token: String,
     state: Arc<RwLock<AppState>>,
@@ -282,7 +290,7 @@ impl AstraSessionEngine {
             http,
             realtime,
             store,
-            e2ee: bundle.e2ee_identity,
+            e2ee: Arc::new(RwLock::new(bundle.e2ee_identity)),
             current_user: bundle.user,
             token: bundle.token,
             state: Arc::new(RwLock::new(app_state)),
@@ -316,8 +324,144 @@ impl AstraSessionEngine {
         &self.store
     }
 
-    pub fn e2ee_public_key_b64(&self) -> &str {
-        self.e2ee.public_key_base64()
+    fn current_e2ee(&self) -> Arc<E2eeIdentity> {
+        self.e2ee.read().clone()
+    }
+
+    pub fn e2ee_public_key_b64(&self) -> String {
+        self.current_e2ee().public_key_base64().to_string()
+    }
+
+    /// Encrypts the active P-256 E2EE identity into a passphrase-protected backup JSON blob
+    /// (`PBKDF2-HMAC-SHA256` + `AES-256-GCM`), never writing private key bytes in plaintext.
+    pub fn export_e2ee_key_backup(&self, passphrase: &str) -> CoreResult<Vec<u8>> {
+        let e2ee = self.current_e2ee();
+        let username = {
+            let st = self.state.read();
+            st.current_user
+                .as_ref()
+                .map(|u| u.username.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| self.current_user.username.clone())
+        };
+        encrypt_e2ee_key_backup(
+            &e2ee,
+            &self.current_user.id,
+            &username,
+            passphrase,
+            unix_now_ms(),
+        )
+    }
+
+    /// Decrypts and verifies a passphrase-protected E2EE key backup, persists the recovered key
+    /// to OS `SecretStore` (if supplied), swaps the active RAM identity, re-decrypts cached E2EE
+    /// messages in memory, and best-effort uploads the restored public key to the server.
+    pub async fn import_e2ee_key_backup(
+        &self,
+        backup_bytes: &[u8],
+        passphrase: &str,
+        secrets: Option<Arc<dyn SecretStore>>,
+    ) -> CoreResult<E2eeBackupImportSummary> {
+        let bytes_owned = backup_bytes.to_vec();
+        let pass_owned = passphrase.to_string();
+        let decrypted =
+            tokio::task::spawn_blocking(move || decrypt_e2ee_key_backup(&bytes_owned, &pass_owned))
+                .await
+                .map_err(|e| {
+                    CoreError::Crypto(format!("E2EE backup decrypt task failed: {e}"))
+                })??;
+
+        let backup_uid = decrypted.user_id.trim();
+        if !backup_uid.is_empty() && backup_uid != self.current_user.id {
+            let cur_username = {
+                let st = self.state.read();
+                st.current_user
+                    .as_ref()
+                    .map(|u| u.username.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| self.current_user.username.clone())
+            };
+            let backup_uname = if decrypted.username.trim().is_empty() {
+                backup_uid
+            } else {
+                decrypted.username.trim()
+            };
+            return Err(CoreError::InvalidArgument(format!(
+                "Бэкап принадлежит другому аккаунту (@{backup_uname}), текущий аккаунт: @{cur_username}"
+            )));
+        }
+
+        if let Some(secret_store) = secrets {
+            let secret_key = e2ee_private_key_secret_name(&self.current_user.id);
+            let mut raw = decrypted.identity.to_raw_private_bytes();
+            let save_res = secret_store.set_secret(&secret_key, &raw);
+            raw.fill(0);
+            save_res?;
+        }
+
+        let new_e2ee = Arc::new(decrypted.identity);
+        let new_pub = new_e2ee.public_key_base64().to_string();
+        *self.e2ee.write() = new_e2ee.clone();
+
+        let redecrypted_messages = {
+            let me_id = self.current_user.id.clone();
+            let mut st = self.state.write();
+            if let Some(ref mut cur) = st.current_user {
+                cur.e2ee_public_key = Some(new_pub.clone());
+                if !cur.e2ee_public_keys.iter().any(|k| k == &new_pub) {
+                    cur.e2ee_public_keys.push(new_pub.clone());
+                }
+            }
+            if let Some(me_entry) = st.users.get_mut(&me_id) {
+                me_entry.e2ee_public_key = Some(new_pub.clone());
+                if !me_entry.e2ee_public_keys.iter().any(|k| k == &new_pub) {
+                    me_entry.e2ee_public_keys.push(new_pub.clone());
+                }
+            }
+
+            let mut peer_pubs_by_channel: HashMap<String, Option<String>> = HashMap::new();
+            for ch_id in st.messages_by_channel.keys() {
+                let peer_pub = st
+                    .dm_peer_for_channel(ch_id)
+                    .and_then(|u| u.e2ee_public_key.as_deref())
+                    .map(str::to_string);
+                peer_pubs_by_channel.insert(ch_id.clone(), peer_pub);
+            }
+
+            let mut count = 0usize;
+            for (ch_id, list) in &mut st.messages_by_channel {
+                let peer_pub = peer_pubs_by_channel.get(ch_id).and_then(|p| p.as_deref());
+                for msg in list.iter_mut() {
+                    if !msg.is_e2ee() {
+                        continue;
+                    }
+                    msg.decrypted_text = None;
+                    msg.e2ee_att_meta = None;
+                    if let Ok(dec) = new_e2ee.decrypt_message_if_needed(msg, &me_id, peer_pub) {
+                        if dec.decrypted_text.is_some() {
+                            count += 1;
+                        }
+                        *msg = dec;
+                    }
+                }
+            }
+            count
+        };
+
+        let server_synced = match self.http.upload_e2ee_public_key(&new_pub).await {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(%err, "Restored E2EE key locally; deferred server public key sync");
+                false
+            }
+        };
+
+        self.notify_ui();
+        Ok(E2eeBackupImportSummary {
+            public_key_b64: new_pub,
+            redecrypted_messages,
+            server_synced,
+        })
     }
 
     /// Starts the live Realtime connection, heartbeat/delta-sync watchdog, and Outbox worker
@@ -473,11 +617,12 @@ impl AstraSessionEngine {
 
         // Fetch fresh page from server (non-fatal if offline)
         if let Ok(page) = self.http.fetch_channel_messages(&canon, 50, None).await {
+            let e2ee = self.current_e2ee();
             let decrypted: Vec<NexusMessage> = {
                 let st = self.state.read();
                 page.messages
                     .iter()
-                    .map(|m| decrypt_with_state_keys(&self.e2ee, &st, m))
+                    .map(|m| decrypt_with_state_keys(&e2ee, &st, m))
                     .collect()
             };
             let effs = {
@@ -530,11 +675,12 @@ impl AstraSessionEngine {
         {
             Ok(page) => {
                 let count = page.messages.len();
+                let e2ee = self.current_e2ee();
                 let decrypted: Vec<NexusMessage> = {
                     let st = self.state.read();
                     page.messages
                         .iter()
-                        .map(|m| decrypt_with_state_keys(&self.e2ee, &st, m))
+                        .map(|m| decrypt_with_state_keys(&e2ee, &st, m))
                         .collect()
                 };
                 let effs = {
@@ -1112,9 +1258,12 @@ impl AstraSessionEngine {
                 Some(meta) if !meta.is_empty() => format_payload_with_meta(meta, &trimmed),
                 _ => trimmed.clone(),
             };
-            let env =
-                self.e2ee
-                    .encrypt_dm_text(&raw_plain, &peer_pub, &effective_canon, &extra_pubs)?;
+            let env = self.current_e2ee().encrypt_dm_text(
+                &raw_plain,
+                &peer_pub,
+                &effective_canon,
+                &extra_pubs,
+            )?;
             (
                 "🔒 Зашифрованное сообщение (E2EE)".to_string(),
                 Some(env),
@@ -1785,7 +1934,7 @@ impl AstraSessionEngine {
             .map(str::trim)
             .filter(|k| !k.is_empty())?
             .to_string();
-        let my_pub = self.e2ee.public_key_base64().to_string();
+        let my_pub = self.current_e2ee().public_key_base64().to_string();
         let fingerprint =
             compute_safety_fingerprint(&self.current_user.id, &my_pub, &peer.id, &peer_pub);
         let pin_status = self
@@ -1926,12 +2075,13 @@ impl AstraSessionEngine {
             Err(err) => return Err(err),
         };
         let count = payload.messages.len();
+        let e2ee = self.current_e2ee();
         {
             let st = self.state.read();
             payload.messages = payload
                 .messages
                 .iter()
-                .map(|m| decrypt_with_state_keys(&self.e2ee, &st, m))
+                .map(|m| decrypt_with_state_keys(&e2ee, &st, m))
                 .collect();
         }
         let server_ts = payload.server_time;
@@ -2456,9 +2606,10 @@ impl AstraSessionEngine {
             ServerEvent::ChatMessage(val) => {
                 if let Ok(raw_msg) = serde_json::from_value::<NexusMessage>(val) {
                     let norm = raw_msg.normalize();
+                    let e2ee = self.current_e2ee();
                     let dec = {
                         let st = self.state.read();
-                        decrypt_with_state_keys(&self.e2ee, &st, &norm)
+                        decrypt_with_state_keys(&e2ee, &st, &norm)
                     };
                     let canon = canonicalize_channel_id(&dec.channel_id);
                     let msg_for_notice = dec.clone();
@@ -2539,7 +2690,8 @@ impl AstraSessionEngine {
                                 probe.edited_at = Some(edited_at);
                                 probe.e2ee = Some(env.clone());
                                 probe.decrypted_text = None;
-                                let dec = decrypt_with_state_keys(&self.e2ee, &st, &probe);
+                                let e2ee = self.current_e2ee();
+                                let dec = decrypt_with_state_keys(&e2ee, &st, &probe);
                                 (dec.decrypted_text, dec.e2ee_att_meta, dec.attachments)
                             } else {
                                 (None, None, None)
@@ -3417,7 +3569,7 @@ impl AstraSessionEngine {
                     blocked_channels.insert(item.channel_id.clone());
                     continue;
                 };
-                match self.e2ee.encrypt_dm_text(
+                match self.current_e2ee().encrypt_dm_text(
                     &pending.plaintext,
                     &peer_key,
                     &item.channel_id,
@@ -7726,5 +7878,185 @@ mod tests {
 
         engine.stop();
         srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn session_e2ee_backup_export_import_redecrypts_messages_persists_secret_and_blocks_wrong_account()
+     {
+        use crate::auth::{MemorySecretStore, SECRET_KEY_AUTH_TOKEN, SecretReadResult};
+
+        let uploaded_pubs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let up_srv = uploaded_pubs.clone();
+        let origin = spawn_session_mock(move |method, path, body| {
+            let up = up_srv.clone();
+            async move {
+                if method == "POST"
+                    && path == "/api/user/e2ee-key"
+                    && let Ok(val) = serde_json::from_slice::<Value>(&body)
+                    && let Some(k) = val.get("publicKey").and_then(|v| v.as_str())
+                {
+                    up.lock().push(k.to_string());
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true}"#.to_vec(),
+                    );
+                }
+                (200, vec![], br#"{"ok":true}"#.to_vec())
+            }
+        })
+        .await;
+
+        let alice_orig = Arc::new(E2eeIdentity::generate().unwrap());
+        let bob = E2eeIdentity::generate().unwrap();
+        let dm_ch = crate::models::make_dm_channel_id("usr_alice", "usr_bob");
+        let secret_env = alice_orig
+            .encrypt_dm_text(
+                "Секрет из прошлого устройства",
+                bob.public_key_base64(),
+                &dm_ch,
+                &[],
+            )
+            .unwrap();
+        let encrypted_msg = NexusMessage {
+            id: "msg_e2ee_old".into(),
+            channel_id: dm_ch.clone(),
+            user_id: "usr_bob".into(),
+            text: "🔒 Зашифрованное сообщение".into(),
+            e2ee: Some(secret_env),
+            timestamp: 1000,
+            ..Default::default()
+        };
+
+        let me = NexusUser {
+            id: "usr_alice".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            ..Default::default()
+        };
+        let bob_user = NexusUser {
+            id: "usr_bob".into(),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            e2ee_public_key: Some(bob.public_key_base64().to_string()),
+            ..Default::default()
+        };
+
+        // Export on device 1
+        let http1 = AstraHttpClient::new(&origin).unwrap();
+        let store1 = LocalStore::open_in_memory().unwrap();
+        let engine1 = AstraSessionEngine::from_bootstrap(
+            http1,
+            store1,
+            BootstrapBundle {
+                token: "tok_1".into(),
+                user: me.clone(),
+                e2ee_identity: alice_orig.clone(),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me.clone()),
+                    ..Default::default()
+                },
+                contacts: vec![],
+                offline_cached: false,
+            },
+        );
+        let backup_bytes = engine1
+            .export_e2ee_key_backup("backup-secret-123")
+            .expect("export backup");
+
+        // Another user's backup must be rejected
+        let mallory_backup =
+            encrypt_e2ee_key_backup(&bob, "usr_mallory", "mallory", "backup-secret-123", 2000)
+                .unwrap();
+
+        // Device 2 starts with a different identity key and cannot decrypt the historical message yet
+        let wrong_new_key = Arc::new(E2eeIdentity::generate().unwrap());
+        let http2 = AstraHttpClient::new(&origin).unwrap();
+        http2.set_bearer_token(Some("tok_2".into()));
+        let store2 = LocalStore::open_in_memory().unwrap();
+        let secrets2 = Arc::new(MemorySecretStore::default());
+        secrets2
+            .set_secret(SECRET_KEY_AUTH_TOKEN, b"tok_2")
+            .unwrap();
+        secrets2
+            .set_secret(
+                &e2ee_private_key_secret_name("usr_alice"),
+                &wrong_new_key.to_raw_private_bytes(),
+            )
+            .unwrap();
+
+        let engine2 = AstraSessionEngine::from_bootstrap(
+            http2,
+            store2,
+            BootstrapBundle {
+                token: "tok_2".into(),
+                user: me.clone(),
+                e2ee_identity: wrong_new_key.clone(),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me),
+                    channels: vec![NexusChannel {
+                        id: dm_ch.clone(),
+                        name: "Bob".into(),
+                        kind: "dm".into(),
+                        member_ids: vec!["usr_alice".into(), "usr_bob".into()],
+                        ..Default::default()
+                    }],
+                    users: vec![bob_user],
+                    messages: vec![encrypted_msg],
+                    ..Default::default()
+                },
+                contacts: vec![],
+                offline_cached: false,
+            },
+        );
+        assert_eq!(
+            engine2.snapshot_state().messages_by_channel[&dm_ch][0].decrypted_text,
+            None
+        );
+
+        // Wrong passphrase -> error, key & secret store untouched
+        let err_wrong_pass = engine2
+            .import_e2ee_key_backup(&backup_bytes, "wrong-pass", Some(secrets2.clone()))
+            .await
+            .expect_err("wrong pass must fail");
+        assert!(matches!(err_wrong_pass, CoreError::DecryptionFailed(_)));
+        assert_eq!(
+            engine2.e2ee_public_key_b64(),
+            wrong_new_key.public_key_base64()
+        );
+
+        // Backup from different account -> rejected cleanly
+        let err_wrong_acc = engine2
+            .import_e2ee_key_backup(&mallory_backup, "backup-secret-123", Some(secrets2.clone()))
+            .await
+            .expect_err("different account must fail");
+        assert!(matches!(err_wrong_acc, CoreError::InvalidArgument(_)));
+
+        // Valid import -> persists scalar into SecretStore, updates active key & state, syncs public key, and re-decrypts!
+        let summary = engine2
+            .import_e2ee_key_backup(&backup_bytes, "backup-secret-123", Some(secrets2.clone()))
+            .await
+            .expect("valid backup restore");
+        assert_eq!(summary.public_key_b64, alice_orig.public_key_base64());
+        assert_eq!(summary.redecrypted_messages, 1);
+        assert!(summary.server_synced);
+        assert_eq!(
+            engine2.e2ee_public_key_b64(),
+            alice_orig.public_key_base64()
+        );
+        assert_eq!(
+            uploaded_pubs.lock().as_slice(),
+            &[alice_orig.public_key_base64().to_string()]
+        );
+        assert_eq!(
+            secrets2.get_secret_status(&e2ee_private_key_secret_name("usr_alice")),
+            SecretReadResult::Found(alice_orig.to_raw_private_bytes().to_vec())
+        );
+        assert_eq!(
+            engine2.snapshot_state().messages_by_channel[&dm_ch][0]
+                .decrypted_text
+                .as_deref(),
+            Some("Секрет из прошлого устройства")
+        );
     }
 }

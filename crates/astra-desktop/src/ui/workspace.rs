@@ -18,6 +18,7 @@ use astra_core::auth::{
     AuthManager, BootstrapBundle, PasswordLoginOutcome, QrApprovalOutcome, SessionRestoreOutcome,
 };
 use astra_core::config::{ALT_TLS_ORIGINS, MAX_UPLOAD_BYTES};
+use astra_core::crypto::E2EE_BACKUP_MAX_FILE_BYTES;
 use astra_core::models::{
     CreateFeedbackRequest, DeliveryState, DmCallBanner, E2eeAttachmentMetaItem, GifItem,
     NexusAttachment, NexusChannel, NexusMessage, NexusPoll, NexusUser, PinnedMessageRecord,
@@ -93,8 +94,9 @@ use crate::ui::prefs::{
 };
 use crate::ui::profile_modal::{ProfileModalState, render_profile_modal};
 use crate::ui::settings_modal::{
-    SettingsModalState, SettingsTab, finish_active_slider_drag, render_settings_modal,
-    slider_is_appearance, update_active_slider_from_x,
+    E2eeBackupUiMode, SettingsInputField, SettingsModalState, SettingsTab,
+    finish_active_slider_drag, render_settings_modal, slider_is_appearance,
+    update_active_slider_from_x, validate_e2ee_export_passphrases, validate_e2ee_import_inputs,
 };
 use crate::ui::theme::AstraTheme;
 use crate::ui::voice::{
@@ -3091,6 +3093,91 @@ impl AstraWorkspaceView {
                             ws.settings_modal.two_fa_notice = Some((false, err));
                         }
                     }
+                }
+            }
+            DesktopCoreEvent::E2eeBackupExportFinished(maybe_res) => {
+                let mut toast: Option<(String, ToastLevel)> = None;
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.settings_modal.e2ee_backup_busy = false;
+                    match maybe_res {
+                        Some(Ok(path)) => {
+                            ws.settings_modal.clear_e2ee_backup_secrets();
+                            ws.settings_modal.active_input = None;
+                            let msg = format!("Бэкап ключей E2EE сохранён: {path}");
+                            ws.settings_modal.e2ee_backup_notice = Some((true, msg.clone()));
+                            toast = Some((msg, ToastLevel::Success));
+                        }
+                        Some(Err(err)) => {
+                            ws.settings_modal.e2ee_backup_notice = Some((false, err.clone()));
+                            toast = Some((err, ToastLevel::Error));
+                        }
+                        None => {}
+                    }
+                }
+                if let Some((msg, lvl)) = toast {
+                    self.set_status_banner_with_level(msg, lvl, cx);
+                }
+            }
+            DesktopCoreEvent::E2eeBackupFilePicked(maybe_res) => {
+                let mut toast: Option<(String, ToastLevel)> = None;
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.settings_modal.e2ee_backup_busy = false;
+                    match maybe_res {
+                        Some(Ok((file_name, bytes))) => {
+                            ws.settings_modal.clear_e2ee_backup_secrets();
+                            ws.settings_modal.e2ee_backup_mode = E2eeBackupUiMode::ImportForm;
+                            ws.settings_modal.e2ee_import_file_name = Some(file_name);
+                            ws.settings_modal.e2ee_import_file_bytes = Some(bytes);
+                            ws.settings_modal.e2ee_import_confirmed = false;
+                            ws.settings_modal.e2ee_backup_notice = None;
+                            ws.settings_modal.active_input =
+                                Some(SettingsInputField::E2eeImportPass);
+                        }
+                        Some(Err(err)) => {
+                            ws.settings_modal.e2ee_backup_notice = Some((false, err.clone()));
+                            toast = Some((err, ToastLevel::Error));
+                        }
+                        None => {}
+                    }
+                }
+                if let Some((msg, lvl)) = toast {
+                    self.set_status_banner_with_level(msg, lvl, cx);
+                }
+            }
+            DesktopCoreEvent::E2eeBackupImportFinished(res) => {
+                let mut toast: Option<(String, ToastLevel)> = None;
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.settings_modal.e2ee_backup_busy = false;
+                    match res {
+                        Ok(summary) => {
+                            ws.settings_modal.clear_e2ee_backup_secrets();
+                            ws.settings_modal.active_input = None;
+                            ws.dm_safety_cache.invalidate();
+                            ws.snapshot = ws.engine.snapshot_state();
+                            let sync_note = if summary.server_synced {
+                                "ключ синхронизирован с сервером"
+                            } else {
+                                "локально (сервер недоступен — синхронизация позже)"
+                            };
+                            let msg = if summary.redecrypted_messages > 0 {
+                                format!(
+                                    "Ключи E2EE восстановлены ({sync_note}) • расшифровано сообщений: {}",
+                                    summary.redecrypted_messages
+                                )
+                            } else {
+                                format!("Ключи E2EE успешно восстановлены ({sync_note})")
+                            };
+                            ws.settings_modal.e2ee_backup_notice = Some((true, msg.clone()));
+                            toast = Some((msg, ToastLevel::Success));
+                        }
+                        Err(err) => {
+                            ws.settings_modal.e2ee_backup_notice = Some((false, err.clone()));
+                            toast = Some((err, ToastLevel::Error));
+                        }
+                    }
+                }
+                if let Some((msg, lvl)) = toast {
+                    self.set_status_banner_with_level(msg, lvl, cx);
                 }
             }
             DesktopCoreEvent::VoiceRecordTick => {
@@ -6416,6 +6503,186 @@ impl AstraWorkspaceView {
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(DesktopCoreEvent::QrApproveFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_export_e2ee_backup(&mut self, cx: &mut Context<Self>) {
+        let (engine, pass, default_file_name) = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            if ws.settings_modal.e2ee_backup_busy {
+                return;
+            }
+            if let Err(err_msg) = validate_e2ee_export_passphrases(
+                &ws.settings_modal.e2ee_export_pass,
+                &ws.settings_modal.e2ee_export_confirm,
+            ) {
+                ws.settings_modal.e2ee_backup_notice = Some((false, err_msg.to_string()));
+                self.set_status_banner_with_level(err_msg, ToastLevel::Warning, cx);
+                cx.notify();
+                return;
+            }
+            ws.settings_modal.e2ee_backup_busy = true;
+            ws.settings_modal.e2ee_backup_notice = None;
+            let raw_uname = ws
+                .snapshot
+                .current_user
+                .as_ref()
+                .map(|u| u.username.as_str())
+                .unwrap_or("account");
+            let safe_uname: String = raw_uname
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let file_name = format!(
+                "astra-e2ee-{}.astra-e2ee",
+                if safe_uname.is_empty() {
+                    "account"
+                } else {
+                    safe_uname.as_str()
+                }
+            );
+            (
+                ws.engine.clone(),
+                ws.settings_modal.e2ee_export_pass.clone(),
+                file_name,
+            )
+        };
+
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let enc_res = tokio::task::spawn_blocking(move || engine.export_e2ee_key_backup(&pass))
+                .await
+                .unwrap_or_else(|e| {
+                    Err(astra_core::error::CoreError::Crypto(format!(
+                        "Ошибка шифрования бэкапа: {e}"
+                    )))
+                });
+            let event = match enc_res {
+                Ok(encrypted_bytes) => {
+                    let save_handle = rfd::AsyncFileDialog::new()
+                        .set_title("Сохранить бэкап ключей E2EE")
+                        .set_file_name(&default_file_name)
+                        .add_filter("Astra E2EE Backup", &["astra-e2ee", "json"])
+                        .save_file()
+                        .await;
+                    if let Some(handle) = save_handle {
+                        let path = handle.path().to_path_buf();
+                        let write_res = tokio::task::spawn_blocking(move || {
+                            std::fs::write(&path, &encrypted_bytes)
+                                .map(|()| path.display().to_string())
+                                .map_err(|e| format!("Не удалось записать файл бэкапа: {e}"))
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Ошибка сохранения файла: {e}")));
+                        Some(write_res)
+                    } else {
+                        None
+                    }
+                }
+                Err(err) => Some(Err(err.api_error_message())),
+            };
+            let _ = tx
+                .send(DesktopCoreEvent::E2eeBackupExportFinished(event))
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_pick_e2ee_backup_file(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.settings_modal.e2ee_backup_busy {
+            return;
+        }
+        ws.settings_modal.e2ee_backup_busy = true;
+        ws.settings_modal.e2ee_backup_notice = None;
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title("Выберите файл бэкапа ключей E2EE")
+                .add_filter("Astra E2EE Backup", &["astra-e2ee", "json"])
+                .pick_file()
+                .await;
+            let payload = if let Some(handle) = picked {
+                let path = handle.path().to_path_buf();
+                let fallback_name = handle.file_name();
+                let file_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or(fallback_name);
+                let res = tokio::task::spawn_blocking(move || {
+                    let bytes = read_file_within_limit(
+                        &path,
+                        E2EE_BACKUP_MAX_FILE_BYTES,
+                        "файл бэкапа E2EE",
+                    )?;
+                    Ok((file_name, bytes))
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Ошибка чтения файла бэкапа: {e}")));
+                Some(res)
+            } else {
+                None
+            };
+            let _ = tx
+                .send(DesktopCoreEvent::E2eeBackupFilePicked(payload))
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_import_e2ee_backup(&mut self, cx: &mut Context<Self>) {
+        let (engine, bytes, pass) = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            if ws.settings_modal.e2ee_backup_busy {
+                return;
+            }
+            if let Err(err_msg) = validate_e2ee_import_inputs(
+                ws.settings_modal.e2ee_import_file_bytes.is_some(),
+                &ws.settings_modal.e2ee_import_pass,
+                ws.settings_modal.e2ee_import_confirmed,
+            ) {
+                ws.settings_modal.e2ee_backup_notice = Some((false, err_msg.to_string()));
+                self.set_status_banner_with_level(err_msg, ToastLevel::Warning, cx);
+                cx.notify();
+                return;
+            }
+            let Some(bytes) = ws.settings_modal.e2ee_import_file_bytes.clone() else {
+                return;
+            };
+            ws.settings_modal.e2ee_backup_busy = true;
+            ws.settings_modal.e2ee_backup_notice = None;
+            (
+                ws.engine.clone(),
+                bytes,
+                ws.settings_modal.e2ee_import_pass.clone(),
+            )
+        };
+
+        let secrets = self.auth.secrets();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .import_e2ee_key_backup(&bytes, &pass, Some(secrets))
+                .await
+                .map_err(|e| e.api_error_message());
+            let _ = tx
+                .send(DesktopCoreEvent::E2eeBackupImportFinished(res))
+                .await;
         });
         cx.notify();
     }

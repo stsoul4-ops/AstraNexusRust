@@ -97,7 +97,9 @@ impl CoreError {
             }
             CoreError::Unauthorized => "Сессия истекла или не авторизована".to_string(),
             CoreError::Banned(reason) => reason.clone(),
-            CoreError::InvalidArgument(msg) | CoreError::Protocol(msg) => msg.clone(),
+            CoreError::InvalidArgument(msg)
+            | CoreError::Protocol(msg)
+            | CoreError::DecryptionFailed(msg) => msg.clone(),
             other => other.to_string(),
         }
     }

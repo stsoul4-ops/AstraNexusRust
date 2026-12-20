@@ -199,6 +199,19 @@ impl AuthManager {
         &self.store
     }
 
+    pub fn secrets(&self) -> Arc<dyn SecretStore> {
+        self.secrets.clone()
+    }
+
+    /// Persists `identity` raw 32-byte scalar into OS `SecretStore` under `astra_e2ee_priv_<user_id>`.
+    pub fn save_e2ee_identity(&self, user_id: &str, identity: &E2eeIdentity) -> CoreResult<()> {
+        let secret_key = e2ee_private_key_secret_name(user_id);
+        let mut raw_scalar = identity.to_raw_private_bytes();
+        let res = self.secrets.set_secret(&secret_key, &raw_scalar);
+        raw_scalar.fill(0);
+        res
+    }
+
     /// Loads existing P-256 identity for `user_id` from OS `SecretStore`, or generates and persists
     /// a brand-new identity ONLY when the key is genuinely absent (`SecretReadResult::NotFound`).
     /// Never overwrites an existing key on transient Keystore/Keychain errors!
@@ -227,8 +240,7 @@ impl AuthManager {
         }
 
         let fresh = E2eeIdentity::generate()?;
-        let raw_scalar = fresh.to_raw_private_bytes();
-        self.secrets.set_secret(&secret_key, &raw_scalar)?;
+        self.save_e2ee_identity(user_id, &fresh)?;
         Ok(Arc::new(fresh))
     }
 
