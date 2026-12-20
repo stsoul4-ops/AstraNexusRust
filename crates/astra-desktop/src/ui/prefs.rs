@@ -612,6 +612,8 @@ pub struct VoiceDspPrefs {
     pub eq_low_db: i8,
     pub eq_mid_db: i8,
     pub eq_high_db: i8,
+    #[serde(default)]
+    pub ptt_mode: bool,
     #[serde(default = "default_ptt_hotkey")]
     pub ptt_hotkey: String,
 }
@@ -631,6 +633,7 @@ impl Default for VoiceDspPrefs {
             eq_low_db: 0,
             eq_mid_db: 0,
             eq_high_db: 0,
+            ptt_mode: false,
             ptt_hotkey: default_ptt_hotkey(),
         }
     }
@@ -1689,8 +1692,18 @@ mod tests {
         }"#;
         let parsed: VoiceDspPrefs =
             serde_json::from_str(legacy_json).expect("legacy VoiceDspPrefs deserialize");
+        assert!(!parsed.ptt_mode);
         assert_eq!(parsed.ptt_hotkey, "V");
         assert_eq!(parsed.normalized_ptt_hotkey(), "V");
+
+        let mut ptt_enabled = parsed.clone();
+        ptt_enabled.ptt_mode = true;
+        let roundtrip_json =
+            serde_json::to_string(&ptt_enabled).expect("serialize VoiceDspPrefs with ptt_mode");
+        let roundtrip: VoiceDspPrefs =
+            serde_json::from_str(&roundtrip_json).expect("deserialize VoiceDspPrefs with ptt_mode");
+        assert!(roundtrip.ptt_mode);
+        assert_eq!(roundtrip.ptt_hotkey, "V");
 
         assert_eq!(normalize_ptt_hotkey_label("v").as_deref(), Some("V"));
         assert_eq!(normalize_ptt_hotkey_label("м").as_deref(), Some("V"));

@@ -850,6 +850,21 @@ impl AstraWorkspaceView {
         let mut ws = LiveWorkspaceState::new(engine, disk_cache);
         ws.appearance = appearance;
         ws.voice_dsp = voice_dsp;
+        ws.voice_ui.ptt_mode = ws.voice_dsp.ptt_mode;
+        if ws.voice_ui.ptt_mode {
+            let hotkey = ws.voice_dsp.normalized_ptt_hotkey();
+            if self
+                .platform
+                .set_push_to_talk_hotkey(Some(&hotkey))
+                .is_err()
+            {
+                ws.voice_ui.ptt_mode = false;
+                ws.voice_dsp.ptt_mode = false;
+                let _ = DesktopPrefsStore::save_json(&self.store, KEY_VOICE_DSP, &ws.voice_dsp);
+            }
+        } else {
+            let _ = self.platform.set_push_to_talk_hotkey(None);
+        }
         ws.profile_overrides = profile_overrides;
         ws.local_banner_files = load_local_banner_map(&self.store);
         ws.feedback = FeedbackUiState::from_tickets(feedback_tickets);
@@ -2973,26 +2988,32 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
-    pub(crate) fn toggle_ptt_mode(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn set_ptt_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
-        let next_enabled = !ws.voice_ui.ptt_mode;
+        if ws.voice_ui.ptt_mode == enabled && ws.voice_dsp.ptt_mode == enabled {
+            return;
+        }
         let ptt_key = ws.voice_dsp.normalized_ptt_hotkey();
-        if let Err(err) = self.platform.set_push_to_talk_hotkey(if next_enabled {
+        if let Err(err) = self.platform.set_push_to_talk_hotkey(if enabled {
             Some(ptt_key.as_str())
         } else {
             None
         }) {
             ws.voice_ui.ptt_mode = false;
             ws.voice_ui.ptt_active = false;
+            ws.voice_dsp.ptt_mode = false;
+            let _ = DesktopPrefsStore::save_json(&self.store, KEY_VOICE_DSP, &ws.voice_dsp);
             self.set_status_banner_with_level(err, ToastLevel::Error, cx);
             cx.notify();
             return;
         }
-        ws.voice_ui.ptt_mode = next_enabled;
+        ws.voice_ui.ptt_mode = enabled;
         ws.voice_ui.ptt_active = false;
-        if next_enabled {
+        ws.voice_dsp.ptt_mode = enabled;
+        let _ = DesktopPrefsStore::save_json(&self.store, KEY_VOICE_DSP, &ws.voice_dsp);
+        if enabled {
             let voice = self.voice.clone();
             let engine = ws.engine.clone();
             cx.global::<TokioBridge>().spawn(async move {
@@ -3006,6 +3027,15 @@ impl AstraWorkspaceView {
                 cx,
             );
         } else {
+            if ws.voice_ui.is_active() {
+                let voice = self.voice.clone();
+                let engine = ws.engine.clone();
+                cx.global::<TokioBridge>().spawn(async move {
+                    if voice.set_microphone_muted(false).await.is_ok() {
+                        engine.emit_voice_mute_state(false).await;
+                    }
+                });
+            }
             self.set_status_banner_with_level(
                 "🎙️ Режим активации голосом (VAD)",
                 ToastLevel::Info,
@@ -3013,6 +3043,14 @@ impl AstraWorkspaceView {
             );
         }
         cx.notify();
+    }
+
+    pub(crate) fn toggle_ptt_mode(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref ws) = self.screen else {
+            return;
+        };
+        let next_enabled = !ws.voice_ui.ptt_mode;
+        self.set_ptt_mode(next_enabled, cx);
     }
 
     fn handle_push_to_talk(&mut self, pressed: bool, cx: &mut Context<Self>) {

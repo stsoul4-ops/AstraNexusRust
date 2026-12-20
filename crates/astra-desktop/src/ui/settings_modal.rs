@@ -437,7 +437,7 @@ fn render_todo_badge(text: &str) -> gpui::Div {
         .child(text.to_string())
 }
 
-fn render_section_card(title: &str) -> gpui::Div {
+fn render_section_card_shell() -> gpui::Div {
     div()
         .w_full()
         .min_w_0()
@@ -450,14 +450,69 @@ fn render_section_card(title: &str) -> gpui::Div {
         .flex()
         .flex_col()
         .gap_3()
-        .child(
-            div()
-                .min_w_0()
-                .text_xs()
-                .font_weight(FontWeight::EXTRA_BOLD)
-                .text_color(AstraTheme::text_primary())
-                .child(title.to_string()),
-        )
+}
+
+fn render_section_card(title: &str) -> gpui::Div {
+    render_section_card_shell().child(
+        div()
+            .min_w_0()
+            .text_xs()
+            .font_weight(FontWeight::EXTRA_BOLD)
+            .text_color(AstraTheme::text_primary())
+            .child(title.to_string()),
+    )
+}
+
+pub(crate) fn format_ptt_mode_status(ptt_mode_on: bool, hotkey: &str) -> String {
+    if ptt_mode_on {
+        format!("Режим: Push-to-Talk • Удерживайте {hotkey}, чтобы говорить")
+    } else {
+        format!("Режим: активация по голосу • Бинд рации: {hotkey} (сейчас не используется)")
+    }
+}
+
+fn render_voice_mode_pill(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    target_ptt: bool,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_3()
+        .py(px(4.0))
+        .rounded_full()
+        .cursor_pointer()
+        .bg(if active {
+            AstraTheme::accent_primary()
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .when(active, |el| el.shadow(AstraTheme::active_tab_glow()))
+        .when(!active, |el| el.hover(|s| s.bg(AstraTheme::pill_hover())))
+        .border_1()
+        .border_color(if active {
+            AstraTheme::accent_primary_light()
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .text_size(px(11.0))
+        .font_weight(if active {
+            FontWeight::BOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if active {
+            AstraTheme::text_primary()
+        } else {
+            AstraTheme::text_secondary()
+        })
+        .whitespace_nowrap()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_ptt_mode(target_ptt, cx);
+        }))
+        .child(label)
 }
 
 fn render_toggle_pill(
@@ -1190,9 +1245,11 @@ fn render_voice_tab(
         }
     );
 
-    let mut ptt_card = render_section_card("⌨️ Push-to-Talk (Рация)")
+    let mut ptt_card = render_section_card_shell()
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -1201,144 +1258,237 @@ fn render_voice_tab(
                 .child(
                     div()
                         .min_w_0()
-                        .flex_1()
+                        .text_xs()
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_color(AstraTheme::text_primary())
+                        .child("⌨️ Push-to-Talk (Рация)"),
+                )
+                .child(
+                    div()
+                        .p(px(3.0))
+                        .rounded_full()
+                        .bg(AstraTheme::input_recessed())
+                        .border_1()
+                        .border_color(AstraTheme::divider())
                         .flex()
-                        .flex_col()
+                        .items_center()
                         .gap(px(2.0))
+                        .child(render_voice_mode_pill(
+                            "btn-voice-mode-vad",
+                            "По голосу (VAD)",
+                            !ptt_mode_on,
+                            false,
+                            cx,
+                        ))
+                        .child(render_voice_mode_pill(
+                            "btn-voice-mode-ptt",
+                            "Рация (PTT)",
+                            ptt_mode_on,
+                            true,
+                            cx,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(AstraTheme::text_primary())
-                                .child(format!(
-                                    "Активная клавиша: {current_ptt} • {}",
-                                    if ptt_mode_on {
-                                        "Режим PTT включён в голосовом канале"
-                                    } else {
-                                        "Сейчас активен VAD (переключается в панели голоса)"
-                                    }
-                                )),
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(if ptt_mode_on {
+                                    AstraTheme::accent_e2ee()
+                                } else {
+                                    AstraTheme::text_muted()
+                                }),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
-                                .text_color(AstraTheme::text_muted())
+                                .min_w_0()
+                                .flex_1()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if ptt_mode_on {
+                                    AstraTheme::text_primary()
+                                } else {
+                                    AstraTheme::text_secondary()
+                                })
+                                .child(format_ptt_mode_status(ptt_mode_on, &current_ptt)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(AstraTheme::text_muted())
+                        .child(
+                            "Глобальный перехват работает даже поверх полноэкранных игр (F9/F10 зарезервированы под Mute/Deafen).",
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .p(px(10.0))
+                .rounded(px(12.0))
+                .bg(AstraTheme::input_recessed())
+                .border_1()
+                .border_color(AstraTheme::divider())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .when(!ptt_mode_on && !capturing_ptt, |el| el.opacity(0.65))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(px(11.0))
+                                .text_color(AstraTheme::text_secondary())
+                                .child(if ptt_mode_on {
+                                    "Назначенная клавиша рации"
+                                } else {
+                                    "Бинд рации (можно назначить заранее)"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
                                 .child(
-                                    "Глобальный перехват работает даже поверх полноэкранных игр (F9/F10 зарезервированы под Mute/Deafen).",
-                                ),
+                                    div()
+                                        .id("btn-ptt-rebind")
+                                        .px_3()
+                                        .py(px(6.0))
+                                        .rounded(px(10.0))
+                                        .cursor_pointer()
+                                        .bg(if capturing_ptt {
+                                            AstraTheme::active_channel_bg()
+                                        } else {
+                                            AstraTheme::pill_idle()
+                                        })
+                                        .when(capturing_ptt, |el| {
+                                            el.shadow(AstraTheme::active_tab_glow())
+                                        })
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .border_1()
+                                        .border_color(if capturing_ptt {
+                                            AstraTheme::accent_primary()
+                                        } else {
+                                            AstraTheme::divider()
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(AstraTheme::text_primary())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if let AppScreen::Workspace(ref mut w) = this.screen {
+                                                w.settings_modal.active_input = None;
+                                                if w.settings_modal.capturing_ptt_hotkey {
+                                                    w.settings_modal.capturing_ptt_hotkey = false;
+                                                    w.settings_modal.ptt_capture_initial_capslock =
+                                                        None;
+                                                } else {
+                                                    w.settings_modal.capturing_ptt_hotkey = true;
+                                                    w.settings_modal.ptt_capture_notice = None;
+                                                    w.settings_modal.ptt_capture_initial_capslock =
+                                                        Some(window.capslock().on);
+                                                }
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(if capturing_ptt {
+                                            "Нажмите клавишу… (Esc — отмена)".to_string()
+                                        } else {
+                                            format!("Клавиша: {current_ptt} • Изменить")
+                                        }),
+                                )
+                                .when(current_ptt != DEFAULT_PTT_HOTKEY, |el| {
+                                    el.child(
+                                        div()
+                                            .id("btn-ptt-reset")
+                                            .px_3()
+                                            .py(px(6.0))
+                                            .rounded(px(10.0))
+                                            .cursor_pointer()
+                                            .bg(AstraTheme::pill_idle())
+                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                            .border_1()
+                                            .border_color(AstraTheme::divider())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::text_secondary())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.apply_ptt_hotkey(
+                                                    DEFAULT_PTT_HOTKEY.to_string(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Сброс (V)"),
+                                    )
+                                }),
                         ),
                 )
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap_2()
-                        .child(
+                        .gap(px(6.0))
+                        .children(PTT_QUICK_PRESETS.iter().enumerate().map(|(i, preset)| {
+                            let preset_str = (*preset).to_string();
+                            let active = current_ptt.eq_ignore_ascii_case(preset);
                             div()
-                                .id("btn-ptt-rebind")
+                                .id(SharedString::from(format!("ptt-preset-{i}")))
                                 .px_3()
-                                .py(px(6.0))
-                                .rounded(px(10.0))
+                                .py(px(5.0))
+                                .rounded_full()
                                 .cursor_pointer()
-                                .bg(if capturing_ptt {
-                                    AstraTheme::active_channel_bg()
+                                .bg(if active {
+                                    AstraTheme::accent_primary()
                                 } else {
-                                    AstraTheme::input_recessed()
+                                    AstraTheme::pill_idle()
                                 })
-                                .when(capturing_ptt, |el| el.shadow(AstraTheme::active_tab_glow()))
+                                .when(active, |el| el.shadow(AstraTheme::active_tab_glow()))
                                 .hover(|s| s.bg(AstraTheme::pill_hover()))
                                 .border_1()
-                                .border_color(if capturing_ptt {
-                                    AstraTheme::accent_primary()
+                                .border_color(if active {
+                                    AstraTheme::accent_primary_light()
                                 } else {
                                     AstraTheme::divider()
                                 })
                                 .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(AstraTheme::text_primary())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if let AppScreen::Workspace(ref mut w) = this.screen {
-                                        w.settings_modal.active_input = None;
-                                        if w.settings_modal.capturing_ptt_hotkey {
-                                            w.settings_modal.capturing_ptt_hotkey = false;
-                                            w.settings_modal.ptt_capture_initial_capslock = None;
-                                        } else {
-                                            w.settings_modal.capturing_ptt_hotkey = true;
-                                            w.settings_modal.ptt_capture_notice = None;
-                                            w.settings_modal.ptt_capture_initial_capslock =
-                                                Some(window.capslock().on);
-                                        }
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(if capturing_ptt {
-                                    "Нажмите клавишу… (Esc — отмена)".to_string()
+                                .font_weight(if active {
+                                    FontWeight::BOLD
                                 } else {
-                                    format!("Клавиша: {current_ptt} • Изменить")
-                                }),
-                        )
-                        .when(current_ptt != DEFAULT_PTT_HOTKEY, |el| {
-                            el.child(
-                                div()
-                                    .id("btn-ptt-reset")
-                                    .px_3()
-                                    .py(px(6.0))
-                                    .rounded(px(10.0))
-                                    .cursor_pointer()
-                                    .bg(AstraTheme::pill_idle())
-                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
-                                    .border_1()
-                                    .border_color(AstraTheme::divider())
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(AstraTheme::text_secondary())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.apply_ptt_hotkey(DEFAULT_PTT_HOTKEY.to_string(), cx);
-                                    }))
-                                    .child("Сброс (V)"),
-                            )
-                        }),
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(AstraTheme::text_primary())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.apply_ptt_hotkey(preset_str.clone(), cx);
+                                }))
+                                .child(*preset)
+                        })),
                 ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .children(PTT_QUICK_PRESETS.iter().enumerate().map(|(i, preset)| {
-                    let preset_str = (*preset).to_string();
-                    let active = current_ptt.eq_ignore_ascii_case(preset);
-                    div()
-                        .id(SharedString::from(format!("ptt-preset-{i}")))
-                        .px_3()
-                        .py(px(5.0))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .bg(if active {
-                            AstraTheme::accent_primary()
-                        } else {
-                            AstraTheme::pill_idle()
-                        })
-                        .when(active, |el| el.shadow(AstraTheme::active_tab_glow()))
-                        .hover(|s| s.bg(AstraTheme::pill_hover()))
-                        .border_1()
-                        .border_color(if active {
-                            AstraTheme::accent_primary_light()
-                        } else {
-                            AstraTheme::divider()
-                        })
-                        .text_xs()
-                        .font_weight(if active {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(AstraTheme::text_primary())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.apply_ptt_hotkey(preset_str.clone(), cx);
-                        }))
-                        .child(*preset)
-                })),
         );
 
     if let Some((is_ok, ref note)) = modal_state.ptt_capture_notice {
@@ -4412,8 +4562,20 @@ fn render_logout_vector_icon(size_px: f32, color: Rgba) -> gpui::Canvas<()> {
 mod tests {
     use super::{
         SETTINGS_LOGOUT_RADIUS_PX, SETTINGS_MODAL_RADIUS_PX, SETTINGS_SIDEBAR_PAD_PX,
-        build_logout_icon_paths, i32_to_slider_ratio, slider_ratio_to_i32,
+        build_logout_icon_paths, format_ptt_mode_status, i32_to_slider_ratio, slider_ratio_to_i32,
     };
+
+    #[test]
+    fn ptt_mode_status_copy_matches_vad_and_ptt_modes() {
+        assert_eq!(
+            format_ptt_mode_status(false, "V"),
+            "Режим: активация по голосу • Бинд рации: V (сейчас не используется)"
+        );
+        assert_eq!(
+            format_ptt_mode_status(true, "CapsLock"),
+            "Режим: Push-to-Talk • Удерживайте CapsLock, чтобы говорить"
+        );
+    }
 
     #[test]
     fn settings_logout_corner_is_concentric_and_vector_icon_builds() {
