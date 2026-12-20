@@ -1541,6 +1541,27 @@ pub fn format_registration_date(created_at: Option<i64>) -> String {
     format!("{d} {} {y} г.", ru_month_genitive(m))
 }
 
+/// Matches `Ctrl+<key>` / `Cmd+<key>` across both Latin and Russian (ЙЦУКЕН) keyboard layouts.
+pub fn is_ctrl_shortcut(event: &KeyDownEvent, latin: &str, cyrillic: char) -> bool {
+    let mods = event.keystroke.modifiers;
+    if !(mods.platform || mods.control) || mods.alt {
+        return false;
+    }
+    let key = event.keystroke.key.as_str();
+    let matches_char = |s: &str| {
+        s.chars()
+            .next()
+            .is_some_and(|ch| ch.to_lowercase().next() == Some(cyrillic))
+    };
+    key.eq_ignore_ascii_case(latin)
+        || matches_char(key)
+        || event
+            .keystroke
+            .key_char
+            .as_deref()
+            .is_some_and(matches_char)
+}
+
 /// Shared single-line/multi-line safe keyboard editor for modal/page inputs (backspace, Ctrl/Cmd+V, printable chars).
 pub fn edit_text_on_key_down<V: 'static>(
     target: &mut String,
@@ -1552,7 +1573,7 @@ pub fn edit_text_on_key_down<V: 'static>(
     let key = event.keystroke.key.as_str();
     let mods = event.keystroke.modifiers;
 
-    if (mods.platform || mods.control) && key.eq_ignore_ascii_case("v") {
+    if is_ctrl_shortcut(event, "v", 'м') {
         if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let clean = if allow_newline {
                 clip.replace('\r', "")
@@ -2310,5 +2331,36 @@ mod tests {
         let compacted =
             decode_bounded_render_image(&gif_bytes, tight).expect("decode compacted GIF");
         assert!(compacted.frame_count() > 1 && compacted.frame_count() <= 4);
+    }
+
+    #[test]
+    fn ctrl_shortcut_matches_latin_and_cyrillic_paste_and_find() {
+        let mk = |mods: gpui::Modifiers, key: &str, key_char: Option<&str>| KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: mods,
+                key: key.into(),
+                key_char: key_char.map(ToOwned::to_owned),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let ctrl = gpui::Modifiers::control();
+        let none = gpui::Modifiers::none();
+
+        assert!(is_ctrl_shortcut(&mk(ctrl, "v", None), "v", 'м'));
+        assert!(is_ctrl_shortcut(&mk(ctrl, "V", None), "v", 'м'));
+        assert!(is_ctrl_shortcut(&mk(ctrl, "м", Some("м")), "v", 'м'));
+        assert!(is_ctrl_shortcut(&mk(ctrl, "М", None), "v", 'м'));
+        assert!(is_ctrl_shortcut(&mk(ctrl, "f", None), "f", 'а'));
+        assert!(is_ctrl_shortcut(&mk(ctrl, "а", Some("а")), "f", 'а'));
+
+        assert!(!is_ctrl_shortcut(&mk(none, "v", None), "v", 'м'));
+        assert!(!is_ctrl_shortcut(&mk(none, "м", Some("м")), "v", 'м'));
+        assert!(!is_ctrl_shortcut(&mk(ctrl, "c", None), "v", 'м'));
+        assert!(!is_ctrl_shortcut(
+            &mk(gpui::Modifiers::alt(), "v", None),
+            "v",
+            'м'
+        ));
     }
 }

@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
@@ -22,7 +22,8 @@ use astra_core::models::{
     CreateFeedbackRequest, DeliveryState, DmCallBanner, E2eeAttachmentMetaItem, GifItem,
     NexusAttachment, NexusChannel, NexusMessage, NexusPoll, NexusUser, PinnedMessageRecord,
     ReplyFeedbackRequest, ReplyToInfo, RevokeSessionRequest, ServerHealthReport, StickerItem,
-    TwoFactorStatus, UpdateProfileRequest, VoicePeerState, make_dm_channel_id,
+    TwoFactorStatus, UpdateProfileRequest, VoicePeerState, canonicalize_channel_id,
+    make_dm_channel_id,
 };
 use astra_core::net::AstraHttpClient;
 use astra_core::reducer::AppState;
@@ -80,7 +81,7 @@ use crate::ui::prefs::{
     KEY_APPEARANCE, KEY_FEEDBACK_LOCAL, KEY_PROFILE_DRAFT, KEY_RECENT_EMOJIS, KEY_VOICE_DSP,
     LocalFeedbackTicket, LocalProfileOverrides, MAX_CUSTOM_BANNER_BYTES, RenderImageDecodeLimits,
     VoiceDspPrefs, decode_banner_render_image, decode_bounded_render_image, edit_text_on_key_down,
-    load_local_banner_bytes, load_local_banner_map, normalize_ptt_hotkey_label,
+    is_ctrl_shortcut, load_local_banner_bytes, load_local_banner_map, normalize_ptt_hotkey_label,
     remove_local_banner_file, save_local_banner_file, save_local_banner_map, unix_ms_to_utc_ymdhms,
     validate_custom_banner_bytes,
 };
@@ -102,6 +103,287 @@ const MAX_CACHED_BANNER_IMAGES: usize = 12;
 const MAX_CHAT_MEDIA_RENDER_IMAGES: usize = 48;
 const TOAST_TOTAL_MS: u64 = TOAST_HOLD_MS + TOAST_FADE_MS;
 const E2EE_PIN_PREVIEW_PLACEHOLDER: &str = "🔒 Зашифрованное сообщение";
+const TIMELINE_HEADER_CLEARANCE_PX: f32 = 114.0;
+const MSG_HIGHLIGHT_HOLD_MS: u64 = 1_350;
+const MSG_HIGHLIGHT_FADE_MS: u64 = 450;
+const MSG_HIGHLIGHT_TOTAL_MS: u64 = MSG_HIGHLIGHT_HOLD_MS + MSG_HIGHLIGHT_FADE_MS;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PaginationAnchor {
+    channel_id: String,
+    anchor_message_id: String,
+    relative_top_px: f32,
+    wait_for_new_head: bool,
+    saw_loading: bool,
+    created_at_ms: i64,
+    prev_head_id: Option<String>,
+    prev_msg_count: usize,
+    stage: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingScrollTarget {
+    channel_id: String,
+    message_id: String,
+    pages_loaded: u8,
+    waiting_for_page: bool,
+    saw_loading: bool,
+    last_page_req_ms: i64,
+    prev_head_id: Option<String>,
+    prev_msg_count: usize,
+    stage: u8,
+    highlight_on_arrive: bool,
+}
+
+struct AutoloadGuardParams {
+    max_scroll_y: f32,
+    scroll_off_y: f32,
+    now_ms: i64,
+    last_autoload_ms: i64,
+    autoload_rearm_required: bool,
+    has_more: bool,
+    loading_older: bool,
+    has_messages: bool,
+    has_active_anchor_or_jump: bool,
+}
+
+struct SearchPanelProps<'a> {
+    query: &'a str,
+    all_channels: bool,
+    server_loading: bool,
+    is_scoped_e2ee: bool,
+    results: &'a [NexusMessage],
+    channels: &'a [NexusChannel],
+    users: &'a HashMap<String, NexusUser>,
+    me_user_id: &'a str,
+}
+
+/// Computes the exact GPUI `ScrollHandle::offset().y` that keeps an element at `desired_visible_top_rel`
+/// relative to `viewport_top` using its unscrolled `child_bounds` layout coordinate `item_unscrolled_top`.
+fn compute_anchored_scroll_y(
+    viewport_top: f32,
+    item_unscrolled_top: f32,
+    desired_visible_top_rel: f32,
+    max_scroll_y: f32,
+) -> f32 {
+    (viewport_top - item_unscrolled_top + desired_visible_top_rel)
+        .clamp(-max_scroll_y.max(0.0), 0.0)
+}
+
+/// Computes `ScrollHandle::offset().y` that centers a target item below the floating top header bar.
+fn compute_centered_scroll_y(
+    viewport_top: f32,
+    viewport_h: f32,
+    item_unscrolled_top: f32,
+    item_h: f32,
+    max_scroll_y: f32,
+    header_clearance_px: f32,
+) -> f32 {
+    let eff_clearance = header_clearance_px.min((viewport_h - 40.0).max(0.0));
+    let visible_h = (viewport_h - eff_clearance).max(0.0);
+    let desired_rel_top = (eff_clearance + 0.5 * (visible_h - item_h)).max(eff_clearance + 12.0);
+    compute_anchored_scroll_y(
+        viewport_top,
+        item_unscrolled_top,
+        desired_rel_top,
+        max_scroll_y,
+    )
+}
+
+fn should_trigger_autoload_older(p: &AutoloadGuardParams) -> bool {
+    !p.autoload_rearm_required
+        && !p.has_active_anchor_or_jump
+        && !p.loading_older
+        && p.has_more
+        && p.has_messages
+        && p.max_scroll_y > 80.0
+        && p.scroll_off_y >= -8.0
+        && p.now_ms - p.last_autoload_ms > 2_000
+}
+
+fn highlight_intensity_at(elapsed_ms: u64) -> f32 {
+    if elapsed_ms <= MSG_HIGHLIGHT_HOLD_MS {
+        1.0
+    } else if elapsed_ms >= MSG_HIGHLIGHT_TOTAL_MS {
+        0.0
+    } else {
+        1.0 - ((elapsed_ms - MSG_HIGHLIGHT_HOLD_MS) as f32 / MSG_HIGHLIGHT_FADE_MS as f32)
+    }
+}
+
+fn message_needs_day_divider(prev_msg: Option<&NexusMessage>, msg: &NexusMessage) -> bool {
+    let (y, m, d, _, _, _) = unix_ms_to_utc_ymdhms(msg.timestamp);
+    match prev_msg {
+        None => true,
+        Some(prev) => {
+            let (py, pm, pd, _, _, _) = unix_ms_to_utc_ymdhms(prev.timestamp);
+            (py, pm, pd) != (y, m, d)
+        }
+    }
+}
+
+fn resolve_reply_target_id(
+    reply: &ReplyToInfo,
+    messages: &[NexusMessage],
+    current_msg_id: &str,
+) -> Option<String> {
+    if let Some(id) = reply.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(id.to_string());
+    }
+    let snippet = reply.snippet.trim();
+    if snippet.is_empty() {
+        return None;
+    }
+    let author = reply.author_name.trim();
+    let candidates: Vec<&NexusMessage> = messages
+        .iter()
+        .take_while(|m| m.id != current_msg_id)
+        .collect();
+    let search_pool: &[&NexusMessage] = if candidates.is_empty() {
+        // Fallback if current_msg_id isn't in slice order
+        return messages
+            .iter()
+            .rev()
+            .find(|m| {
+                m.id != current_msg_id
+                    && m.display_text().contains(snippet)
+                    && (author.is_empty()
+                        || m.display_name.eq_ignore_ascii_case(author)
+                        || m.user_id.eq_ignore_ascii_case(author))
+            })
+            .or_else(|| {
+                messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.id != current_msg_id && m.display_text().contains(snippet))
+            })
+            .map(|m| m.id.clone());
+    } else {
+        &candidates
+    };
+    if !author.is_empty()
+        && let Some(hit) = search_pool.iter().rev().copied().find(|m| {
+            m.display_text().contains(snippet)
+                && (m.display_name.eq_ignore_ascii_case(author)
+                    || m.user_id.eq_ignore_ascii_case(author))
+        })
+    {
+        return Some(hit.id.clone());
+    }
+    search_pool
+        .iter()
+        .rev()
+        .copied()
+        .find(|m| m.display_text().contains(snippet))
+        .map(|m| m.id.clone())
+}
+
+fn is_channel_e2ee(state: &AppState, channel_id: &str) -> bool {
+    let canon = canonicalize_channel_id(channel_id);
+    if canon.is_empty() {
+        return false;
+    }
+    let dm_has_e2ee = canon.starts_with("dm:")
+        && state
+            .dm_peer_for_channel(&canon)
+            .and_then(|u| u.e2ee_public_key.as_deref())
+            .is_some_and(|k| !k.trim().is_empty());
+    let msgs_have_e2ee = state
+        .messages_by_channel
+        .get(&canon)
+        .is_some_and(|list| list.iter().any(NexusMessage::is_e2ee));
+    dm_has_e2ee || msgs_have_e2ee
+}
+
+fn search_result_quality(msg: &NexusMessage) -> (u8, i64) {
+    let has_plain = if msg.decrypted_text.is_some() {
+        2
+    } else if !msg.is_e2ee() {
+        1
+    } else {
+        0
+    };
+    (has_plain, msg.edited_at.unwrap_or(msg.timestamp))
+}
+
+fn merge_search_results(
+    local: &[NexusMessage],
+    server: &[NexusMessage],
+    limit: usize,
+) -> Vec<NexusMessage> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut by_id: HashMap<String, NexusMessage> = HashMap::new();
+    for msg in local.iter().chain(server.iter()) {
+        if msg.is_view_once() || (msg.is_e2ee() && msg.decrypted_text.is_none()) {
+            continue;
+        }
+        match by_id.get(&msg.id) {
+            Some(existing) if search_result_quality(existing) >= search_result_quality(msg) => {}
+            _ => {
+                by_id.insert(msg.id.clone(), msg.clone());
+            }
+        }
+    }
+    let mut out: Vec<NexusMessage> = by_id.into_values().collect();
+    out.sort_by_key(|m| std::cmp::Reverse(m.timestamp));
+    out.truncate(limit);
+    out
+}
+
+fn resolve_search_channel_label(
+    channel_id: &str,
+    channels: &[NexusChannel],
+    users: &HashMap<String, NexusUser>,
+    me_user_id: &str,
+) -> String {
+    let canon = canonicalize_channel_id(channel_id);
+    if let Some(ch) = channels
+        .iter()
+        .find(|c| canonicalize_channel_id(&c.id) == canon)
+    {
+        if ch.is_dm() || canon.starts_with("dm:") {
+            let peer_id = ch
+                .member_ids
+                .iter()
+                .find(|id| id.as_str() != me_user_id)
+                .map(String::as_str)
+                .or_else(|| {
+                    canon.strip_prefix("dm:").and_then(|rest| {
+                        rest.split(':')
+                            .find(|part| !part.is_empty() && *part != me_user_id)
+                            .or_else(|| rest.split(':').find(|part| !part.is_empty()))
+                    })
+                });
+            if let Some(pid) = peer_id
+                && let Some(u) = users.get(pid)
+            {
+                return format!("@{}", u.effective_display_name());
+            }
+            if !ch.name.trim().is_empty() {
+                return format!("@{}", ch.name.trim());
+            }
+            return "@ЛС".to_string();
+        }
+        if !ch.name.trim().is_empty() {
+            return format!("#{}", ch.name.trim());
+        }
+    }
+    if let Some(rest) = canon.strip_prefix("dm:") {
+        let peer_id = rest
+            .split(':')
+            .find(|part| !part.is_empty() && *part != me_user_id)
+            .or_else(|| rest.split(':').find(|part| !part.is_empty()));
+        if let Some(pid) = peer_id
+            && let Some(u) = users.get(pid)
+        {
+            return format!("@{}", u.effective_display_name());
+        }
+        return "@ЛС".to_string();
+    }
+    format!("#{channel_id}")
+}
 
 struct MessageTooltipView {
     text: SharedString,
@@ -425,9 +707,13 @@ pub(crate) struct LiveWorkspaceState {
     pub(crate) nav_section: NavSection,
     pub(crate) composer: ComposerBuffer,
     pub(crate) timeline_scroll: ScrollHandle,
+    pub(crate) timeline_msg_child_indices: HashMap<String, usize>,
     pub(crate) last_timeline_channel_id: String,
     pub(crate) last_timeline_tail_msg_id: Option<String>,
     pub(crate) stick_to_bottom: bool,
+    pub(crate) pagination_anchor: Option<PaginationAnchor>,
+    pub(crate) pending_scroll_target: Option<PendingScrollTarget>,
+    pub(crate) autoload_rearm_required: bool,
     pub(crate) pending_attachment: Option<PickedAttachmentFile>,
     pub(crate) uploading_attachment: bool,
     /// RAM-only cache of decoded/decrypted `RenderImage` previews (NEVER written to disk for E2EE!).
@@ -479,7 +765,11 @@ pub(crate) struct LiveWorkspaceState {
     pub(crate) search_query: String,
     pub(crate) search_all_channels: bool,
     pub(crate) search_results: Vec<NexusMessage>,
+    pub(crate) search_seq: u64,
+    pub(crate) search_seq_atomic: Arc<AtomicU64>,
+    pub(crate) search_server_loading: bool,
     pub(crate) highlighted_message_id: Option<String>,
+    pub(crate) highlighted_message_started_at: Option<Instant>,
     pub(crate) safety_modal: Option<DmSafetyInfo>,
     // --- Stage 5 Voice Messages & Video Notes ---
     pub(crate) media_notes: MediaNotesUiState,
@@ -558,9 +848,13 @@ impl LiveWorkspaceState {
             nav_section: NavSection::Server,
             composer: ComposerBuffer::default(),
             timeline_scroll: ScrollHandle::new(),
+            timeline_msg_child_indices: HashMap::new(),
             last_timeline_channel_id: String::new(),
             last_timeline_tail_msg_id: None,
             stick_to_bottom: true,
+            pagination_anchor: None,
+            pending_scroll_target: None,
+            autoload_rearm_required: false,
             pending_attachment: None,
             uploading_attachment: false,
             image_cache: HashMap::new(),
@@ -605,7 +899,11 @@ impl LiveWorkspaceState {
             search_query: String::new(),
             search_all_channels: false,
             search_results: Vec::new(),
+            search_seq: 0,
+            search_seq_atomic: Arc::new(AtomicU64::new(0)),
+            search_server_loading: false,
             highlighted_message_id: None,
+            highlighted_message_started_at: None,
             safety_modal: None,
             media_notes: MediaNotesUiState::default(),
             last_parallax_mouse: None,
@@ -625,6 +923,14 @@ impl LiveWorkspaceState {
         self.appearance.wallpaper_animated
             && self.appearance.wallpaper_speed_pct > 0
             && self.appearance.chat_wallpaper.is_animated_capable()
+    }
+
+    pub(crate) fn reset_and_close_search(&mut self) {
+        self.search_open = false;
+        self.search_query.clear();
+        self.search_results.clear();
+        self.search_server_loading = false;
+        self.search_seq = self.search_seq_atomic.fetch_add(1, Ordering::AcqRel) + 1;
     }
 
     pub(crate) fn trim_chat_image_cache(&mut self, max_keep: usize, cx: &mut App) {
@@ -1912,11 +2218,23 @@ impl AstraWorkspaceView {
                     cx.quit();
                 }
             },
-            DesktopCoreEvent::LocalSearchCompleted { query, results } => {
+            DesktopCoreEvent::LocalSearchCompleted {
+                seq,
+                query,
+                results,
+                from_server,
+            } => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen
+                    && ws.search_seq == seq
                     && ws.search_query == query
                 {
-                    ws.search_results = results;
+                    if from_server {
+                        ws.search_server_loading = false;
+                        ws.search_results = merge_search_results(&ws.search_results, &results, 40);
+                    } else {
+                        ws.search_results = results;
+                    }
+                    cx.notify();
                 }
             }
             DesktopCoreEvent::UpdateCheckFinished(res) => match res {
@@ -4073,13 +4391,143 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
-    fn run_local_fts_search(&mut self, cx: &mut Context<Self>) {
+    fn capture_pagination_anchor(
+        ws: &LiveWorkspaceState,
+        channel_id: &str,
+        now_ms: i64,
+    ) -> Option<PaginationAnchor> {
+        let msgs = ws.snapshot.active_messages();
+        let first_msg = msgs.first()?;
+        let viewport = ws.timeline_scroll.bounds();
+        let viewport_top = f32::from(viewport.top());
+        let scroll_y = f32::from(ws.timeline_scroll.offset().y);
+
+        for msg in msgs {
+            if let Some(&child_ix) = ws.timeline_msg_child_indices.get(&msg.id)
+                && let Some(bounds) = ws.timeline_scroll.bounds_for_item(child_ix)
+            {
+                let vis_bottom = f32::from(bounds.bottom()) + scroll_y - viewport_top;
+                if vis_bottom > TIMELINE_HEADER_CLEARANCE_PX * 0.5 {
+                    let vis_top = f32::from(bounds.top()) + scroll_y - viewport_top;
+                    return Some(PaginationAnchor {
+                        channel_id: channel_id.to_string(),
+                        anchor_message_id: msg.id.clone(),
+                        relative_top_px: vis_top,
+                        wait_for_new_head: true,
+                        saw_loading: false,
+                        created_at_ms: now_ms,
+                        prev_head_id: Some(first_msg.id.clone()),
+                        prev_msg_count: msgs.len(),
+                        stage: 0,
+                    });
+                }
+            }
+        }
+
+        Some(PaginationAnchor {
+            channel_id: channel_id.to_string(),
+            anchor_message_id: first_msg.id.clone(),
+            relative_top_px: TIMELINE_HEADER_CLEARANCE_PX + 12.0,
+            wait_for_new_head: true,
+            saw_loading: false,
+            created_at_ms: now_ms,
+            prev_head_id: Some(first_msg.id.clone()),
+            prev_msg_count: msgs.len(),
+            stage: 0,
+        })
+    }
+
+    fn trigger_load_older_messages(&mut self, channel_id: String, cx: &mut Context<Self>) {
+        let now_ms = unix_now_ms();
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
+        if channel_id.trim().is_empty()
+            || ws.snapshot.loading_older_by_channel.contains(&channel_id)
+            || !ws.snapshot.has_more_messages(&channel_id)
+            || ws.snapshot.active_messages().is_empty()
+        {
+            return;
+        }
+        ws.pagination_anchor = Self::capture_pagination_anchor(ws, &channel_id, now_ms);
+        ws.last_scroll_autoload_ms = now_ms;
+        ws.autoload_rearm_required = true;
+        ws.stick_to_bottom = false;
+        let eng = ws.engine.clone();
+        cx.global::<TokioBridge>().spawn(async move {
+            let _ = eng.load_older_messages(&channel_id).await;
+        });
+        cx.notify();
+    }
+
+    fn jump_to_message(&mut self, channel_id: String, message_id: String, cx: &mut Context<Self>) {
+        let target_canon = canonicalize_channel_id(&channel_id);
+        let msg_id_trim = message_id.trim().to_string();
+        if target_canon.is_empty() || msg_id_trim.is_empty() {
+            return;
+        }
+        let now_ms = unix_now_ms();
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+
+        ws.voice_ui.show_voice_stage = false;
+        ws.stick_to_bottom = false;
+        ws.pagination_anchor = None;
+
+        let target_is_dm = target_canon.starts_with("dm:");
+        let active_canon = ws
+            .snapshot
+            .active_channel_id
+            .as_deref()
+            .map(canonicalize_channel_id)
+            .unwrap_or_default();
+
+        if target_canon != active_canon {
+            ws.nav_section = if target_is_dm {
+                NavSection::DirectMessages
+            } else {
+                NavSection::Server
+            };
+            let eng = ws.engine.clone();
+            let ch = target_canon.clone();
+            cx.global::<TokioBridge>().spawn(async move {
+                eng.select_channel(&ch).await;
+            });
+        } else if matches!(ws.nav_section, NavSection::Suggestions | NavSection::Fixes) {
+            ws.nav_section = if target_is_dm {
+                NavSection::DirectMessages
+            } else {
+                NavSection::Server
+            };
+        }
+
+        let curr_msgs = ws.snapshot.active_messages();
+        ws.pending_scroll_target = Some(PendingScrollTarget {
+            channel_id: target_canon,
+            message_id: msg_id_trim,
+            pages_loaded: 0,
+            waiting_for_page: false,
+            saw_loading: false,
+            last_page_req_ms: now_ms,
+            prev_head_id: curr_msgs.first().map(|m| m.id.clone()),
+            prev_msg_count: curr_msgs.len(),
+            stage: 0,
+            highlight_on_arrive: true,
+        });
+        cx.notify();
+    }
+
+    fn run_search(&mut self, immediate_server: bool, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        let seq = ws.search_seq_atomic.fetch_add(1, Ordering::AcqRel) + 1;
+        ws.search_seq = seq;
         let query = ws.search_query.clone();
         if query.trim().is_empty() {
             ws.search_results.clear();
+            ws.search_server_loading = false;
             return;
         }
         let scope_ch = if ws.search_all_channels {
@@ -4087,14 +4535,48 @@ impl AstraWorkspaceView {
         } else {
             ws.snapshot.active_channel_id.clone()
         };
+        let is_scoped_e2ee = scope_ch
+            .as_deref()
+            .is_some_and(|ch| is_channel_e2ee(&ws.snapshot, ch));
+        ws.search_server_loading = !is_scoped_e2ee;
         let engine = ws.engine.clone();
+        let seq_atomic = ws.search_seq_atomic.clone();
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
-            let results = engine
-                .search_messages_local(&query, scope_ch.as_deref(), 25)
-                .unwrap_or_default();
+            let local_results =
+                engine.search_messages_local_with_e2ee(&query, scope_ch.as_deref(), 25);
             let _ = tx
-                .send(DesktopCoreEvent::LocalSearchCompleted { query, results })
+                .send(DesktopCoreEvent::LocalSearchCompleted {
+                    seq,
+                    query: query.clone(),
+                    results: local_results,
+                    from_server: false,
+                })
+                .await;
+
+            if is_scoped_e2ee {
+                return;
+            }
+            if !immediate_server {
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                if seq_atomic.load(Ordering::Acquire) != seq {
+                    return;
+                }
+            }
+            let server_results = engine
+                .search_messages_server(&query, scope_ch.as_deref(), 25)
+                .await
+                .unwrap_or_default();
+            if seq_atomic.load(Ordering::Acquire) != seq {
+                return;
+            }
+            let _ = tx
+                .send(DesktopCoreEvent::LocalSearchCompleted {
+                    seq,
+                    query,
+                    results: server_results,
+                    from_server: true,
+                })
                 .await;
         });
     }
@@ -7511,14 +7993,12 @@ impl AstraWorkspaceView {
                     }
                     return;
                 }
-                // Cmd/Ctrl+F toggles local SQLite FTS5 search bar
-                let mods = &event.keystroke.modifiers;
-                if (mods.platform || mods.control) && event.keystroke.key.eq_ignore_ascii_case("f")
-                {
-                    ws.search_open = !ws.search_open;
-                    if !ws.search_open {
-                        ws.search_query.clear();
-                        ws.search_results.clear();
+                // Cmd/Ctrl+F (also Ctrl+а in Russian layout) toggles message search bar
+                if is_ctrl_shortcut(event, "f", 'а') {
+                    if ws.search_open {
+                        ws.reset_and_close_search();
+                    } else {
+                        ws.search_open = true;
                     }
                     cx.notify();
                     return;
@@ -7540,9 +8020,7 @@ impl AstraWorkspaceView {
                         return;
                     }
                     if ws.search_open {
-                        ws.search_open = false;
-                        ws.search_query.clear();
-                        ws.search_results.clear();
+                        ws.reset_and_close_search();
                         cx.notify();
                         return;
                     }
@@ -7557,23 +8035,14 @@ impl AstraWorkspaceView {
                     }
                 }
                 if ws.search_open {
-                    let key = event.keystroke.key.as_str();
-                    if key == "backspace" {
-                        ws.search_query.pop();
-                        self.run_local_fts_search(cx);
+                    if event.keystroke.key == "enter" {
+                        self.run_search(true, cx);
                         cx.notify();
                         return;
                     }
-                    if let Some(ref ch) = event.keystroke.key_char
-                        && !mods.control
-                        && !mods.platform
-                        && !mods.alt
-                        && !ch.chars().any(char::is_control)
-                    {
-                        ws.search_query.push_str(ch);
-                        self.run_local_fts_search(cx);
+                    if edit_text_on_key_down(&mut ws.search_query, event, 120, false, cx) {
+                        self.run_search(false, cx);
                         cx.notify();
-                        return;
                     }
                     return;
                 }
@@ -8261,42 +8730,261 @@ impl AstraWorkspaceView {
             return div().id("workspace-parallax-empty");
         };
 
-        // Auto-load older messages when user scrolls to top, and maintain sticky-bottom without GIF scroll jump
+        // Auto-load older messages with scroll anchoring, jump-to-message, and sticky-bottom
         let scroll_off = ws.timeline_scroll.offset();
         let max_scroll = ws.timeline_scroll.max_offset();
         let active_id_snapshot = ws.snapshot.active_channel_id.clone().unwrap_or_default();
-        let curr_tail_id = ws.snapshot.active_messages().last().map(|m| m.id.clone());
+        let active_canon_snapshot = canonicalize_channel_id(&active_id_snapshot);
+        let has_more_snapshot = ws.snapshot.has_more_messages(&active_id_snapshot);
+        let loading_older_snapshot = ws
+            .snapshot
+            .loading_older_by_channel
+            .contains(&active_id_snapshot);
+        let active_msgs_slice = ws.snapshot.active_messages();
+        let curr_head_id = active_msgs_slice.first().map(|m| m.id.clone());
+        let curr_tail_id = active_msgs_slice.last().map(|m| m.id.clone());
+        let curr_msg_count = active_msgs_slice.len();
+
+        ws.timeline_msg_child_indices.clear();
+        let base_child_idx = usize::from(has_more_snapshot && !active_id_snapshot.is_empty());
+        let mut child_ix = base_child_idx;
+        for (idx, msg) in active_msgs_slice.iter().enumerate() {
+            let prev_msg = idx.checked_sub(1).and_then(|p| active_msgs_slice.get(p));
+            if message_needs_day_divider(prev_msg, msg) {
+                child_ix += 1;
+            }
+            ws.timeline_msg_child_indices
+                .insert(msg.id.clone(), child_ix);
+            child_ix += 1;
+        }
+
         if active_id_snapshot != ws.last_timeline_channel_id {
             ws.last_timeline_channel_id = active_id_snapshot.clone();
             ws.last_timeline_tail_msg_id = curr_tail_id;
-            ws.stick_to_bottom = true;
-            if !ws.snapshot.active_messages().is_empty() {
-                ws.timeline_scroll.scroll_to_bottom();
+            ws.pagination_anchor = None;
+            ws.autoload_rearm_required = false;
+            let jump_targets_new_channel = ws
+                .pending_scroll_target
+                .as_ref()
+                .is_some_and(|t| t.channel_id == active_canon_snapshot);
+            if jump_targets_new_channel {
+                ws.stick_to_bottom = false;
+            } else {
+                ws.pending_scroll_target = None;
+                ws.stick_to_bottom = true;
+                if curr_msg_count > 0 {
+                    ws.timeline_scroll.scroll_to_bottom();
+                }
             }
         } else if curr_tail_id != ws.last_timeline_tail_msg_id {
             ws.last_timeline_tail_msg_id = curr_tail_id;
-            if ws.stick_to_bottom {
+            if ws.stick_to_bottom
+                && ws.pagination_anchor.is_none()
+                && ws.pending_scroll_target.is_none()
+            {
                 ws.timeline_scroll.scroll_to_bottom();
             }
-        } else {
+        } else if ws.pagination_anchor.is_none() && ws.pending_scroll_target.is_none() {
             ws.stick_to_bottom =
                 is_near_timeline_bottom(f32::from(scroll_off.y), f32::from(max_scroll.y), 64.0);
         }
 
-        if max_scroll.y > px(80.0)
-            && scroll_off.y >= px(-8.0)
-            && now_ms - ws.last_scroll_autoload_ms > 2_000
-            && let Some(active_ch_id) = ws.snapshot.active_channel_id.clone()
-            && ws.snapshot.has_more_messages(&active_ch_id)
-            && !ws.snapshot.loading_older_by_channel.contains(&active_ch_id)
-            && !ws.snapshot.active_messages().is_empty()
+        if let Some(mut anchor) = ws.pagination_anchor.take()
+            && anchor.channel_id == active_id_snapshot
         {
+            let mut keep_anchor = false;
+            if anchor.wait_for_new_head {
+                if curr_head_id != anchor.prev_head_id || curr_msg_count > anchor.prev_msg_count {
+                    anchor.wait_for_new_head = false;
+                    anchor.stage = 0;
+                } else if loading_older_snapshot {
+                    anchor.saw_loading = true;
+                    keep_anchor = true;
+                } else if !anchor.saw_loading
+                    && now_ms.saturating_sub(anchor.created_at_ms) <= 10_000
+                {
+                    keep_anchor = true;
+                }
+            }
+            if !anchor.wait_for_new_head
+                && let Some(&target_ix) =
+                    ws.timeline_msg_child_indices.get(&anchor.anchor_message_id)
+            {
+                if anchor.stage == 0 {
+                    ws.timeline_scroll
+                        .scroll_to_top_of_item(target_ix.saturating_sub(1));
+                    anchor.stage = 1;
+                    keep_anchor = true;
+                    window.request_animation_frame();
+                } else {
+                    let viewport = ws.timeline_scroll.bounds();
+                    if f32::from(viewport.size.height) > 0.0
+                        && let Some(bounds) = ws.timeline_scroll.bounds_for_item(target_ix)
+                    {
+                        let desired_y = compute_anchored_scroll_y(
+                            f32::from(viewport.top()),
+                            f32::from(bounds.top()),
+                            anchor.relative_top_px,
+                            f32::from(max_scroll.y),
+                        );
+                        ws.timeline_scroll
+                            .set_offset(gpui::point(px(0.0), px(desired_y)));
+                        ws.stick_to_bottom =
+                            is_near_timeline_bottom(desired_y, f32::from(max_scroll.y), 64.0);
+                        window.request_animation_frame();
+                    }
+                }
+            }
+            if keep_anchor {
+                ws.pagination_anchor = Some(anchor);
+            }
+        }
+
+        let mut jump_error_toast: Option<String> = None;
+        if let Some(mut target) = ws.pending_scroll_target.take() {
+            if target.channel_id != active_canon_snapshot {
+                if now_ms.saturating_sub(target.last_page_req_ms) <= 8_000 {
+                    ws.pending_scroll_target = Some(target);
+                }
+            } else if let Some(&target_ix) = ws.timeline_msg_child_indices.get(&target.message_id) {
+                if target.stage == 0 {
+                    ws.timeline_scroll.scroll_to_item(target_ix);
+                    target.stage = 1;
+                    ws.pending_scroll_target = Some(target);
+                    window.request_animation_frame();
+                } else {
+                    let viewport = ws.timeline_scroll.bounds();
+                    if f32::from(viewport.size.height) > 0.0
+                        && let Some(bounds) = ws.timeline_scroll.bounds_for_item(target_ix)
+                    {
+                        let desired_y = compute_centered_scroll_y(
+                            f32::from(viewport.top()),
+                            f32::from(viewport.size.height),
+                            f32::from(bounds.top()),
+                            f32::from(bounds.size.height),
+                            f32::from(max_scroll.y),
+                            TIMELINE_HEADER_CLEARANCE_PX,
+                        );
+                        ws.timeline_scroll
+                            .set_offset(gpui::point(px(0.0), px(desired_y)));
+                        ws.stick_to_bottom =
+                            is_near_timeline_bottom(desired_y, f32::from(max_scroll.y), 64.0);
+                        window.request_animation_frame();
+                    }
+                    if target.highlight_on_arrive {
+                        ws.highlighted_message_id = Some(target.message_id.clone());
+                        ws.highlighted_message_started_at = Some(Instant::now());
+                        window.request_animation_frame();
+                    }
+                }
+            } else {
+                let mut keep_target = false;
+                if target.waiting_for_page {
+                    if curr_head_id != target.prev_head_id || curr_msg_count > target.prev_msg_count
+                    {
+                        target.waiting_for_page = false;
+                        target.saw_loading = false;
+                    } else if loading_older_snapshot {
+                        target.saw_loading = true;
+                        keep_target = true;
+                    } else if !target.saw_loading
+                        && now_ms.saturating_sub(target.last_page_req_ms) <= 6_000
+                    {
+                        keep_target = true;
+                    } else {
+                        jump_error_toast = Some(
+                            "Не удалось загрузить историю для перехода к сообщению".to_string(),
+                        );
+                    }
+                }
+                if !target.waiting_for_page && jump_error_toast.is_none() {
+                    if has_more_snapshot
+                        && target.pages_loaded < 4
+                        && !loading_older_snapshot
+                        && curr_msg_count > 0
+                        && !active_id_snapshot.is_empty()
+                    {
+                        target.pages_loaded += 1;
+                        target.waiting_for_page = true;
+                        target.saw_loading = false;
+                        target.last_page_req_ms = now_ms;
+                        target.prev_head_id = curr_head_id.clone();
+                        target.prev_msg_count = curr_msg_count;
+                        keep_target = true;
+                        let eng = ws.engine.clone();
+                        let ch = active_id_snapshot.clone();
+                        cx.global::<TokioBridge>().spawn(async move {
+                            let _ = eng.load_older_messages(&ch).await;
+                        });
+                    } else if loading_older_snapshot
+                        || (curr_msg_count == 0
+                            && now_ms.saturating_sub(target.last_page_req_ms) <= 2_500)
+                    {
+                        keep_target = true;
+                    } else {
+                        jump_error_toast = Some(if !has_more_snapshot {
+                            "Целевое сообщение удалено или недоступно".to_string()
+                        } else {
+                            "Сообщение слишком далеко в истории (загружено 4 страницы)".to_string()
+                        });
+                    }
+                }
+                if keep_target {
+                    ws.pending_scroll_target = Some(target);
+                }
+            }
+        }
+
+        if ws.pagination_anchor.is_none()
+            && ws.pending_scroll_target.is_none()
+            && f32::from(scroll_off.y) < -80.0
+        {
+            ws.autoload_rearm_required = false;
+        }
+
+        if should_trigger_autoload_older(&AutoloadGuardParams {
+            max_scroll_y: f32::from(max_scroll.y),
+            scroll_off_y: f32::from(scroll_off.y),
+            now_ms,
+            last_autoload_ms: ws.last_scroll_autoload_ms,
+            autoload_rearm_required: ws.autoload_rearm_required,
+            has_more: has_more_snapshot,
+            loading_older: loading_older_snapshot,
+            has_messages: curr_msg_count > 0,
+            has_active_anchor_or_jump: ws.pagination_anchor.is_some()
+                || ws.pending_scroll_target.is_some(),
+        }) && !active_id_snapshot.is_empty()
+        {
+            ws.pagination_anchor = Self::capture_pagination_anchor(ws, &active_id_snapshot, now_ms);
             ws.last_scroll_autoload_ms = now_ms;
+            ws.autoload_rearm_required = true;
+            ws.stick_to_bottom = false;
             let eng = ws.engine.clone();
+            let ch = active_id_snapshot.clone();
             cx.global::<TokioBridge>().spawn(async move {
-                let _ = eng.load_older_messages(&active_ch_id).await;
+                let _ = eng.load_older_messages(&ch).await;
             });
         }
+
+        let highlight_intensity = if ws.highlighted_message_id.is_some() {
+            if let Some(started_at) = ws.highlighted_message_started_at {
+                let intensity = highlight_intensity_at(started_at.elapsed().as_millis() as u64);
+                if intensity <= 0.0 {
+                    ws.highlighted_message_id = None;
+                    ws.highlighted_message_started_at = None;
+                    0.0
+                } else {
+                    window.request_animation_frame();
+                    intensity
+                }
+            } else {
+                ws.highlighted_message_started_at = Some(Instant::now());
+                window.request_animation_frame();
+                1.0
+            }
+        } else {
+            0.0
+        };
 
         let channels = ws.visible_channels();
         let active_id = ws.snapshot.active_channel_id.clone().unwrap_or_default();
@@ -8340,6 +9028,15 @@ impl AstraWorkspaceView {
         let search_query = ws.search_query.clone();
         let search_all_channels = ws.search_all_channels;
         let search_results = ws.search_results.clone();
+        let search_server_loading = ws.search_server_loading;
+        let channels_for_search = if search_open {
+            ws.snapshot.channels.clone()
+        } else {
+            Vec::new()
+        };
+        let search_scoped_e2ee = search_open
+            && !search_all_channels
+            && is_channel_e2ee(&ws.snapshot, &active_id_snapshot);
         let highlighted_message_id = ws.highlighted_message_id.clone();
         let safety_modal = ws.safety_modal.clone();
         let updater_state = self.updater_state.clone();
@@ -8826,6 +9523,9 @@ impl AstraWorkspaceView {
             || media_notes_snap.video_note_modal_open
             || has_poll_modal
             || has_delete_confirm_modal;
+        if let Some(toast_msg) = jump_error_toast {
+            self.set_status_banner_with_level(toast_msg, ToastLevel::Warning, cx);
+        }
         let status_toast_el = self.render_status_toast(cx);
         let (center_toast_el, modal_toast_el) = if any_modal_open {
             (None, status_toast_el)
@@ -9000,18 +9700,7 @@ impl AstraWorkspaceView {
                             Vec::with_capacity(messages.len() + 8);
                         for (idx, msg) in messages.iter().enumerate() {
                             let prev_msg = idx.checked_sub(1).and_then(|p| messages.get(p));
-                            let curr_ymd = {
-                                let (y, m, d, _, _, _) = unix_ms_to_utc_ymdhms(msg.timestamp);
-                                (y, m, d)
-                            };
-                            let show_day_divider = match prev_msg {
-                                None => true,
-                                Some(prev) => {
-                                    let (py, pm, pd, _, _, _) =
-                                        unix_ms_to_utc_ymdhms(prev.timestamp);
-                                    (py, pm, pd) != curr_ymd
-                                }
-                            };
+                            let show_day_divider = message_needs_day_divider(prev_msg, msg);
                             if show_day_divider {
                                 timeline_nodes.push(
                                     div()
@@ -9487,35 +10176,51 @@ impl AstraWorkspaceView {
                                     )
                                 })
                                 .when_some(reply_info, |col, r| {
+                                    let reply_target_id =
+                                        resolve_reply_target_id(&r, &messages, &msg.id);
+                                    let reply_ch = active_id.clone();
+                                    let mut card = div()
+                                        .id(SharedString::from(format!("reply-quote-{idx}-{}", msg.id)))
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(8.0))
+                                        .bg(AstraTheme::reply_card_bg())
+                                        .border_l_2()
+                                        .border_color(AstraTheme::reply_card_border())
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w_0();
+                                    if let Some(target_id) = reply_target_id {
+                                        card = card
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(AstraTheme::hover_row()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.jump_to_message(
+                                                    reply_ch.clone(),
+                                                    target_id.clone(),
+                                                    cx,
+                                                );
+                                            }));
+                                    }
                                     col.child(
-                                        div()
-                                            .px(px(10.0))
-                                            .py(px(5.0))
-                                            .rounded(px(8.0))
-                                            .bg(AstraTheme::reply_card_bg())
-                                            .border_l_2()
-                                            .border_color(AstraTheme::reply_card_border())
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(AstraTheme::accent_primary_light())
-                                                    .child(format!("↩ {}", r.author_name)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .truncate()
-                                                    .text_size(AstraTheme::scaled_px(12.0))
-                                                    .text_color(AstraTheme::text_secondary())
-                                                    .child(render_markdown_bold_text(&r.snippet)),
-                                            ),
+                                        card.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(AstraTheme::accent_primary_light())
+                                                .child(format!("↩ {}", r.author_name)),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_size(AstraTheme::scaled_px(12.0))
+                                                .text_color(AstraTheme::text_secondary())
+                                                .child(render_markdown_bold_text(&r.snippet)),
+                                        ),
                                     )
                                 });
 
@@ -10466,11 +11171,20 @@ impl AstraWorkspaceView {
                                 .items_start()
                                 .gap(px(14.0));
 
-                            if is_highlighted || is_being_edited {
+                            if is_being_edited {
                                 row_div = row_div
                                     .bg(AstraTheme::highlight_msg_bg())
                                     .border_l_2()
                                     .border_color(AstraTheme::highlight_msg_border());
+                            } else if is_highlighted && highlight_intensity > 0.0 {
+                                let mut hl_bg = AstraTheme::highlight_msg_bg();
+                                hl_bg.a *= highlight_intensity;
+                                let mut hl_border = AstraTheme::highlight_msg_border();
+                                hl_border.a *= highlight_intensity;
+                                row_div = row_div
+                                    .bg(hl_bg)
+                                    .border_l_2()
+                                    .border_color(hl_border);
                             }
 
                             timeline_nodes.push(
@@ -10513,19 +11227,10 @@ impl AstraWorkspaceView {
                                                     .text_xs()
                                                     .text_color(AstraTheme::text_secondary())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let AppScreen::Workspace(ref w) =
-                                                            this.screen
-                                                        {
-                                                            let eng = w.engine.clone();
-                                                            let ch = target_ch.clone();
-                                                            cx.global::<TokioBridge>().spawn(
-                                                                async move {
-                                                                    let _ = eng
-                                                                        .load_older_messages(&ch)
-                                                                        .await;
-                                                                },
-                                                            );
-                                                        }
+                                                        this.trigger_load_older_messages(
+                                                            target_ch.clone(),
+                                                            cx,
+                                                        );
                                                     }))
                                                     .child(if loading_older {
                                                         "⏳ Загрузка истории..."
@@ -11094,12 +11799,19 @@ impl AstraWorkspaceView {
                                     ),
                                     |el| el.child(self.render_updater_banner(&updater_state, cx)),
                                 )
-                                // Local SQLite FTS5 Search bar + live hits dropdown
+                                // Message search bar + RAM E2EE / SQLite FTS5 / Server hits dropdown
                                 .when(search_open, |el| {
                                     el.child(self.render_fts_search_panel(
-                                        &search_query,
-                                        search_all_channels,
-                                        &search_results,
+                                        SearchPanelProps {
+                                            query: &search_query,
+                                            all_channels: search_all_channels,
+                                            server_loading: search_server_loading,
+                                            is_scoped_e2ee: search_scoped_e2ee,
+                                            results: &search_results,
+                                            channels: &channels_for_search,
+                                            users: &users_snapshot,
+                                            me_user_id: &me_user_id,
+                                        },
                                         cx,
                                     ))
                                 })
@@ -12851,10 +13563,10 @@ impl AstraWorkspaceView {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let AppScreen::Workspace(ref mut w) = this.screen {
-                                    w.search_open = !w.search_open;
-                                    if !w.search_open {
-                                        w.search_query.clear();
-                                        w.search_results.clear();
+                                    if w.search_open {
+                                        w.reset_and_close_search();
+                                    } else {
+                                        w.search_open = true;
                                     }
                                     cx.notify();
                                 }
@@ -13146,13 +13858,13 @@ impl AstraWorkspaceView {
 
     fn render_fts_search_panel(
         &self,
-        query: &str,
-        all_channels: bool,
-        results: &[NexusMessage],
+        props: SearchPanelProps<'_>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let query = props.query;
+        let all_channels = props.all_channels;
         let input_display = if query.is_empty() {
-            "Введите текст для поиска в SQLite FTS5 (E2EE исключены)...▌".to_string()
+            "Поиск по сообщениям (Ctrl+V, пробел, E2EE в памяти)...▌".to_string()
         } else {
             format!("{query}▌")
         };
@@ -13209,7 +13921,7 @@ impl AstraWorkspaceView {
                                 if let AppScreen::Workspace(ref mut w) = this.screen {
                                     w.search_all_channels = !w.search_all_channels;
                                 }
-                                this.run_local_fts_search(cx);
+                                this.run_search(false, cx);
                                 cx.notify();
                             }))
                             .child(if all_channels {
@@ -13233,43 +13945,75 @@ impl AstraWorkspaceView {
                             .text_color(AstraTheme::danger_text())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let AppScreen::Workspace(ref mut w) = this.screen {
-                                    w.search_open = false;
-                                    w.search_query.clear();
-                                    w.search_results.clear();
+                                    w.reset_and_close_search();
                                     w.highlighted_message_id = None;
+                                    w.highlighted_message_started_at = None;
                                     cx.notify();
                                 }
                             }))
                             .child("✕"),
                     ),
             )
+            .when(props.is_scoped_e2ee && !all_channels, |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(AstraTheme::accent_e2ee())
+                        .child("🔒 E2EE-канал: поиск только по расшифрованным сообщениям в памяти"),
+                )
+            })
             .when(!query.trim().is_empty(), |el| {
                 el.child(
                     div()
+                        .id("fts-search-results-scroll")
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .max_h(px(170.0))
-                        .overflow_hidden()
-                        .when(results.is_empty(), |box_el| {
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .when(
+                            props.server_loading && !props.results.is_empty(),
+                            |box_el| {
+                                box_el.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(AstraTheme::text_muted())
+                                        .child("⏳ Поиск на сервере..."),
+                                )
+                            },
+                        )
+                        .when(props.results.is_empty(), |box_el| {
                             box_el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(AstraTheme::text_muted())
-                                    .child("Совпадений в локальном индексе FTS5 не найдено"),
+                                div().text_xs().text_color(AstraTheme::text_muted()).child(
+                                    if props.server_loading {
+                                        "⏳ Поиск сообщений на сервере..."
+                                    } else if props.is_scoped_e2ee && !all_channels {
+                                        "Совпадений среди расшифрованных сообщений не найдено"
+                                    } else {
+                                        "Совпадений не найдено"
+                                    },
+                                ),
                             )
                         })
-                        .children(results.iter().take(6).enumerate().map(|(idx, hit)| {
+                        .children(props.results.iter().take(25).enumerate().map(|(idx, hit)| {
                             let target_ch = hit.channel_id.clone();
                             let target_mid = hit.id.clone();
+                            let ch_label = resolve_search_channel_label(
+                                &hit.channel_id,
+                                props.channels,
+                                props.users,
+                                props.me_user_id,
+                            );
+                            let lock_prefix = if hit.is_e2ee() { "🔒 " } else { "" };
                             let author = if hit.display_name.is_empty() {
                                 hit.user_id.clone()
                             } else {
                                 hit.display_name.clone()
                             };
-                            let preview: String = hit.display_text().chars().take(80).collect();
+                            let preview: String = hit.display_text().chars().take(90).collect();
                             div()
                                 .id(SharedString::from(format!("fts-hit-{idx}")))
+                                .flex_shrink_0()
                                 .px_3()
                                 .py(px(5.0))
                                 .rounded(px(8.0))
@@ -13278,20 +14022,10 @@ impl AstraWorkspaceView {
                                 .hover(|s| s.bg(AstraTheme::hover_row()))
                                 .text_xs()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let AppScreen::Workspace(ref mut w) = this.screen {
-                                        w.highlighted_message_id = Some(target_mid.clone());
-                                        w.voice_ui.show_voice_stage = false;
-                                        let eng = w.engine.clone();
-                                        let ch = target_ch.clone();
-                                        cx.global::<TokioBridge>().spawn(async move {
-                                            eng.select_channel(&ch).await;
-                                        });
-                                        cx.notify();
-                                    }
+                                    this.jump_to_message(target_ch.clone(), target_mid.clone(), cx);
                                 }))
                                 .child(render_markdown_bold_text(&format!(
-                                    "[{}] {}: {preview}",
-                                    hit.channel_id, author
+                                    "[{ch_label}] {lock_prefix}{author}: {preview}"
                                 )))
                         })),
                 )
@@ -13306,6 +14040,8 @@ impl AstraWorkspaceView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let latest = &pins[0];
+        let latest_id = latest.id.clone();
+        let ch_summary = channel_id.to_string();
         let summary = format!(
             "📌 Закреплено ({}): {} — {}",
             pins.len(),
@@ -13327,33 +14063,45 @@ impl AstraWorkspaceView {
             .gap_2()
             .child(
                 div()
-                    .id("btn-toggle-pins-panel")
-                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.show_pins_panel = !w.show_pins_panel;
-                            cx.notify();
-                        }
-                    }))
                     .child(
                         div()
+                            .id("btn-pin-latest-jump")
                             .min_w_0()
                             .flex_1()
                             .truncate()
+                            .cursor_pointer()
+                            .rounded(px(6.0))
+                            .px_1()
+                            .hover(|s| s.bg(AstraTheme::hover_row()))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(AstraTheme::warn_text())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.jump_to_message(ch_summary.clone(), latest_id.clone(), cx);
+                            }))
                             .child(render_markdown_bold_text(&summary)),
                     )
                     .child(
                         div()
+                            .id("btn-toggle-pins-panel")
                             .flex_shrink_0()
+                            .cursor_pointer()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(AstraTheme::hover_row()))
                             .text_xs()
                             .text_color(AstraTheme::text_muted())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let AppScreen::Workspace(ref mut w) = this.screen {
+                                    w.show_pins_panel = !w.show_pins_panel;
+                                    cx.notify();
+                                }
+                            }))
                             .child(if expanded {
                                 "▲ Скрыть"
                             } else {
@@ -13369,6 +14117,7 @@ impl AstraWorkspaceView {
                         .gap_1()
                         .children(pins.iter().enumerate().map(|(idx, p)| {
                             let ch_c = channel_id.to_string();
+                            let ch_jump = channel_id.to_string();
                             let mid_c = p.id.clone();
                             let mid_hl = p.id.clone();
                             div()
@@ -13392,10 +14141,11 @@ impl AstraWorkspaceView {
                                         .text_xs()
                                         .text_color(AstraTheme::text_primary())
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let AppScreen::Workspace(ref mut w) = this.screen {
-                                                w.highlighted_message_id = Some(mid_hl.clone());
-                                                cx.notify();
-                                            }
+                                            this.jump_to_message(
+                                                ch_jump.clone(),
+                                                mid_hl.clone(),
+                                                cx,
+                                            );
                                         }))
                                         .child(render_markdown_bold_text(&format!(
                                             "{}: {}",
@@ -15714,5 +16464,169 @@ mod tests {
         let full_tip = format_failed_delivery_tooltip(Some(long_err));
         assert!(full_tip.contains(long_err));
         assert!(full_tip.contains("Повторить"));
+    }
+
+    #[test]
+    fn pagination_anchor_and_autoload_rearm_prevent_jump_and_loop() {
+        // Unscrolled item at y = 2614 below viewport top 0 -> keeps item visibly at rel top 114
+        let anchored_y = compute_anchored_scroll_y(0.0, 2_614.0, 114.0, 3_500.0);
+        assert!((anchored_y - (-2_500.0)).abs() < 0.01);
+        assert!((2_614.0 + anchored_y - 114.0).abs() < 0.01);
+
+        // Centered jump puts normal item comfortably below floating header (114px)
+        let centered_y = compute_centered_scroll_y(50.0, 700.0, 1_800.0, 44.0, 3_000.0, 114.0);
+        let vis_top = 1_800.0 + centered_y - 50.0;
+        assert!((vis_top - 385.0).abs() < 0.01);
+
+        // Tall item (height = 650px) is clamped so top still clears floating header (>= 126px)
+        let tall_y = compute_centered_scroll_y(0.0, 700.0, 1_500.0, 650.0, 3_000.0, 114.0);
+        let tall_vis_top = 1_500.0 + tall_y;
+        assert!((tall_vis_top - 126.0).abs() < 0.01);
+
+        // Rearm latch blocks immediate or 2-second loop even at scroll top
+        let mut guard = AutoloadGuardParams {
+            max_scroll_y: 420.0,
+            scroll_off_y: 0.0,
+            now_ms: 10_000,
+            last_autoload_ms: 5_000,
+            autoload_rearm_required: true,
+            has_more: true,
+            loading_older: false,
+            has_messages: true,
+            has_active_anchor_or_jump: false,
+        };
+        assert!(!should_trigger_autoload_older(&guard));
+
+        guard.autoload_rearm_required = false;
+        assert!(should_trigger_autoload_older(&guard));
+
+        guard.has_active_anchor_or_jump = true;
+        assert!(!should_trigger_autoload_older(&guard));
+    }
+
+    #[test]
+    fn highlight_fade_curve_and_reply_fallback_resolution() {
+        assert!((highlight_intensity_at(0) - 1.0).abs() < 1e-4);
+        assert!((highlight_intensity_at(MSG_HIGHLIGHT_HOLD_MS) - 1.0).abs() < 1e-4);
+        let mid_fade = highlight_intensity_at(MSG_HIGHLIGHT_HOLD_MS + MSG_HIGHLIGHT_FADE_MS / 2);
+        assert!(mid_fade > 0.45 && mid_fade < 0.55);
+        assert_eq!(highlight_intensity_at(MSG_HIGHLIGHT_TOTAL_MS), 0.0);
+        assert_eq!(highlight_intensity_at(MSG_HIGHLIGHT_TOTAL_MS + 200), 0.0);
+
+        let msgs = vec![
+            NexusMessage {
+                id: "m1".into(),
+                user_id: "u1".into(),
+                display_name: "Alice".into(),
+                text: "Привет мир, старый ответ".into(),
+                timestamp: 100,
+                ..Default::default()
+            },
+            NexusMessage {
+                id: "m2".into(),
+                user_id: "u2".into(),
+                display_name: "Bob".into(),
+                text: "Ответ без id".into(),
+                timestamp: 200,
+                ..Default::default()
+            },
+        ];
+
+        let with_id = ReplyToInfo {
+            id: Some(" m_explicit ".into()),
+            author_name: "Alice".into(),
+            snippet: "Привет".into(),
+        };
+        assert_eq!(
+            resolve_reply_target_id(&with_id, &msgs, "m2").as_deref(),
+            Some("m_explicit")
+        );
+
+        let without_id = ReplyToInfo {
+            id: None,
+            author_name: "Alice".into(),
+            snippet: "старый ответ".into(),
+        };
+        assert_eq!(
+            resolve_reply_target_id(&without_id, &msgs, "m2").as_deref(),
+            Some("m1")
+        );
+    }
+
+    #[test]
+    fn merge_search_results_deduplicates_and_prefers_decrypted_e2ee() {
+        let srv_stub = NexusMessage {
+            id: "m_e2ee".into(),
+            channel_id: "dm:u1:u2".into(),
+            user_id: "u2".into(),
+            display_name: "Bob".into(),
+            text: "🔒 Зашифрованное сообщение".into(),
+            timestamp: 500,
+            e2ee: Some(astra_core::models::E2eeEnvelope {
+                alg: "P256-AES256GCM".into(),
+                iv: "iv".into(),
+                ct: "ct".into(),
+                sender_pub: None,
+                recipient_pub: None,
+                envelopes: None,
+            }),
+            decrypted_text: None,
+            ..Default::default()
+        };
+        let ram_decrypted = NexusMessage {
+            decrypted_text: Some("секретный план".into()),
+            ..srv_stub.clone()
+        };
+        let old_plain = NexusMessage {
+            id: "m_srv".into(),
+            channel_id: "general".into(),
+            user_id: "u2".into(),
+            display_name: "Bob".into(),
+            text: "план на завтра".into(),
+            timestamp: 200,
+            ..Default::default()
+        };
+        let vo = NexusMessage {
+            id: "m_vo".into(),
+            text: "план разовый".into(),
+            view_once: Some(true),
+            timestamp: 900,
+            ..Default::default()
+        };
+
+        let merged = merge_search_results(
+            std::slice::from_ref(&ram_decrypted),
+            &[srv_stub, old_plain, vo],
+            10,
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "m_e2ee");
+        assert_eq!(merged[0].display_text(), "секретный план");
+        assert_eq!(merged[1].id, "m_srv");
+
+        let chs = vec![NexusChannel {
+            id: "general".into(),
+            name: "основной".into(),
+            kind: "text".into(),
+            ..Default::default()
+        }];
+        let mut users = HashMap::new();
+        users.insert(
+            "u2".into(),
+            NexusUser {
+                id: "u2".into(),
+                username: "bob".into(),
+                display_name: "Боб".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            resolve_search_channel_label("general", &chs, &users, "u1"),
+            "#основной"
+        );
+        assert_eq!(
+            resolve_search_channel_label("dm:u2:u1", &chs, &users, "u1"),
+            "@Боб"
+        );
     }
 }

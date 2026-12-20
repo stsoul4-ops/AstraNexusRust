@@ -1264,6 +1264,45 @@ impl AstraHttpClient {
         Ok(page)
     }
 
+    /// Searches non-E2EE message history on the server (`GET /api/messages/search?q=...&limit=...`).
+    pub async fn search_messages(
+        &self,
+        query: &str,
+        channel_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Vec<NexusMessage>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clamped_limit = limit.clamp(1, 80);
+        let mut path = format!(
+            "/api/messages/search?q={}&limit={clamped_limit}",
+            urlencoding_component(trimmed)
+        );
+        if let Some(ch) = channel_id
+            && !ch.trim().is_empty()
+        {
+            let canon = crate::models::canonicalize_channel_id(ch);
+            path.push_str(&format!("&channelId={}", urlencoding_component(&canon)));
+        }
+        let val: Value = self
+            .request_json::<Value, ()>(Method::GET, &path, None)
+            .await?;
+        let raw_list: Vec<NexusMessage> = if val.is_array() {
+            serde_json::from_value(val)?
+        } else if let Some(arr) = val.get("messages").or_else(|| val.get("results")) {
+            serde_json::from_value(arr.clone())?
+        } else {
+            Vec::new()
+        };
+        Ok(raw_list
+            .into_iter()
+            .map(NexusMessage::normalize)
+            .filter(|m| !m.is_view_once())
+            .collect())
+    }
+
     pub async fn send_message_http(&self, req: &SendMessageRequest) -> CoreResult<NexusMessage> {
         let val: Value = self
             .request_json(Method::POST, "/api/messages/send", Some(req))
@@ -3797,5 +3836,108 @@ mod tests {
         force_err.store(404, Ordering::Release);
         let err404 = client.accept_friend_request("missing").await.unwrap_err();
         assert_eq!(err404.api_error_message(), "Заявка не найдена");
+    }
+
+    #[tokio::test]
+    async fn search_messages_encodes_query_normalizes_and_skips_view_once() {
+        let seen_paths = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let force_err = Arc::new(AtomicUsize::new(0));
+        let paths_srv = seen_paths.clone();
+        let err_srv = force_err.clone();
+
+        let origin = spawn_mock_server(move |_method, path, _headers, _body| {
+            paths_srv.lock().push(path.clone());
+            let err_code = err_srv.load(Ordering::Acquire);
+            async move {
+                if err_code == 500 {
+                    return (
+                        500,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"error":"search unavailable"}"#.to_vec(),
+                    );
+                }
+                if path.contains("channelId=general") {
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&json!({
+                            "messages": [
+                                {
+                                    "id": "m_1",
+                                    "channelId": "general",
+                                    "userId": "u1",
+                                    "text": "привет мир",
+                                    "timestamp": 100
+                                },
+                                {
+                                    "id": "m_vo",
+                                    "channelId": "general",
+                                    "userId": "u1",
+                                    "text": "секрет",
+                                    "viewOnce": true,
+                                    "timestamp": 200
+                                }
+                            ]
+                        }))
+                        .unwrap(),
+                    );
+                }
+                (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    serde_json::to_vec(&json!([
+                        {
+                            "id": "m_global",
+                            "channelId": "dev",
+                            "userId": "u2",
+                            "text": "привет из dev",
+                            "timestamp": 300
+                        }
+                    ]))
+                    .unwrap(),
+                )
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).expect("http client");
+        client.set_bearer_token(Some("tok_s".into()));
+
+        assert!(
+            client
+                .search_messages("   ", None, 20)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let ch_hits = client
+            .search_messages("привет мир", Some("general"), 50)
+            .await
+            .expect("channel search");
+        assert_eq!(ch_hits.len(), 1);
+        assert_eq!(ch_hits[0].id, "m_1");
+
+        let global_hits = client
+            .search_messages("привет", None, 10)
+            .await
+            .expect("global search");
+        assert_eq!(global_hits.len(), 1);
+        assert_eq!(global_hits[0].id, "m_global");
+
+        {
+            let recorded = seen_paths.lock();
+            assert_eq!(
+                recorded[0],
+                "/api/messages/search?q=%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82%20%D0%BC%D0%B8%D1%80&limit=50&channelId=general"
+            );
+            assert_eq!(
+                recorded[1],
+                "/api/messages/search?q=%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82&limit=10"
+            );
+        }
+
+        force_err.store(500, Ordering::Release);
+        assert!(client.search_messages("fail", None, 10).await.is_err());
     }
 }

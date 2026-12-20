@@ -1526,6 +1526,134 @@ impl AstraSessionEngine {
         self.store.search_messages_fts(query, channel_id, limit)
     }
 
+    /// Searches in-RAM messages (including already-decrypted E2EE messages, edited text, and attachment filenames),
+    /// strictly skipping un-decrypted E2EE placeholders and View-Once messages.
+    pub fn search_messages_in_memory(
+        &self,
+        query: &str,
+        channel_id: Option<&str>,
+        limit: usize,
+    ) -> Vec<NexusMessage> {
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let target_canon = channel_id
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(canonicalize_channel_id);
+        let st = self.state.read();
+        let mut by_id: HashMap<String, NexusMessage> = HashMap::new();
+
+        let lists: Vec<&Vec<NexusMessage>> = if let Some(ref canon) = target_canon {
+            st.messages_by_channel.get(canon).into_iter().collect()
+        } else {
+            st.messages_by_channel.values().collect()
+        };
+
+        for list in lists {
+            for msg in list {
+                if msg.is_view_once() {
+                    continue;
+                }
+                if msg.is_e2ee() && msg.decrypted_text.is_none() {
+                    continue;
+                }
+                let mut haystack = msg.display_text().to_lowercase();
+                if let Some(ref att) = msg.attachment
+                    && let Some(ref fname) = att.file_name
+                {
+                    haystack.push(' ');
+                    haystack.push_str(&fname.to_lowercase());
+                }
+                if let Some(ref atts) = msg.attachments {
+                    for att in atts {
+                        if let Some(ref fname) = att.file_name {
+                            haystack.push(' ');
+                            haystack.push_str(&fname.to_lowercase());
+                        }
+                    }
+                }
+                if let Some(ref metas) = msg.e2ee_att_meta {
+                    for meta in metas {
+                        if !meta.name.trim().is_empty() {
+                            haystack.push(' ');
+                            haystack.push_str(&meta.name.to_lowercase());
+                        }
+                    }
+                }
+                if tokens.iter().all(|tok| haystack.contains(tok)) {
+                    by_id.insert(msg.id.clone(), msg.clone());
+                }
+            }
+        }
+
+        let mut out: Vec<NexusMessage> = by_id.into_values().collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+        out.truncate(limit);
+        out
+    }
+
+    /// Merges SQLite FTS5 results with in-memory decrypted E2EE & recent message results.
+    pub fn search_messages_local_with_e2ee(
+        &self,
+        query: &str,
+        channel_id: Option<&str>,
+        limit: usize,
+    ) -> Vec<NexusMessage> {
+        let mut by_id: HashMap<String, NexusMessage> = HashMap::new();
+        if let Ok(fts_hits) = self.store.search_messages_fts(query, channel_id, limit) {
+            for msg in fts_hits {
+                by_id.insert(msg.id.clone(), msg);
+            }
+        }
+        for msg in self.search_messages_in_memory(query, channel_id, limit) {
+            // Prefer RAM copy so decrypted_text and latest edits take precedence.
+            by_id.insert(msg.id.clone(), msg);
+        }
+        let mut out: Vec<NexusMessage> = by_id.into_values().collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+        out.truncate(limit);
+        out
+    }
+
+    /// Searches server history (`GET /api/messages/search`), refusing to send queries for E2EE channels.
+    pub async fn search_messages_server(
+        &self,
+        query: &str,
+        channel_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Vec<NexusMessage>> {
+        if let Some(ch) = channel_id.map(str::trim).filter(|c| !c.is_empty()) {
+            let canon = canonicalize_channel_id(ch);
+            let is_e2ee_channel = {
+                let st = self.state.read();
+                let dm_has_e2ee = canon.starts_with("dm:")
+                    && st
+                        .dm_peer_for_channel(&canon)
+                        .and_then(|u| u.e2ee_public_key.as_deref())
+                        .is_some_and(|k| !k.trim().is_empty());
+                let msgs_have_e2ee = st
+                    .messages_by_channel
+                    .get(&canon)
+                    .is_some_and(|list| list.iter().any(NexusMessage::is_e2ee));
+                dm_has_e2ee || msgs_have_e2ee
+            };
+            if is_e2ee_channel {
+                return Ok(Vec::new());
+            }
+        }
+        let hits = self.http.search_messages(query, channel_id, limit).await?;
+        Ok(hits
+            .into_iter()
+            .filter(|m| !m.is_view_once() && !(m.is_e2ee() && m.decrypted_text.is_none()))
+            .collect())
+    }
+
     /// Computes the deterministic Safety Number (6 emojis + 6x4 digits) and TOFU pin status
     /// from `e2ee_peer_pins` for the DM peer in `channel_id`.
     pub fn inspect_dm_safety_info(&self, channel_id: &str) -> Option<DmSafetyInfo> {
@@ -6618,5 +6746,167 @@ mod tests {
                 .any(|m| m.id == tmp_local_del)
         );
         assert!(!store.has_outbox_item(&tmp_local_del).unwrap());
+    }
+
+    #[tokio::test]
+    async fn search_messages_in_memory_and_server_privacy_guard() {
+        let server_calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = server_calls.clone();
+
+        let origin = spawn_session_mock(move |method, path, _body| {
+            let cs = calls_srv.clone();
+            async move {
+                if method == "GET" && path.starts_with("/api/messages/search") {
+                    cs.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&json!({
+                            "messages": [
+                                {
+                                    "id": "srv_old",
+                                    "channelId": "general",
+                                    "userId": "usr_bob",
+                                    "displayName": "Bob",
+                                    "text": "Старый секретный кодовый пароль на сервере",
+                                    "timestamp": 50
+                                }
+                            ]
+                        }))
+                        .unwrap(),
+                    );
+                }
+                (404, vec![], b"{}".to_vec())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_srch".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let me = NexusUser {
+            id: "usr_alice".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            ..Default::default()
+        };
+        let bob = NexusUser {
+            id: "usr_bob".into(),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            e2ee_public_key: Some("BOB_PUB_KEY_1".into()),
+            ..Default::default()
+        };
+        let dm_ch = "dm:usr_alice_usr_bob".to_string();
+
+        let plain_msg = NexusMessage {
+            id: "m_pub".into(),
+            channel_id: "general".into(),
+            user_id: "usr_bob".into(),
+            display_name: "Bob".into(),
+            text: "Обычный кодовый текст".into(),
+            timestamp: 100,
+            ..Default::default()
+        };
+        let e2ee_dec = NexusMessage {
+            id: "m_e2ee_ok".into(),
+            channel_id: dm_ch.clone(),
+            user_id: "usr_bob".into(),
+            display_name: "Bob".into(),
+            text: "🔒 Зашифрованное сообщение".into(),
+            decrypted_text: Some("Кодовый шифр в E2EE памяти".into()),
+            e2ee: Some(E2eeEnvelope {
+                alg: "P256-AES256GCM".into(),
+                iv: "iv1".into(),
+                ct: "ct1".into(),
+                sender_pub: None,
+                recipient_pub: None,
+                envelopes: None,
+            }),
+            timestamp: 200,
+            ..Default::default()
+        };
+        let e2ee_locked = NexusMessage {
+            id: "m_e2ee_locked".into(),
+            channel_id: dm_ch.clone(),
+            user_id: "usr_bob".into(),
+            display_name: "Bob".into(),
+            text: "🔒 Зашифрованное сообщение Кодовый".into(),
+            decrypted_text: None,
+            e2ee: Some(E2eeEnvelope {
+                alg: "P256-AES256GCM".into(),
+                iv: "iv2".into(),
+                ct: "ct2".into(),
+                sender_pub: None,
+                recipient_pub: None,
+                envelopes: None,
+            }),
+            timestamp: 250,
+            ..Default::default()
+        };
+        let vo_msg = NexusMessage {
+            id: "m_vo".into(),
+            channel_id: "general".into(),
+            user_id: "usr_bob".into(),
+            display_name: "Bob".into(),
+            text: "Кодовый одноразовый секрет".into(),
+            view_once: Some(true),
+            timestamp: 300,
+            ..Default::default()
+        };
+
+        let engine = AstraSessionEngine::from_bootstrap(
+            http,
+            store,
+            BootstrapBundle {
+                token: "tok_srch".into(),
+                user: me.clone(),
+                e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me),
+                    channels: vec![
+                        NexusChannel {
+                            id: "general".into(),
+                            name: "Общий".into(),
+                            kind: "text".into(),
+                            ..Default::default()
+                        },
+                        NexusChannel {
+                            id: dm_ch.clone(),
+                            name: "Bob".into(),
+                            kind: "dm".into(),
+                            member_ids: vec!["usr_alice".into(), "usr_bob".into()],
+                            ..Default::default()
+                        },
+                    ],
+                    messages: vec![plain_msg, e2ee_dec, e2ee_locked, vo_msg],
+                    ..Default::default()
+                },
+                contacts: vec![bob],
+                offline_cached: false,
+            },
+        );
+
+        // Local merged search finds decrypted E2EE + plain FTS/RAM, excluding locked E2EE & View-Once
+        let global_local = engine.search_messages_local_with_e2ee("кодовый", None, 20);
+        let ids: Vec<&str> = global_local.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["m_e2ee_ok", "m_pub"]);
+
+        // Server search for E2EE DM channel MUST NOT hit the network
+        let e2ee_srv = engine
+            .search_messages_server("кодовый", Some(&dm_ch), 20)
+            .await
+            .unwrap();
+        assert!(e2ee_srv.is_empty());
+        assert_eq!(server_calls.load(Ordering::SeqCst), 0);
+
+        // Server search for plain channel hits HTTP /api/messages/search
+        let plain_srv = engine
+            .search_messages_server("кодовый", Some("general"), 20)
+            .await
+            .unwrap();
+        assert_eq!(plain_srv.len(), 1);
+        assert_eq!(plain_srv[0].id, "srv_old");
+        assert_eq!(server_calls.load(Ordering::SeqCst), 1);
     }
 }

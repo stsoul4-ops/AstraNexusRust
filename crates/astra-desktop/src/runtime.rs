@@ -118,8 +118,10 @@ pub enum DesktopCoreEvent {
     // --- Stage 4 Win32 Platform Events, Local FTS5 Search & Anti-TSPU Updater ---
     PlatformAction(PlatformEvent),
     LocalSearchCompleted {
+        seq: u64,
         query: String,
         results: Vec<NexusMessage>,
+        from_server: bool,
     },
     UpdateCheckFinished(Result<UpdateCheckOutcome, String>),
     UpdateDownloadProgress(UpdateDownloadProgress),
