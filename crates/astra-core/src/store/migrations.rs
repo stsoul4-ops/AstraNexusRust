@@ -2,7 +2,7 @@ use rusqlite::Connection;
 
 use crate::error::CoreResult;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -108,6 +108,16 @@ CREATE TABLE IF NOT EXISTS e2ee_peer_pins (
 );
 "#;
 
+const MIGRATION_V2_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS account_read_cursors (
+    account_user_id      TEXT NOT NULL,
+    channel_id           TEXT NOT NULL,
+    last_read_at         INTEGER NOT NULL DEFAULT 0,
+    last_read_message_id TEXT,
+    PRIMARY KEY (account_user_id, channel_id)
+);
+"#;
+
 /// Applies WAL pragmas and idempotent versioned schema migrations (`PRAGMA user_version`).
 pub fn apply_migrations(conn: &Connection) -> CoreResult<()> {
     conn.execute_batch(
@@ -121,6 +131,11 @@ pub fn apply_migrations(conn: &Connection) -> CoreResult<()> {
     let current: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if current < 1 {
         conn.execute_batch(MIGRATION_V1_SQL)?;
+    }
+    if current < 2 {
+        conn.execute_batch(MIGRATION_V2_SQL)?;
+    }
+    if current < CURRENT_SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
     }
     Ok(())

@@ -19,6 +19,13 @@ pub struct PeerKeyPinStatus {
     pub previous_key: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredReadCursor {
+    pub channel_id: String,
+    pub last_read_at: i64,
+    pub last_read_message_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct StoredChannelRow {
     pub channel: NexusChannel,
@@ -689,6 +696,143 @@ impl LocalStore {
         Ok(map)
     }
 
+    pub fn list_all_read_receipts(&self) -> CoreResult<HashMap<String, HashMap<String, i64>>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT channel_id, user_id, timestamp FROM read_receipts")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out: HashMap<String, HashMap<String, i64>> = HashMap::new();
+        for row in rows {
+            let (ch, uid, ts) = row?;
+            if uid.trim().is_empty() || ts <= 0 {
+                continue;
+            }
+            let canon = canonicalize_channel_id(&ch);
+            out.entry(canon)
+                .or_default()
+                .entry(uid)
+                .and_modify(|cur| *cur = (*cur).max(ts))
+                .or_insert(ts);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_account_read_cursor(
+        &self,
+        account_user_id: &str,
+        channel_id: &str,
+        last_read_at: i64,
+        last_read_message_id: Option<&str>,
+    ) -> CoreResult<()> {
+        let clean_uid = account_user_id.trim();
+        if clean_uid.is_empty() || last_read_at <= 0 {
+            return Ok(());
+        }
+        let canon = canonicalize_channel_id(channel_id);
+        let clean_msg_id = last_read_message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO account_read_cursors(account_user_id, channel_id, last_read_at, last_read_message_id)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_user_id, channel_id) DO UPDATE SET
+                last_read_at = MAX(account_read_cursors.last_read_at, excluded.last_read_at),
+                last_read_message_id = CASE
+                    WHEN excluded.last_read_at > account_read_cursors.last_read_at THEN
+                        COALESCE(excluded.last_read_message_id, account_read_cursors.last_read_message_id)
+                    WHEN excluded.last_read_at = account_read_cursors.last_read_at AND excluded.last_read_message_id IS NOT NULL THEN
+                        excluded.last_read_message_id
+                    ELSE account_read_cursors.last_read_message_id
+                END",
+            params![clean_uid, canon, last_read_at, clean_msg_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_account_read_cursors_batch(
+        &self,
+        account_user_id: &str,
+        entries: &[(String, i64, Option<String>)],
+    ) -> CoreResult<()> {
+        let clean_uid = account_user_id.trim();
+        if clean_uid.is_empty() || entries.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO account_read_cursors(account_user_id, channel_id, last_read_at, last_read_message_id)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(account_user_id, channel_id) DO UPDATE SET
+                    last_read_at = MAX(account_read_cursors.last_read_at, excluded.last_read_at),
+                    last_read_message_id = CASE
+                        WHEN excluded.last_read_at > account_read_cursors.last_read_at THEN
+                            COALESCE(excluded.last_read_message_id, account_read_cursors.last_read_message_id)
+                        WHEN excluded.last_read_at = account_read_cursors.last_read_at AND excluded.last_read_message_id IS NOT NULL THEN
+                            excluded.last_read_message_id
+                        ELSE account_read_cursors.last_read_message_id
+                    END",
+            )?;
+            for (ch, ts, msg_id) in entries {
+                if *ts <= 0 {
+                    continue;
+                }
+                let canon = canonicalize_channel_id(ch);
+                let clean_msg = msg_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                stmt.execute(params![clean_uid, canon, ts, clean_msg])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_account_read_cursors(
+        &self,
+        account_user_id: &str,
+    ) -> CoreResult<HashMap<String, StoredReadCursor>> {
+        let clean_uid = account_user_id.trim();
+        if clean_uid.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT channel_id, last_read_at, last_read_message_id
+             FROM account_read_cursors
+             WHERE account_user_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![clean_uid], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (ch, ts, msg_id) = row?;
+            if ts <= 0 {
+                continue;
+            }
+            let canon = canonicalize_channel_id(&ch);
+            out.insert(
+                canon.clone(),
+                StoredReadCursor {
+                    channel_id: canon,
+                    last_read_at: ts,
+                    last_read_message_id: msg_id,
+                },
+            );
+        }
+        Ok(out)
+    }
+
     // --- drafts (NEVER persisted for E2EE channels!) ---
 
     pub fn save_draft(
@@ -921,9 +1065,9 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Logout hygiene: removes user messages, FTS index, outbox, drafts, receipts, and session metadata.
-    /// Keeps `e2ee_peer_pins` (scoped by `my_user_id`) and its migration marker flags in sync, and
-    /// truncates the WAL file so deleted plaintext messages do not linger on disk.
+    /// Logout hygiene: removes user messages, FTS index, outbox, drafts, transient receipts, and session metadata.
+    /// Keeps `e2ee_peer_pins` (scoped by `my_user_id`), `account_read_cursors` (scoped by `account_user_id`),
+    /// and migration marker flags in sync, and truncates the WAL file so deleted plaintext messages do not linger on disk.
     pub fn wipe_sensitive_session_data(&self) -> CoreResult<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -969,7 +1113,10 @@ mod tests {
     #[test]
     fn wal_migrations_fts5_excludes_e2ee_and_view_once_and_scrubs_on_disk() {
         let store = LocalStore::open_in_memory().expect("open memory db");
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(
+            store.schema_version().unwrap(),
+            crate::store::CURRENT_SCHEMA_VERSION
+        );
 
         store
             .upsert_channels(&[NexusChannel {
@@ -1175,5 +1322,73 @@ mod tests {
             assert_eq!(hits_ch.len(), 1, "channel query {q:?} must match");
             assert_eq!(hits_ch[0].id, "m_kw");
         }
+    }
+
+    #[test]
+    fn account_read_cursors_are_monotonic_account_scoped_and_survive_logout_wipe() {
+        let store = LocalStore::open_in_memory().expect("open memory db");
+
+        store
+            .upsert_account_read_cursor("usr_a", "dm:usr_bob_usr_a", 5000, Some("msg_5"))
+            .unwrap();
+        // Stale cursor update must never roll back timestamp or message ID
+        store
+            .upsert_account_read_cursor("usr_a", "dm:usr_a_usr_bob", 3000, Some("msg_3"))
+            .unwrap();
+        // Same timestamp fills/updates message ID without regressing
+        store
+            .upsert_account_read_cursor("usr_a", "general", 2000, None)
+            .unwrap();
+        store
+            .upsert_account_read_cursor("usr_a", "general", 2000, Some("msg_2"))
+            .unwrap();
+        // Different account cursor stays isolated
+        store
+            .upsert_account_read_cursor("usr_b", "general", 9000, Some("msg_9"))
+            .unwrap();
+
+        let cursors_a = store.list_account_read_cursors("usr_a").unwrap();
+        assert_eq!(
+            cursors_a.get("dm:usr_bob_usr_a").map(|c| c.last_read_at),
+            None
+        );
+        assert_eq!(
+            cursors_a.get("dm:usr_a_usr_bob"),
+            Some(&StoredReadCursor {
+                channel_id: "dm:usr_a_usr_bob".into(),
+                last_read_at: 5000,
+                last_read_message_id: Some("msg_5".into()),
+            })
+        );
+        assert_eq!(
+            cursors_a.get("general"),
+            Some(&StoredReadCursor {
+                channel_id: "general".into(),
+                last_read_at: 2000,
+                last_read_message_id: Some("msg_2".into()),
+            })
+        );
+
+        let cursors_b = store.list_account_read_cursors("usr_b").unwrap();
+        assert_eq!(cursors_b.len(), 1);
+        assert_eq!(cursors_b["general"].last_read_at, 9000);
+
+        store.upsert_read_receipt("general", "usr_a", 2000).unwrap();
+        assert_eq!(
+            store.list_all_read_receipts().unwrap()["general"]["usr_a"],
+            2000
+        );
+
+        // Full logout wipe clears transient read_receipts & messages, but preserves account_read_cursors!
+        store.wipe_sensitive_session_data().unwrap();
+        assert!(store.list_all_read_receipts().unwrap().is_empty());
+
+        let after_wipe_a = store.list_account_read_cursors("usr_a").unwrap();
+        assert_eq!(after_wipe_a["dm:usr_a_usr_bob"].last_read_at, 5000);
+        assert_eq!(after_wipe_a["general"].last_read_at, 2000);
+        assert_eq!(
+            store.list_account_read_cursors("usr_b").unwrap()["general"].last_read_at,
+            9000
+        );
     }
 }

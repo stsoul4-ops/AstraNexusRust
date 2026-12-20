@@ -1627,7 +1627,10 @@ mod tests {
 
         handle.set_event_listener(Some(Box::new(CountingListener(AtomicUsize::new(0)))));
 
-        assert_eq!(handle.schema_version().unwrap(), 1);
+        assert_eq!(
+            handle.schema_version().unwrap(),
+            astra_core::store::CURRENT_SCHEMA_VERSION
+        );
         assert!(!handle.is_route_16k_capped());
 
         // 1. Keypair generation + PKCS#8 roundtrip (AndroidKeyStore backward-compatibility)

@@ -114,6 +114,34 @@ impl AstraSessionEngine {
             ..Default::default()
         };
 
+        // Pre-load persisted read receipts + account-scoped cursors BEFORE Bootstrap so stale or
+        // empty server receipts never wipe known local progress on restart or full re-login.
+        if let Ok(all_receipts) = store.list_all_read_receipts() {
+            for (ch_id, by_user) in all_receipts {
+                let entry = app_state.read_receipts.entry(ch_id).or_default();
+                for (uid, ts) in by_user {
+                    entry
+                        .entry(uid)
+                        .and_modify(|cur| *cur = (*cur).max(ts))
+                        .or_insert(ts);
+                }
+            }
+        }
+        if let Ok(account_cursors) = store.list_account_read_cursors(&bundle.user.id) {
+            for (ch_id, cursor) in account_cursors {
+                app_state
+                    .read_receipts
+                    .entry(ch_id.clone())
+                    .or_default()
+                    .entry(bundle.user.id.clone())
+                    .and_modify(|cur| *cur = (*cur).max(cursor.last_read_at))
+                    .or_insert(cursor.last_read_at);
+                if let Some(msg_id) = cursor.last_read_message_id {
+                    app_state.last_read_message_ids.insert(ch_id, msg_id);
+                }
+            }
+        }
+
         let mut init_data = bundle.initial_data;
         if init_data.user.is_none() {
             init_data.user = Some(bundle.user.clone());
@@ -121,7 +149,7 @@ impl AstraSessionEngine {
         let _ = reduce(&mut app_state, CoreAction::Bootstrap(Box::new(init_data)));
         let _ = reduce(&mut app_state, CoreAction::ApplyContacts(bundle.contacts));
 
-        // Hydrate any additional persisted SQLite messages & outbox items
+        // Hydrate cached SQLite messages WITHOUT incrementing unread counters or rewriting rows
         if let Ok(stored_channels) = store.list_channels() {
             for row in stored_channels {
                 app_state
@@ -130,10 +158,17 @@ impl AstraSessionEngine {
                     .and_modify(|cur| *cur = (*cur).max(row.last_activity_ms))
                     .or_insert(row.last_activity_ms);
                 if let Ok(msgs) = store.list_messages(&row.channel.id, 60) {
-                    for m in msgs {
-                        let dec = decrypt_with_state_keys(&bundle.e2ee_identity, &app_state, &m);
-                        let _ = reduce(&mut app_state, CoreAction::ReceiveMessage(dec));
-                    }
+                    let decrypted: Vec<NexusMessage> = msgs
+                        .into_iter()
+                        .map(|m| decrypt_with_state_keys(&bundle.e2ee_identity, &app_state, &m))
+                        .collect();
+                    let _ = reduce(
+                        &mut app_state,
+                        CoreAction::HydrateCachedMessages {
+                            channel_id: row.channel.id.clone(),
+                            messages: decrypted,
+                        },
+                    );
                 }
             }
         }
@@ -165,6 +200,46 @@ impl AstraSessionEngine {
             && let Ok(ts) = last_sync.parse::<i64>()
         {
             app_state.last_sync_ms = app_state.last_sync_ms.max(ts);
+        }
+
+        // Reconcile initial unread counts strictly against persisted + server read cursors,
+        // establishing a local baseline for legacy channels with no cursor yet.
+        let finalize_effects = reduce(&mut app_state, CoreAction::FinalizeBootstrapReadState);
+        for eff in finalize_effects {
+            if let CoreEffect::PersistReadReceipt {
+                channel_id,
+                user_id,
+                timestamp_ms,
+            } = eff
+            {
+                let _ = store.upsert_read_receipt(&channel_id, &user_id, timestamp_ms);
+                if user_id == bundle.user.id {
+                    let msg_id = app_state
+                        .last_read_message_ids
+                        .get(&channel_id)
+                        .map(String::as_str);
+                    let _ = store.upsert_account_read_cursor(
+                        &bundle.user.id,
+                        &channel_id,
+                        timestamp_ms,
+                        msg_id,
+                    );
+                }
+            }
+        }
+        for ch in &app_state.channels {
+            let last_act = app_state
+                .last_activity_by_channel
+                .get(&ch.id)
+                .copied()
+                .unwrap_or(0);
+            let unread = app_state.unread_counts.get(&ch.id).copied().unwrap_or(0);
+            let mentions = app_state
+                .unread_mentions
+                .get(&ch.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let _ = store.update_channel_activity(&ch.id, last_act, Some(unread), Some(mentions));
         }
 
         Self {
@@ -2406,6 +2481,31 @@ impl AstraSessionEngine {
                     let _ = self
                         .store
                         .upsert_read_receipt(&channel_id, &user_id, timestamp_ms);
+                    if user_id == self.current_user.id {
+                        let (msg_id, unread, mentions) = {
+                            let st = self.state.read();
+                            (
+                                st.last_read_message_ids.get(&channel_id).cloned(),
+                                st.unread_counts.get(&channel_id).copied().unwrap_or(0),
+                                st.unread_mentions
+                                    .get(&channel_id)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            )
+                        };
+                        let _ = self.store.upsert_account_read_cursor(
+                            &self.current_user.id,
+                            &channel_id,
+                            timestamp_ms,
+                            msg_id.as_deref(),
+                        );
+                        let _ = self.store.update_channel_activity(
+                            &channel_id,
+                            timestamp_ms,
+                            Some(unread),
+                            Some(&mentions),
+                        );
+                    }
                 }
                 CoreEffect::SendReadReceipt {
                     channel_id,
@@ -4143,5 +4243,162 @@ mod tests {
 
         engine.stop();
         rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn restart_and_relogin_preserve_read_state_and_count_only_new_messages() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let e2ee = Arc::new(E2eeIdentity::generate().unwrap());
+        let me = NexusUser {
+            id: "usr_me".into(),
+            username: "me".into(),
+            display_name: "Me".into(),
+            ..Default::default()
+        };
+        let bob = NexusUser {
+            id: "usr_bob".into(),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            ..Default::default()
+        };
+        let channels = vec![
+            NexusChannel {
+                id: "general".into(),
+                name: "Основной".into(),
+                kind: "text".into(),
+                ..Default::default()
+            },
+            NexusChannel {
+                id: "dev".into(),
+                name: "Разработка".into(),
+                kind: "text".into(),
+                ..Default::default()
+            },
+            NexusChannel {
+                id: "dm:usr_bob_usr_me".into(),
+                name: "Bob".into(),
+                kind: "dm".into(),
+                member_ids: vec!["usr_me".into(), "usr_bob".into()],
+                ..Default::default()
+            },
+        ];
+
+        // 1. Seed initial history into SQLite and run first bootstrap
+        let old_msgs: Vec<NexusMessage> = (1..=5)
+            .map(|i| NexusMessage {
+                id: format!("bob_{i}"),
+                channel_id: "dm:usr_bob_usr_me".into(),
+                user_id: "usr_bob".into(),
+                text: format!("Old DM {i}"),
+                timestamp: i * 600,
+                ..Default::default()
+            })
+            .chain((1..=5).map(|i| NexusMessage {
+                id: format!("dev_{i}"),
+                channel_id: "dev".into(),
+                user_id: "usr_bob".into(),
+                text: format!("Old Dev {i}"),
+                timestamp: i * 500,
+                ..Default::default()
+            }))
+            .collect();
+        store.upsert_channels(&channels).unwrap();
+        store.upsert_messages(&old_msgs).unwrap();
+
+        let http1 = AstraHttpClient::new("http://127.0.0.1:1").unwrap();
+        let engine1 = AstraSessionEngine::from_bootstrap(
+            http1,
+            store.clone(),
+            BootstrapBundle {
+                token: "tok_1".into(),
+                user: me.clone(),
+                e2ee_identity: e2ee.clone(),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me.clone()),
+                    channels: channels.clone(),
+                    messages: old_msgs.clone(),
+                    ..Default::default()
+                },
+                contacts: vec![bob.clone()],
+                offline_cached: false,
+            },
+        );
+        // First bootstrap without server readReceipts must establish baseline (0 unread on old history)
+        let st1 = engine1.snapshot_state();
+        assert_eq!(st1.unread_counts.get("dm:usr_bob_usr_me"), Some(&0));
+        assert_eq!(st1.unread_counts.get("dev"), Some(&0));
+
+        // Open Bob's DM to explicitly advance and persist read cursor up to 3000
+        engine1.select_channel("dm:usr_bob_usr_me").await;
+
+        // 2. Simulate full app restart (same SQLite, empty server readReceipts, cached old messages)
+        let http2 = AstraHttpClient::new("http://127.0.0.1:1").unwrap();
+        let engine2 = AstraSessionEngine::from_bootstrap(
+            http2,
+            store.clone(),
+            BootstrapBundle {
+                token: "tok_2".into(),
+                user: me.clone(),
+                e2ee_identity: e2ee.clone(),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me.clone()),
+                    channels: channels.clone(),
+                    messages: old_msgs.clone(),
+                    ..Default::default()
+                },
+                contacts: vec![bob.clone()],
+                offline_cached: false,
+            },
+        );
+        let st2 = engine2.snapshot_state();
+        assert_eq!(st2.unread_counts.get("dm:usr_bob_usr_me"), Some(&0));
+        assert_eq!(st2.unread_counts.get("dev"), Some(&0));
+
+        // 3. Simulate full logout + re-login (`wipe_sensitive_session_data`) where server omits
+        // readReceipts but sends old read msgs (<=3000), own newer msg (3500), and 1 new peer msg (4000)
+        store.wipe_sensitive_session_data().unwrap();
+        let mut relogin_msgs = old_msgs;
+        relogin_msgs.push(NexusMessage {
+            id: "my_3500".into(),
+            channel_id: "dm:usr_bob_usr_me".into(),
+            user_id: "usr_me".into(),
+            text: "My own message".into(),
+            timestamp: 3500,
+            ..Default::default()
+        });
+        relogin_msgs.push(NexusMessage {
+            id: "bob_4000".into(),
+            channel_id: "dm:usr_bob_usr_me".into(),
+            user_id: "usr_bob".into(),
+            text: "Brand new message after logout".into(),
+            timestamp: 4000,
+            ..Default::default()
+        });
+
+        let http3 = AstraHttpClient::new("http://127.0.0.1:1").unwrap();
+        let engine3 = AstraSessionEngine::from_bootstrap(
+            http3,
+            store,
+            BootstrapBundle {
+                token: "tok_3".into(),
+                user: me.clone(),
+                e2ee_identity: e2ee,
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me),
+                    channels,
+                    messages: relogin_msgs,
+                    ..Default::default()
+                },
+                contacts: vec![bob],
+                offline_cached: false,
+            },
+        );
+        let st3 = engine3.snapshot_state();
+        assert_eq!(
+            st3.unread_counts.get("dm:usr_bob_usr_me"),
+            Some(&1),
+            "only the new peer message after persisted cursor (ts=4000) must be unread"
+        );
+        assert_eq!(st3.unread_counts.get("dev"), Some(&0));
     }
 }

@@ -37,6 +37,7 @@ pub struct AppState {
     pub unread_counts: HashMap<String, u32>,
     pub unread_mentions: HashMap<String, Vec<String>>,
     pub read_receipts: HashMap<String, HashMap<String, i64>>,
+    pub last_read_message_ids: HashMap<String, String>,
     pub pinned_messages: HashMap<String, Vec<PinnedMessageRecord>>,
     pub typing_by_channel: HashMap<String, HashMap<String, TypingIndicator>>,
     pub voice_states: HashMap<String, Vec<VoicePeerState>>,
@@ -157,6 +158,11 @@ pub enum CoreAction {
         messages: Vec<NexusMessage>,
         has_more: bool,
     },
+    HydrateCachedMessages {
+        channel_id: String,
+        messages: Vec<NexusMessage>,
+    },
+    FinalizeBootstrapReadState,
     SetLoadingOlder {
         channel_id: String,
         loading: bool,
@@ -533,30 +539,50 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             state.unread_counts.insert(canon.clone(), 0);
             state.unread_mentions.remove(&canon);
 
-            let latest_ts = state
+            let prev_ts = own_read_timestamp(state, &canon);
+            let latest_msg = state
                 .messages_by_channel
                 .get(&canon)
                 .and_then(|list| list.last())
-                .map(|m| m.timestamp)
-                .unwrap_or(now_ms);
-            if let Some(ref me) = state.current_user_id {
+                .map(|m| (m.timestamp, m.id.clone()));
+            let activity_ts = state
+                .last_activity_by_channel
+                .get(&canon)
+                .copied()
+                .unwrap_or(0);
+            let latest_ts = latest_msg
+                .as_ref()
+                .map(|(ts, _)| *ts)
+                .unwrap_or_else(|| if activity_ts > 0 { activity_ts } else { now_ms });
+            let effective_ts = prev_ts.max(latest_ts);
+            if effective_ts > 0
+                && let Some(ref me) = state.current_user_id
+            {
                 state
                     .read_receipts
                     .entry(canon.clone())
                     .or_default()
                     .entry(me.clone())
-                    .and_modify(|cur| *cur = (*cur).max(latest_ts))
-                    .or_insert(latest_ts);
+                    .and_modify(|cur| *cur = (*cur).max(effective_ts))
+                    .or_insert(effective_ts);
+                if let Some((msg_ts, msg_id)) = latest_msg
+                    && msg_ts >= prev_ts
+                    && !msg_id.starts_with("tmp_")
+                {
+                    state.last_read_message_ids.insert(canon.clone(), msg_id);
+                }
                 effects.push(CoreEffect::PersistReadReceipt {
                     channel_id: canon.clone(),
                     user_id: me.clone(),
-                    timestamp_ms: latest_ts,
+                    timestamp_ms: effective_ts,
                 });
             }
-            effects.push(CoreEffect::SendReadReceipt {
-                channel_id: canon,
-                timestamp_ms: latest_ts,
-            });
+            if effective_ts > 0 {
+                effects.push(CoreEffect::SendReadReceipt {
+                    channel_id: canon,
+                    timestamp_ms: effective_ts,
+                });
+            }
         }
 
         CoreAction::ReceiveMessage(incoming) => {
@@ -579,6 +605,144 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             state.has_more_by_channel.insert(canon.clone(), has_more);
             for msg in messages {
                 merge_message_into_state(state, msg, &mut effects, false);
+            }
+            if state.active_channel_id.as_deref() == Some(canon.as_str()) {
+                state.unread_counts.insert(canon.clone(), 0);
+                state.unread_mentions.remove(&canon);
+                if let Some((latest_ts, latest_id)) = state
+                    .messages_by_channel
+                    .get(&canon)
+                    .and_then(|list| list.last())
+                    .map(|m| (m.timestamp, m.id.clone()))
+                    && let Some(effective_ts) =
+                        advance_own_read_cursor(state, &canon, latest_ts, Some(&latest_id))
+                    && let Some(ref me) = state.current_user_id
+                {
+                    effects.push(CoreEffect::PersistReadReceipt {
+                        channel_id: canon.clone(),
+                        user_id: me.clone(),
+                        timestamp_ms: effective_ts,
+                    });
+                    effects.push(CoreEffect::SendReadReceipt {
+                        channel_id: canon,
+                        timestamp_ms: effective_ts,
+                    });
+                }
+            }
+        }
+
+        CoreAction::HydrateCachedMessages {
+            channel_id,
+            messages,
+        } => {
+            let canon = canonicalize_channel_id(&channel_id);
+            ensure_dm_channel_exists(state, &canon);
+            for msg in messages {
+                merge_message_into_state_opts(state, msg, &mut effects, false, false);
+            }
+        }
+
+        CoreAction::FinalizeBootstrapReadState => {
+            let Some(me_id) = state.current_user_id.clone() else {
+                return effects;
+            };
+            let mut channel_ids: HashSet<String> =
+                state.channels.iter().map(|c| c.id.clone()).collect();
+            channel_ids.extend(state.messages_by_channel.keys().cloned());
+            channel_ids.extend(state.read_receipts.keys().cloned());
+            channel_ids.extend(state.last_activity_by_channel.keys().cloned());
+
+            for canon in channel_ids {
+                let is_active = state.active_channel_id.as_deref() == Some(canon.as_str());
+                let my_read_ts = state
+                    .read_receipts
+                    .get(&canon)
+                    .and_then(|m| m.get(&me_id).copied())
+                    .filter(|&ts| ts > 0);
+                let latest_msg = state
+                    .messages_by_channel
+                    .get(&canon)
+                    .and_then(|list| list.last())
+                    .map(|m| (m.timestamp, m.id.clone()));
+                let activity_ts = state
+                    .last_activity_by_channel
+                    .get(&canon)
+                    .copied()
+                    .unwrap_or(0);
+
+                if is_active {
+                    state.unread_counts.insert(canon.clone(), 0);
+                    state.unread_mentions.remove(&canon);
+                    if let Some((latest_ts, latest_id)) = latest_msg
+                        && let Some(effective_ts) =
+                            advance_own_read_cursor(state, &canon, latest_ts, Some(&latest_id))
+                    {
+                        effects.push(CoreEffect::PersistReadReceipt {
+                            channel_id: canon,
+                            user_id: me_id.clone(),
+                            timestamp_ms: effective_ts,
+                        });
+                    }
+                } else if let Some(read_ts) = my_read_ts {
+                    let list = state
+                        .messages_by_channel
+                        .get(&canon)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let unread_msgs: Vec<&NexusMessage> = list
+                        .iter()
+                        .filter(|m| {
+                            m.user_id != me_id && !m.id.starts_with("tmp_") && m.timestamp > read_ts
+                        })
+                        .collect();
+                    let unread_count = unread_msgs.len() as u32;
+                    state.unread_counts.insert(canon.clone(), unread_count);
+                    let mention_ids: Vec<String> = unread_msgs
+                        .into_iter()
+                        .filter(|m| message_mentions_user(m, &me_id))
+                        .map(|m| m.id.clone())
+                        .collect();
+                    if mention_ids.is_empty() {
+                        state.unread_mentions.remove(&canon);
+                    } else {
+                        state.unread_mentions.insert(canon.clone(), mention_ids);
+                    }
+                    if !state.last_read_message_ids.contains_key(&canon)
+                        && let Some(last_read) = list
+                            .iter()
+                            .rev()
+                            .find(|m| !m.id.starts_with("tmp_") && m.timestamp <= read_ts)
+                    {
+                        state
+                            .last_read_message_ids
+                            .insert(canon.clone(), last_read.id.clone());
+                    }
+                } else {
+                    // First bootstrap/sync for an older channel without any saved read cursor:
+                    // establish local baseline from loaded history instead of marking everything unread.
+                    state.unread_counts.insert(canon.clone(), 0);
+                    state.unread_mentions.remove(&canon);
+                    let baseline_ts = latest_msg
+                        .as_ref()
+                        .map(|(ts, _)| *ts)
+                        .unwrap_or(0)
+                        .max(activity_ts);
+                    let baseline_msg_id = latest_msg.and_then(|(ts, id)| {
+                        (ts == baseline_ts && !id.starts_with("tmp_")).then_some(id)
+                    });
+                    if let Some(effective_ts) = advance_own_read_cursor(
+                        state,
+                        &canon,
+                        baseline_ts,
+                        baseline_msg_id.as_deref(),
+                    ) {
+                        effects.push(CoreEffect::PersistReadReceipt {
+                            channel_id: canon,
+                            user_id: me_id.clone(),
+                            timestamp_ms: effective_ts,
+                        });
+                    }
+                }
             }
         }
 
@@ -1033,18 +1197,20 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             timestamp_ms,
         } => {
             let canon = canonicalize_channel_id(&channel_id);
-            state
-                .read_receipts
-                .entry(canon.clone())
-                .or_default()
-                .entry(user_id.clone())
-                .and_modify(|cur| *cur = (*cur).max(timestamp_ms))
-                .or_insert(timestamp_ms);
+            let effective_ts = {
+                let entry = state.read_receipts.entry(canon.clone()).or_default();
+                let next = entry.get(&user_id).copied().unwrap_or(0).max(timestamp_ms);
+                entry.insert(user_id.clone(), next);
+                next
+            };
             effects.push(CoreEffect::PersistReadReceipt {
-                channel_id: canon,
-                user_id,
-                timestamp_ms,
+                channel_id: canon.clone(),
+                user_id: user_id.clone(),
+                timestamp_ms: effective_ts,
             });
+            if state.current_user_id.as_deref() == Some(user_id.as_str()) {
+                reconcile_unread_for_own_read_cursor(state, &canon, effective_ts);
+            }
         }
 
         CoreAction::ApplyBackgroundSync(sync) => {
@@ -1080,6 +1246,8 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             for cleared_ch in sync.cleared_channel_ids {
                 let canon = canonicalize_channel_id(&cleared_ch);
                 state.messages_by_channel.remove(&canon);
+                state.unread_counts.insert(canon.clone(), 0);
+                state.unread_mentions.remove(&canon);
                 effects.push(CoreEffect::ClearChannelInStore { channel_id: canon });
             }
             for del_id in sync.deleted_message_ids {
@@ -1091,25 +1259,34 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                 });
                 effects.push(CoreEffect::EvictE2eePlaintext { message_id: del_id });
             }
+            // Merge read receipts BEFORE messages so any message already read by current user on
+            // another device (or earlier session) never inflates unread_counts during delta sync.
+            for (ch_id, receipts) in sync.read_receipts {
+                let canon = canonicalize_channel_id(&ch_id);
+                let mut own_advanced = None;
+                {
+                    let entry = state.read_receipts.entry(canon.clone()).or_default();
+                    for (uid, ts) in receipts {
+                        let effective_ts = entry.get(&uid).copied().unwrap_or(0).max(ts);
+                        entry.insert(uid.clone(), effective_ts);
+                        if state.current_user_id.as_deref() == Some(uid.as_str()) {
+                            own_advanced = Some(own_advanced.unwrap_or(0).max(effective_ts));
+                        }
+                        effects.push(CoreEffect::PersistReadReceipt {
+                            channel_id: canon.clone(),
+                            user_id: uid,
+                            timestamp_ms: effective_ts,
+                        });
+                    }
+                }
+                if let Some(read_ts) = own_advanced {
+                    reconcile_unread_for_own_read_cursor(state, &canon, read_ts);
+                }
+            }
             for msg in sync.messages {
                 let canon = canonicalize_channel_id(&msg.channel_id);
                 ensure_dm_channel_exists(state, &canon);
                 merge_message_into_state(state, msg, &mut effects, true);
-            }
-            for (ch_id, receipts) in sync.read_receipts {
-                let canon = canonicalize_channel_id(&ch_id);
-                let entry = state.read_receipts.entry(canon.clone()).or_default();
-                for (uid, ts) in receipts {
-                    entry
-                        .entry(uid.clone())
-                        .and_modify(|cur| *cur = (*cur).max(ts))
-                        .or_insert(ts);
-                    effects.push(CoreEffect::PersistReadReceipt {
-                        channel_id: canon.clone(),
-                        user_id: uid,
-                        timestamp_ms: ts,
-                    });
-                }
             }
         }
 
@@ -1368,11 +1545,121 @@ fn merge_partial_user(existing: &NexusUser, mut incoming: NexusUser) -> NexusUse
     incoming
 }
 
+fn own_read_timestamp(state: &AppState, canon: &str) -> i64 {
+    let Some(ref me) = state.current_user_id else {
+        return 0;
+    };
+    state
+        .read_receipts
+        .get(canon)
+        .and_then(|m| m.get(me).copied())
+        .unwrap_or(0)
+}
+
+fn message_mentions_user(msg: &NexusMessage, me_id: &str) -> bool {
+    msg.mentions.as_ref().is_some_and(|ms| {
+        ms.iter()
+            .any(|m| m == me_id || m == "all" || m == "everyone")
+    })
+}
+
+fn advance_own_read_cursor(
+    state: &mut AppState,
+    canon: &str,
+    timestamp_ms: i64,
+    message_id: Option<&str>,
+) -> Option<i64> {
+    if timestamp_ms <= 0 {
+        return None;
+    }
+    let me = state.current_user_id.clone()?;
+    let clean_msg_id = message_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("tmp_"));
+    let entry = state.read_receipts.entry(canon.to_string()).or_default();
+    let prev_ts = entry.get(&me).copied().unwrap_or(0);
+    let effective_ts = prev_ts.max(timestamp_ms);
+    entry.insert(me, effective_ts);
+    if timestamp_ms > prev_ts {
+        if let Some(mid) = clean_msg_id {
+            state
+                .last_read_message_ids
+                .insert(canon.to_string(), mid.to_string());
+        }
+        Some(effective_ts)
+    } else if timestamp_ms == prev_ts {
+        if let Some(mid) = clean_msg_id {
+            state
+                .last_read_message_ids
+                .entry(canon.to_string())
+                .or_insert_with(|| mid.to_string());
+        }
+        None
+    } else {
+        None
+    }
+}
+
+fn reconcile_unread_for_own_read_cursor(state: &mut AppState, canon: &str, read_ts: i64) {
+    let is_active = state.active_channel_id.as_deref() == Some(canon);
+    if is_active {
+        state.unread_counts.insert(canon.to_string(), 0);
+        state.unread_mentions.remove(canon);
+    } else if let Some(ref me_id) = state.current_user_id {
+        let list = state
+            .messages_by_channel
+            .get(canon)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let unread_msgs: Vec<&NexusMessage> = list
+            .iter()
+            .filter(|m| m.user_id != *me_id && !m.id.starts_with("tmp_") && m.timestamp > read_ts)
+            .collect();
+        let remaining = unread_msgs.len() as u32;
+        let cur_unread = state.unread_counts.get(canon).copied().unwrap_or(0);
+        if remaining == 0 {
+            state.unread_counts.insert(canon.to_string(), 0);
+            state.unread_mentions.remove(canon);
+        } else if cur_unread > 0 {
+            state
+                .unread_counts
+                .insert(canon.to_string(), cur_unread.min(remaining));
+            let unread_ids: HashSet<&str> = unread_msgs.iter().map(|m| m.id.as_str()).collect();
+            if let Some(cur_mentions) = state.unread_mentions.get_mut(canon) {
+                cur_mentions.retain(|id| unread_ids.contains(id.as_str()));
+                if cur_mentions.is_empty() {
+                    state.unread_mentions.remove(canon);
+                }
+            }
+        }
+        if !state.last_read_message_ids.contains_key(canon)
+            && let Some(last_read_msg) = list
+                .iter()
+                .rev()
+                .find(|m| !m.id.starts_with("tmp_") && m.timestamp <= read_ts)
+        {
+            state
+                .last_read_message_ids
+                .insert(canon.to_string(), last_read_msg.id.clone());
+        }
+    }
+}
+
 fn merge_message_into_state(
+    state: &mut AppState,
+    incoming: NexusMessage,
+    effects: &mut Vec<CoreEffect>,
+    count_unread: bool,
+) {
+    merge_message_into_state_opts(state, incoming, effects, count_unread, true);
+}
+
+fn merge_message_into_state_opts(
     state: &mut AppState,
     mut incoming: NexusMessage,
     effects: &mut Vec<CoreEffect>,
     count_unread: bool,
+    persist_to_store: bool,
 ) {
     incoming.channel_id = canonicalize_channel_id(&incoming.channel_id);
     let canon = incoming.channel_id.clone();
@@ -1425,25 +1712,57 @@ fn merge_message_into_state(
         }
     }
 
-    // Update unread & mention counters if message is new, from another user, and not in active channel
+    // Update unread/mention counters and advance read cursor accurately
     let is_from_me = state.current_user_id.as_deref() == Some(incoming.user_id.as_str());
-    if count_unread && is_brand_new && !is_from_me && !is_active {
+    let is_temp = incoming.id.starts_with("tmp_");
+    let my_read_ts = own_read_timestamp(state, &canon);
+    let already_read = my_read_ts > 0 && incoming.timestamp <= my_read_ts;
+
+    if count_unread && is_brand_new && !is_from_me && !is_active && !already_read && !is_temp {
         *state.unread_counts.entry(canon.clone()).or_insert(0) += 1;
         if let Some(ref me_id) = state.current_user_id
-            && incoming.mentions.as_ref().is_some_and(|ms| {
-                ms.iter()
-                    .any(|m| m == me_id || m == "all" || m == "everyone")
-            })
+            && message_mentions_user(&incoming, me_id)
         {
-            state
-                .unread_mentions
-                .entry(canon.clone())
-                .or_default()
-                .push(incoming.id.clone());
+            let entry = state.unread_mentions.entry(canon.clone()).or_default();
+            if !entry.contains(&incoming.id) {
+                entry.push(incoming.id.clone());
+            }
         }
+    } else if count_unread && is_active && !is_temp {
+        state.unread_counts.insert(canon.clone(), 0);
+        state.unread_mentions.remove(&canon);
+        if let Some(effective_ts) =
+            advance_own_read_cursor(state, &canon, incoming.timestamp, Some(&incoming.id))
+            && let Some(ref me_id) = state.current_user_id
+        {
+            effects.push(CoreEffect::PersistReadReceipt {
+                channel_id: canon.clone(),
+                user_id: me_id.clone(),
+                timestamp_ms: effective_ts,
+            });
+            if !is_from_me {
+                effects.push(CoreEffect::SendReadReceipt {
+                    channel_id: canon.clone(),
+                    timestamp_ms: effective_ts,
+                });
+            }
+        }
+    } else if is_from_me
+        && !is_temp
+        && let Some(effective_ts) =
+            advance_own_read_cursor(state, &canon, incoming.timestamp, Some(&incoming.id))
+        && let Some(ref me_id) = state.current_user_id
+    {
+        effects.push(CoreEffect::PersistReadReceipt {
+            channel_id: canon,
+            user_id: me_id.clone(),
+            timestamp_ms: effective_ts,
+        });
     }
 
-    effects.push(CoreEffect::PersistMessage(Box::new(incoming)));
+    if persist_to_store {
+        effects.push(CoreEffect::PersistMessage(Box::new(incoming)));
+    }
 }
 
 fn bump_channel_activity(state: &mut AppState, canon_channel_id: &str, timestamp_ms: i64) {
@@ -1754,5 +2073,264 @@ mod tests {
         };
         let req_json = serde_json::to_value(&req).expect("serialize UpdateProfileRequest");
         assert!(req_json.get("bannerUrl").is_none());
+    }
+
+    #[test]
+    fn bootstrap_and_delta_sync_preserve_monotonic_read_cursor_and_ignore_stale_server_receipt() {
+        let mut state = AppState {
+            current_user_id: Some("usr_me".into()),
+            active_channel_id: Some("general".into()),
+            ..Default::default()
+        };
+        // Pre-hydrated account cursor from SQLite (`read up to 5000` in Bob DM)
+        state
+            .read_receipts
+            .entry("dm:usr_bob_usr_me".into())
+            .or_default()
+            .insert("usr_me".into(), 5000);
+        state
+            .last_read_message_ids
+            .insert("dm:usr_bob_usr_me".into(), "m_5".into());
+
+        // Stale server receipt (2000) arrives in Bootstrap alongside old (<=5000) & new (6000) msgs
+        let mut server_reads = HashMap::new();
+        let mut ch_reads = HashMap::new();
+        ch_reads.insert("usr_me".into(), 2000);
+        server_reads.insert("dm:usr_me_usr_bob".into(), ch_reads);
+
+        reduce(
+            &mut state,
+            CoreAction::Bootstrap(Box::new(InitialDataResponse {
+                channels: vec![NexusChannel {
+                    id: "general".into(),
+                    name: "Основной".into(),
+                    kind: "text".into(),
+                    ..Default::default()
+                }],
+                read_receipts: server_reads,
+                messages: vec![
+                    NexusMessage {
+                        id: "m_4".into(),
+                        channel_id: "dm:usr_bob_usr_me".into(),
+                        user_id: "usr_bob".into(),
+                        text: "Old already read".into(),
+                        timestamp: 4000,
+                        ..Default::default()
+                    },
+                    NexusMessage {
+                        id: "m_6".into(),
+                        channel_id: "dm:usr_bob_usr_me".into(),
+                        user_id: "usr_bob".into(),
+                        text: "New after close @usr_me".into(),
+                        mentions: Some(vec!["usr_me".into()]),
+                        timestamp: 6000,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })),
+        );
+        reduce(&mut state, CoreAction::FinalizeBootstrapReadState);
+
+        assert_eq!(state.read_receipts["dm:usr_bob_usr_me"]["usr_me"], 5000);
+        assert_eq!(
+            state
+                .last_read_message_ids
+                .get("dm:usr_bob_usr_me")
+                .map(String::as_str),
+            Some("m_5")
+        );
+        assert_eq!(state.unread_counts.get("dm:usr_bob_usr_me"), Some(&1));
+        assert_eq!(
+            state.unread_mentions.get("dm:usr_bob_usr_me"),
+            Some(&vec!["m_6".to_string()])
+        );
+
+        // Background sync delivers BOTH another-device read receipt up to 6000 AND old replayed msg 3500
+        let mut sync_reads = HashMap::new();
+        let mut sync_bob_reads = HashMap::new();
+        sync_bob_reads.insert("usr_me".into(), 6000);
+        sync_reads.insert("dm:usr_bob_usr_me".into(), sync_bob_reads);
+
+        reduce(
+            &mut state,
+            CoreAction::ApplyBackgroundSync(BackgroundSyncPayload {
+                server_time: 7000,
+                read_receipts: sync_reads,
+                messages: vec![NexusMessage {
+                    id: "m_3".into(),
+                    channel_id: "dm:usr_bob_usr_me".into(),
+                    user_id: "usr_bob".into(),
+                    text: "Replayed older message".into(),
+                    timestamp: 3500,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        );
+        assert_eq!(state.unread_counts.get("dm:usr_bob_usr_me"), Some(&0));
+        assert!(!state.unread_mentions.contains_key("dm:usr_bob_usr_me"));
+    }
+
+    #[test]
+    fn first_bootstrap_without_cursor_does_not_mark_old_history_or_own_messages_unread() {
+        let mut state = AppState {
+            current_user_id: Some("usr_me".into()),
+            active_channel_id: Some("general".into()),
+            ..Default::default()
+        };
+        reduce(
+            &mut state,
+            CoreAction::Bootstrap(Box::new(InitialDataResponse {
+                channels: vec![
+                    NexusChannel {
+                        id: "general".into(),
+                        name: "Основной".into(),
+                        kind: "text".into(),
+                        ..Default::default()
+                    },
+                    NexusChannel {
+                        id: "dev".into(),
+                        name: "Разработка".into(),
+                        kind: "text".into(),
+                        ..Default::default()
+                    },
+                ],
+                messages: vec![
+                    NexusMessage {
+                        id: "old_1".into(),
+                        channel_id: "dev".into(),
+                        user_id: "usr_peer".into(),
+                        text: "Old peer history".into(),
+                        mentions: Some(vec!["all".into()]),
+                        timestamp: 1000,
+                        ..Default::default()
+                    },
+                    NexusMessage {
+                        id: "own_2".into(),
+                        channel_id: "dev".into(),
+                        user_id: "usr_me".into(),
+                        text: "My old reply".into(),
+                        timestamp: 2000,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })),
+        );
+        let effs = reduce(&mut state, CoreAction::FinalizeBootstrapReadState);
+        assert_eq!(state.unread_counts.get("dev"), Some(&0));
+        assert!(!state.unread_mentions.contains_key("dev"));
+        assert_eq!(state.read_receipts["dev"]["usr_me"], 2000);
+        // Never send unsolicited server read receipts during baseline hydration
+        assert!(
+            !effs
+                .iter()
+                .any(|e| matches!(e, CoreEffect::SendReadReceipt { .. }))
+        );
+
+        // Own live/sync message never counts unread; subsequent peer message > 2000 DOES count unread
+        reduce(
+            &mut state,
+            CoreAction::ReceiveMessage(NexusMessage {
+                id: "own_3".into(),
+                channel_id: "dev".into(),
+                user_id: "usr_me".into(),
+                text: "Another own msg".into(),
+                timestamp: 2500,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(state.unread_counts.get("dev"), Some(&0));
+
+        reduce(
+            &mut state,
+            CoreAction::ReceiveMessage(NexusMessage {
+                id: "new_4".into(),
+                channel_id: "dev".into(),
+                user_id: "usr_peer".into(),
+                text: "Fresh unread msg".into(),
+                timestamp: 3000,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(state.unread_counts.get("dev"), Some(&1));
+    }
+
+    #[test]
+    fn active_channel_incoming_message_and_own_read_receipt_update_cursors_and_unreads() {
+        let mut state = AppState {
+            current_user_id: Some("usr_me".into()),
+            active_channel_id: Some("general".into()),
+            channels: vec![
+                NexusChannel {
+                    id: "general".into(),
+                    name: "Основной".into(),
+                    kind: "text".into(),
+                    ..Default::default()
+                },
+                NexusChannel {
+                    id: "dm:usr_alice_usr_me".into(),
+                    name: "Алиса".into(),
+                    kind: "dm".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Incoming message while viewing active channel advances cursor and sends read receipt
+        let active_effs = reduce(
+            &mut state,
+            CoreAction::ReceiveMessage(NexusMessage {
+                id: "gen_1".into(),
+                channel_id: "general".into(),
+                user_id: "usr_alice".into(),
+                text: "Live in active channel".into(),
+                timestamp: 1500,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(state.read_receipts["general"]["usr_me"], 1500);
+        assert_eq!(
+            state
+                .last_read_message_ids
+                .get("general")
+                .map(String::as_str),
+            Some("gen_1")
+        );
+        assert!(active_effs.iter().any(|e| matches!(
+            e,
+            CoreEffect::SendReadReceipt {
+                channel_id,
+                timestamp_ms: 1500
+            } if channel_id == "general"
+        )));
+
+        // Message in inactive DM increments unread; UpdateReadReceipt from other device clears it
+        reduce(
+            &mut state,
+            CoreAction::ReceiveMessage(NexusMessage {
+                id: "dm_1".into(),
+                channel_id: "dm:usr_alice_usr_me".into(),
+                user_id: "usr_alice".into(),
+                text: "Ping @usr_me".into(),
+                mentions: Some(vec!["usr_me".into()]),
+                timestamp: 2000,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(state.unread_counts.get("dm:usr_alice_usr_me"), Some(&1));
+
+        reduce(
+            &mut state,
+            CoreAction::UpdateReadReceipt {
+                channel_id: "dm:usr_me_usr_alice".into(),
+                user_id: "usr_me".into(),
+                timestamp_ms: 2000,
+            },
+        );
+        assert_eq!(state.unread_counts.get("dm:usr_alice_usr_me"), Some(&0));
+        assert!(!state.unread_mentions.contains_key("dm:usr_alice_usr_me"));
     }
 }

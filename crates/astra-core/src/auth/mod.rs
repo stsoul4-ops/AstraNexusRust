@@ -705,14 +705,21 @@ impl AuthManager {
             self.store.upsert_messages(&init.messages)?;
         }
 
-        // Persist read receipts in one transaction
+        // Persist read receipts and account-scoped read cursors in transactions
         let mut receipt_batch: Vec<(String, String, i64)> = Vec::new();
+        let mut own_cursor_batch: Vec<(String, i64, Option<String>)> = Vec::new();
         for (ch_id, by_user) in &init.read_receipts {
             for (uid, ts) in by_user {
                 receipt_batch.push((ch_id.clone(), uid.clone(), *ts));
+                if uid == &me.id && *ts > 0 {
+                    own_cursor_batch.push((ch_id.clone(), *ts, None));
+                }
             }
         }
         let _ = self.store.upsert_read_receipts_batch(&receipt_batch);
+        let _ = self
+            .store
+            .upsert_account_read_cursors_batch(&me.id, &own_cursor_batch);
 
         Ok(())
     }
