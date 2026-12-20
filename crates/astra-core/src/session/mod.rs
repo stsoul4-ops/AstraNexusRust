@@ -754,6 +754,43 @@ impl AstraSessionEngine {
         Ok(updated)
     }
 
+    async fn apply_received_message(&self, msg: NexusMessage) {
+        let effs = {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::ReceiveMessage(msg))
+        };
+        self.apply_effects(effs).await;
+        self.notify_ui();
+    }
+
+    pub async fn create_poll(
+        &self,
+        channel_id: &str,
+        question: String,
+        options: Vec<String>,
+        multiple: bool,
+        anonymous: bool,
+    ) -> CoreResult<Option<NexusMessage>> {
+        let canon = canonicalize_channel_id(channel_id);
+        let created = self
+            .http
+            .create_poll(&canon, &question, &options, multiple, anonymous)
+            .await?;
+        if let Some(ref msg) = created {
+            self.apply_received_message(msg.clone()).await;
+        }
+        Ok(created)
+    }
+
+    pub async fn create_tic_tac_toe(&self, channel_id: &str) -> CoreResult<Option<NexusMessage>> {
+        let canon = canonicalize_channel_id(channel_id);
+        let created = self.http.create_tic_tac_toe(&canon).await?;
+        if let Some(ref msg) = created {
+            self.apply_received_message(msg.clone()).await;
+        }
+        Ok(created)
+    }
+
     pub async fn play_tic_tac_toe_move(
         &self,
         channel_id: &str,

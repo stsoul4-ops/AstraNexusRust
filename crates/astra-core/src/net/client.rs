@@ -1171,6 +1171,52 @@ impl AstraHttpClient {
             .await
     }
 
+    fn extract_optional_message(val: Value) -> Option<NexusMessage> {
+        let msg_val = val.get("message").cloned().unwrap_or(val);
+        serde_json::from_value::<NexusMessage>(msg_val)
+            .ok()
+            .filter(|m| !m.id.is_empty())
+    }
+
+    pub async fn create_poll(
+        &self,
+        channel_id: &str,
+        question: &str,
+        options: &[String],
+        multiple: bool,
+        anonymous: bool,
+    ) -> CoreResult<Option<NexusMessage>> {
+        let body = json!({
+            "channelId": channel_id,
+            "question": question,
+            "options": options,
+            "multiple": multiple,
+            "anonymous": anonymous,
+        });
+        let val: Value = self
+            .request_json_or_empty(Method::POST, "/api/polls/create", Some(&body))
+            .await?;
+        Ok(Self::extract_optional_message(val))
+    }
+
+    pub async fn create_tic_tac_toe(&self, channel_id: &str) -> CoreResult<Option<NexusMessage>> {
+        let body = json!({
+            "channelId": channel_id,
+        });
+        let res = self
+            .request_json_or_empty::<Value, _>(Method::POST, "/api/games/ttt/create", Some(&body))
+            .await;
+        let val = match res {
+            Ok(v) => v,
+            Err(CoreError::HttpStatus { status: 404, .. }) => {
+                self.request_json_or_empty(Method::POST, "/api/games/ttt", Some(&body))
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(Self::extract_optional_message(val))
+    }
+
     pub async fn vote_poll(
         &self,
         channel_id: &str,
@@ -2952,5 +2998,115 @@ mod tests {
             .expect("loopback request must bypass HTTP_PROXY even with NO_PROXY unset");
         assert_eq!(resp.status().as_u16(), 200);
         assert_eq!(resp.text().await.unwrap(), "pong");
+    }
+
+    #[tokio::test]
+    async fn create_poll_and_ttt_endpoints_serialize_and_handle_fallback() {
+        let calls = Arc::new(tokio::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let calls_srv = Arc::clone(&calls);
+
+        let origin = spawn_mock_server(move |method, path, _hdrs, body| {
+            let calls_srv = Arc::clone(&calls_srv);
+            async move {
+                let json_body: Value =
+                    serde_json::from_slice(&body).unwrap_or_else(|_| Value::Null);
+                calls_srv.lock().await.push((path.clone(), json_body));
+                match (method.as_str(), path.as_str()) {
+                    ("POST", "/api/polls/create") => {
+                        let resp = json!({
+                            "success": true,
+                            "message": {
+                                "id": "msg_poll_1",
+                                "channelId": "general",
+                                "userId": "u1",
+                                "text": "Опрос: Куда идём?",
+                                "timestamp": 1700000000000i64,
+                                "poll": {
+                                    "id": "poll_1",
+                                    "question": "Куда идём?",
+                                    "multiple": true,
+                                    "anonymous": false,
+                                    "options": [
+                                        { "id": "o1", "text": "Кафе", "count": 0 },
+                                        { "id": "o2", "text": "Кино", "count": 0 }
+                                    ]
+                                }
+                            }
+                        });
+                        (
+                            200,
+                            vec![("Content-Type".into(), "application/json".into())],
+                            resp.to_string().into_bytes(),
+                        )
+                    }
+                    ("POST", "/api/games/ttt/create") => (
+                        404,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"error":"not found"}"#.to_vec(),
+                    ),
+                    ("POST", "/api/games/ttt") => {
+                        let resp = json!({
+                            "message": {
+                                "id": "msg_ttt_1",
+                                "channelId": "general",
+                                "userId": "u1",
+                                "text": "Крестики-нолики",
+                                "timestamp": 1700000001000i64,
+                                "game": {
+                                    "kind": "ttt",
+                                    "xUserId": "u1",
+                                    "turn": "X",
+                                    "board": [null, null, null, null, null, null, null, null, null]
+                                }
+                            }
+                        });
+                        (
+                            200,
+                            vec![("Content-Type".into(), "application/json".into())],
+                            resp.to_string().into_bytes(),
+                        )
+                    }
+                    _ => (404, vec![], Vec::new()),
+                }
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).expect("http client");
+        client.set_bearer_token(Some("tok_test".into()));
+
+        let poll_msg = client
+            .create_poll(
+                "general",
+                "Куда идём?",
+                &["Кафе".into(), "Кино".into()],
+                true,
+                false,
+            )
+            .await
+            .expect("create_poll")
+            .expect("wrapped message");
+        assert_eq!(poll_msg.id, "msg_poll_1");
+        let poll = poll_msg.poll.expect("poll payload");
+        assert_eq!(poll.question, "Куда идём?");
+        assert!(poll.multiple);
+        assert_eq!(poll.options.len(), 2);
+
+        let ttt_msg = client
+            .create_tic_tac_toe("general")
+            .await
+            .expect("create_tic_tac_toe with 404 fallback")
+            .expect("ttt message");
+        assert_eq!(ttt_msg.id, "msg_ttt_1");
+        assert_eq!(ttt_msg.game.expect("ttt game").x_user_id, "u1");
+
+        let recorded = calls.lock().await;
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].0, "/api/polls/create");
+        assert_eq!(recorded[0].1["channelId"], "general");
+        assert_eq!(recorded[0].1["question"], "Куда идём?");
+        assert_eq!(recorded[1].0, "/api/games/ttt/create");
+        assert_eq!(recorded[2].0, "/api/games/ttt");
+        assert_eq!(recorded[2].1["channelId"], "general");
     }
 }

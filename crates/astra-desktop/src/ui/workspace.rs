@@ -1,13 +1,16 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    BoxShadow, Context, FocusHandle, Focusable, FontWeight, Image, ImageFormat, ImageSource,
-    KeyDownEvent, ObjectFit, ScrollHandle, SharedString, Window, div, img, prelude::*, px, rgba,
+    BoxShadow, Bounds, Context, FocusHandle, Focusable, FontWeight, Image, ImageFormat,
+    ImageSource, KeyDownEvent, MouseButton, ObjectFit, Pixels, ScrollHandle, SharedString, Window,
+    div, img, prelude::*, px, rgba,
 };
 use parking_lot::Mutex;
 
@@ -48,7 +51,10 @@ use crate::ui::avatar::{
     RoleBadgeVariant, is_staff_role, render_custom_title_badge, render_nexus_avatar,
     render_role_badge, resolve_avatar_url,
 };
-use crate::ui::composer::{ComposerBuffer, ComposerKeyOutcome};
+use crate::ui::composer::{
+    ComposerBuffer, ComposerKeyOutcome, PollCreateModalState, PollModalKeyOutcome,
+    render_composer_plus_menu, render_composer_text_canvas, render_poll_create_modal,
+};
 use crate::ui::feedback_view::{FeedbackMode, FeedbackUiState, render_feedback_hub};
 use crate::ui::game_card::{render_markdown_bold_text, render_tic_tac_toe_card};
 use crate::ui::login::{
@@ -166,6 +172,12 @@ pub(crate) struct LiveWorkspaceState {
     pub(crate) media_notes: MediaNotesUiState,
     // --- Stage 6 Liquid Glass cursor parallax throttling ---
     pub(crate) last_parallax_mouse: Option<gpui::Point<gpui::Pixels>>,
+    // --- Stage 7 Upgraded Composer Caret, "+" Menu & Poll Modal ---
+    pub(crate) composer_blink_active: bool,
+    pub(crate) composer_plus_menu_open: bool,
+    pub(crate) composer_games_submenu_open: bool,
+    pub(crate) plus_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) poll_modal: Option<PollCreateModalState>,
 }
 
 impl Drop for LiveWorkspaceState {
@@ -239,6 +251,11 @@ impl LiveWorkspaceState {
             safety_modal: None,
             media_notes: MediaNotesUiState::default(),
             last_parallax_mouse: None,
+            composer_blink_active: false,
+            composer_plus_menu_open: false,
+            composer_games_submenu_open: false,
+            plus_btn_bounds: Rc::new(RefCell::new(None)),
+            poll_modal: None,
         }
     }
 
@@ -279,7 +296,7 @@ pub struct AstraWorkspaceView {
     pub(crate) active_origin: String,
     pub(crate) route_16k_capped: bool,
     transport_badge: SharedString,
-    status_banner: SharedString,
+    pub(crate) status_banner: SharedString,
     pub(crate) updater_state: UpdaterUiState,
 }
 
@@ -1675,6 +1692,37 @@ impl AstraWorkspaceView {
                     }
                 }
             }
+            DesktopCoreEvent::PollCreateFinished(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    match res {
+                        Ok(()) => {
+                            ws.poll_modal = None;
+                            ws.stick_to_bottom = true;
+                            ws.timeline_scroll.scroll_to_bottom();
+                            self.status_banner = "Опрос опубликован".into();
+                        }
+                        Err(err) => {
+                            if let Some(ref mut modal) = ws.poll_modal {
+                                modal.submitting = false;
+                                modal.error = Some(err.clone());
+                            }
+                            self.status_banner = format!("Ошибка создания опроса: {err}").into();
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::TicTacToeCreateFinished(res) => match res {
+                Ok(()) => {
+                    if let AppScreen::Workspace(ref mut ws) = self.screen {
+                        ws.stick_to_bottom = true;
+                        ws.timeline_scroll.scroll_to_bottom();
+                    }
+                    self.status_banner = "Игра «Крестики-нолики» создана".into();
+                }
+                Err(err) => {
+                    self.status_banner = format!("Ошибка запуска игры: {err}").into();
+                }
+            },
             DesktopCoreEvent::LoggedOut => {
                 self.clear_workspace_gpu_assets(cx);
                 self.screen = AppScreen::Login(Box::new(LoginScreenState {
@@ -2553,7 +2601,7 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
-    fn trigger_pick_attachment(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn trigger_pick_attachment(&mut self, cx: &mut Context<Self>) {
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
             let picked = rfd::AsyncFileDialog::new()
@@ -3401,6 +3449,13 @@ impl AstraWorkspaceView {
         let pending_file = ws.pending_attachment.take();
         let reply_to = ws.replying_to.take();
 
+        if pending_file.is_none() && caption.eq_ignore_ascii_case("/ttt") {
+            ws.composer_plus_menu_open = false;
+            ws.composer_games_submenu_open = false;
+            self.trigger_create_tic_tac_toe(cx);
+            return;
+        }
+
         if let Some(file) = pending_file {
             ws.uploading_attachment = true;
             self.status_banner = format!(
@@ -3439,6 +3494,175 @@ impl AstraWorkspaceView {
             let _ = engine
                 .send_text_message_with_reply(&channel_id, caption, reply_to)
                 .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_composer_blink_loop(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if !ws.composer.focused || ws.composer_blink_active {
+            return;
+        }
+        ws.composer_blink_active = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait_ms = this
+                    .update(cx, |view, _cx| {
+                        if let AppScreen::Workspace(ref ws) = view.screen
+                            && ws.composer.focused
+                        {
+                            Some(ws.composer.ms_until_next_blink())
+                        } else {
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                let Some(wait_ms) = wait_ms else {
+                    let _ = this.update(cx, |view, _cx| {
+                        if let AppScreen::Workspace(ref mut ws) = view.screen {
+                            ws.composer_blink_active = false;
+                        }
+                    });
+                    break;
+                };
+                cx.background_executor()
+                    .timer(Duration::from_millis(wait_ms.max(20)))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if let AppScreen::Workspace(ref mut ws) = view.screen
+                            && ws.composer.focused
+                        {
+                            cx.notify();
+                            true
+                        } else {
+                            if let AppScreen::Workspace(ref mut ws) = view.screen {
+                                ws.composer_blink_active = false;
+                            }
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn trigger_create_tic_tac_toe(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        let Some(channel_id) = ws.snapshot.active_channel_id.clone() else {
+            self.status_banner = "Сначала выберите канал".into();
+            cx.notify();
+            return;
+        };
+        let is_e2ee_dm = ws.active_channel().is_some_and(NexusChannel::is_dm)
+            && ws
+                .snapshot
+                .dm_peer_for_channel(&channel_id)
+                .and_then(|u| u.e2ee_public_key.as_deref())
+                .is_some_and(|k| !k.trim().is_empty());
+        if is_e2ee_dm {
+            self.status_banner = "Мини-игры недоступны в секретных E2EE-чатах".into();
+            cx.notify();
+            return;
+        }
+        let eng = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        self.status_banner = "Создание игры «Крестики-нолики»...".into();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = eng
+                .create_tic_tac_toe(&channel_id)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(DesktopCoreEvent::TicTacToeCreateFinished(res))
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_quick_chat_command(
+        &mut self,
+        command: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        let Some(channel_id) = ws.snapshot.active_channel_id.clone() else {
+            self.status_banner = "Сначала выберите канал".into();
+            cx.notify();
+            return;
+        };
+        let reply_to = ws.replying_to.take();
+        ws.stick_to_bottom = true;
+        ws.timeline_scroll.scroll_to_bottom();
+        let eng = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            if let Err(err) = eng
+                .send_text_message_with_reply(&channel_id, command.to_string(), reply_to)
+                .await
+            {
+                let _ = tx
+                    .send(DesktopCoreEvent::StatusNotice(format!(
+                        "Ошибка команды {command}: {err}"
+                    )))
+                    .await;
+            }
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn submit_poll_modal(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        let Some(ref mut modal) = ws.poll_modal else {
+            return;
+        };
+        if modal.submitting {
+            return;
+        }
+        let question = modal.question.trim().to_string();
+        let options = modal.valid_options();
+        if question.is_empty() {
+            modal.error = Some("Введите вопрос опроса".into());
+            cx.notify();
+            return;
+        }
+        if options.len() < 2 {
+            modal.error = Some("Добавьте минимум 2 непустых варианта ответа".into());
+            cx.notify();
+            return;
+        }
+        let Some(channel_id) = ws.snapshot.active_channel_id.clone() else {
+            modal.error = Some("Не выбран активный канал".into());
+            cx.notify();
+            return;
+        };
+        modal.error = None;
+        modal.submitting = true;
+        let multiple = modal.multiple;
+        let anonymous = modal.anonymous;
+        let eng = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = eng
+                .create_poll(&channel_id, question, options, multiple, anonymous)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx.send(DesktopCoreEvent::PollCreateFinished(res)).await;
         });
         cx.notify();
     }
@@ -4231,6 +4455,20 @@ impl AstraWorkspaceView {
                     }
                     return;
                 }
+                if let Some(ref mut poll) = ws.poll_modal {
+                    match poll.handle_key_down(event, cx) {
+                        PollModalKeyOutcome::Ignored => {}
+                        PollModalKeyOutcome::Changed => cx.notify(),
+                        PollModalKeyOutcome::Close => {
+                            ws.poll_modal = None;
+                            cx.notify();
+                        }
+                        PollModalKeyOutcome::Submit => {
+                            self.submit_poll_modal(cx);
+                        }
+                    }
+                    return;
+                }
                 if matches!(ws.nav_section, NavSection::Suggestions | NavSection::Fixes) {
                     if ws.feedback.handle_key_down(event, cx) {
                         cx.notify();
@@ -4250,6 +4488,12 @@ impl AstraWorkspaceView {
                     return;
                 }
                 if event.keystroke.key == "escape" {
+                    if ws.composer_plus_menu_open {
+                        ws.composer_plus_menu_open = false;
+                        ws.composer_games_submenu_open = false;
+                        cx.notify();
+                        return;
+                    }
                     if ws.safety_modal.is_some() {
                         ws.safety_modal = None;
                         cx.notify();
@@ -4291,6 +4535,10 @@ impl AstraWorkspaceView {
                 }
                 match ws.composer.handle_key_down(event, cx) {
                     ComposerKeyOutcome::Ignored => {}
+                    ComposerKeyOutcome::CursorMoved => {
+                        self.ensure_composer_blink_loop(cx);
+                        cx.notify();
+                    }
                     ComposerKeyOutcome::Changed => {
                         if let Some(ch) = ws.snapshot.active_channel_id.clone() {
                             let eng = ws.engine.clone();
@@ -4298,10 +4546,11 @@ impl AstraWorkspaceView {
                                 eng.send_typing(&ch).await;
                             });
                         }
+                        self.ensure_composer_blink_loop(cx);
                         cx.notify();
                     }
                     ComposerKeyOutcome::Submit(text) => {
-                        ws.composer.text = text;
+                        ws.composer.set_text(text);
                         self.submit_workspace_composer(cx);
                     }
                 }
@@ -4874,7 +5123,17 @@ impl AstraWorkspaceView {
         ev: &gpui::MouseMoveEvent,
         cx: &mut Context<Self>,
     ) {
+        let mut drag_changed = false;
         if let AppScreen::Workspace(ref mut w) = self.screen {
+            if w.composer.dragging {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    w.composer.set_cursor_from_window_x(ev.position.x, true);
+                    drag_changed = true;
+                } else {
+                    w.composer.dragging = false;
+                    drag_changed = true;
+                }
+            }
             let pos = ev.position;
             let moved = match w.last_parallax_mouse {
                 None => true,
@@ -4886,6 +5145,8 @@ impl AstraWorkspaceView {
             };
             if moved {
                 w.last_parallax_mouse = Some(pos);
+            }
+            if moved || drag_changed {
                 cx.notify();
             }
         }
@@ -4893,7 +5154,7 @@ impl AstraWorkspaceView {
 
     fn render_workspace(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let now_ms = unix_now_ms();
@@ -5032,6 +5293,18 @@ impl AstraWorkspaceView {
         let is_feedback_section =
             matches!(nav_section, NavSection::Suggestions | NavSection::Fixes);
         let composer_text = ws.composer.text.clone();
+        let composer_cursor = ws.composer.cursor;
+        let composer_selection = ws.composer.selection_range();
+        let composer_focused = ws.composer.focused;
+        let composer_caret_visible = ws.composer.caret_visible();
+        let composer_scroll_x = ws.composer.scroll_x.clone();
+        let composer_hit_layout = ws.composer.hit_layout.clone();
+        let composer_plus_open = ws.composer_plus_menu_open;
+        let composer_games_open = ws.composer_games_submenu_open;
+        let plus_btn_bounds_capture = ws.plus_btn_bounds.clone();
+        let plus_btn_bounds_snapshot = *ws.plus_btn_bounds.borrow();
+        let has_poll_modal = ws.poll_modal.is_some();
+        let viewport_height = window.viewport_size().height;
         let pending_att_info = ws
             .pending_attachment
             .as_ref()
@@ -5240,6 +5513,28 @@ impl AstraWorkspaceView {
             .text_color(AstraTheme::text_primary())
             .on_mouse_move(
                 cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if let AppScreen::Workspace(ref mut w) = this.screen
+                        && (w.composer.focused || w.composer.dragging)
+                    {
+                        w.composer.blur();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if let AppScreen::Workspace(ref mut w) = this.screen
+                        && w.composer.dragging
+                    {
+                        w.composer.dragging = false;
+                        cx.notify();
+                    }
+                }),
             )
             .child(render_wallpaper_layer(&appearance_snapshot, true))
             // 1. Left Island (Sidebar, r=22px — no Discord server rail!)
@@ -6579,14 +6874,23 @@ impl AstraWorkspaceView {
                                     .child(
                                         div()
                                             .id("btn-attach-file")
+                                            .relative()
                                             .size(px(32.0))
                                             .flex_shrink_0()
                                             .rounded_full()
                                             .cursor_pointer()
-                                            .bg(AstraTheme::pill_idle())
+                                            .bg(if composer_plus_open {
+                                                AstraTheme::active_channel_bg()
+                                            } else {
+                                                AstraTheme::pill_idle()
+                                            })
                                             .hover(|s| s.bg(AstraTheme::pill_hover()))
                                             .border_1()
-                                            .border_color(AstraTheme::divider())
+                                            .border_color(if composer_plus_open {
+                                                AstraTheme::accent_primary()
+                                            } else {
+                                                AstraTheme::divider()
+                                            })
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -6594,47 +6898,88 @@ impl AstraWorkspaceView {
                                             .line_height(px(18.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(AstraTheme::text_light())
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.trigger_pick_attachment(cx);
+                                                if let AppScreen::Workspace(ref mut w) =
+                                                    this.screen
+                                                {
+                                                    w.composer_plus_menu_open =
+                                                        !w.composer_plus_menu_open;
+                                                    if !w.composer_plus_menu_open {
+                                                        w.composer_games_submenu_open = false;
+                                                    }
+                                                    cx.notify();
+                                                }
                                             }))
+                                            .child(
+                                                gpui::canvas(
+                                                    move |bounds, _window, _cx| {
+                                                        *plus_btn_bounds_capture.borrow_mut() =
+                                                            Some(bounds);
+                                                    },
+                                                    |_, _, _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0(),
+                                            )
                                             .child(if uploading_att { "…" } else { "+" }),
                                     )
                                     .child(
                                         div()
+                                            .id("composer-input-box")
                                             .min_w_0()
                                             .flex_1()
                                             .overflow_hidden()
+                                            .cursor_text()
                                             .px_3()
                                             .py(px(7.0))
                                             .rounded(px(14.0))
                                             .bg(AstraTheme::input_recessed())
                                             .border_1()
-                                            .border_color(AstraTheme::divider())
-                                            .text_size(AstraTheme::scaled_px(14.0))
-                                            .text_color(if composer_text.is_empty() {
-                                                AstraTheme::text_muted()
+                                            .border_color(if composer_focused {
+                                                AstraTheme::accent_primary()
                                             } else {
-                                                AstraTheme::text_primary()
+                                                AstraTheme::divider()
                                             })
-                                            .child(if composer_text.is_empty() {
-                                                let placeholder = if is_dm_active && dm_peer_has_e2ee {
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if let AppScreen::Workspace(ref mut w) =
+                                                        this.screen
+                                                    {
+                                                        w.composer_plus_menu_open = false;
+                                                        w.composer_games_submenu_open = false;
+                                                        w.composer.focus();
+                                                        w.composer.dragging = true;
+                                                        w.composer.set_cursor_from_window_x(
+                                                            ev.position.x,
+                                                            ev.modifiers.shift,
+                                                        );
+                                                    }
+                                                    this.ensure_composer_blink_loop(cx);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child({
+                                                let placeholder = if is_dm_active && dm_peer_has_e2ee
+                                                {
                                                     "🔒 Зашифрованное сообщение (Enter — отправить)..."
                                                 } else {
                                                     "Напишите сообщение (Enter — отправить)..."
                                                 };
-                                                div()
-                                                    .min_w_0()
-                                                    .w_full()
-                                                    .whitespace_nowrap()
-                                                    .truncate()
-                                                    .child(placeholder)
-                                                    .into_any_element()
-                                            } else {
-                                                div()
-                                                    .min_w_0()
-                                                    .w_full()
-                                                    .child(format!("{composer_text}▌"))
-                                                    .into_any_element()
+                                                render_composer_text_canvas(
+                                                    composer_text,
+                                                    placeholder,
+                                                    composer_cursor,
+                                                    composer_selection,
+                                                    composer_focused,
+                                                    composer_caret_visible,
+                                                    composer_scroll_x,
+                                                    composer_hit_layout,
+                                                )
                                             }),
                                     )
                                     .child(
@@ -6942,10 +7287,25 @@ impl AstraWorkspaceView {
                 has_profile_modal
                     || has_settings_modal
                     || has_admin_modal
-                    || media_notes_snap.video_note_modal_open,
+                    || media_notes_snap.video_note_modal_open
+                    || composer_plus_open
+                    || has_poll_modal,
                 |el| {
                     let mut res = el;
+                    if composer_plus_open {
+                        res = res.child(render_composer_plus_menu(
+                            plus_btn_bounds_snapshot,
+                            viewport_height,
+                            composer_games_open,
+                            is_dm_active && dm_peer_has_e2ee,
+                            uploading_att,
+                            cx,
+                        ));
+                    }
                     if let AppScreen::Workspace(ref ws_ref) = self.screen {
+                        if let Some(ref pm) = ws_ref.poll_modal {
+                            res = res.child(render_poll_create_modal(pm, cx));
+                        }
                         if ws_ref.settings_modal.open {
                             res = res.child(render_settings_modal(self, ws_ref, cx));
                         }

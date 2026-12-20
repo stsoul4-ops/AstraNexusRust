@@ -140,6 +140,8 @@ pub enum DesktopCoreEvent {
     TwoFaSetupReady(Result<TwoFactorSetupPayload, String>),
     TwoFaEnabled(Result<TwoFactorStatus, String>),
     TwoFaDisabled(Result<String, String>),
+    PollCreateFinished(Result<(), String>),
+    TicTacToeCreateFinished(Result<(), String>),
     LoggedOut,
     StatusNotice(String),
 }
