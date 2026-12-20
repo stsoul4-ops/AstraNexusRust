@@ -8,9 +8,9 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    BoxShadow, Bounds, Context, FocusHandle, Focusable, FontWeight, Image, ImageFormat,
-    ImageSource, KeyDownEvent, MouseButton, ObjectFit, Pixels, ScrollHandle, SharedString, Window,
-    div, img, prelude::*, px, rgba,
+    App, BoxShadow, Bounds, Context, FocusHandle, Focusable, FontWeight, Image, ImageFormat,
+    ImageSource, KeyDownEvent, MouseButton, ObjectFit, Pixels, RenderImage, ScrollHandle,
+    SharedString, Window, div, img, prelude::*, px, rgba,
 };
 use parking_lot::Mutex;
 
@@ -46,11 +46,11 @@ use crate::rtc::{
     ScreenShareTarget, VideoTrackKind, VoiceConnectionState, VoiceEngine, VoiceEngineEvent,
     VoiceJoinConfig, bgra_to_render_image, create_voice_engine,
 };
-use crate::runtime::{DesktopCoreEvent, PickedAttachmentFile, TokioBridge};
+use crate::runtime::{DesktopCoreEvent, PickedAttachmentFile, PickedProfileBanner, TokioBridge};
 use crate::ui::admin_modal::{AdminModalState, AdminTab, render_admin_modal};
 use crate::ui::avatar::{
-    RoleBadgeVariant, is_staff_role, render_custom_title_badge, render_nexus_avatar,
-    render_role_badge, resolve_avatar_url,
+    RoleBadgeVariant, extract_trusted_upload_path, is_staff_role, render_custom_title_badge,
+    render_nexus_avatar, render_role_badge, resolve_avatar_url,
 };
 use crate::ui::composer::{
     ComposerBuffer, ComposerKeyOutcome, PollCreateModalState, PollModalKeyOutcome,
@@ -69,8 +69,10 @@ use crate::ui::media_notes::{
 };
 use crate::ui::prefs::{
     AppearancePrefs, DesktopPrefsStore, FeedbackStatus, KEY_APPEARANCE, KEY_FEEDBACK_LOCAL,
-    KEY_PROFILE_DRAFT, KEY_VOICE_DSP, LocalFeedbackTicket, LocalProfileOverrides, VoiceDspPrefs,
-    unix_ms_to_utc_ymdhms,
+    KEY_PROFILE_DRAFT, KEY_VOICE_DSP, LocalFeedbackTicket, LocalProfileOverrides,
+    MAX_CUSTOM_BANNER_BYTES, VoiceDspPrefs, decode_banner_render_image, load_local_banner_bytes,
+    load_local_banner_map, remove_local_banner_file, save_local_banner_file, save_local_banner_map,
+    unix_ms_to_utc_ymdhms, validate_custom_banner_bytes,
 };
 use crate::ui::profile_modal::{ProfileModalState, render_profile_modal};
 use crate::ui::settings_modal::{SettingsModalState, SettingsTab, render_settings_modal};
@@ -151,6 +153,10 @@ pub(crate) struct LiveWorkspaceState {
     pub(crate) profile_overrides: LocalProfileOverrides,
     pub(crate) settings_modal: SettingsModalState,
     pub(crate) profile_modal: Option<ProfileModalState>,
+    pub(crate) local_banner_files: HashMap<String, String>,
+    pub(crate) banner_cache: HashMap<String, Arc<RenderImage>>,
+    pub(crate) banners_loading: HashSet<String>,
+    pub(crate) banners_failed: HashSet<String>,
     pub(crate) feedback: FeedbackUiState,
     pub(crate) admin_modal: AdminModalState,
     pub(crate) server_health: Option<ServerHealthReport>,
@@ -233,6 +239,10 @@ impl LiveWorkspaceState {
             profile_overrides: LocalProfileOverrides::default(),
             settings_modal: SettingsModalState::default(),
             profile_modal: None,
+            local_banner_files: HashMap::new(),
+            banner_cache: HashMap::new(),
+            banners_loading: HashSet::new(),
+            banners_failed: HashSet::new(),
             feedback: FeedbackUiState::default(),
             admin_modal: AdminModalState::default(),
             server_health: None,
@@ -258,6 +268,44 @@ impl LiveWorkspaceState {
             plus_btn_bounds: Rc::new(RefCell::new(None)),
             poll_modal: None,
         }
+    }
+
+    pub(crate) fn set_banner_render_image(
+        &mut self,
+        key: String,
+        image: Option<Arc<RenderImage>>,
+        cx: &mut App,
+    ) {
+        let prev = match image {
+            Some(img) => self.banner_cache.insert(key, img),
+            None => self.banner_cache.remove(&key),
+        };
+        if let Some(old) = prev {
+            cx.drop_image(old, None);
+        }
+    }
+
+    pub(crate) fn clear_all_banner_images(&mut self, cx: &mut App) {
+        for (_, img) in self.banner_cache.drain() {
+            cx.drop_image(img, None);
+        }
+        self.banners_loading.clear();
+        self.banners_failed.clear();
+    }
+
+    pub(crate) fn resolve_user_banner_image(&self, user: &NexusUser) -> Option<Arc<RenderImage>> {
+        if let Some(ref raw) = user.banner_url
+            && let Some(rel_path) = extract_trusted_upload_path(raw)
+            && let Some(img) = self.banner_cache.get(&format!("remote:{rel_path}"))
+        {
+            return Some(img.clone());
+        }
+        if self.local_banner_files.contains_key(&user.id)
+            && let Some(img) = self.banner_cache.get(&format!("local:{}", user.id))
+        {
+            return Some(img.clone());
+        }
+        None
     }
 
     fn visible_channels(&self) -> Vec<NexusChannel> {
@@ -604,15 +652,20 @@ impl AstraWorkspaceView {
         ws.appearance = appearance;
         ws.voice_dsp = voice_dsp;
         ws.profile_overrides = profile_overrides;
+        ws.local_banner_files = load_local_banner_map(&self.store);
         ws.feedback = FeedbackUiState::from_tickets(feedback_tickets);
         if ws.snapshot.realtime_connected {
             ws.last_realtime_connected_ms = Some(unix_now_ms());
             ws.last_realtime_transport = ws.snapshot.realtime_transport.clone();
         }
+        let current_user_banner_seed = ws.snapshot.current_user.clone();
         self.screen = AppScreen::Workspace(Box::new(ws));
         self.trigger_load_feedback(cx);
         self.schedule_image_previews(cx);
         self.schedule_avatar_loads(cx);
+        if let Some(ref cur) = current_user_banner_seed {
+            self.schedule_user_banner_load(cur, cx);
+        }
         cx.notify();
     }
 
@@ -777,9 +830,13 @@ impl AstraWorkspaceView {
                         }
                     }
                     let total_unread: u32 = ws.snapshot.unread_counts.values().sum();
+                    let cur_for_banner = ws.snapshot.current_user.clone();
                     self.platform.set_tray_unread_count(total_unread);
                     self.schedule_image_previews(cx);
                     self.schedule_avatar_loads(cx);
+                    if let Some(ref cur) = cur_for_banner {
+                        self.schedule_user_banner_load(cur, cx);
+                    }
                 }
             }
             DesktopCoreEvent::SessionRevoked(reason) => {
@@ -1140,6 +1197,63 @@ impl AstraWorkspaceView {
                     }
                 }
             }
+            DesktopCoreEvent::ProfileBannerPicked(maybe_res) => {
+                let banners_dir = self.platform.app_data_dir().join("banners");
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.settings_modal.banner_picking = false;
+                    match maybe_res {
+                        Some(Ok(picked)) => {
+                            if let Some(prev_file) =
+                                ws.local_banner_files.get(&picked.user_id).cloned()
+                                && prev_file != picked.file_name
+                            {
+                                remove_local_banner_file(&banners_dir, &prev_file);
+                            }
+                            ws.local_banner_files
+                                .insert(picked.user_id.clone(), picked.file_name);
+                            let cache_key = format!("local:{}", picked.user_id);
+                            ws.banners_loading.remove(&cache_key);
+                            ws.banners_failed.remove(&cache_key);
+                            ws.set_banner_render_image(cache_key, Some(picked.image), cx);
+                            match save_local_banner_map(&self.store, &ws.local_banner_files) {
+                                Ok(()) => {
+                                    ws.settings_modal.banner_notice = Some((
+                                        true,
+                                        "Баннер профиля сохранён локально.".to_string(),
+                                    ));
+                                }
+                                Err(err) => {
+                                    ws.settings_modal.banner_notice = Some((
+                                        false,
+                                        format!("Баннер выбран, но не сохранён в кэш: {err}"),
+                                    ));
+                                }
+                            }
+                        }
+                        Some(Err(err)) => {
+                            ws.settings_modal.banner_notice = Some((false, err));
+                        }
+                        None => {}
+                    }
+                }
+            }
+            DesktopCoreEvent::ProfileBannerLoaded { cache_key, res } => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.banners_loading.remove(&cache_key);
+                    match res {
+                        Ok(img) => {
+                            ws.banners_failed.remove(&cache_key);
+                            ws.set_banner_render_image(cache_key, Some(img), cx);
+                        }
+                        Err(_) => {
+                            if ws.banners_failed.len() >= 120 {
+                                ws.banners_failed.clear();
+                            }
+                            ws.banners_failed.insert(cache_key);
+                        }
+                    }
+                }
+            }
             DesktopCoreEvent::UserProfileFetched(res) => {
                 let updated = match res {
                     Ok(user) => {
@@ -1148,11 +1262,11 @@ impl AstraWorkspaceView {
                             if let Some(ref mut pm) = ws.profile_modal
                                 && pm.user.id == user.id
                             {
-                                pm.user = user;
+                                pm.user = user.clone();
                                 pm.loading = false;
                             }
                         }
-                        true
+                        Some(user)
                     }
                     Err(_) => {
                         if let AppScreen::Workspace(ref mut ws) = self.screen
@@ -1160,15 +1274,16 @@ impl AstraWorkspaceView {
                         {
                             pm.loading = false;
                         }
-                        false
+                        None
                     }
                 };
-                if updated {
+                if let Some(ref u) = updated {
                     self.schedule_avatar_loads(cx);
+                    self.schedule_user_banner_load(u, cx);
                 }
             }
             DesktopCoreEvent::ProfileSaved(res) => {
-                let ok = match res {
+                let updated = match res {
                     Ok(user) => {
                         if let AppScreen::Workspace(ref mut ws) = self.screen {
                             ws.settings_modal.profile_saving = false;
@@ -1184,13 +1299,13 @@ impl AstraWorkspaceView {
                             if let Some(ref mut pm) = ws.profile_modal
                                 && pm.user.id == user.id
                             {
-                                pm.user = user;
+                                pm.user = user.clone();
                                 pm.loading = false;
                             }
                             ws.settings_modal.profile_notice =
                                 Some((true, "Профиль обновлён на сервере.".into()));
                         }
-                        true
+                        Some(user)
                     }
                     Err(err) => {
                         if let AppScreen::Workspace(ref mut ws) = self.screen {
@@ -1198,11 +1313,12 @@ impl AstraWorkspaceView {
                             ws.settings_modal.profile_notice =
                                 Some((false, format!("Ошибка сохранения профиля: {err}")));
                         }
-                        false
+                        None
                     }
                 };
-                if ok {
+                if let Some(ref u) = updated {
                     self.schedule_avatar_loads(cx);
+                    self.schedule_user_banner_load(u, cx);
                 }
             }
             DesktopCoreEvent::AdminRefreshFinished(res) => {
@@ -1969,6 +2085,7 @@ impl AstraWorkspaceView {
             ws.avatar_lru.clear();
             ws.avatars_loading.clear();
             ws.avatars_failed.clear();
+            ws.clear_all_banner_images(cx);
             ws.voice_ui.clear_all_video_frames(cx);
             ws.media_notes.clear_gpu_and_streams(cx);
         }
@@ -2794,7 +2911,189 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
+    pub(crate) fn trigger_pick_profile_banner(&mut self, cx: &mut Context<Self>) {
+        let banners_dir = self.platform.app_data_dir().join("banners");
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.settings_modal.banner_picking {
+            return;
+        }
+        let me_id = ws
+            .snapshot
+            .current_user
+            .as_ref()
+            .map(|u| u.id.clone())
+            .or_else(|| ws.snapshot.current_user_id.clone())
+            .unwrap_or_default();
+        if me_id.is_empty() {
+            ws.settings_modal.banner_notice =
+                Some((false, "Не удалось определить текущий аккаунт.".to_string()));
+            cx.notify();
+            return;
+        }
+        ws.settings_modal.banner_picking = true;
+        ws.settings_modal.banner_notice = None;
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let file_handle = rfd::AsyncFileDialog::new()
+                .set_title("Выберите баннер профиля (PNG, JPG, WebP)")
+                .add_filter("Изображения (PNG, JPG, WebP)", &["png", "jpg", "jpeg", "webp"])
+                .pick_file()
+                .await;
+            let payload = match file_handle {
+                Some(handle) => {
+                    let path = handle.path().to_path_buf();
+                    let file_name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("banner")
+                        .to_string();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let meta = std::fs::metadata(&path)
+                            .map_err(|e| format!("Не удалось открыть файл баннера: {e}"))?;
+                        if meta.len() == 0 {
+                            return Err("Выбранный файл пустой.".to_string());
+                        }
+                        if meta.len() > MAX_CUSTOM_BANNER_BYTES as u64 {
+                            return Err(
+                                "Файл слишком большой (максимум 5 МБ). Рекомендуем 1200×360 px (3.3:1), PNG/JPG/WebP."
+                                    .to_string(),
+                            );
+                        }
+                        let bytes = std::fs::read(&path)
+                            .map_err(|e| format!("Не удалось прочитать файл баннера: {e}"))?;
+                        let fmt = validate_custom_banner_bytes(&file_name, &bytes)?;
+                        let image = decode_banner_render_image(&bytes, fmt)?;
+                        let saved_name =
+                            save_local_banner_file(&banners_dir, &me_id, fmt, &bytes)?;
+                        Ok(PickedProfileBanner {
+                            user_id: me_id,
+                            file_name: saved_name,
+                            image,
+                        })
+                    })
+                    .await
+                    .map_err(|e| format!("Ошибка обработки баннера: {e}"))
+                    .and_then(|inner| inner);
+                    Some(res)
+                }
+                None => None,
+            };
+            let _ = tx
+                .send(DesktopCoreEvent::ProfileBannerPicked(payload))
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn reset_profile_banner(&mut self, cx: &mut Context<Self>) {
+        let banners_dir = self.platform.app_data_dir().join("banners");
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        let me_id = ws
+            .snapshot
+            .current_user
+            .as_ref()
+            .map(|u| u.id.clone())
+            .or_else(|| ws.snapshot.current_user_id.clone())
+            .unwrap_or_default();
+        if me_id.is_empty() {
+            ws.settings_modal.banner_notice =
+                Some((false, "Не удалось определить текущий аккаунт.".to_string()));
+            cx.notify();
+            return;
+        }
+        if let Some(old_file) = ws.local_banner_files.remove(&me_id) {
+            remove_local_banner_file(&banners_dir, &old_file);
+        }
+        let local_key = format!("local:{me_id}");
+        ws.banners_loading.remove(&local_key);
+        ws.banners_failed.remove(&local_key);
+        ws.set_banner_render_image(local_key, None, cx);
+        match save_local_banner_map(&self.store, &ws.local_banner_files) {
+            Ok(()) => {
+                ws.settings_modal.banner_notice =
+                    Some((true, "Баннер сброшен на градиент.".to_string()));
+            }
+            Err(err) => {
+                ws.settings_modal.banner_notice = Some((
+                    false,
+                    format!("Не удалось сохранить настройки баннера: {err}"),
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn schedule_user_banner_load(&mut self, user: &NexusUser, cx: &mut Context<Self>) {
+        let banners_dir = self.platform.app_data_dir().join("banners");
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+
+        if let Some(ref raw_url) = user.banner_url
+            && let Some(rel_path) = extract_trusted_upload_path(raw_url)
+        {
+            let cache_key = format!("remote:{rel_path}");
+            if !ws.banner_cache.contains_key(&cache_key)
+                && !ws.banners_loading.contains(&cache_key)
+                && !ws.banners_failed.contains(&cache_key)
+            {
+                ws.banners_loading.insert(cache_key.clone());
+                let http = ws.engine.http().clone();
+                let tx_remote = tx.clone();
+                cx.global::<TokioBridge>().spawn(async move {
+                    let res = match http.download_media(&rel_path, false).await {
+                        Ok(dl) => {
+                            let bytes = dl.bytes;
+                            tokio::task::spawn_blocking(move || {
+                                let fmt = validate_custom_banner_bytes(&rel_path, &bytes)?;
+                                decode_banner_render_image(&bytes, fmt)
+                            })
+                            .await
+                            .map_err(|e| format!("Ошибка декодирования баннера: {e}"))
+                            .and_then(|inner| inner)
+                        }
+                        Err(err) => Err(err.api_error_message()),
+                    };
+                    let _ = tx_remote
+                        .send(DesktopCoreEvent::ProfileBannerLoaded { cache_key, res })
+                        .await;
+                });
+            }
+        }
+
+        if let Some(local_file) = ws.local_banner_files.get(&user.id).cloned() {
+            let cache_key = format!("local:{}", user.id);
+            if !ws.banner_cache.contains_key(&cache_key)
+                && !ws.banners_loading.contains(&cache_key)
+                && !ws.banners_failed.contains(&cache_key)
+            {
+                ws.banners_loading.insert(cache_key.clone());
+                cx.global::<TokioBridge>().spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let Some((fmt, bytes)) = load_local_banner_bytes(&banners_dir, &local_file)
+                        else {
+                            return Err("Локальный файл баннера недоступен.".to_string());
+                        };
+                        decode_banner_render_image(&bytes, fmt)
+                    })
+                    .await
+                    .map_err(|e| format!("Ошибка чтения локального баннера: {e}"))
+                    .and_then(|inner| inner);
+                    let _ = tx
+                        .send(DesktopCoreEvent::ProfileBannerLoaded { cache_key, res })
+                        .await;
+                });
+            }
+        }
+    }
+
     pub(crate) fn open_user_profile(&mut self, user: NexusUser, cx: &mut Context<Self>) {
+        let banner_seed = user.clone();
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
@@ -2805,6 +3104,7 @@ impl AstraWorkspaceView {
         });
         let engine = ws.engine.clone();
         let tx = cx.global::<TokioBridge>().sender();
+        self.schedule_user_banner_load(&banner_seed, cx);
         cx.global::<TokioBridge>().spawn(async move {
             let res = engine
                 .fetch_user_info(&uid)
@@ -2876,6 +3176,7 @@ impl AstraWorkspaceView {
                     display_name: (!clean_name.is_empty()).then_some(clean_name),
                     avatar,
                     banner_preset_id: (!banner_preset_id.is_empty()).then_some(banner_preset_id),
+                    banner_url: None,
                     status_emoji: Some(status_emoji),
                     status_text: Some(status_text),
                     custom_avatar_url: custom_av,

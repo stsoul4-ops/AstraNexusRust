@@ -16,6 +16,8 @@ pub struct UpdateProfileRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub banner_preset_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub banner_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub status_emoji: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_text: Option<String>,

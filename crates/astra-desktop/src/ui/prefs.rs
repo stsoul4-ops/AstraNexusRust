@@ -1,4 +1,13 @@
-use gpui::{Background, Context, KeyDownEvent, linear_color_stop, linear_gradient, rgb, rgba};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::Arc;
+
+use gpui::{
+    Background, Context, KeyDownEvent, RenderImage, linear_color_stop, linear_gradient, rgb, rgba,
+};
+use image::{DynamicImage, ImageDecoder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +20,9 @@ pub const KEY_APPEARANCE: &str = "desktop.appearance.v1";
 pub const KEY_VOICE_DSP: &str = "desktop.voice_dsp.v1";
 pub const KEY_PROFILE_DRAFT: &str = "desktop.profile_draft.v1";
 pub const KEY_FEEDBACK_LOCAL: &str = "desktop.feedback_local.v1";
+pub const KEY_LOCAL_BANNERS: &str = "desktop.custom_banners.v1";
+pub const MAX_CUSTOM_BANNER_BYTES: usize = 5 * 1024 * 1024;
+pub const CUSTOM_BANNER_HINT: &str = "Рекомендуем 1200×360 px (3.3:1), PNG/JPG/WebP, до 5 МБ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -793,6 +805,188 @@ pub fn banner_inlaid_gradient(preset_id: Option<&str>, role: &str) -> Background
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerImageFormat {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl BannerImageFormat {
+    pub fn ext(self) -> &'static str {
+        match self {
+            BannerImageFormat::Png => "png",
+            BannerImageFormat::Jpeg => "jpg",
+            BannerImageFormat::Webp => "webp",
+        }
+    }
+
+    pub fn to_image_format(self) -> image::ImageFormat {
+        match self {
+            BannerImageFormat::Png => image::ImageFormat::Png,
+            BannerImageFormat::Jpeg => image::ImageFormat::Jpeg,
+            BannerImageFormat::Webp => image::ImageFormat::WebP,
+        }
+    }
+}
+
+/// Validates custom banner file size (<= 5 MB) and image magic bytes (PNG / JPEG / WebP only).
+pub fn validate_custom_banner_bytes(
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<BannerImageFormat, String> {
+    if bytes.is_empty() {
+        return Err("Выбранный файл пустой.".to_string());
+    }
+    if bytes.len() > MAX_CUSTOM_BANNER_BYTES {
+        return Err(
+            "Файл слишком большой (максимум 5 МБ). Рекомендуем 1200×360 px (3.3:1), PNG/JPG/WebP."
+                .to_string(),
+        );
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok(BannerImageFormat::Png);
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Ok(BannerImageFormat::Jpeg);
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Ok(BannerImageFormat::Webp);
+    }
+    let display_name = if file_name.trim().is_empty() {
+        "файл"
+    } else {
+        file_name.trim()
+    };
+    Err(format!(
+        "Неподдерживаемый формат файла ({display_name}). Поддерживаются только PNG, JPG и WebP."
+    ))
+}
+
+/// Decodes PNG/JPG/WebP banner bytes with EXIF orientation, caps size to 1600 px, and builds a GPUI BGRA `RenderImage`.
+pub fn decode_banner_render_image(
+    bytes: &[u8],
+    fmt: BannerImageFormat,
+) -> Result<Arc<RenderImage>, String> {
+    let mut decoder = image::ImageReader::with_format(Cursor::new(bytes), fmt.to_image_format())
+        .into_decoder()
+        .map_err(|e| format!("Не удалось декодировать изображение баннера: {e}"))?;
+    let orientation = decoder
+        .orientation()
+        .map_err(|e| format!("Не удалось прочитать ориентацию баннера: {e}"))?;
+    let mut dyn_img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("Не удалось декодировать изображение баннера: {e}"))?;
+    dyn_img.apply_orientation(orientation);
+    if dyn_img.width() == 0 || dyn_img.height() == 0 {
+        return Err("Изображение баннера имеет нулевой размер.".to_string());
+    }
+    if dyn_img.width() > 1600 || dyn_img.height() > 1600 {
+        dyn_img = dyn_img.resize(1600, 1600, image::imageops::FilterType::Triangle);
+    }
+    let mut bgra = dyn_img.into_rgba8();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Ok(Arc::new(RenderImage::new(smallvec::smallvec![
+        image::Frame::new(bgra)
+    ])))
+}
+
+fn sanitize_account_id(user_id: &str) -> String {
+    let cleaned: String = user_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn save_local_banner_file(
+    banners_dir: &Path,
+    user_id: &str,
+    fmt: BannerImageFormat,
+    bytes: &[u8],
+) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("Выбранный файл пустой.".to_string());
+    }
+    fs::create_dir_all(banners_dir)
+        .map_err(|e| format!("Не удалось создать папку баннеров: {e}"))?;
+    let safe_id = sanitize_account_id(user_id);
+    let prefix = format!("banner_{safe_id}.");
+    let final_name = format!("{prefix}{}", fmt.ext());
+    let tmp_name = format!("{final_name}.{}.tmp", std::process::id());
+    let tmp_path = banners_dir.join(&tmp_name);
+    let final_path = banners_dir.join(&final_name);
+
+    fs::write(&tmp_path, bytes)
+        .map_err(|e| format!("Не удалось сохранить локальный баннер: {e}"))?;
+    if fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = fs::remove_file(&final_path);
+        fs::rename(&tmp_path, &final_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("Не удалось обновить файл баннера: {e}")
+        })?;
+    }
+
+    if let Ok(entries) = fs::read_dir(banners_dir) {
+        for entry in entries.flatten() {
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if name.starts_with(&prefix) && name != final_name {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    Ok(final_name)
+}
+
+pub fn remove_local_banner_file(banners_dir: &Path, file_name: &str) {
+    let trimmed = file_name.trim();
+    if trimmed.is_empty() || trimmed.contains(['/', '\\']) || trimmed.contains("..") {
+        return;
+    }
+    let _ = fs::remove_file(banners_dir.join(trimmed));
+}
+
+pub fn load_local_banner_bytes(
+    banners_dir: &Path,
+    file_name: &str,
+) -> Option<(BannerImageFormat, Vec<u8>)> {
+    let trimmed = file_name.trim();
+    if trimmed.is_empty() || trimmed.contains(['/', '\\']) || trimmed.contains("..") {
+        return None;
+    }
+    let bytes = fs::read(banners_dir.join(trimmed)).ok()?;
+    let fmt = validate_custom_banner_bytes(trimmed, &bytes).ok()?;
+    Some((fmt, bytes))
+}
+
+pub fn load_local_banner_map(store: &LocalStore) -> HashMap<String, String> {
+    DesktopPrefsStore::load_json::<HashMap<String, String>>(store, KEY_LOCAL_BANNERS)
+        .unwrap_or_default()
+}
+
+pub fn save_local_banner_map(
+    store: &LocalStore,
+    map: &HashMap<String, String>,
+) -> Result<(), String> {
+    DesktopPrefsStore::save_json(store, KEY_LOCAL_BANNERS, map)
+}
+
 pub fn unix_ms_to_utc_ymdhms(ms: i64) -> (i32, u32, u32, u32, u32, u32) {
     let total_secs = ms.div_euclid(1000);
     let secs_of_day = total_secs.rem_euclid(86_400) as u32;
@@ -1137,5 +1331,83 @@ mod tests {
             banner_gradient_colors(Some("unknown"), "member"),
             (PROFILE_BANNERS[0].from_hex, PROFILE_BANNERS[0].to_hex)
         );
+    }
+
+    #[test]
+    fn custom_banner_validation_checks_size_and_magic_bytes() {
+        assert_eq!(
+            validate_custom_banner_bytes("ok.png", b"\x89PNG\r\n\x1a\nxxxx"),
+            Ok(BannerImageFormat::Png)
+        );
+        assert_eq!(
+            validate_custom_banner_bytes("ok.jpg", b"\xFF\xD8\xFF\xE0xxxx"),
+            Ok(BannerImageFormat::Jpeg)
+        );
+        assert_eq!(
+            validate_custom_banner_bytes("ok.webp", b"RIFF1234WEBPxxxx"),
+            Ok(BannerImageFormat::Webp)
+        );
+
+        assert!(validate_custom_banner_bytes("empty.png", &[]).is_err());
+
+        let too_big = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        let mut oversized = vec![0u8; MAX_CUSTOM_BANNER_BYTES + 1];
+        oversized[..4].copy_from_slice(&too_big);
+        assert!(validate_custom_banner_bytes("huge.jpg", &oversized).is_err());
+
+        assert!(validate_custom_banner_bytes("anim.gif", b"GIF89a......").is_err());
+        assert!(validate_custom_banner_bytes("fake.png", b"not-actually-png").is_err());
+    }
+
+    #[test]
+    fn custom_banner_decode_and_per_account_storage_roundtrip() {
+        let img = image::RgbaImage::from_pixel(16, 8, image::Rgba([0x22, 0xaa, 0xee, 0xff]));
+        let mut png_bytes = Vec::new();
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode synthetic PNG");
+
+        let fmt = validate_custom_banner_bytes("banner.png", &png_bytes).expect("valid PNG");
+        let rendered = decode_banner_render_image(&png_bytes, fmt).expect("decode PNG RenderImage");
+        let sz = rendered.size(0);
+        assert_eq!((u32::from(sz.width), u32::from(sz.height)), (16, 8));
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "astra_banner_test_{}_{}",
+            std::process::id(),
+            unix_ms_to_utc_ymdhms(1_794_136_457_519).5
+        ));
+        let _ = fs::remove_dir_all(&temp_root);
+
+        let saved_jpg = save_local_banner_file(
+            &temp_root,
+            "usr:me/1",
+            BannerImageFormat::Jpeg,
+            b"\xFF\xD8\xFF\xE0fake",
+        )
+        .expect("save jpg stub");
+        assert!(temp_root.join(&saved_jpg).exists());
+
+        let saved_png =
+            save_local_banner_file(&temp_root, "usr:me/1", BannerImageFormat::Png, &png_bytes)
+                .expect("replace with png");
+        assert!(!temp_root.join(&saved_jpg).exists());
+        assert!(temp_root.join(&saved_png).exists());
+
+        let (loaded_fmt, loaded_bytes) =
+            load_local_banner_bytes(&temp_root, &saved_png).expect("reload saved png");
+        assert_eq!(loaded_fmt, BannerImageFormat::Png);
+        assert_eq!(loaded_bytes, png_bytes);
+
+        let store = LocalStore::open_in_memory().expect("store");
+        let mut map = HashMap::new();
+        map.insert("usr:me/1".to_string(), saved_png.clone());
+        save_local_banner_map(&store, &map).expect("save map");
+        let reloaded = load_local_banner_map(&store);
+        assert_eq!(reloaded.get("usr:me/1"), Some(&saved_png));
+
+        remove_local_banner_file(&temp_root, &saved_png);
+        assert!(!temp_root.join(&saved_png).exists());
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }

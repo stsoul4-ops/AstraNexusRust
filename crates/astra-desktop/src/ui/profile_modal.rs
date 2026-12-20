@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use gpui::{
-    BoxShadow, Context, FontWeight, SharedString, div, linear_color_stop, linear_gradient, point,
-    prelude::*, px, rgba,
+    BoxShadow, Context, FontWeight, ImageSource, ObjectFit, RenderImage, SharedString, div, img,
+    linear_color_stop, linear_gradient, point, prelude::*, px, rgba,
 };
 
 use astra_core::models::{NexusUser, make_dm_channel_id};
@@ -32,21 +34,28 @@ impl ProfileModalState {
     }
 }
 
-fn render_inlaid_banner_surface(
+/// Renders an inlaid "under glass" profile banner container (gradient fallback or `ObjectFit::Cover` photo)
+/// with protective top-right/bottom depth veils, uniform border, and diagonal crystal facet sheen.
+pub fn render_inlaid_banner_surface(
     height_px: f32,
     outer_radius: f32,
     preset_id: Option<&str>,
     role: &str,
+    custom_image: Option<Arc<RenderImage>>,
 ) -> gpui::Div {
     let inner_r = (outer_radius - 1.0).max(0.0);
+    let has_photo = custom_image.is_some();
 
-    div()
+    let mut banner = div()
         .relative()
         .h(px(height_px))
         .w_full()
         .rounded(px(outer_radius))
         .overflow_hidden()
-        .bg(banner_inlaid_gradient(preset_id, role))
+        .when(!has_photo, |d| {
+            d.bg(banner_inlaid_gradient(preset_id, role))
+        })
+        .when(has_photo, |d| d.bg(rgba(0x0b0a14d8)))
         .border_1()
         .border_color(rgba(0xffffff30))
         .shadow(vec![BoxShadow {
@@ -55,7 +64,43 @@ fn render_inlaid_banner_surface(
             spread_radius: px(-2.0),
             color: rgba(0x00000052).into(),
             inset: false,
-        }])
+        }]);
+
+    if let Some(render_img) = custom_image {
+        banner = banner.child(
+            img(ImageSource::Render(render_img))
+                .absolute()
+                .inset_0()
+                .size_full()
+                .rounded(px(inner_r))
+                .object_fit(ObjectFit::Cover),
+        );
+    }
+
+    banner
+        .when(has_photo, |b| {
+            b
+                // Thin dark atmospheric veil so uploaded photos unify with obsidian glass
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(inner_r))
+                        .bg(rgba(0x06050e2e)),
+                )
+                // Top-right protective vignette behind close button `✕`
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(inner_r))
+                        .bg(linear_gradient(
+                            225.0,
+                            linear_color_stop(rgba(0x04030b78), 0.0),
+                            linear_color_stop(rgba(0x04030b00), 0.34),
+                        )),
+                )
+        })
         // Diagonal crystal facet cut (subtle prism sheen)
         .child(
             div()
@@ -100,8 +145,8 @@ fn render_inlaid_banner_surface(
                 .rounded(px(inner_r))
                 .bg(linear_gradient(
                     180.0,
-                    linear_color_stop(rgba(0x00000000), 0.64),
-                    linear_color_stop(rgba(0x04030c88), 1.0),
+                    linear_color_stop(rgba(0x00000000), if has_photo { 0.56 } else { 0.64 }),
+                    linear_color_stop(rgba(if has_photo { 0x04030ca8 } else { 0x04030c88 }), 1.0),
                 )),
         )
 }
@@ -144,6 +189,7 @@ pub fn render_profile_modal(
     let hide_badge = user.hide_role_badge.unwrap_or(false);
     let dm_ch_id = make_dm_channel_id(me_id, &user.id);
     let target_uid = user.id.clone();
+    let custom_banner = ws.resolve_user_banner_image(user);
 
     let mut root = div()
         .id("profile-modal-root")
@@ -194,6 +240,7 @@ pub fn render_profile_modal(
                             13.0,
                             user.banner_preset_id.as_deref(),
                             &user.role,
+                            custom_banner,
                         )
                         .when(state.loading, |banner| {
                             banner.child(

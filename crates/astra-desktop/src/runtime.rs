@@ -31,6 +31,12 @@ pub struct PickedAttachmentFile {
     pub bytes: Vec<u8>,
 }
 
+pub struct PickedProfileBanner {
+    pub user_id: String,
+    pub file_name: String,
+    pub image: Arc<RenderImage>,
+}
+
 pub type SharedQrCancelGuard = Arc<Mutex<Option<QrCancelGuard>>>;
 
 /// Events pushed asynchronously from the `tokio` background runtime back to the GPUI UI thread.
@@ -95,6 +101,11 @@ pub enum DesktopCoreEvent {
     UpdateDownloadFinished(Result<VerifiedUpdateFile, String>),
     QrApproveFinished(Result<String, String>),
     ProfileAvatarPicked(Option<PickedAttachmentFile>),
+    ProfileBannerPicked(Option<Result<PickedProfileBanner, String>>),
+    ProfileBannerLoaded {
+        cache_key: String,
+        res: Result<Arc<RenderImage>, String>,
+    },
     AdminRefreshFinished(Result<usize, String>),
     // --- Stage 5 Voice Messages & Video Notes ---
     VoiceRecordTick,

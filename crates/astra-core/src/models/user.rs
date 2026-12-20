@@ -57,6 +57,7 @@ pub struct NexusUser {
     pub is_banned: bool,
     pub created_at: Option<i64>,
     pub banner_preset_id: Option<String>,
+    pub banner_url: Option<String>,
     pub status_emoji: Option<String>,
     pub status_text: Option<String>,
     pub custom_avatar_url: Option<String>,
@@ -102,6 +103,13 @@ struct NexusUserWire {
     created_at: Option<i64>,
     #[serde(default)]
     banner_preset_id: Option<String>,
+    #[serde(
+        default,
+        alias = "customBannerUrl",
+        alias = "banner_url",
+        alias = "custom_banner_url"
+    )]
+    banner_url: Option<String>,
     #[serde(default)]
     status_emoji: Option<String>,
     #[serde(default)]
@@ -171,6 +179,10 @@ impl From<NexusUserWire> for NexusUser {
             is_banned: w.is_banned,
             created_at: w.created_at,
             banner_preset_id: w.banner_preset_id,
+            banner_url: w
+                .banner_url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             status_emoji: w.status_emoji,
             status_text: w.status_text,
             custom_avatar_url: w.custom_avatar_url,
@@ -226,6 +238,12 @@ impl NexusUser {
 pub struct UserCustomMeta {
     #[serde(default, deserialize_with = "de_null_default")]
     pub banner_preset_id: String,
+    #[serde(
+        default,
+        alias = "customBannerUrl",
+        deserialize_with = "de_null_default"
+    )]
+    pub banner_url: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub status_emoji: String,
     #[serde(default, deserialize_with = "de_null_default")]

@@ -11,10 +11,11 @@ use crate::ui::avatar::{
 };
 use crate::ui::login::{QrMatrixRender, copy_text_to_clipboard, render_qr_matrix_element};
 use crate::ui::prefs::{
-    AccentColorId, AppearancePrefs, ChatWallpaperId, DesktopPrefsStore, EqPresetId, GlassPresetId,
-    GlowColorPreset, KEY_APPEARANCE, KEY_VOICE_DSP, PROFILE_BANNERS, banner_gradient,
-    edit_text_on_key_down, format_hex_rgb, format_last_seen_label, parse_hex_rgb,
+    AccentColorId, AppearancePrefs, CUSTOM_BANNER_HINT, ChatWallpaperId, DesktopPrefsStore,
+    EqPresetId, GlassPresetId, GlowColorPreset, KEY_APPEARANCE, KEY_VOICE_DSP, PROFILE_BANNERS,
+    banner_gradient, edit_text_on_key_down, format_hex_rgb, format_last_seen_label, parse_hex_rgb,
 };
+use crate::ui::profile_modal::render_inlaid_banner_surface;
 use crate::ui::theme::AstraTheme;
 use crate::ui::workspace::{
     AppScreen, AstraWorkspaceView, LiveWorkspaceState, UpdaterUiState, compact_origin_display,
@@ -88,6 +89,8 @@ pub struct SettingsModalState {
     pub hide_role_badge: bool,
     pub avatar_picking: bool,
     pub pending_avatar_file: Option<PickedAttachmentFile>,
+    pub banner_picking: bool,
+    pub banner_notice: Option<(bool, String)>,
     pub profile_saving: bool,
     pub profile_notice: Option<(bool, String)>,
     // Security / QR drafts
@@ -136,6 +139,8 @@ impl Default for SettingsModalState {
             hide_role_badge: false,
             avatar_picking: false,
             pending_avatar_file: None,
+            banner_picking: false,
+            banner_notice: None,
             profile_saving: false,
             profile_notice: None,
             cur_pass: String::new(),
@@ -172,6 +177,8 @@ impl SettingsModalState {
         self.active_tab = tab;
         self.active_input = None;
         self.pending_avatar_file = None;
+        self.banner_picking = false;
+        self.banner_notice = None;
         self.profile_saving = false;
         self.profile_notice = None;
         self.pass_saving = false;
@@ -2037,6 +2044,9 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
     } else {
         None
     };
+    let preview_banner_img = me.and_then(|u| ws.resolve_user_banner_image(u));
+    let has_custom_banner = me
+        .is_some_and(|u| ws.local_banner_files.contains_key(&u.id) || preview_banner_img.is_some());
 
     div()
         .w_full()
@@ -2055,9 +2065,16 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
                 .overflow_hidden()
                 .child(
                     div()
-                        .h(px(82.0))
                         .w_full()
-                        .bg(banner_gradient(Some(&st.banner_preset_id), me_role)),
+                        .pt(px(8.0))
+                        .px(px(8.0))
+                        .child(render_inlaid_banner_surface(
+                            86.0,
+                            12.0,
+                            Some(&st.banner_preset_id),
+                            me_role,
+                            preview_banner_img.clone(),
+                        )),
                 )
                 .child(
                     div()
@@ -2129,7 +2146,7 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
                 ),
         )
         .child(
-            render_section_card("✏️ Имя, аватар и баннер")
+            render_section_card("✏️ Имя и аватар")
                 .child(
                     div()
                         .flex()
@@ -2276,7 +2293,138 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
                             }))
                             .child(*em)
                     }),
-                ))
+                )),
+        )
+        .child(
+            render_section_card("🖼️ Баннер профиля")
+                .child(
+                    render_inlaid_banner_surface(
+                        84.0,
+                        13.0,
+                        Some(&st.banner_preset_id),
+                        me_role,
+                        preview_banner_img,
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(8.0))
+                            .left(px(8.0))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .bg(rgba(0x080714a6))
+                            .border_1()
+                            .border_color(rgba(0xffffff2c))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(AstraTheme::text_secondary())
+                            .child(if has_custom_banner {
+                                "Своё фото • локально"
+                            } else {
+                                "Градиент по умолчанию"
+                            }),
+                    ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("btn-prof-pick-banner")
+                                .flex_shrink_0()
+                                .px_3()
+                                .py(px(6.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::accent_primary())
+                                .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_pick_profile_banner(cx);
+                                }))
+                                .child(if st.banner_picking {
+                                    "⏳ Загрузка..."
+                                } else {
+                                    "🖼️ Загрузить изображение"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("btn-prof-reset-banner")
+                                .flex_shrink_0()
+                                .px_3()
+                                .py(px(6.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if has_custom_banner {
+                                    AstraTheme::danger_soft_bg()
+                                } else {
+                                    AstraTheme::pill_idle()
+                                })
+                                .hover(|s| {
+                                    s.bg(if has_custom_banner {
+                                        rgba(0xef444438)
+                                    } else {
+                                        AstraTheme::pill_hover()
+                                    })
+                                })
+                                .border_1()
+                                .border_color(if has_custom_banner {
+                                    rgba(0xef444455)
+                                } else {
+                                    AstraTheme::divider()
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if has_custom_banner {
+                                    AstraTheme::danger_text()
+                                } else {
+                                    AstraTheme::text_secondary()
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reset_profile_banner(cx);
+                                }))
+                                .child("↺ Сбросить на градиент"),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(11.0))
+                        .text_color(AstraTheme::text_muted())
+                        .child(CUSTOM_BANNER_HINT),
+                )
+                .when_some(st.banner_notice.as_ref(), |card, (ok, msg)| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(if *ok {
+                                AstraTheme::emerald_soft_bg()
+                            } else {
+                                AstraTheme::danger_soft_bg()
+                            })
+                            .text_xs()
+                            .text_color(if *ok {
+                                AstraTheme::emerald_text()
+                            } else {
+                                AstraTheme::danger_text()
+                            })
+                            .child(msg.clone()),
+                    )
+                })
                 .child(div().grid().grid_cols(4).gap_2().children(
                     PROFILE_BANNERS.iter().enumerate().map(|(i, b)| {
                         let active = st.banner_preset_id == b.id;

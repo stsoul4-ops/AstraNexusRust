@@ -1266,6 +1266,9 @@ fn apply_user_meta_to_map(
             if !meta.banner_preset_id.is_empty() {
                 u.banner_preset_id = Some(meta.banner_preset_id.clone());
             }
+            if !meta.banner_url.trim().is_empty() {
+                u.banner_url = Some(meta.banner_url.trim().to_string());
+            }
             if !meta.status_emoji.is_empty() {
                 u.status_emoji = Some(meta.status_emoji.clone());
             }
@@ -1302,6 +1305,8 @@ fn apply_user_meta_to_map(
             display_name: uid.to_string(),
             banner_preset_id: (!meta.banner_preset_id.is_empty())
                 .then(|| meta.banner_preset_id.clone()),
+            banner_url: (!meta.banner_url.trim().is_empty())
+                .then(|| meta.banner_url.trim().to_string()),
             status_emoji: (!meta.status_emoji.is_empty()).then(|| meta.status_emoji.clone()),
             status_text: (!meta.status_text.is_empty()).then(|| meta.status_text.clone()),
             custom_avatar_url: (!meta.custom_avatar_url.is_empty())
@@ -1320,6 +1325,9 @@ fn apply_user_meta_to_map(
 fn merge_partial_user(existing: &NexusUser, mut incoming: NexusUser) -> NexusUser {
     if incoming.banner_preset_id.is_none() {
         incoming.banner_preset_id = existing.banner_preset_id.clone();
+    }
+    if incoming.banner_url.is_none() {
+        incoming.banner_url = existing.banner_url.clone();
     }
     if incoming.status_emoji.is_none() {
         incoming.status_emoji = existing.status_emoji.clone();
@@ -1673,6 +1681,7 @@ mod tests {
             display_name: "Arlekin".into(),
             role: "developer".into(),
             banner_preset_id: Some("aurora".into()),
+            banner_url: Some("/uploads/banners/me.webp".into()),
             status_emoji: Some("💻".into()),
             status_text: Some("Работаю".into()),
             custom_title: Some("Основатель 🍷".into()),
@@ -1705,6 +1714,7 @@ mod tests {
 
         let cur = state.current_user.as_ref().expect("current_user");
         assert_eq!(cur.banner_preset_id.as_deref(), Some("aurora"));
+        assert_eq!(cur.banner_url.as_deref(), Some("/uploads/banners/me.webp"));
         assert_eq!(cur.status_emoji.as_deref(), Some("💻"));
         assert_eq!(cur.status_text.as_deref(), Some("Работаю"));
         assert_eq!(cur.e2ee_public_key.as_deref(), Some("pk_1"));
@@ -1714,5 +1724,35 @@ mod tests {
             state.users["usr_me"].status_text.as_deref(),
             Some("Работаю")
         );
+    }
+
+    #[test]
+    fn user_banner_url_serde_and_profile_request_skip_none() {
+        use crate::models::UpdateProfileRequest;
+
+        let u1: NexusUser =
+            serde_json::from_str(r#"{"id":"u1","username":"a","bannerUrl":"/uploads/b1.png"}"#)
+                .expect("bannerUrl");
+        assert_eq!(u1.banner_url.as_deref(), Some("/uploads/b1.png"));
+
+        let u2: NexusUser = serde_json::from_str(
+            r#"{"id":"u2","username":"b","customBannerUrl":"/uploads/b2.webp"}"#,
+        )
+        .expect("customBannerUrl");
+        assert_eq!(u2.banner_url.as_deref(), Some("/uploads/b2.webp"));
+
+        let u3: NexusUser =
+            serde_json::from_str(r#"{"id":"u3","username":"c","bannerUrl":null}"#).expect("null");
+        assert_eq!(u3.banner_url, None);
+
+        let u4: NexusUser = serde_json::from_str(r#"{"id":"u4","username":"d"}"#).expect("omitted");
+        assert_eq!(u4.banner_url, None);
+
+        let req = UpdateProfileRequest {
+            display_name: Some("Arlekin".into()),
+            ..Default::default()
+        };
+        let req_json = serde_json::to_value(&req).expect("serialize UpdateProfileRequest");
+        assert!(req_json.get("bannerUrl").is_none());
     }
 }
