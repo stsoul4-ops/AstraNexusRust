@@ -34,7 +34,7 @@ use astra_core::session::{
 use astra_core::store::LocalStore;
 use astra_core::updater::{
     AntiTspuUpdater, UpdateArtifactInfo, UpdateCheckOutcome, UpdateDownloadProgress,
-    VerifiedUpdateFile,
+    UpdateSourceKind, VerifiedUpdateFile,
 };
 
 use crate::platform::{
@@ -2934,7 +2934,16 @@ impl AstraWorkspaceView {
                     );
                 }
                 Ok(UpdateCheckOutcome::Available(info)) => {
-                    let msg = format!("⬆️ Доступно обновление v{} (SHA-256)", info.version);
+                    let src_label = update_source_label(info.source);
+                    let sig_tag = if info.signature_verified {
+                        " + Ed25519"
+                    } else {
+                        ""
+                    };
+                    let msg = format!(
+                        "⬆️ Доступно обновление v{} ({src_label} • SHA-256{sig_tag})",
+                        info.version
+                    );
                     self.updater_state = UpdaterUiState::Available(info);
                     self.set_status_banner_with_level(msg, ToastLevel::Success, cx);
                 }
@@ -2960,7 +2969,16 @@ impl AstraWorkspaceView {
             }
             DesktopCoreEvent::UpdateDownloadFinished(res) => match res {
                 Ok(verified) => {
-                    let msg = format!("✅ Обновление v{} проверено (SHA-256 OK)", verified.version);
+                    let src_label = update_source_label(verified.source);
+                    let sig_tag = if verified.signature_verified {
+                        " + Ed25519"
+                    } else {
+                        ""
+                    };
+                    let msg = format!(
+                        "✅ Обновление v{} проверено ({src_label} • SHA-256 OK{sig_tag})",
+                        verified.version
+                    );
                     self.updater_state = UpdaterUiState::Ready(verified);
                     self.set_status_banner_with_level(msg, ToastLevel::Success, cx);
                 }
@@ -5464,7 +5482,7 @@ impl AstraWorkspaceView {
         );
         self.updater_state = UpdaterUiState::Checking;
         self.set_status_banner_with_level(
-            "Этап 1/3: Проверка обновлений со статических хостов Astra...",
+            "Этап 1/3: Проверка обновлений (GitHub Releases → резервное зеркало)...",
             ToastLevel::Info,
             cx,
         );
@@ -16622,8 +16640,14 @@ impl AstraWorkspaceView {
                     .text_xs()
                     .text_color(AstraTheme::text_primary())
                     .child(format!(
-                        "⬆️ Доступно обновление Astra Nexus v{} (статический хост • SHA-256)",
-                        info.version
+                        "⬆️ Доступно обновление Astra Nexus v{} ({} • SHA-256{})",
+                        info.version,
+                        update_source_label(info.source),
+                        if info.signature_verified {
+                            " + Ed25519"
+                        } else {
+                            ""
+                        }
                     )),
                 UpdaterUiState::Downloading { info, progress } => div()
                     .text_xs()
@@ -16640,8 +16664,9 @@ impl AstraWorkspaceView {
                     .text_xs()
                     .text_color(AstraTheme::emerald_text())
                     .child(format!(
-                        "✅ Обновление v{} готово (SHA-256: {}…)",
+                        "✅ Обновление v{} готово ({} • SHA-256: {}…)",
                         verified.version,
+                        update_source_label(verified.source),
                         &verified.sha256_hex[..verified.sha256_hex.len().min(12)]
                     )),
                 _ => div(),
@@ -19117,6 +19142,13 @@ fn should_group_message(prev: Option<&NexusMessage>, curr: &NexusMessage) -> boo
     let (py, pm, pd, _, _, _) = unix_ms_to_utc_ymdhms(prev.timestamp);
     let (cy, cm, cd, _, _, _) = unix_ms_to_utc_ymdhms(curr.timestamp);
     (py, pm, pd) == (cy, cm, cd)
+}
+
+pub(crate) fn update_source_label(source: UpdateSourceKind) -> &'static str {
+    match source {
+        UpdateSourceKind::GitHubReleases => "GitHub Releases",
+        UpdateSourceKind::StaticMirror => "зеркало сервера",
+    }
 }
 
 pub(crate) fn format_bytes(bytes: u64) -> String {

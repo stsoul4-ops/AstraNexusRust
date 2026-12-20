@@ -11,6 +11,7 @@
 param(
     [string]$Version = "2.0.1",
     [string]$Target = "x86_64-pc-windows-msvc",
+    [string]$Ed25519KeyPath = $env:ASTRA_UPDATE_SIGNING_KEY,
     [switch]$SkipTests,
     [switch]$SkipChecks
 )
@@ -109,7 +110,8 @@ try {
     $SizeBytes = (Get-Item $PortablePath).Length
     $ReleaseDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
 
-    # Emit latest.yml compatible with AstraNexus Anti-TSPU updater
+    # Emit latest.yml with LF line endings (UTF-8 without BOM), compatible with
+    # both GitHub Releases (`/releases/latest/download/latest.yml`) and server mirrors.
     $LatestYml = @"
 version: $Version
 files:
@@ -118,10 +120,24 @@ files:
     size: $SizeBytes
 path: $PortableName
 sha512: $Sha512B64
+sha256: $Sha256
 portableSha256: $Sha256
 releaseDate: '$ReleaseDate'
 "@
-    [System.IO.File]::WriteAllText((Join-Path $DistDir "latest.yml"), $LatestYml, [System.Text.UTF8Encoding]::new($false))
+    $LatestYml = ($LatestYml -replace "`r`n", "`n").TrimEnd("`n") + "`n"
+    $LatestYmlPath = Join-Path $DistDir "latest.yml"
+    [System.IO.File]::WriteAllText($LatestYmlPath, $LatestYml, [System.Text.UTF8Encoding]::new($false))
+
+    $SignedEd25519 = $false
+    if (-not [string]::IsNullOrWhiteSpace($Ed25519KeyPath)) {
+        if (-not (Test-Path $Ed25519KeyPath)) {
+            throw "Ed25519 signing key file not found: $Ed25519KeyPath"
+        }
+        Write-Host ">>> Signing latest.yml with Ed25519 key..." -ForegroundColor Yellow
+        cargo run --quiet -p astra-core --bin astra-sign-manifest -- sign $Ed25519KeyPath $LatestYmlPath
+        if ($LASTEXITCODE -ne 0) { throw "astra-sign-manifest failed with exit code $LASTEXITCODE" }
+        $SignedEd25519 = $true
+    }
 
     # Emit astra-nexus-version.json manifest
     $VersionJsonObj = [ordered]@{
@@ -145,7 +161,20 @@ releaseDate: '$ReleaseDate'
     Write-Host "=== Windows Release Build Complete ===" -ForegroundColor Green
     Write-Host "  Artifact : $PortablePath ($([Math]::Round($SizeBytes / 1MB, 2)) MB)"
     Write-Host "  SHA-256  : $Sha256"
-    Write-Host "  Manifest : $(Join-Path $DistDir 'latest.yml')"
+    Write-Host "  Manifest : $LatestYmlPath (Signed Ed25519: $SignedEd25519)"
+    Write-Host ""
+    Write-Host "=== Release Upload Checklist (GitHub Releases -> Fallback Mirror) ===" -ForegroundColor Cyan
+    Write-Host "  1) GitHub Release (tag v$Version -> https://github.com/stsoul4-ops/AstraNexusRust/releases/new):"
+    Write-Host "     Upload EXACTLY these 2 files:"
+    Write-Host "       - $PortablePath"
+    Write-Host "       - $LatestYmlPath"
+    Write-Host "  2) Optional backup server mirror (/opt/astra-nexus/public/uploads/):"
+    Write-Host "       - win/$PortableName"
+    Write-Host "       - win/latest.yml"
+    Write-Host "       - astra-nexus-version.json"
+    if (-not $SignedEd25519) {
+        Write-Host "  Tip: pass -Ed25519KeyPath <seed.key> (generate via: cargo run -p astra-core --bin astra-sign-manifest -- genkey release.key) to sign latest.yml." -ForegroundColor DarkGray
+    }
 } finally {
     if ($null -eq $PrevEncodedRustflags) {
         Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue

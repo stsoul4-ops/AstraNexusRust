@@ -29,7 +29,7 @@ use crate::ui::theme::AstraTheme;
 use crate::ui::workspace::{
     AppScreen, AstraWorkspaceView, LiveWorkspaceState, UpdaterUiState, compact_origin_display,
     format_bytes, lookup_cached_avatar, short_transport_badge, stabilized_realtime_status,
-    unix_now_ms,
+    unix_now_ms, update_source_label,
 };
 
 const SETTINGS_MODAL_RADIUS_PX: f32 = 24.0;
@@ -4743,14 +4743,15 @@ fn render_security_tab(
                                         format!("Текущая версия: v{}", env!("CARGO_PKG_VERSION"))
                                     }
                                     UpdaterUiState::Checking => {
-                                        "⏳ Проверка манифестов обновлений...".to_string()
+                                        "⏳ Проверка GitHub Releases и зеркал...".to_string()
                                     }
                                     UpdaterUiState::UpToDate => format!(
                                         "✅ Установлена актуальная версия v{}",
                                         env!("CARGO_PKG_VERSION")
                                     ),
                                     UpdaterUiState::Available(info) => {
-                                        format!("⬆️ Доступна v{}", info.version)
+                                        let src = update_source_label(info.source);
+                                        format!("⬆️ Доступна v{} ({src})", info.version)
                                     }
                                     UpdaterUiState::Downloading { info, progress } => format!(
                                         "⏳ Скачивание v{}: {}% ({} / {})",

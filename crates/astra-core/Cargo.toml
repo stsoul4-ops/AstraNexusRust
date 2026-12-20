@@ -33,6 +33,7 @@ hmac.workspace = true
 pbkdf2.workspace = true
 subtle.workspace = true
 getrandom.workspace = true
+aws-lc-rs.workspace = true
 
 rusqlite.workspace = true
 

@@ -436,6 +436,34 @@ impl AstraHttpClient {
         &self.ephemeral
     }
 
+    /// Builds a `reqwest::Client` with automatic redirects disabled so the updater
+    /// can validate every HTTP redirect target against trusted hosts before connecting.
+    pub fn build_no_redirect_client(&self, pooled: bool) -> CoreResult<reqwest::Client> {
+        let tls_cfg = build_astra_tls_config(true)?;
+        let loopback_now =
+            self.force_no_proxy || is_loopback_origin_url(&self.state.read().active_origin);
+        let mut builder = reqwest::Client::builder()
+            .user_agent(DEFAULT_USER_AGENT)
+            .use_preconfigured_tls(tls_cfg)
+            .dns_resolver(self.dns_resolver.clone())
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(6));
+        builder = if pooled {
+            builder
+                .tcp_keepalive(Duration::from_secs(30))
+                .http2_keep_alive_interval(Duration::from_secs(20))
+                .http2_keep_alive_timeout(Duration::from_secs(10))
+                .http2_keep_alive_while_idle(true)
+                .timeout(Duration::from_secs(20))
+        } else {
+            builder
+                .pool_max_idle_per_host(0)
+                .http1_only()
+                .timeout(Duration::from_secs(18))
+        };
+        Ok(configure_reqwest_proxies(builder, loopback_now).build()?)
+    }
+
     pub fn dns_resolver(&self) -> Arc<AstraDnsResolver> {
         self.dns_resolver.clone()
     }

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::StreamExt;
@@ -13,14 +14,16 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use url::Url;
 
 #[cfg(test)]
 use crate::config::is_loopback_host;
 use crate::config::{
-    ALT_TLS_ORIGINS, APP_VERSION_NAME, CLOUDFLARE_ORIGINS, DIRECT_443_ORIGINS, HEADER_TOTAL_SIZE,
-    MEDIA_CHUNK_SIZE_ANTI_TSPU, MEDIA_CHUNK_SIZE_DIRECT, is_port_443_or_cloudflare_url,
-    is_trusted_static_backend_host,
+    ALT_TLS_ORIGINS, APP_VERSION_NAME, CLOUDFLARE_ORIGINS, DIRECT_443_ORIGINS,
+    GITHUB_RELEASES_LATEST_BASE, HEADER_TOTAL_SIZE, MEDIA_CHUNK_SIZE_ANTI_TSPU,
+    MEDIA_CHUNK_SIZE_DIRECT, UPDATE_MANIFEST_ED25519_PUBLIC_KEY_B64, is_port_443_or_cloudflare_url,
+    is_trusted_github_release_path, is_trusted_static_backend_host, strip_host_brackets,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::net::AstraHttpClient;
@@ -29,6 +32,8 @@ const RANGE_PROBE_BYTES: u64 = 32_768;
 const MAX_INSTALLER_BYTES: u64 = 350 * 1024 * 1024;
 const SMALL_CHUNK_WORKERS: usize = 6;
 const DIRECT_CHUNK_WORKERS: usize = 4;
+const GITHUB_MANIFEST_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_UPDATE_REDIRECTS: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallMode {
@@ -202,6 +207,14 @@ pub fn detect_install_mode_for_exe(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateSourceKind {
+    GitHubReleases,
+    #[default]
+    StaticMirror,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateArtifactInfo {
@@ -214,6 +227,12 @@ pub struct UpdateArtifactInfo {
     pub expected_size: Option<u64>,
     pub is_portable: bool,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub source: UpdateSourceKind,
+    #[serde(default)]
+    pub fallback_origins: Vec<String>,
+    #[serde(default)]
+    pub signature_verified: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,6 +256,8 @@ pub struct VerifiedUpdateFile {
     pub sha256_hex: String,
     pub size_bytes: u64,
     pub used_anti_tspu_chunks: bool,
+    pub source: UpdateSourceKind,
+    pub signature_verified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,28 +278,45 @@ pub struct ParsedUpdateManifest {
     pub setup_sha256: Option<String>,
     pub setup_sha512: Option<String>,
     pub portable_sha256: Option<String>,
+    pub portable_sha512: Option<String>,
     pub size: Option<u64>,
     pub notes: Option<String>,
+    pub ed25519_signature: Option<String>,
 }
 
 fn validate_trusted_static_update_origin_production(raw_origin: &str) -> CoreResult<String> {
     let parsed = Url::parse(raw_origin)?;
-    let host = parsed.host_str().unwrap_or("");
+    let host = strip_host_brackets(parsed.host_str().unwrap_or(""));
     if parsed.scheme() != "https" {
         return Err(CoreError::UntrustedHost(format!(
             "update origin must use https: {raw_origin}"
         )));
     }
-    if !is_trusted_static_backend_host(host) {
+    if is_trusted_static_backend_host(&host) {
+        return Ok(raw_origin.trim_end_matches('/').to_string());
+    }
+    if host == "github.com" {
+        let port_ok = parsed.port().is_none() || parsed.port() == Some(443);
+        if port_ok && is_trusted_github_release_path(parsed.path()) {
+            return Ok(raw_origin.trim_end_matches('/').to_string());
+        }
         return Err(CoreError::UntrustedHost(format!(
-            "refusing update manifest/hash from non-static host (trycloudflare rejected): {host}"
+            "refusing untrusted github update path: {raw_origin}"
         )));
     }
-    Ok(raw_origin.trim_end_matches('/').to_string())
+    if (host == "objects.githubusercontent.com" || host == "release-assets.githubusercontent.com")
+        && (parsed.port().is_none() || parsed.port() == Some(443))
+    {
+        return Ok(raw_origin.trim_end_matches('/').to_string());
+    }
+    Err(CoreError::UntrustedHost(format!(
+        "refusing update manifest/hash from untrusted host: {host}"
+    )))
 }
 
-/// Validates that an update manifest / hash origin is strictly a trusted static Astra host over HTTPS
-/// (explicitly EXCLUDING `*.trycloudflare.com` per WIN-1 security hardening).
+/// Validates that an update manifest / download URL belongs strictly to a trusted static
+/// Astra host or our repository's official GitHub Releases / CDN hosts over HTTPS
+/// (explicitly EXCLUDING `*.trycloudflare.com` and third-party GitHub repositories).
 /// Loopback (`127.0.0.1` / `localhost`) is permitted solely under `#[cfg(test)]`.
 pub fn validate_trusted_static_update_origin(raw_origin: &str) -> CoreResult<String> {
     #[cfg(test)]
@@ -298,7 +336,8 @@ pub fn validate_trusted_static_update_origin(raw_origin: &str) -> CoreResult<Str
     validate_trusted_static_update_origin_production(raw_origin)
 }
 
-/// Strict allowlist for official Windows Setup / Portable installer paths (matching `electron/main.ts`).
+/// Strict allowlist for official Windows Setup / Portable installer paths on Astra mirrors
+/// (`/uploads/win/...`, `/uploads/AstraNexus.exe`) and GitHub Releases assets (`/<file>.exe`).
 pub fn is_allowed_windows_installer_path(pathname: &str, portable: bool) -> bool {
     if pathname.is_empty()
         || pathname.contains("..")
@@ -310,7 +349,10 @@ pub fn is_allowed_windows_installer_path(pathname: &str, portable: bool) -> bool
     if pathname == "/uploads/AstraNexus.exe" {
         return !portable;
     }
-    let Some(file) = pathname.strip_prefix("/uploads/win/") else {
+    let Some(file) = pathname
+        .strip_prefix("/uploads/win/")
+        .or_else(|| pathname.strip_prefix('/'))
+    else {
         return false;
     };
     if file.contains('/') || !file.ends_with(".exe") {
@@ -468,9 +510,62 @@ pub fn parse_version_json_manifest(raw: &str) -> Option<ParsedUpdateManifest> {
         setup_sha256,
         setup_sha512,
         portable_sha256,
+        portable_sha512: None,
         size,
         notes,
+        ed25519_signature: None,
     })
+}
+
+/// Produces the canonical LF representation of `latest.yml` with any `ed25519Signature:`
+/// line removed so manifest signing and signature verification hash identical bytes.
+pub fn canonicalize_latest_yml_for_signature(yml: &str) -> String {
+    let norm = yml.replace("\r\n", "\n");
+    let kept: Vec<&str> = norm
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("ed25519Signature:"))
+        .collect();
+    if kept.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", kept.join("\n"))
+    }
+}
+
+/// Signs a `latest.yml` manifest with a 32-byte Ed25519 private seed and returns base64 signature.
+pub fn sign_latest_yml_ed25519(yml: &str, seed_32: &[u8; 32]) -> CoreResult<String> {
+    let key_pair = Ed25519KeyPair::from_seed_unchecked(seed_32)
+        .map_err(|e| CoreError::Crypto(format!("invalid Ed25519 signing seed: {e}")))?;
+    let canonical = canonicalize_latest_yml_for_signature(yml);
+    let sig = key_pair.sign(canonical.as_bytes());
+    Ok(BASE64.encode(sig.as_ref()))
+}
+
+/// Verifies the detached `ed25519Signature:` inside a `latest.yml` manifest against a
+/// base64-encoded 32-byte Ed25519 public key.
+pub fn verify_latest_yml_ed25519(yml: &str, sig_b64: &str, pubkey_b64: &str) -> CoreResult<()> {
+    let pubkey_bytes = BASE64
+        .decode(pubkey_b64.trim())
+        .map_err(|e| CoreError::Crypto(format!("invalid Ed25519 public key base64: {e}")))?;
+    if pubkey_bytes.len() != 32 {
+        return Err(CoreError::Crypto(format!(
+            "invalid Ed25519 public key length: {} (expected 32)",
+            pubkey_bytes.len()
+        )));
+    }
+    let sig_bytes = BASE64
+        .decode(sig_b64.trim())
+        .map_err(|e| CoreError::Crypto(format!("invalid Ed25519 signature base64: {e}")))?;
+    if sig_bytes.len() != 64 {
+        return Err(CoreError::Crypto(format!(
+            "invalid Ed25519 signature length: {} (expected 64)",
+            sig_bytes.len()
+        )));
+    }
+    let canonical = canonicalize_latest_yml_for_signature(yml);
+    UnparsedPublicKey::new(&ED25519, &pubkey_bytes)
+        .verify(canonical.as_bytes(), &sig_bytes)
+        .map_err(|_| CoreError::Crypto("update manifest Ed25519 signature mismatch".into()))
 }
 
 pub fn parse_latest_yml_manifest(yml: &str) -> Option<ParsedUpdateManifest> {
@@ -480,6 +575,7 @@ pub fn parse_latest_yml_manifest(yml: &str) -> Option<ParsedUpdateManifest> {
     let mut setup_sha256: Option<String> = None;
     let mut portable_sha256: Option<String> = None;
     let mut size: Option<u64> = None;
+    let mut ed25519_signature: Option<String> = None;
 
     for raw_line in yml.lines() {
         let line = raw_line.trim();
@@ -516,11 +612,28 @@ pub fn parse_latest_yml_manifest(yml: &str) -> Option<ParsedUpdateManifest> {
             if v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
                 portable_sha256 = Some(v);
             }
+        } else if let Some(rest) = line.strip_prefix("ed25519Signature:") {
+            let v = clean_val(rest);
+            if !v.is_empty() {
+                ed25519_signature = Some(v);
+            }
         } else if let Some(rest) = line.strip_prefix("size:")
             && let Ok(n) = clean_val(rest).parse::<u64>()
         {
             size = Some(n);
         }
+    }
+
+    let file_looks_portable = file_name
+        .as_deref()
+        .is_some_and(|name| name.starts_with("AstraNexus-Portable-"));
+    let portable_sha512 = if file_looks_portable {
+        setup_sha512.clone()
+    } else {
+        None
+    };
+    if file_looks_portable && portable_sha256.is_none() {
+        portable_sha256 = setup_sha256.clone();
     }
 
     Some(ParsedUpdateManifest {
@@ -529,26 +642,33 @@ pub fn parse_latest_yml_manifest(yml: &str) -> Option<ParsedUpdateManifest> {
         setup_sha256,
         setup_sha512,
         portable_sha256,
+        portable_sha512,
         size,
         notes: None,
+        ed25519_signature,
     })
 }
 
-/// 3-stage Anti-TSPU Auto-Updater:
-/// - **Stage 1**: Fetches update manifest & authoritative SHA-256/SHA-512 strictly from trusted static
-///   Astra hosts (`is_trusted_static_backend_host`, NEVER `*.trycloudflare.com`), with anti-TSPU 9.8 KB
-///   chunk fallback for manifest retrieval.
-/// - **Stage 2**: Probes direct alt-port `Range: bytes=0-32767` (3.5s deadline) for fast `128 KB` chunk
-///   streaming, automatically stepping down to `/api/media/chunk?close=1` (`9.8 KB`, 6 workers) with
-///   resumable `.part` + `.resume.json` checkpoints on 16 KB TSPU networks.
+/// 3-stage Anti-TSPU Auto-Updater with Variant B source priority:
+/// - **Stage 1**: Fetches `latest.yml` + cryptographic hashes first from GitHub Releases
+///   (`releases/latest/download/latest.yml`, zero GitHub API usage, short timeout), then
+///   automatically falls back to trusted static Astra server mirrors (`/api/app-versions`,
+///   `/uploads/astra-nexus-version.json`, 9.8 KB `/api/media/chunk`, `/uploads/win/latest.yml`).
+///   Enforces downgrade protection (`semver > current_version`) and optional Ed25519 signature checks.
+/// - **Stage 2**: Validates every HTTP redirect hop against trusted hosts before connecting; downloads
+///   via fast 128 KB Range chunks or Anti-TSPU 9.8 KB chunks (`Range` + `Connection: close` on GitHub,
+///   `/api/media/chunk?close=1` on mirrors), automatically falling back to server mirrors if GitHub fails.
 /// - **Stage 3**: Verifies PE `MZ` header (for `.exe`) + streaming SHA-256 (and optional SHA-512)
-///   against the static manifest before exposing the verified file for launch; deletes on mismatch.
+///   against the authoritative manifest before exposing the verified file for launch; deletes on mismatch.
 #[derive(Clone)]
 pub struct AntiTspuUpdater {
     http: AstraHttpClient,
+    github_release_base: Option<String>,
+    github_timeout: Duration,
     static_origins: Vec<String>,
     current_version: String,
     is_portable: bool,
+    ed25519_public_key_b64: Option<String>,
 }
 
 impl AntiTspuUpdater {
@@ -565,9 +685,13 @@ impl AntiTspuUpdater {
         }
         Self {
             http,
+            github_release_base: validate_trusted_static_update_origin(GITHUB_RELEASES_LATEST_BASE)
+                .ok(),
+            github_timeout: GITHUB_MANIFEST_TIMEOUT,
             static_origins: origins,
             current_version: APP_VERSION_NAME.to_string(),
             is_portable,
+            ed25519_public_key_b64: UPDATE_MANIFEST_ED25519_PUBLIC_KEY_B64.map(str::to_string),
         }
     }
 
@@ -577,53 +701,168 @@ impl AntiTspuUpdater {
         current_version: impl Into<String>,
         is_portable: bool,
     ) -> CoreResult<Self> {
-        let mut validated = Vec::new();
-        for orig in origins {
+        Self::with_github_and_mirrors(http, None, origins, current_version, is_portable)
+    }
+
+    /// Constructs an updater with an explicit optional GitHub Releases download base
+    /// and ordered fallback static Astra mirror origins (used in production and integration tests).
+    pub fn with_github_and_mirrors(
+        http: AstraHttpClient,
+        github_release_base: Option<String>,
+        mirror_origins: Vec<String>,
+        current_version: impl Into<String>,
+        is_portable: bool,
+    ) -> CoreResult<Self> {
+        let validated_github = match github_release_base {
+            Some(base) => Some(validate_trusted_static_update_origin(&base)?),
+            None => None,
+        };
+        let mut validated_mirrors = Vec::new();
+        for orig in mirror_origins {
             let clean = validate_trusted_static_update_origin(&orig)?;
-            if !validated.contains(&clean) {
-                validated.push(clean);
+            if !validated_mirrors.contains(&clean) {
+                validated_mirrors.push(clean);
             }
         }
-        if validated.is_empty() {
+        if validated_github.is_none() && validated_mirrors.is_empty() {
             return Err(CoreError::UntrustedHost(
-                "no trusted static update origins configured".into(),
+                "no trusted update sources configured".into(),
             ));
         }
         Ok(Self {
             http,
-            static_origins: validated,
+            github_release_base: validated_github,
+            github_timeout: GITHUB_MANIFEST_TIMEOUT,
+            static_origins: validated_mirrors,
             current_version: current_version.into(),
             is_portable,
+            ed25519_public_key_b64: UPDATE_MANIFEST_ED25519_PUBLIC_KEY_B64.map(str::to_string),
         })
     }
 
-    /// Stage 1: Probes trusted static hosts for `/api/app-versions`, `/uploads/astra-nexus-version.json`,
-    /// `/api/media/chunk` (9.8 KB fallback), and `/uploads/win/latest.yml`.
+    pub fn with_github_timeout(mut self, timeout: Duration) -> Self {
+        self.github_timeout = timeout;
+        self
+    }
+
+    pub fn with_ed25519_public_key(mut self, pubkey_b64: Option<String>) -> Self {
+        self.ed25519_public_key_b64 = pubkey_b64
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    fn verify_yml_signature_if_configured(
+        &self,
+        raw_yml: &str,
+        mf: &ParsedUpdateManifest,
+    ) -> CoreResult<bool> {
+        let Some(ref pubkey_b64) = self.ed25519_public_key_b64 else {
+            return Ok(false);
+        };
+        let sig_b64 = mf.ed25519_signature.as_deref().ok_or_else(|| {
+            CoreError::Crypto("update manifest missing required ed25519Signature".into())
+        })?;
+        verify_latest_yml_ed25519(raw_yml, sig_b64, pubkey_b64)?;
+        Ok(true)
+    }
+
+    fn select_manifest_hashes(
+        &self,
+        mf: &ParsedUpdateManifest,
+    ) -> (Option<String>, Option<String>) {
+        if self.is_portable {
+            (mf.portable_sha256.clone(), mf.portable_sha512.clone())
+        } else {
+            (mf.setup_sha256.clone(), mf.setup_sha512.clone())
+        }
+    }
+
+    /// Stage 1: Checks GitHub Releases `latest.yml` first with a short timeout,
+    /// falling back automatically to trusted static Astra mirrors on any transport/HTTP failure.
     pub async fn check_for_update(&self) -> CoreResult<UpdateCheckOutcome> {
+        let client_ephemeral = self.http.build_no_redirect_client(false)?;
         let mut last_err: Option<String> = None;
-        for origin in &self.static_origins {
-            // Re-assert trust invariant before every network call
-            let Ok(trusted_origin) = validate_trusted_static_update_origin(origin) else {
-                continue;
-            };
-            match self.probe_single_static_origin(&trusted_origin).await {
-                Ok(Some(manifest)) => {
+
+        // 1a. Primary source: GitHub Releases (no rate-limited API)
+        if let Some(ref gh_base) = self.github_release_base {
+            let trusted_gh_base = validate_trusted_static_update_origin(gh_base)?;
+            match self
+                .probe_github_release(&client_ephemeral, &trusted_gh_base)
+                .await
+            {
+                Ok((manifest, signature_verified)) => {
                     if compare_semver(&manifest.version, &self.current_version) != Ordering::Greater
                     {
                         return Ok(UpdateCheckOutcome::UpToDate {
                             current_version: self.current_version.clone(),
                         });
                     }
-                    let expected_sha256 = if self.is_portable {
-                        manifest.portable_sha256.clone()
+                    let (expected_sha256, expected_sha512) = self.select_manifest_hashes(&manifest);
+                    if expected_sha256.is_none() && expected_sha512.is_none() {
+                        last_err = Some(format!(
+                            "GitHub manifest {} missing SHA-256/SHA-512 hash",
+                            manifest.version
+                        ));
                     } else {
-                        manifest.setup_sha256.clone()
-                    };
-                    let expected_sha512 = if self.is_portable {
-                        None
-                    } else {
-                        manifest.setup_sha512.clone()
-                    };
+                        let installer_path = resolve_github_installer_path(
+                            &manifest.version,
+                            manifest.file_name.as_deref(),
+                            self.is_portable,
+                        );
+                        if !is_allowed_windows_installer_path(&installer_path, self.is_portable) {
+                            return Err(CoreError::UntrustedHost(format!(
+                                "rejected disallowed GitHub installer path: {installer_path}"
+                            )));
+                        }
+                        let download_url = format!("{trusted_gh_base}{installer_path}");
+                        return Ok(UpdateCheckOutcome::Available(UpdateArtifactInfo {
+                            version: manifest.version,
+                            origin: trusted_gh_base,
+                            installer_path,
+                            download_url,
+                            sha256: expected_sha256,
+                            sha512: expected_sha512,
+                            expected_size: manifest.size,
+                            is_portable: self.is_portable,
+                            notes: manifest.notes,
+                            source: UpdateSourceKind::GitHubReleases,
+                            fallback_origins: self.static_origins.clone(),
+                            signature_verified,
+                        }));
+                    }
+                }
+                Err(err @ (CoreError::UntrustedHost(_) | CoreError::Crypto(_))) => {
+                    return Err(err);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "GitHub Releases update check failed; falling back to static Astra mirrors"
+                    );
+                    last_err = Some(err.to_string());
+                }
+            }
+        }
+
+        // 1b. Fallback source: trusted static Astra mirrors
+        for (idx, origin) in self.static_origins.iter().enumerate() {
+            // Re-assert trust invariant before every network call
+            let Ok(trusted_origin) = validate_trusted_static_update_origin(origin) else {
+                continue;
+            };
+            match self
+                .probe_single_static_origin(&client_ephemeral, &trusted_origin)
+                .await
+            {
+                Ok(Some((manifest, signature_verified))) => {
+                    if compare_semver(&manifest.version, &self.current_version) != Ordering::Greater
+                    {
+                        return Ok(UpdateCheckOutcome::UpToDate {
+                            current_version: self.current_version.clone(),
+                        });
+                    }
+                    let (expected_sha256, expected_sha512) = self.select_manifest_hashes(&manifest);
                     // Require at least one cryptographic hash from the static host!
                     if expected_sha256.is_none() && expected_sha512.is_none() {
                         last_err = Some(format!(
@@ -643,6 +882,13 @@ impl AntiTspuUpdater {
                         )));
                     }
                     let download_url = format!("{trusted_origin}{installer_path}");
+                    let fallback_origins = self
+                        .static_origins
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| i != idx)
+                        .map(|(_, o)| o.clone())
+                        .collect();
                     return Ok(UpdateCheckOutcome::Available(UpdateArtifactInfo {
                         version: manifest.version,
                         origin: trusted_origin,
@@ -653,9 +899,15 @@ impl AntiTspuUpdater {
                         expected_size: manifest.size,
                         is_portable: self.is_portable,
                         notes: manifest.notes,
+                        source: UpdateSourceKind::StaticMirror,
+                        fallback_origins,
+                        signature_verified,
                     }));
                 }
                 Ok(None) => {}
+                Err(err @ (CoreError::UntrustedHost(_) | CoreError::Crypto(_))) => {
+                    return Err(err);
+                }
                 Err(err) => {
                     last_err = Some(err.to_string());
                 }
@@ -666,120 +918,181 @@ impl AntiTspuUpdater {
         })))
     }
 
+    async fn probe_github_release(
+        &self,
+        client: &reqwest::Client,
+        gh_base: &str,
+    ) -> CoreResult<(ParsedUpdateManifest, bool)> {
+        let yml_url = format!("{gh_base}/latest.yml");
+        let (resp, _) = send_with_trusted_redirects(
+            client,
+            gh_base,
+            &yml_url,
+            self.github_timeout,
+            &[
+                ("Accept", "text/plain, text/yaml, */*"),
+                ("Cache-Control", "no-cache"),
+                ("Connection", "close"),
+            ],
+        )
+        .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(CoreError::HttpStatus {
+                status: status.as_u16(),
+                body: format!("GitHub manifest HTTP {}", status.as_u16()),
+            });
+        }
+        let text = resp.text().await?;
+        let manifest = parse_latest_yml_manifest(&text).ok_or_else(|| {
+            CoreError::Protocol("failed to parse latest.yml from GitHub Releases".into())
+        })?;
+        let sig_verified = self.verify_yml_signature_if_configured(&text, &manifest)?;
+        if !manifest_has_hash(&manifest, self.is_portable) {
+            return Err(CoreError::Crypto(format!(
+                "GitHub latest.yml {} missing SHA-256/SHA-512 hash",
+                manifest.version
+            )));
+        }
+        Ok((manifest, sig_verified))
+    }
+
     async fn probe_single_static_origin(
         &self,
+        client: &reqwest::Client,
         origin: &str,
-    ) -> CoreResult<Option<ParsedUpdateManifest>> {
+    ) -> CoreResult<Option<(ParsedUpdateManifest, bool)>> {
         let ts = unix_now_ms();
-        let client = self.http.ephemeral_client();
         let manifest_timeout = Duration::from_secs(10);
 
-        // 1. JSON endpoints: /api/app-versions and /uploads/astra-nexus-version.json
-        for path in ["/api/app-versions", "/uploads/astra-nexus-version.json"] {
-            let url = format!("{origin}{path}?t={ts}");
-            if let Ok(resp) = client
-                .get(&url)
-                .header("Accept", "application/json")
-                .header("Connection", "close")
-                .timeout(manifest_timeout)
-                .send()
-                .await
-            {
-                ensure_trusted_update_response_url(origin, resp.url())?;
-                if resp.status().is_success()
-                    && let Ok(text) = resp.text().await
-                    && let Some(mf) = parse_version_json_manifest(&text)
-                    && manifest_has_hash(&mf, self.is_portable)
-                {
-                    return Ok(Some(mf));
+        // When Ed25519 manifest signature enforcement is enabled, only signed `latest.yml`
+        // manifests are accepted (preventing unsigned JSON fallback bypasses).
+        if self.ed25519_public_key_b64.is_none() {
+            // 1. JSON endpoints: /api/app-versions and /uploads/astra-nexus-version.json
+            for path in ["/api/app-versions", "/uploads/astra-nexus-version.json"] {
+                let url = format!("{origin}{path}?t={ts}");
+                let res = send_with_trusted_redirects(
+                    client,
+                    origin,
+                    &url,
+                    manifest_timeout,
+                    &[("Accept", "application/json"), ("Connection", "close")],
+                )
+                .await;
+                match res {
+                    Ok((resp, _)) => {
+                        if resp.status().is_success()
+                            && let Ok(text) = resp.text().await
+                            && let Some(mf) = parse_version_json_manifest(&text)
+                            && manifest_has_hash(&mf, self.is_portable)
+                        {
+                            return Ok(Some((mf, false)));
+                        }
+                    }
+                    Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
+                    Err(_) => {}
                 }
             }
-        }
 
-        // 2. Anti-TSPU <= 9.8 KB multi-chunk fallback for /uploads/astra-nexus-version.json
-        //    (handles manifests larger than 9.8 KB via X-Total-Size up to 256 KB).
-        let mut manifest_bytes = Vec::new();
-        let mut offset = 0usize;
-        let mut expected_total: Option<usize> = None;
-        for _ in 0..28 {
-            let chunk_url = format!(
-                "{origin}/api/media/chunk?path=%2Fuploads%2Fastra-nexus-version.json&offset={offset}&len={MEDIA_CHUNK_SIZE_ANTI_TSPU}&close=1&t={ts}"
-            );
-            let Ok(resp) = client
-                .get(&chunk_url)
-                .header("Accept", "application/octet-stream")
-                .header("Connection", "close")
-                .timeout(manifest_timeout)
-                .send()
+            // 2. Anti-TSPU <= 9.8 KB multi-chunk fallback for /uploads/astra-nexus-version.json
+            //    (handles manifests larger than 9.8 KB via X-Total-Size up to 256 KB).
+            let mut manifest_bytes = Vec::new();
+            let mut offset = 0usize;
+            let mut expected_total: Option<usize> = None;
+            for _ in 0..28 {
+                let chunk_url = format!(
+                    "{origin}/api/media/chunk?path=%2Fuploads%2Fastra-nexus-version.json&offset={offset}&len={MEDIA_CHUNK_SIZE_ANTI_TSPU}&close=1&t={ts}"
+                );
+                let resp = match send_with_trusted_redirects(
+                    client,
+                    origin,
+                    &chunk_url,
+                    manifest_timeout,
+                    &[
+                        ("Accept", "application/octet-stream"),
+                        ("Connection", "close"),
+                    ],
+                )
                 .await
-            else {
-                manifest_bytes.clear();
-                break;
-            };
-            ensure_trusted_update_response_url(origin, resp.url())?;
-            if !resp.status().is_success() {
-                manifest_bytes.clear();
-                break;
-            }
-            if expected_total.is_none() {
-                expected_total = resp
-                    .headers()
-                    .get("x-total-size")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|&n| n > 0 && n <= 256 * 1024);
-            }
-            let Ok(chunk) = resp.bytes().await else {
-                manifest_bytes.clear();
-                break;
-            };
-            if chunk.is_empty() {
-                break;
-            }
-            manifest_bytes.extend_from_slice(&chunk);
-            offset += chunk.len();
-            if let Some(tot) = expected_total {
-                if offset >= tot {
-                    manifest_bytes.truncate(tot);
+                {
+                    Ok((r, _)) => r,
+                    Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
+                    Err(_) => {
+                        manifest_bytes.clear();
+                        break;
+                    }
+                };
+                if !resp.status().is_success() {
+                    manifest_bytes.clear();
                     break;
                 }
-            } else if chunk.len() < MEDIA_CHUNK_SIZE_ANTI_TSPU {
-                break;
+                if expected_total.is_none() {
+                    expected_total = resp
+                        .headers()
+                        .get("x-total-size")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&n| n > 0 && n <= 256 * 1024);
+                }
+                let Ok(chunk) = resp.bytes().await else {
+                    manifest_bytes.clear();
+                    break;
+                };
+                if chunk.is_empty() {
+                    break;
+                }
+                manifest_bytes.extend_from_slice(&chunk);
+                offset += chunk.len();
+                if let Some(tot) = expected_total {
+                    if offset >= tot {
+                        manifest_bytes.truncate(tot);
+                        break;
+                    }
+                } else if chunk.len() < MEDIA_CHUNK_SIZE_ANTI_TSPU {
+                    break;
+                }
             }
-        }
-        if !manifest_bytes.is_empty()
-            && let Ok(text) = String::from_utf8(manifest_bytes)
-            && let Some(mf) = parse_version_json_manifest(&text)
-            && manifest_has_hash(&mf, self.is_portable)
-        {
-            return Ok(Some(mf));
-        }
-
-        // 3. Fallback: /uploads/win/latest.yml
-        let yml_url = format!("{origin}/uploads/win/latest.yml?t={ts}");
-        if let Ok(resp) = client
-            .get(&yml_url)
-            .header("Connection", "close")
-            .timeout(manifest_timeout)
-            .send()
-            .await
-        {
-            ensure_trusted_update_response_url(origin, resp.url())?;
-            if resp.status().is_success()
-                && let Ok(text) = resp.text().await
-                && let Some(mf) = parse_latest_yml_manifest(&text)
+            if !manifest_bytes.is_empty()
+                && let Ok(text) = String::from_utf8(manifest_bytes)
+                && let Some(mf) = parse_version_json_manifest(&text)
                 && manifest_has_hash(&mf, self.is_portable)
             {
-                return Ok(Some(mf));
+                return Ok(Some((mf, false)));
             }
+        }
+
+        // 3. YAML manifest: /uploads/win/latest.yml
+        let yml_url = format!("{origin}/uploads/win/latest.yml?t={ts}");
+        match send_with_trusted_redirects(
+            client,
+            origin,
+            &yml_url,
+            manifest_timeout,
+            &[("Connection", "close")],
+        )
+        .await
+        {
+            Ok((resp, _)) => {
+                if resp.status().is_success()
+                    && let Ok(text) = resp.text().await
+                    && let Some(mf) = parse_latest_yml_manifest(&text)
+                    && manifest_has_hash(&mf, self.is_portable)
+                {
+                    let sig_verified = self.verify_yml_signature_if_configured(&text, &mf)?;
+                    return Ok(Some((mf, sig_verified)));
+                }
+            }
+            Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
+            Err(_) => {}
         }
 
         Ok(None)
     }
 
-    /// Stages 2 & 3: Downloads the update artifact with fast 128 KB Range streaming or automatic
-    /// 9.8 KB `/api/media/chunk` anti-TSPU step-down + `.resume.json` resumability, then strictly
-    /// verifies PE `MZ` header and SHA-256 / SHA-512 before returning the ready file path.
+    /// Stages 2 & 3: Downloads the update artifact from GitHub Releases or trusted static mirrors
+    /// (with fast 128 KB Range streaming, 9.8 KB Anti-TSPU step-down, and automatic mirror fallback),
+    /// validates downgrade/host/PE/SHA-256/SHA-512 invariants, and deletes corrupted artifacts.
     pub async fn download_and_verify<F>(
         &self,
         artifact: &UpdateArtifactInfo,
@@ -790,6 +1103,12 @@ impl AntiTspuUpdater {
     where
         F: Fn(UpdateDownloadProgress) + Send + Sync + 'static,
     {
+        if compare_semver(&artifact.version, &self.current_version) != Ordering::Greater {
+            return Err(CoreError::Protocol(format!(
+                "refusing downgrade or non-newer update {} (current {})",
+                artifact.version, self.current_version
+            )));
+        }
         let trusted_origin = validate_trusted_static_update_origin(&artifact.origin)?;
         if !is_allowed_windows_installer_path(&artifact.installer_path, artifact.is_portable) {
             return Err(CoreError::UntrustedHost(format!(
@@ -820,71 +1139,74 @@ impl AntiTspuUpdater {
         let part_path = dest_dir.join(format!("{file_name}.resume.part"));
         let meta_path = dest_dir.join(format!("{file_name}.resume.json"));
         let progress_cb = Arc::new(on_progress);
+        let client_pooled = self.http.build_no_redirect_client(true)?;
+        let client_ephemeral = self.http.build_no_redirect_client(false)?;
 
-        // Stage 2a: Probe direct 32 KB Range support if origin is not already known 16 KB-capped
-        let direct_candidate =
-            !self.http.is_route_16k_capped() && !is_port_443_or_cloudflare_url(&trusted_origin);
+        let mut actual_source = artifact.source;
+        let used_anti_tspu_chunks: bool;
 
-        let mut used_anti_tspu_chunks = !direct_candidate;
-        let mut total_bytes: Option<u64> = None;
-
-        if direct_candidate {
-            progress_cb(UpdateDownloadProgress {
-                percent: 1,
-                downloaded_bytes: 0,
-                total_bytes: artifact.expected_size.unwrap_or(0),
-                stage_label: "Этап 2/3: Проба прямого потока 32 КБ...".into(),
-            });
-            match self.probe_range_32kb(&trusted_origin, &canonical_url).await {
-                Ok(Some(total)) => {
-                    total_bytes = Some(total);
-                    used_anti_tspu_chunks = false;
-                }
-                Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
-                _ => {
-                    // Automatic step-down to 9.8 KB anti-TSPU chunk mode
-                    used_anti_tspu_chunks = true;
-                }
-            }
-        }
-
-        // Stage 2b: Download via fast 128 KB Range OR 9.8 KB /api/media/chunk (with automatic fallback)
-        if !used_anti_tspu_chunks && let Some(total) = total_bytes {
-            let fast_res = self
-                .download_resumable_chunks(
+        if artifact.source == UpdateSourceKind::GitHubReleases {
+            match self
+                .download_from_github_release(
+                    &client_pooled,
+                    &client_ephemeral,
                     &trusted_origin,
+                    &canonical_url,
                     artifact,
                     &part_path,
                     &meta_path,
-                    total,
-                    MEDIA_CHUNK_SIZE_DIRECT,
-                    false,
                     progress_cb.clone(),
                 )
-                .await;
-            if let Err(err) = fast_res {
-                if matches!(err, CoreError::UntrustedHost(_)) {
-                    return Err(err);
+                .await
+            {
+                Ok(anti_tspu) => {
+                    used_anti_tspu_chunks = anti_tspu;
                 }
-                used_anti_tspu_chunks = true;
+                Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
+                Err(gh_err) => {
+                    tracing::warn!(
+                        error = %gh_err,
+                        "GitHub Releases binary download failed; attempting fallback static Astra mirrors"
+                    );
+                    let fallback_mirrors = self.collect_fallback_mirrors(artifact, None);
+                    if fallback_mirrors.is_empty() {
+                        return Err(gh_err);
+                    }
+                    progress_cb(UpdateDownloadProgress {
+                        percent: 2,
+                        downloaded_bytes: 0,
+                        total_bytes: artifact.expected_size.unwrap_or(0),
+                        stage_label:
+                            "Этап 2/3: GitHub недоступен — загрузка с резервного зеркала...".into(),
+                    });
+                    used_anti_tspu_chunks = self
+                        .download_from_mirror_list(
+                            &client_pooled,
+                            &client_ephemeral,
+                            &fallback_mirrors,
+                            artifact,
+                            &part_path,
+                            &meta_path,
+                            progress_cb.clone(),
+                        )
+                        .await?;
+                    actual_source = UpdateSourceKind::StaticMirror;
+                }
             }
-        }
-
-        if used_anti_tspu_chunks {
-            let chunk_total = self
-                .probe_media_chunk_total(&trusted_origin, &artifact.installer_path)
+        } else {
+            let mut mirrors = vec![trusted_origin.clone()];
+            mirrors.extend(self.collect_fallback_mirrors(artifact, Some(&trusted_origin)));
+            used_anti_tspu_chunks = self
+                .download_from_mirror_list(
+                    &client_pooled,
+                    &client_ephemeral,
+                    &mirrors,
+                    artifact,
+                    &part_path,
+                    &meta_path,
+                    progress_cb.clone(),
+                )
                 .await?;
-            self.download_resumable_chunks(
-                &trusted_origin,
-                artifact,
-                &part_path,
-                &meta_path,
-                chunk_total,
-                MEDIA_CHUNK_SIZE_ANTI_TSPU,
-                true,
-                progress_cb.clone(),
-            )
-            .await?;
         }
 
         // Stage 3: Strict PE header + SHA-256 / SHA-512 cryptographic verification
@@ -913,6 +1235,8 @@ impl AntiTspuUpdater {
                     sha256_hex,
                     size_bytes,
                     used_anti_tspu_chunks,
+                    source: actual_source,
+                    signature_verified: artifact.signature_verified,
                 }
             }
             Err(err) => {
@@ -932,22 +1256,289 @@ impl AntiTspuUpdater {
         Ok(verified)
     }
 
+    fn collect_fallback_mirrors(
+        &self,
+        artifact: &UpdateArtifactInfo,
+        exclude_origin: Option<&str>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for cand in artifact
+            .fallback_origins
+            .iter()
+            .chain(self.static_origins.iter())
+        {
+            let Ok(valid) = validate_trusted_static_update_origin(cand) else {
+                continue;
+            };
+            if exclude_origin.is_some_and(|ex| ex == valid) {
+                continue;
+            }
+            if !out.contains(&valid) {
+                out.push(valid);
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_from_github_release(
+        &self,
+        client_pooled: &reqwest::Client,
+        client_ephemeral: &reqwest::Client,
+        expected_origin: &str,
+        canonical_url: &str,
+        artifact: &UpdateArtifactInfo,
+        part_path: &Path,
+        meta_path: &Path,
+        progress_cb: Arc<dyn Fn(UpdateDownloadProgress) + Send + Sync>,
+    ) -> CoreResult<bool> {
+        progress_cb(UpdateDownloadProgress {
+            percent: 1,
+            downloaded_bytes: 0,
+            total_bytes: artifact.expected_size.unwrap_or(0),
+            stage_label: "Этап 2/3: Проба прямого потока GitHub Releases (32 КБ)...".into(),
+        });
+
+        match self
+            .probe_range_32kb(
+                client_pooled,
+                expected_origin,
+                canonical_url,
+                self.github_timeout,
+            )
+            .await
+        {
+            Ok(Some((total, resolved_url))) => {
+                if let Some(exp) = artifact.expected_size
+                    && exp != total
+                {
+                    return Err(CoreError::Protocol(format!(
+                        "GitHub release size mismatch: expected {exp}, got {total}"
+                    )));
+                }
+                let fast_res = self
+                    .download_resumable_chunks(
+                        client_pooled,
+                        expected_origin,
+                        artifact,
+                        &artifact.installer_path,
+                        canonical_url,
+                        Some(resolved_url.as_str()),
+                        part_path,
+                        meta_path,
+                        total,
+                        MEDIA_CHUNK_SIZE_DIRECT,
+                        false,
+                        progress_cb.clone(),
+                    )
+                    .await;
+                match fast_res {
+                    Ok(()) => return Ok(false),
+                    Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
+                    Err(_) => {}
+                }
+            }
+            Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
+            _ => {}
+        }
+
+        // Anti-TSPU 9.8 KB HTTP Range chunks over ephemeral Connection: close connections on GitHub.
+        let (total, resolved_url) = self
+            .probe_range_64b(
+                client_ephemeral,
+                expected_origin,
+                canonical_url,
+                self.github_timeout,
+            )
+            .await?;
+        if let Some(exp) = artifact.expected_size
+            && exp != total
+        {
+            return Err(CoreError::Protocol(format!(
+                "GitHub release size mismatch: expected {exp}, got {total}"
+            )));
+        }
+        self.download_resumable_chunks(
+            client_ephemeral,
+            expected_origin,
+            artifact,
+            &artifact.installer_path,
+            canonical_url,
+            Some(resolved_url.as_str()),
+            part_path,
+            meta_path,
+            total,
+            MEDIA_CHUNK_SIZE_ANTI_TSPU,
+            false,
+            progress_cb,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_from_mirror_list(
+        &self,
+        client_pooled: &reqwest::Client,
+        client_ephemeral: &reqwest::Client,
+        mirrors: &[String],
+        artifact: &UpdateArtifactInfo,
+        part_path: &Path,
+        meta_path: &Path,
+        progress_cb: Arc<dyn Fn(UpdateDownloadProgress) + Send + Sync>,
+    ) -> CoreResult<bool> {
+        let mirror_installer_path =
+            resolve_mirror_installer_path(&artifact.installer_path, artifact.is_portable)?;
+        let mut last_err: Option<CoreError> = None;
+
+        for mirror_origin in mirrors {
+            let Ok(trusted_origin) = validate_trusted_static_update_origin(mirror_origin) else {
+                continue;
+            };
+            match self
+                .download_from_single_mirror(
+                    client_pooled,
+                    client_ephemeral,
+                    &trusted_origin,
+                    &mirror_installer_path,
+                    artifact,
+                    part_path,
+                    meta_path,
+                    progress_cb.clone(),
+                )
+                .await
+            {
+                Ok(anti_tspu) => return Ok(anti_tspu),
+                Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
+                Err(err) => {
+                    tracing::warn!(
+                        mirror = %trusted_origin,
+                        error = %err,
+                        "Static update mirror download failed; trying next mirror"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            CoreError::Network("Не удалось скачать обновление с резервных зеркал".into())
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_from_single_mirror(
+        &self,
+        client_pooled: &reqwest::Client,
+        client_ephemeral: &reqwest::Client,
+        trusted_origin: &str,
+        mirror_installer_path: &str,
+        artifact: &UpdateArtifactInfo,
+        part_path: &Path,
+        meta_path: &Path,
+        progress_cb: Arc<dyn Fn(UpdateDownloadProgress) + Send + Sync>,
+    ) -> CoreResult<bool> {
+        let canonical_url = format!("{trusted_origin}{mirror_installer_path}");
+        let direct_candidate =
+            !self.http.is_route_16k_capped() && !is_port_443_or_cloudflare_url(trusted_origin);
+
+        if direct_candidate {
+            progress_cb(UpdateDownloadProgress {
+                percent: 1,
+                downloaded_bytes: 0,
+                total_bytes: artifact.expected_size.unwrap_or(0),
+                stage_label: "Этап 2/3: Проба прямого потока 32 КБ...".into(),
+            });
+            match self
+                .probe_range_32kb(
+                    client_pooled,
+                    trusted_origin,
+                    &canonical_url,
+                    Duration::from_millis(3_500),
+                )
+                .await
+            {
+                Ok(Some((total, resolved_url))) => {
+                    if let Some(exp) = artifact.expected_size
+                        && exp != total
+                    {
+                        return Err(CoreError::Protocol(format!(
+                            "mirror artifact size mismatch: expected {exp}, got {total}"
+                        )));
+                    }
+
+                    let fast_res = self
+                        .download_resumable_chunks(
+                            client_pooled,
+                            trusted_origin,
+                            artifact,
+                            mirror_installer_path,
+                            &canonical_url,
+                            Some(resolved_url.as_str()),
+                            part_path,
+                            meta_path,
+                            total,
+                            MEDIA_CHUNK_SIZE_DIRECT,
+                            false,
+                            progress_cb.clone(),
+                        )
+                        .await;
+                    match fast_res {
+                        Ok(()) => return Ok(false),
+                        Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
+                        Err(_) => {}
+                    }
+                }
+                Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
+                _ => {}
+            }
+        }
+
+        let chunk_total = self
+            .probe_media_chunk_total(client_ephemeral, trusted_origin, mirror_installer_path)
+            .await?;
+        if let Some(exp) = artifact.expected_size
+            && exp != chunk_total
+        {
+            return Err(CoreError::Protocol(format!(
+                "mirror artifact size mismatch: expected {exp}, got {chunk_total}"
+            )));
+        }
+        self.download_resumable_chunks(
+            client_ephemeral,
+            trusted_origin,
+            artifact,
+            mirror_installer_path,
+            &canonical_url,
+            None,
+            part_path,
+            meta_path,
+            chunk_total,
+            MEDIA_CHUNK_SIZE_ANTI_TSPU,
+            true,
+            progress_cb,
+        )
+        .await?;
+        Ok(true)
+    }
+
     async fn probe_range_32kb(
         &self,
+        client: &reqwest::Client,
         expected_origin: &str,
         download_url: &str,
-    ) -> CoreResult<Option<u64>> {
-        let resp = self
-            .http
-            .pooled_client()
-            .get(download_url)
-            .header("Range", format!("bytes=0-{}", RANGE_PROBE_BYTES - 1))
-            .header("Accept-Encoding", "identity")
-            .timeout(Duration::from_millis(3_500))
-            .send()
-            .await?;
+        timeout: Duration,
+    ) -> CoreResult<Option<(u64, Url)>> {
+        let range_hdr = format!("bytes=0-{}", RANGE_PROBE_BYTES - 1);
+        let (resp, resolved_url) = send_with_trusted_redirects(
+            client,
+            expected_origin,
+            download_url,
+            timeout,
+            &[("Range", &range_hdr), ("Accept-Encoding", "identity")],
+        )
+        .await?;
 
-        ensure_trusted_update_response_url(expected_origin, resp.url())?;
         if resp.status().as_u16() != 206 {
             return Ok(None);
         }
@@ -972,23 +1563,71 @@ impl AntiTspuUpdater {
                 "Range 32KB probe truncated by TSPU ({bytes_read}/{expected_read} B)"
             )));
         }
-        Ok(Some(total))
+        Ok(Some((total, resolved_url)))
     }
 
-    async fn probe_media_chunk_total(&self, origin: &str, installer_path: &str) -> CoreResult<u64> {
+    async fn probe_range_64b(
+        &self,
+        client: &reqwest::Client,
+        expected_origin: &str,
+        download_url: &str,
+        timeout: Duration,
+    ) -> CoreResult<(u64, Url)> {
+        let (resp, resolved_url) = send_with_trusted_redirects(
+            client,
+            expected_origin,
+            download_url,
+            timeout,
+            &[
+                ("Range", "bytes=0-63"),
+                ("Accept-Encoding", "identity"),
+                ("Connection", "close"),
+            ],
+        )
+        .await?;
+
+        if resp.status().as_u16() != 206 {
+            return Err(CoreError::HttpStatus {
+                status: resp.status().as_u16(),
+                body: format!(
+                    "expected HTTP 206 for Range probe, got {}",
+                    resp.status().as_u16()
+                ),
+            });
+        }
+        let cr = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let total = parse_content_range_total(cr).unwrap_or(0);
+        if total == 0 || total > MAX_INSTALLER_BYTES {
+            return Err(CoreError::Protocol(format!(
+                "invalid installer total size in Content-Range: {cr}"
+            )));
+        }
+        let _ = resp.bytes().await?;
+        Ok((total, resolved_url))
+    }
+
+    async fn probe_media_chunk_total(
+        &self,
+        client: &reqwest::Client,
+        origin: &str,
+        installer_path: &str,
+    ) -> CoreResult<u64> {
         let url = format!(
             "{origin}/api/media/chunk?path={}&offset=0&len=64&close=1",
             urlencoding_path(installer_path)
         );
-        let resp = self
-            .http
-            .ephemeral_client()
-            .get(&url)
-            .header("Connection", "close")
-            .timeout(Duration::from_secs(6))
-            .send()
-            .await?;
-        ensure_trusted_update_response_url(origin, resp.url())?;
+        let (resp, _) = send_with_trusted_redirects(
+            client,
+            origin,
+            &url,
+            Duration::from_secs(6),
+            &[("Connection", "close")],
+        )
+        .await?;
         if !resp.status().is_success() {
             return Err(CoreError::HttpStatus {
                 status: resp.status().as_u16(),
@@ -1012,8 +1651,12 @@ impl AntiTspuUpdater {
     #[allow(clippy::too_many_arguments)]
     async fn download_resumable_chunks(
         &self,
-        origin: &str,
+        client: &reqwest::Client,
+        expected_origin: &str,
         artifact: &UpdateArtifactInfo,
+        installer_path: &str,
+        canonical_download_url: &str,
+        resolved_download_url: Option<&str>,
         part_path: &Path,
         meta_path: &Path,
         total_bytes: u64,
@@ -1049,13 +1692,13 @@ impl AntiTspuUpdater {
         let done = Arc::new(Mutex::new(done_set.clone()));
         let meta_save_lock = Arc::new(Mutex::new(()));
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let workers = if use_media_chunk_api {
+        let workers = if step_len <= MEDIA_CHUNK_SIZE_ANTI_TSPU {
             SMALL_CHUNK_WORKERS
         } else {
             DIRECT_CHUNK_WORKERS
         };
         let sem = Arc::new(Semaphore::new(workers));
-        let stage_label = if use_media_chunk_api {
+        let stage_label = if step_len <= MEDIA_CHUNK_SIZE_ANTI_TSPU {
             "Этап 2/3: Anti-TSPU загрузка 9.8 КБ чанками..."
         } else {
             "Этап 2/3: Быстрая загрузка 128 КБ чанками..."
@@ -1066,31 +1709,32 @@ impl AntiTspuUpdater {
             .collect();
         let mut next_pos = 0usize;
         let mut join_set: tokio::task::JoinSet<CoreResult<()>> = tokio::task::JoinSet::new();
+        let active_resolved_url = Arc::new(parking_lot::RwLock::new(
+            resolved_download_url
+                .unwrap_or(canonical_download_url)
+                .to_string(),
+        ));
 
         let spawn_chunk = |join_set: &mut tokio::task::JoinSet<CoreResult<()>>, idx: usize| {
             let sem_c = sem.clone();
             let cancel_c = cancel.clone();
             let offset = (idx as u64) * (step_len as u64);
             let expected_len = ((total_bytes - offset) as usize).min(step_len);
-            let client = if use_media_chunk_api {
-                self.http.ephemeral_client().clone()
-            } else {
-                self.http.pooled_client()
-            };
-            let expected_origin = origin.to_string();
-            let url = if use_media_chunk_api {
+            let client = client.clone();
+            let expected_origin = expected_origin.to_string();
+            let canonical_url = canonical_download_url.to_string();
+            let resolved_url_lock = active_resolved_url.clone();
+            let media_chunk_url = use_media_chunk_api.then(|| {
                 format!(
-                    "{origin}/api/media/chunk?path={}&offset={offset}&len={expected_len}&close=1",
-                    urlencoding_path(&artifact.installer_path)
+                    "{expected_origin}/api/media/chunk?path={}&offset={offset}&len={expected_len}&close=1",
+                    urlencoding_path(installer_path)
                 )
-            } else {
-                format!("{origin}{}", artifact.installer_path)
-            };
+            });
             let file_ref = file.clone();
             let done_ref = done.clone();
             let meta_lock_ref = meta_save_lock.clone();
             let meta_path_buf = meta_path.to_path_buf();
-            let installer_path = artifact.installer_path.clone();
+            let installer_path_owned = artifact.installer_path.clone();
             let sha256_c = artifact.sha256.clone();
             let sha512_c = artifact.sha512.clone();
             let cb = progress_cb.clone();
@@ -1109,24 +1753,55 @@ impl AntiTspuUpdater {
                     if cancel_c.load(std::sync::atomic::Ordering::Acquire) {
                         return Err(CoreError::Network("update download cancelled".into()));
                     }
-                    let req = if use_media_chunk_api {
-                        client
-                            .get(&url)
-                            .header("Connection", "close")
-                            .timeout(Duration::from_secs(10))
+                    let send_res = if let Some(ref url) = media_chunk_url {
+                        send_with_trusted_redirects(
+                            &client,
+                            &expected_origin,
+                            url,
+                            Duration::from_secs(10),
+                            &[("Connection", "close")],
+                        )
+                        .await
                     } else {
-                        client
-                            .get(&url)
-                            .header(
-                                "Range",
-                                format!("bytes={offset}-{}", offset + (expected_len as u64) - 1),
+                        let range_hdr =
+                            format!("bytes={offset}-{}", offset + (expected_len as u64) - 1);
+                        let req_url = resolved_url_lock.read().clone();
+                        let res = if step_len <= MEDIA_CHUNK_SIZE_ANTI_TSPU {
+                            send_with_trusted_redirects(
+                                &client,
+                                &expected_origin,
+                                &req_url,
+                                Duration::from_secs(10),
+                                &[
+                                    ("Range", &range_hdr),
+                                    ("Accept-Encoding", "identity"),
+                                    ("Connection", "close"),
+                                ],
                             )
-                            .header("Accept-Encoding", "identity")
-                            .timeout(Duration::from_secs(12))
+                            .await
+                        } else {
+                            send_with_trusted_redirects(
+                                &client,
+                                &expected_origin,
+                                &req_url,
+                                Duration::from_secs(12),
+                                &[("Range", &range_hdr), ("Accept-Encoding", "identity")],
+                            )
+                            .await
+                        };
+                        match res {
+                            Ok((resp, final_url)) => {
+                                if final_url.as_str() != req_url {
+                                    *resolved_url_lock.write() = final_url.to_string();
+                                }
+                                Ok((resp, final_url))
+                            }
+                            Err(e) => Err(e),
+                        }
                     };
-                    match req.send().await {
-                        Ok(resp) => {
-                            ensure_trusted_update_response_url(&expected_origin, resp.url())?;
+
+                    match send_res {
+                        Ok((resp, _)) => {
                             let status = resp.status();
                             // In Range mode require strictly HTTP 206 Partial Content so a proxy/server
                             // ignoring Range never streams the entire 100 MB installer into RAM!
@@ -1137,13 +1812,23 @@ impl AntiTspuUpdater {
                             };
                             if !status_ok {
                                 let code = status.as_u16();
-                                if matches!(code, 401 | 403 | 404 | 410) {
+                                if !use_media_chunk_api
+                                    && matches!(code, 403 | 410)
+                                    && resolved_url_lock.read().as_str() != canonical_url
+                                {
+                                    // Refresh expired signed CDN URL back through canonical URL once.
+                                    *resolved_url_lock.write() = canonical_url.clone();
+                                    last_err = format!(
+                                        "HTTP {code} on signed CDN chunk {idx}; refreshing URL"
+                                    );
+                                } else if matches!(code, 401 | 403 | 404 | 410) {
                                     return Err(CoreError::HttpStatus {
                                         status: code,
                                         body: format!("fatal HTTP {code} on chunk {idx}"),
                                     });
+                                } else {
+                                    last_err = format!("HTTP {code} on chunk {idx}");
                                 }
-                                last_err = format!("HTTP {code} on chunk {idx}");
                             } else {
                                 match resp.bytes().await {
                                     Ok(bytes) if bytes.len() == expected_len => {
@@ -1187,7 +1872,7 @@ impl AntiTspuUpdater {
                                                 save_resume_meta(
                                                     &meta_path_buf,
                                                     &ResumeMeta {
-                                                        installer_path,
+                                                        installer_path: installer_path_owned,
                                                         total_bytes,
                                                         step_len,
                                                         sha256: sha256_c,
@@ -1219,6 +1904,7 @@ impl AntiTspuUpdater {
                                 }
                             }
                         }
+                        Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
                         Err(e) => last_err = e.to_string(),
                     }
                     if attempt < 3 && !cancel_c.load(std::sync::atomic::Ordering::Acquire) {
@@ -1258,6 +1944,52 @@ impl AntiTspuUpdater {
         file.lock().flush()?;
         Ok(())
     }
+}
+
+async fn send_with_trusted_redirects(
+    client: &reqwest::Client,
+    expected_origin: &str,
+    initial_url: &str,
+    timeout: Duration,
+    extra_headers: &[(&str, &str)],
+) -> CoreResult<(reqwest::Response, Url)> {
+    let mut cur_url = Url::parse(initial_url)?;
+    ensure_trusted_update_response_url(expected_origin, &cur_url)?;
+    let deadline = Instant::now() + timeout;
+
+    for _hop in 0..=MAX_UPDATE_REDIRECTS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CoreError::Network(format!(
+                "update request timed out for {cur_url}"
+            )));
+        }
+        let mut req = client.get(cur_url.clone()).timeout(remaining);
+        for &(k, v) in extra_headers {
+            req = req.header(k, v);
+        }
+        let resp = req.send().await?;
+        ensure_trusted_update_response_url(expected_origin, resp.url())?;
+        if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            let Some(loc_hdr) = resp.headers().get(reqwest::header::LOCATION) else {
+                return Err(CoreError::Protocol(format!(
+                    "redirect {} missing Location header from {}",
+                    resp.status().as_u16(),
+                    cur_url
+                )));
+            };
+            let loc_str = loc_hdr.to_str().map_err(|_| {
+                CoreError::UntrustedHost("invalid non-UTF-8 redirect Location header".into())
+            })?;
+            let next_url = cur_url.join(loc_str)?;
+            ensure_trusted_update_response_url(expected_origin, &next_url)?;
+            cur_url = next_url;
+            continue;
+        }
+        return Ok((resp, cur_url));
+    }
+
+    Err(CoreError::Network("too many update redirects".into()))
 }
 
 /// Stage 3 cryptographic verifier: checks PE `MZ` header (if required) and exact SHA-256 / SHA-512 match.
@@ -1349,7 +2081,7 @@ fn ensure_trusted_update_response_url(expected_origin: &str, response_url: &Url)
 
 fn manifest_has_hash(mf: &ParsedUpdateManifest, is_portable: bool) -> bool {
     if is_portable {
-        mf.portable_sha256.is_some()
+        mf.portable_sha256.is_some() || mf.portable_sha512.is_some()
     } else {
         mf.setup_sha256.is_some() || mf.setup_sha512.is_some()
     }
@@ -1366,6 +2098,41 @@ fn resolve_installer_path(version: &str, file_hint: Option<&str>, is_portable: b
         }
     }
     format!("/uploads/win/AstraNexus-Setup-{version}.exe")
+}
+
+fn resolve_github_installer_path(
+    version: &str,
+    file_hint: Option<&str>,
+    is_portable: bool,
+) -> String {
+    if let Some(name) = file_hint {
+        let file = name.trim().trim_start_matches('/');
+        let candidate = format!("/{file}");
+        if is_allowed_windows_installer_path(&candidate, is_portable) {
+            return candidate;
+        }
+    }
+    if is_portable {
+        format!("/AstraNexus-Portable-{version}.exe")
+    } else {
+        format!("/AstraNexus-Setup-{version}.exe")
+    }
+}
+
+fn resolve_mirror_installer_path(installer_path: &str, is_portable: bool) -> CoreResult<String> {
+    if installer_path.starts_with("/uploads/")
+        && is_allowed_windows_installer_path(installer_path, is_portable)
+    {
+        return Ok(installer_path.to_string());
+    }
+    let file_name = installer_path.rsplit('/').next().unwrap_or("");
+    let candidate = format!("/uploads/win/{file_name}");
+    if !is_allowed_windows_installer_path(&candidate, is_portable) {
+        return Err(CoreError::UntrustedHost(format!(
+            "refusing disallowed mirror fallback path: {candidate}"
+        )));
+    }
+    Ok(candidate)
 }
 
 fn parse_content_range_total(header: &str) -> Option<u64> {
@@ -1449,6 +2216,7 @@ fn unix_now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{GITHUB_RELEASES_OWNER, GITHUB_RELEASES_REPO};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1719,6 +2487,9 @@ mod tests {
             expected_size: Some(40_000),
             is_portable: true,
             notes: None,
+            source: UpdateSourceKind::StaticMirror,
+            fallback_origins: Vec::new(),
+            signature_verified: false,
         };
 
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -1924,16 +2695,20 @@ mod tests {
                 .unwrap();
 
         let installer_path = "/uploads/win/AstraNexus-Portable-1.5.0.exe".to_string();
+        let canonical_url = format!("{origin}{installer_path}");
         let artifact = UpdateArtifactInfo {
             version: "1.5.0".into(),
             origin: origin.clone(),
-            download_url: format!("{origin}{installer_path}"),
-            installer_path,
+            download_url: canonical_url.clone(),
+            installer_path: installer_path.clone(),
             sha256: Some(expected_sha256.clone()),
             sha512: None,
             expected_size: Some(payload_arc.len() as u64),
             is_portable: true,
             notes: None,
+            source: UpdateSourceKind::StaticMirror,
+            fallback_origins: Vec::new(),
+            signature_verified: false,
         };
 
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -1957,10 +2732,15 @@ mod tests {
         let entered_cb = cb_entered.clone();
         let active_cb = worker_active.clone();
         let tx_cb = Mutex::new(Some(tx_entered));
+        let test_client = updater.http.build_no_redirect_client(true).unwrap();
         let stage2a_res = updater
             .download_resumable_chunks(
+                &test_client,
                 &origin,
                 &artifact,
+                &installer_path,
+                &canonical_url,
+                None,
                 &part_path,
                 &meta_path,
                 payload_arc.len() as u64,
@@ -2117,5 +2897,695 @@ mod tests {
             }),
             InstallMode::Setup
         );
+    }
+
+    #[test]
+    fn github_release_origin_and_redirect_validation() {
+        assert!(
+            validate_trusted_static_update_origin_production(
+                "https://github.com/stsoul4-ops/AstraNexusRust/releases/latest/download"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_trusted_static_update_origin_production(
+                "https://github.com/stsoul4-ops/AstraNexusRust/releases/download/v2.0.2/AstraNexus-Portable-2.0.2.exe"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_trusted_static_update_origin_production(
+                "https://objects.githubusercontent.com/github-production-release-asset/12345"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_trusted_static_update_origin_production(
+                "https://release-assets.githubusercontent.com/github-production-release-asset/12345"
+            )
+            .is_ok()
+        );
+        // Arbitrary third-party repos and non-HTTPS schemes must be rejected.
+        assert!(
+            validate_trusted_static_update_origin_production(
+                "https://github.com/attacker/AstraNexusRust/releases/latest/download"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_trusted_static_update_origin_production(
+                "http://objects.githubusercontent.com/foo"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_trusted_static_update_origin_production(
+                "https://species-council-scholar-slip.trycloudflare.com"
+            )
+            .is_err()
+        );
+
+        assert!(is_allowed_windows_installer_path(
+            "/AstraNexus-Portable-2.0.2.exe",
+            true
+        ));
+        assert!(is_allowed_windows_installer_path(
+            "/AstraNexus-Setup-2.0.2.exe",
+            false
+        ));
+        assert!(!is_allowed_windows_installer_path(
+            "/AstraNexus-Portable-2.0.2.exe",
+            false
+        ));
+        assert!(!is_allowed_windows_installer_path("/../evil.exe", true));
+    }
+
+    #[tokio::test]
+    async fn github_releases_update_succeeds_and_blocks_downgrade() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let mut payload = vec![0x4Au8; 40_960];
+        payload[0] = b'M';
+        payload[1] = b'Z';
+        let expected_sha256 = encode_hex_lower(&Sha256::digest(&payload));
+        let expected_sha512 = BASE64.encode(Sha512::digest(&payload));
+        let payload_arc = Arc::new(payload);
+
+        let gh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh_addr = gh_listener.local_addr().unwrap();
+        let sha256_gh = expected_sha256.clone();
+        let sha512_gh = expected_sha512.clone();
+        let data_gh = payload_arc.clone();
+        let gh_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = gh_listener.accept().await else {
+                    break;
+                };
+                let s256 = sha256_gh.clone();
+                let s512 = sha512_gh.clone();
+                let data = data_gh.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    if target.ends_with("/latest.yml") {
+                        let yml = format!(
+                            "version: 2.0.2\nfiles:\n  - url: AstraNexus-Portable-2.0.2.exe\n    sha512: {s512}\n    size: {}\npath: AstraNexus-Portable-2.0.2.exe\nsha512: {s512}\nsha256: {s256}\nportableSha256: {s256}\n",
+                            data.len()
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{yml}",
+                            yml.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if target.ends_with("/AstraNexus-Portable-2.0.2.exe")
+                        && !target.starts_with("/cdn/")
+                    {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{gh_addr}/cdn/AstraNexus-Portable-2.0.2.exe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if target.starts_with("/cdn/AstraNexus-Portable-2.0.2.exe") {
+                        let range_hdr = req_str
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                            .unwrap_or("");
+                        if let Some((_, spec)) = range_hdr.split_once("bytes=")
+                            && let Some((s, e)) = spec.trim().split_once('-')
+                            && let (Ok(start), Ok(end_inc)) =
+                                (s.parse::<usize>(), e.parse::<usize>())
+                        {
+                            let end = (end_inc + 1).min(data.len());
+                            let slice = &data[start..end];
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                end - 1,
+                                data.len(),
+                                slice.len()
+                            );
+                            let _ = sock.write_all(header.as_bytes()).await;
+                            let _ = sock.write_all(slice).await;
+                            return;
+                        }
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let mirror_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror_addr = mirror_listener.local_addr().unwrap();
+        let mirror_hits = Arc::new(AtomicUsize::new(0));
+        let mirror_hits_srv = mirror_hits.clone();
+        let mirror_srv = tokio::spawn(async move {
+            loop {
+                let Ok((_sock, _)) = mirror_listener.accept().await else {
+                    break;
+                };
+                mirror_hits_srv.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+        });
+
+        let gh_base = format!(
+            "http://{gh_addr}/{GITHUB_RELEASES_OWNER}/{GITHUB_RELEASES_REPO}/releases/latest/download"
+        );
+        let mirror_origin = format!("http://{mirror_addr}");
+        let http = AstraHttpClient::new(&mirror_origin).unwrap();
+
+        let updater = AntiTspuUpdater::with_github_and_mirrors(
+            http.clone(),
+            Some(gh_base.clone()),
+            vec![mirror_origin.clone()],
+            "2.0.1",
+            true,
+        )
+        .unwrap();
+
+        let outcome = updater.check_for_update().await.expect("github check");
+        let UpdateCheckOutcome::Available(artifact) = outcome else {
+            panic!("expected Available update from GitHub Releases");
+        };
+        assert_eq!(artifact.source, UpdateSourceKind::GitHubReleases);
+        assert_eq!(artifact.version, "2.0.2");
+        assert_eq!(artifact.installer_path, "/AstraNexus-Portable-2.0.2.exe");
+        assert_eq!(artifact.sha256.as_deref(), Some(expected_sha256.as_str()));
+        assert_eq!(artifact.sha512.as_deref(), Some(expected_sha512.as_str()));
+        assert_eq!(
+            mirror_hits.load(AtomicOrdering::SeqCst),
+            0,
+            "mirror must not be queried when GitHub succeeds"
+        );
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("astra_gh_upd_ok_{}", uuid::Uuid::new_v4().simple()));
+        let verified = updater
+            .download_and_verify(&artifact, &tmp_dir, true, |_| {})
+            .await
+            .expect("github download & verify");
+        assert_eq!(verified.source, UpdateSourceKind::GitHubReleases);
+        assert!(!verified.used_anti_tspu_chunks);
+        assert_eq!(verified.sha256_hex, expected_sha256);
+        assert_eq!(verified.size_bytes, payload_arc.len() as u64);
+        assert_eq!(mirror_hits.load(AtomicOrdering::SeqCst), 0);
+
+        // Downgrade protection: equal and newer local versions stay UpToDate and refuse download.
+        let same_ver_updater = AntiTspuUpdater::with_github_and_mirrors(
+            http.clone(),
+            Some(gh_base.clone()),
+            vec![mirror_origin.clone()],
+            "2.0.2",
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            same_ver_updater.check_for_update().await.unwrap(),
+            UpdateCheckOutcome::UpToDate { .. }
+        ));
+        assert!(matches!(
+            same_ver_updater
+                .download_and_verify(&artifact, &tmp_dir, true, |_| {})
+                .await,
+            Err(CoreError::Protocol(_))
+        ));
+
+        let newer_local_updater = AntiTspuUpdater::with_github_and_mirrors(
+            http,
+            Some(gh_base),
+            vec![mirror_origin],
+            "2.0.3",
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            newer_local_updater.check_for_update().await.unwrap(),
+            UpdateCheckOutcome::UpToDate { .. }
+        ));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        gh_srv.abort();
+        mirror_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn github_releases_falls_back_to_mirror_on_404_5xx_timeout_and_download_failure() {
+        use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+
+        let mut payload = vec![0x6Cu8; 28_000];
+        payload[0] = b'M';
+        payload[1] = b'Z';
+        let expected_sha256 = encode_hex_lower(&Sha256::digest(&payload));
+        let expected_sha512 = BASE64.encode(Sha512::digest(&payload));
+        let payload_arc = Arc::new(payload);
+
+        // Modes: 0 => 404 on latest.yml, 1 => 503 on latest.yml, 2 => timeout on latest.yml,
+        // 3 => 200 on latest.yml but 503 on binary download.
+        let gh_mode = Arc::new(AtomicU8::new(0));
+        let gh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh_addr = gh_listener.local_addr().unwrap();
+        let gh_mode_srv = gh_mode.clone();
+        let sha256_gh = expected_sha256.clone();
+        let sha512_gh = expected_sha512.clone();
+        let len_gh = payload_arc.len();
+        let gh_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = gh_listener.accept().await else {
+                    break;
+                };
+                let mode = gh_mode_srv.load(AtomicOrdering::SeqCst);
+                let s256 = sha256_gh.clone();
+                let s512 = sha512_gh.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    if mode == 2 && target.ends_with("/latest.yml") {
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        return;
+                    }
+                    if mode == 0 {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else if mode == 1 {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else if mode == 3 && target.ends_with("/latest.yml") {
+                        let yml = format!(
+                            "version: 2.0.5\npath: AstraNexus-Portable-2.0.5.exe\nsha512: {s512}\nportableSha256: {s256}\nsize: {len_gh}\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{yml}",
+                            yml.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let mirror_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mirror_addr = mirror_listener.local_addr().unwrap();
+        let sha256_m = expected_sha256.clone();
+        let data_m = payload_arc.clone();
+        let mirror_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = mirror_listener.accept().await else {
+                    break;
+                };
+                let s256 = sha256_m.clone();
+                let data = data_m.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    if target.starts_with("/api/app-versions") {
+                        let body = format!(
+                            r#"{{"windows":{{"version":"2.0.5","portableSha256":"{s256}","size":{}}}}}"#,
+                            data.len()
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if target.starts_with("/api/media/chunk") {
+                        let query = target.split('?').nth(1).unwrap_or("");
+                        let mut offset = 0usize;
+                        let mut len = MEDIA_CHUNK_SIZE_ANTI_TSPU;
+                        for pair in query.split('&') {
+                            if let Some((k, v)) = pair.split_once('=') {
+                                if k == "offset" {
+                                    offset = v.parse().unwrap_or(0);
+                                } else if k == "len" {
+                                    len = v.parse().unwrap_or(MEDIA_CHUNK_SIZE_ANTI_TSPU);
+                                }
+                            }
+                        }
+                        let end = (offset + len).min(data.len());
+                        let slice = &data[offset..end];
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Total-Size: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let gh_base = format!(
+            "http://{gh_addr}/{GITHUB_RELEASES_OWNER}/{GITHUB_RELEASES_REPO}/releases/latest/download"
+        );
+        let mirror_origin = format!("http://{mirror_addr}");
+        let http = AstraHttpClient::new(&mirror_origin).unwrap();
+        let updater = AntiTspuUpdater::with_github_and_mirrors(
+            http,
+            Some(gh_base),
+            vec![mirror_origin.clone()],
+            "2.0.1",
+            true,
+        )
+        .unwrap()
+        .with_github_timeout(Duration::from_millis(250));
+
+        // 404, 503, and timeout on GitHub manifest all fall back cleanly to mirror.
+        for (mode, label) in [(0u8, "404"), (1u8, "503"), (2u8, "timeout")] {
+            gh_mode.store(mode, AtomicOrdering::SeqCst);
+            let outcome = updater
+                .check_for_update()
+                .await
+                .unwrap_or_else(|e| panic!("fallback on GitHub {label} failed: {e}"));
+            let UpdateCheckOutcome::Available(art) = outcome else {
+                panic!("expected mirror fallback Available for GitHub {label}");
+            };
+            assert_eq!(art.source, UpdateSourceKind::StaticMirror);
+            assert_eq!(art.origin, mirror_origin);
+            assert_eq!(art.version, "2.0.5");
+        }
+
+        // GitHub manifest succeeds, binary download returns 503 -> automatic mirror binary fallback!
+        gh_mode.store(3, AtomicOrdering::SeqCst);
+        let UpdateCheckOutcome::Available(gh_artifact) = updater.check_for_update().await.unwrap()
+        else {
+            panic!("expected Available artifact from GitHub in mode 3");
+        };
+        assert_eq!(gh_artifact.source, UpdateSourceKind::GitHubReleases);
+        assert_eq!(gh_artifact.fallback_origins, vec![mirror_origin]);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "astra_gh_fallback_dl_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let verified = updater
+            .download_and_verify(&gh_artifact, &tmp_dir, true, |_| {})
+            .await
+            .expect("binary fallback to mirror must succeed");
+        assert_eq!(verified.source, UpdateSourceKind::StaticMirror);
+        assert!(verified.used_anti_tspu_chunks);
+        assert_eq!(verified.sha256_hex, expected_sha256);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        gh_srv.abort();
+        mirror_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn github_releases_rejects_untrusted_redirect_and_sha256_mismatch() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+        let mut payload = vec![0x7Eu8; 24_000];
+        payload[0] = b'M';
+        payload[1] = b'Z';
+        let good_sha256 = encode_hex_lower(&Sha256::digest(&payload));
+
+        let rogue_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rogue_addr = rogue_listener.local_addr().unwrap();
+        let rogue_hits = Arc::new(AtomicUsize::new(0));
+        let rogue_hits_srv = rogue_hits.clone();
+        let rogue_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = rogue_listener.accept().await else {
+                    break;
+                };
+                rogue_hits_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let redirect_manifest = Arc::new(AtomicBool::new(true));
+        let redirect_binary = Arc::new(AtomicBool::new(false));
+        let corrupt_binary = Arc::new(AtomicBool::new(false));
+
+        let gh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gh_addr = gh_listener.local_addr().unwrap();
+        let r_mf = redirect_manifest.clone();
+        let r_bin = redirect_binary.clone();
+        let c_bin = corrupt_binary.clone();
+        let sha_srv = good_sha256.clone();
+        let payload_arc = Arc::new(payload);
+        let gh_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = gh_listener.accept().await else {
+                    break;
+                };
+                let do_redir_mf = r_mf.load(AtomicOrdering::SeqCst);
+                let do_redir_bin = r_bin.load(AtomicOrdering::SeqCst);
+                let do_corrupt = c_bin.load(AtomicOrdering::SeqCst);
+                let s256 = sha_srv.clone();
+                let mut data = (*payload_arc).clone();
+                if do_corrupt {
+                    data[128] ^= 0xFF;
+                }
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    if target.ends_with("/latest.yml") {
+                        if do_redir_mf {
+                            let resp = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: http://{rogue_addr}/latest.yml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let yml = format!(
+                                "version: 2.0.4\npath: AstraNexus-Portable-2.0.4.exe\nportableSha256: {s256}\nsize: {}\n",
+                                data.len()
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{yml}",
+                                yml.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    } else if target.ends_with("/AstraNexus-Portable-2.0.4.exe") {
+                        if do_redir_bin {
+                            let resp = format!(
+                                "HTTP/1.1 302 Found\r\nLocation: http://{rogue_addr}/evil.exe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let range_hdr = req_str
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                                .unwrap_or("");
+                            if let Some((_, spec)) = range_hdr.split_once("bytes=")
+                                && let Some((s, e)) = spec.trim().split_once('-')
+                                && let (Ok(start), Ok(end_inc)) =
+                                    (s.parse::<usize>(), e.parse::<usize>())
+                            {
+                                let end = (end_inc + 1).min(data.len());
+                                let slice = &data[start..end];
+                                let header = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    end - 1,
+                                    data.len(),
+                                    slice.len()
+                                );
+                                let _ = sock.write_all(header.as_bytes()).await;
+                                let _ = sock.write_all(slice).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let gh_base = format!(
+            "http://{gh_addr}/{GITHUB_RELEASES_OWNER}/{GITHUB_RELEASES_REPO}/releases/latest/download"
+        );
+        let http = AstraHttpClient::new(format!("http://{gh_addr}")).unwrap();
+        let updater = AntiTspuUpdater::with_github_and_mirrors(
+            http,
+            Some(gh_base),
+            Vec::new(),
+            "2.0.1",
+            true,
+        )
+        .unwrap();
+
+        // 1. Manifest redirect to untrusted origin MUST fail before contacting rogue host.
+        let mf_err = updater.check_for_update().await;
+        assert!(
+            matches!(mf_err, Err(CoreError::UntrustedHost(_))),
+            "expected UntrustedHost on manifest redirect, got: {mf_err:?}"
+        );
+        assert_eq!(rogue_hits.load(AtomicOrdering::SeqCst), 0);
+
+        // 2. Binary download redirect to untrusted origin MUST fail before contacting rogue host.
+        redirect_manifest.store(false, AtomicOrdering::SeqCst);
+        redirect_binary.store(true, AtomicOrdering::SeqCst);
+        let UpdateCheckOutcome::Available(artifact) = updater.check_for_update().await.unwrap()
+        else {
+            panic!("expected Available artifact");
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "astra_gh_untrusted_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let dl_redir_err = updater
+            .download_and_verify(&artifact, &tmp_dir, true, |_| {})
+            .await;
+        assert!(
+            matches!(dl_redir_err, Err(CoreError::UntrustedHost(_))),
+            "expected UntrustedHost on binary redirect, got: {dl_redir_err:?}"
+        );
+        assert_eq!(rogue_hits.load(AtomicOrdering::SeqCst), 0);
+
+        // 3. Corrupted binary bytes MUST fail SHA-256 check and leave no artifact files behind.
+        redirect_binary.store(false, AtomicOrdering::SeqCst);
+        corrupt_binary.store(true, AtomicOrdering::SeqCst);
+        let sha_err = updater
+            .download_and_verify(&artifact, &tmp_dir, true, |_| {})
+            .await;
+        assert!(
+            matches!(sha_err, Err(CoreError::Crypto(_))),
+            "expected Crypto SHA-256 mismatch error, got: {sha_err:?}"
+        );
+        assert!(!tmp_dir.join("AstraNexus-Portable-2.0.4.exe").exists());
+        assert!(
+            !tmp_dir
+                .join("AstraNexus-Portable-2.0.4.exe.resume.part")
+                .exists()
+        );
+        assert!(
+            !tmp_dir
+                .join("AstraNexus-Portable-2.0.4.exe.resume.json")
+                .exists()
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        gh_srv.abort();
+        rogue_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn ed25519_manifest_signature_roundtrip_and_tamper_rejection() {
+        use aws_lc_rs::signature::KeyPair;
+        use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).unwrap();
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let pub_b64 = BASE64.encode(kp.public_key().as_ref());
+
+        let sha256 = "c".repeat(64);
+        let unsigned_yml = format!(
+            "version: 2.0.9\npath: AstraNexus-Portable-2.0.9.exe\nportableSha256: {sha256}\nsize: 55000\n"
+        );
+        let sig_b64 = sign_latest_yml_ed25519(&unsigned_yml, &seed).unwrap();
+        let signed_yml = format!("{unsigned_yml}ed25519Signature: {sig_b64}\n");
+        let parsed = parse_latest_yml_manifest(&signed_yml).unwrap();
+        assert_eq!(parsed.ed25519_signature.as_deref(), Some(sig_b64.as_str()));
+        verify_latest_yml_ed25519(&signed_yml, &sig_b64, &pub_b64).unwrap();
+
+        let tampered_yml = signed_yml.replace("size: 55000", "size: 55001");
+        assert!(matches!(
+            verify_latest_yml_ed25519(&tampered_yml, &sig_b64, &pub_b64),
+            Err(CoreError::Crypto(_))
+        ));
+
+        // 0 = signed valid, 1 = tampered body, 2 = unsigned manifest
+        let srv_mode = Arc::new(AtomicU8::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mode_srv = srv_mode.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = match mode_srv.load(AtomicOrdering::SeqCst) {
+                    0 => signed_yml.clone(),
+                    1 => tampered_yml.clone(),
+                    _ => unsigned_yml.clone(),
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let gh_base = format!(
+            "http://{addr}/{GITHUB_RELEASES_OWNER}/{GITHUB_RELEASES_REPO}/releases/latest/download"
+        );
+        let http = AstraHttpClient::new(format!("http://{addr}")).unwrap();
+        let updater = AntiTspuUpdater::with_github_and_mirrors(
+            http,
+            Some(gh_base),
+            Vec::new(),
+            "2.0.1",
+            true,
+        )
+        .unwrap()
+        .with_ed25519_public_key(Some(pub_b64));
+
+        srv_mode.store(0, AtomicOrdering::SeqCst);
+        let UpdateCheckOutcome::Available(art) = updater.check_for_update().await.unwrap() else {
+            panic!("expected verified Available update");
+        };
+        assert!(art.signature_verified);
+
+        srv_mode.store(1, AtomicOrdering::SeqCst);
+        assert!(matches!(
+            updater.check_for_update().await,
+            Err(CoreError::Crypto(_))
+        ));
+
+        srv_mode.store(2, AtomicOrdering::SeqCst);
+        assert!(matches!(
+            updater.check_for_update().await,
+            Err(CoreError::Crypto(_))
+        ));
+
+        srv.abort();
     }
 }

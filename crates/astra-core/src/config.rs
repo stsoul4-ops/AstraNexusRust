@@ -8,6 +8,16 @@ pub const DEFAULT_USER_AGENT: &str = concat!("AstraNexus-Rust/", env!("CARGO_PKG
 
 pub const FALLBACK_TUNNEL_HOST: &str = "species-council-scholar-slip.trycloudflare.com";
 
+pub const GITHUB_RELEASES_OWNER: &str = "stsoul4-ops";
+pub const GITHUB_RELEASES_REPO: &str = "AstraNexusRust";
+pub const GITHUB_RELEASES_LATEST_BASE: &str =
+    "https://github.com/stsoul4-ops/AstraNexusRust/releases/latest/download";
+pub const GITHUB_RELEASES_LATEST_MANIFEST_URL: &str =
+    "https://github.com/stsoul4-ops/AstraNexusRust/releases/latest/download/latest.yml";
+/// Optional Ed25519 public key (base64, 32 raw bytes) for verifying signed `latest.yml` manifests.
+/// When `Some`, updates without a valid `ed25519Signature:` matching this key are rejected.
+pub const UPDATE_MANIFEST_ED25519_PUBLIC_KEY_B64: Option<&str> = None;
+
 pub const ALT_TLS_ORIGINS: &[&str] = &[
     "https://pampuganaramon.twilightparadox.com:8443",
     "https://arlekin.com.ru:8443",
@@ -123,6 +133,28 @@ pub fn is_trusted_static_backend_host(host: &str) -> bool {
         || is_trusted_direct_ip(&clean)
 }
 
+/// Hosts used by official GitHub Releases and its release-asset CDN redirects.
+pub fn is_trusted_github_release_host(host: &str) -> bool {
+    let clean = strip_host_brackets(host);
+    clean == "github.com"
+        || clean == "objects.githubusercontent.com"
+        || clean == "release-assets.githubusercontent.com"
+}
+
+/// Ensures `github.com` update/redirect paths belong strictly to this repository's releases.
+pub fn is_trusted_github_release_path(path: &str) -> bool {
+    if path.contains("..") || path.contains('\\') {
+        return false;
+    }
+    let clean = path.trim().to_ascii_lowercase();
+    let expected_prefix = format!(
+        "/{}/{}/releases/",
+        GITHUB_RELEASES_OWNER.to_ascii_lowercase(),
+        GITHUB_RELEASES_REPO.to_ascii_lowercase()
+    );
+    clean.starts_with(&expected_prefix)
+}
+
 /// Hosts trusted for regular API/media traffic (static hosts + configured TryCloudflare tunnel).
 pub fn is_trusted_backend_host(host: &str, dynamic_tunnel_host: Option<&str>) -> bool {
     let clean = strip_host_brackets(host);
@@ -191,6 +223,38 @@ mod tests {
         assert!(is_trusted_static_backend_host("[2a13:d201:3:8a::1]"));
         assert!(!is_trusted_static_backend_host(FALLBACK_TUNNEL_HOST));
         assert!(!is_trusted_static_backend_host("evil.example.com"));
+        assert!(!is_trusted_static_backend_host("github.com"));
+    }
+
+    #[test]
+    fn github_release_host_and_path_validation() {
+        assert!(is_trusted_github_release_host("github.com"));
+        assert!(is_trusted_github_release_host("GitHub.COM"));
+        assert!(is_trusted_github_release_host(
+            "objects.githubusercontent.com"
+        ));
+        assert!(is_trusted_github_release_host(
+            "release-assets.githubusercontent.com"
+        ));
+        assert!(!is_trusted_github_release_host("api.github.com"));
+        assert!(!is_trusted_github_release_host("raw.githubusercontent.com"));
+        assert!(!is_trusted_github_release_host("evil.example.com"));
+
+        assert!(is_trusted_github_release_path(
+            "/stsoul4-ops/AstraNexusRust/releases/latest/download/latest.yml"
+        ));
+        assert!(is_trusted_github_release_path(
+            "/stsoul4-ops/astranexusrust/releases/download/v2.0.2/AstraNexus-Portable-2.0.2.exe"
+        ));
+        assert!(!is_trusted_github_release_path(
+            "/attacker/AstraNexusRust/releases/latest/download/latest.yml"
+        ));
+        assert!(!is_trusted_github_release_path(
+            "/stsoul4-ops/AstraNexusRust/archive/main.zip"
+        ));
+        assert!(!is_trusted_github_release_path(
+            "/stsoul4-ops/AstraNexusRust/releases/../evil"
+        ));
     }
 
     #[test]
