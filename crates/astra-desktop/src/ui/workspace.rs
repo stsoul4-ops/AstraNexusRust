@@ -78,10 +78,10 @@ use crate::ui::media_picker::{
 use crate::ui::prefs::{
     AppearancePrefs, CUSTOM_BANNER_HINT, ChatCanvasMode, DesktopPrefsStore, FeedbackStatus,
     KEY_APPEARANCE, KEY_FEEDBACK_LOCAL, KEY_PROFILE_DRAFT, KEY_RECENT_EMOJIS, KEY_VOICE_DSP,
-    LocalFeedbackTicket, LocalProfileOverrides, MAX_CUSTOM_BANNER_BYTES, VoiceDspPrefs,
-    decode_banner_render_image, edit_text_on_key_down, load_local_banner_bytes,
-    load_local_banner_map, normalize_ptt_hotkey_label, remove_local_banner_file,
-    save_local_banner_file, save_local_banner_map, unix_ms_to_utc_ymdhms,
+    LocalFeedbackTicket, LocalProfileOverrides, MAX_CUSTOM_BANNER_BYTES, RenderImageDecodeLimits,
+    VoiceDspPrefs, decode_banner_render_image, decode_bounded_render_image, edit_text_on_key_down,
+    load_local_banner_bytes, load_local_banner_map, normalize_ptt_hotkey_label,
+    remove_local_banner_file, save_local_banner_file, save_local_banner_map, unix_ms_to_utc_ymdhms,
     validate_custom_banner_bytes,
 };
 use crate::ui::profile_modal::{ProfileModalState, render_profile_modal};
@@ -99,6 +99,7 @@ use crate::ui::wallpaper::render_wallpaper_layer;
 const TOAST_HOLD_MS: u64 = 3_650;
 const TOAST_FADE_MS: u64 = 350;
 const MAX_CACHED_BANNER_IMAGES: usize = 12;
+const MAX_CHAT_MEDIA_RENDER_IMAGES: usize = 48;
 const TOAST_TOTAL_MS: u64 = TOAST_HOLD_MS + TOAST_FADE_MS;
 const E2EE_PIN_PREVIEW_PLACEHOLDER: &str = "🔒 Зашифрованное сообщение";
 
@@ -341,12 +342,12 @@ pub(crate) struct LiveWorkspaceState {
     pub(crate) stick_to_bottom: bool,
     pub(crate) pending_attachment: Option<PickedAttachmentFile>,
     pub(crate) uploading_attachment: bool,
-    /// RAM-only cache of decoded/decrypted `gpui::Image` previews (NEVER written to disk for E2EE!).
-    pub(crate) image_cache: HashMap<String, Arc<Image>>,
-    /// FIFO/LRU eviction order paired with `image_cache` (bounded to 120 images with `remove_asset(cx)`).
+    /// RAM-only cache of decoded/decrypted `RenderImage` previews (NEVER written to disk for E2EE!).
+    pub(crate) image_cache: HashMap<String, Arc<RenderImage>>,
+    /// FIFO/LRU eviction order paired with `image_cache` (bounded to 48 render images with `cx.drop_image`).
     pub(crate) image_lru: VecDeque<String>,
     pub(crate) images_loading: HashSet<String>,
-    pub(crate) images_failed: HashSet<String>,
+    pub(crate) images_failed: HashMap<String, String>,
     /// Persistent LRU disk cache for non-E2EE media previews/attachments ONLY.
     pub(crate) disk_cache: Arc<DiskMediaCache>,
     /// RAM-only cache of user/peer avatars (`url -> Image`), bounded LRU 80.
@@ -475,7 +476,7 @@ impl LiveWorkspaceState {
             image_cache: HashMap::new(),
             image_lru: VecDeque::new(),
             images_loading: HashSet::new(),
-            images_failed: HashSet::new(),
+            images_failed: HashMap::new(),
             disk_cache,
             avatar_cache: HashMap::new(),
             avatar_lru: VecDeque::new(),
@@ -532,6 +533,17 @@ impl LiveWorkspaceState {
         self.appearance.wallpaper_animated
             && self.appearance.wallpaper_speed_pct > 0
             && self.appearance.chat_wallpaper.is_animated_capable()
+    }
+
+    pub(crate) fn trim_chat_image_cache(&mut self, max_keep: usize, cx: &mut App) {
+        while self.image_cache.len() > max_keep {
+            let Some(oldest_key) = self.image_lru.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.image_cache.remove(&oldest_key) {
+                cx.drop_image(evicted, None);
+            }
+        }
     }
 
     pub(crate) fn set_banner_render_image(
@@ -1302,7 +1314,11 @@ impl AstraWorkspaceView {
             DesktopCoreEvent::EngineStateChanged => {
                 let mut start_call_timer = false;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    let prev_active_ch = ws.snapshot.active_channel_id.clone();
                     ws.snapshot = ws.engine.snapshot_state();
+                    if ws.snapshot.active_channel_id != prev_active_ch {
+                        ws.trim_chat_image_cache(24, cx);
+                    }
                     if ws.snapshot.realtime_connected {
                         ws.last_realtime_connected_ms = Some(unix_now_ms());
                         if !ws.snapshot.realtime_transport.trim().is_empty() {
@@ -1413,30 +1429,21 @@ impl AstraWorkspaceView {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.images_loading.remove(&cache_key);
                     ws.images_failed.remove(&cache_key);
-                    // True bounded LRU (120 images): explicitly remove evicted assets from GPUI `App.loading_assets`!
-                    while ws.image_cache.len() >= 120 {
-                        if let Some(oldest_key) = ws.image_lru.pop_front() {
-                            if let Some(evicted) = ws.image_cache.remove(&oldest_key) {
-                                evicted.remove_asset(cx);
-                            }
-                        } else {
-                            break;
-                        }
-                    }
+                    ws.trim_chat_image_cache(MAX_CHAT_MEDIA_RENDER_IMAGES.saturating_sub(1), cx);
                     ws.image_lru.retain(|k| k != &cache_key);
                     ws.image_lru.push_back(cache_key.clone());
                     if let Some(prev) = ws.image_cache.insert(cache_key, image) {
-                        prev.remove_asset(cx);
+                        cx.drop_image(prev, None);
                     }
                 }
             }
-            DesktopCoreEvent::ImagePreviewFailed { cache_key } => {
+            DesktopCoreEvent::ImagePreviewFailed { cache_key, error } => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.images_loading.remove(&cache_key);
                     if ws.images_failed.len() >= 200 {
                         ws.images_failed.clear();
                     }
-                    ws.images_failed.insert(cache_key);
+                    ws.images_failed.insert(cache_key, error);
                 }
             }
             DesktopCoreEvent::AvatarImageReady { url, image } => {
@@ -2960,7 +2967,7 @@ impl AstraWorkspaceView {
         }
         if let AppScreen::Workspace(ref mut ws) = self.screen {
             for (_, img) in ws.image_cache.drain() {
-                img.remove_asset(cx);
+                cx.drop_image(img, None);
             }
             ws.image_lru.clear();
             ws.images_loading.clear();
@@ -6051,25 +6058,14 @@ impl AstraWorkspaceView {
             if eligible_seen >= MAX_SCHEDULED_IMAGES_PER_CHANNEL {
                 continue;
             }
-            let effective_mime = meta
-                .as_ref()
-                .map(|m| m.mime.as_str())
-                .or(att.file_type.as_deref())
-                .unwrap_or("");
-            let Some(img_fmt) = image_format_from_mime_or_name(
-                effective_mime,
-                meta.as_ref()
-                    .map(|m| m.name.as_str())
-                    .or(att.file_name.as_deref())
-                    .unwrap_or(&att.url),
-            ) else {
+            let Some(img_fmt) = detect_attachment_image_format(&att, meta.as_ref()) else {
                 continue;
             };
             eligible_seen += 1;
             let cache_key = attachment_cache_key(&msg.id, &att.url);
             if ws.image_cache.contains_key(&cache_key)
                 || ws.images_loading.contains(&cache_key)
-                || ws.images_failed.contains(&cache_key)
+                || ws.images_failed.contains_key(&cache_key)
             {
                 continue;
             }
@@ -6120,18 +6116,7 @@ impl AstraWorkspaceView {
         if ws.images_loading.contains(&cache_key) || att.url.is_empty() {
             return;
         }
-        let effective_mime = meta
-            .as_ref()
-            .map(|m| m.mime.as_str())
-            .or(att.file_type.as_deref())
-            .unwrap_or("");
-        let Some(img_fmt) = image_format_from_mime_or_name(
-            effective_mime,
-            meta.as_ref()
-                .map(|m| m.name.as_str())
-                .or(att.file_name.as_deref())
-                .unwrap_or(&att.url),
-        ) else {
+        let Some(img_fmt) = detect_attachment_image_format(&att, meta.as_ref()) else {
             return;
         };
         ws.images_failed.remove(&cache_key);
@@ -8923,7 +8908,7 @@ impl AstraWorkspaceView {
                                 let cache_key = attachment_cache_key(&msg.id, &att.url);
                                 let cached_img = image_cache_snapshot.get(&cache_key).cloned();
                                 let is_img_loading = images_loading_snapshot.contains(&cache_key);
-                                let is_img_failed = images_failed_snapshot.contains(&cache_key);
+                                let img_fail_error = images_failed_snapshot.get(&cache_key).cloned();
                                 let display_name = meta
                                     .as_ref()
                                     .map(|m| m.name.clone())
@@ -8934,19 +8919,14 @@ impl AstraWorkspaceView {
                                 let dl_id = SharedString::from(format!("dl-{idx}-{}", msg.id));
                                 let retry_id =
                                     SharedString::from(format!("img-retry-{idx}-{}", msg.id));
+                                let load_id =
+                                    SharedString::from(format!("img-load-{idx}-{}", msg.id));
                                 let retry_key = cache_key.clone();
                                 let retry_att = att.clone();
                                 let retry_meta = meta.clone();
-                                let effective_mime_att = meta
-                                    .as_ref()
-                                    .map(|m| m.mime.as_str())
-                                    .or(att.file_type.as_deref())
-                                    .unwrap_or("");
-                                let effective_name_att = meta
-                                    .as_ref()
-                                    .map(|m| m.name.as_str())
-                                    .or(att.file_name.as_deref())
-                                    .unwrap_or(&att.url);
+                                let load_key = cache_key.clone();
+                                let load_att = att.clone();
+                                let load_meta = meta.clone();
                                 let is_video_note = !is_vo
                                     && !att.url.is_empty()
                                     && is_video_note_attachment(&att, meta.as_ref());
@@ -8959,16 +8939,19 @@ impl AstraWorkspaceView {
                                     && !is_voice_note
                                     && !att.url.is_empty()
                                     && is_sticker_attachment(&att, meta.as_ref());
-                                let is_previewable_media = !is_vo
+                                let detected_img_fmt = if !is_vo
                                     && !is_video_note
                                     && !is_voice_note
                                     && !is_sticker_msg
                                     && !att.url.is_empty()
-                                    && image_format_from_mime_or_name(
-                                        effective_mime_att,
-                                        effective_name_att,
-                                    )
-                                    .is_some();
+                                {
+                                    detect_attachment_image_format(&att, meta.as_ref())
+                                } else {
+                                    None
+                                };
+                                let is_previewable_media = detected_img_fmt.is_some();
+                                let is_gif_msg = detected_img_fmt
+                                    .is_some_and(|fmt| is_gif_attachment(&att, meta.as_ref(), fmt));
                                 let known_dims = meta
                                     .as_ref()
                                     .and_then(|m| m.w)
@@ -9009,13 +8992,13 @@ impl AstraWorkspaceView {
                                     ));
                                 } else if is_sticker_msg {
                                     let sticker_slot: gpui::AnyElement =
-                                        if let Some(arc_img) = cached_img {
+                                        if let Some(render_img) = cached_img {
                                             let img_id = SharedString::from(format!(
-                                                "chat-sticker-{idx}-{}-{}",
+                                                "chat-sticker-{}-{}",
                                                 msg.id,
-                                                arc_img.id()
+                                                render_img.id.0
                                             ));
-                                            img(ImageSource::Image(arc_img))
+                                            img(ImageSource::Render(render_img))
                                                 .id(img_id)
                                                 .size(px(156.0))
                                                 .object_fit(ObjectFit::Contain)
@@ -9032,21 +9015,30 @@ impl AstraWorkspaceView {
                                                 .text_color(AstraTheme::text_muted())
                                                 .child("⏳ Стикер...")
                                                 .into_any_element()
-                                        } else if is_img_failed {
+                                        } else if let Some(err_msg) = img_fail_error {
                                             div()
                                                 .size(px(156.0))
+                                                .p_2()
                                                 .rounded(px(18.0))
                                                 .bg(AstraTheme::danger_soft_bg())
                                                 .flex()
                                                 .flex_col()
                                                 .items_center()
                                                 .justify_center()
-                                                .gap_2()
+                                                .gap_1()
                                                 .child(
                                                     div()
                                                         .text_xs()
                                                         .text_color(AstraTheme::danger_text())
-                                                        .child("⚠️ Стикер"),
+                                                        .child("⚠️ Ошибка стикера"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .truncate()
+                                                        .text_size(px(10.0))
+                                                        .text_color(AstraTheme::text_muted())
+                                                        .child(err_msg),
                                                 )
                                                 .child(
                                                     div()
@@ -9075,9 +9067,26 @@ impl AstraWorkspaceView {
                                                 .into_any_element()
                                         } else {
                                             div()
+                                                .id(load_id)
                                                 .size(px(156.0))
                                                 .rounded(px(18.0))
-                                                .bg(rgba(0xffffff06))
+                                                .cursor_pointer()
+                                                .bg(rgba(0xffffff08))
+                                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(AstraTheme::text_secondary())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.retry_image_preview(
+                                                        load_key.clone(),
+                                                        load_att.clone(),
+                                                        load_meta.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("✨ Загрузить стикер")
                                                 .into_any_element()
                                         };
                                     main_col = main_col.child(
@@ -9109,114 +9118,125 @@ impl AstraWorkspaceView {
                                         SharedString::from(format!("media-grp-{idx}-{}", msg.id));
                                     let dl_att = att.clone();
                                     let dl_meta = meta.clone();
-                                    let slot: gpui::AnyElement = if let Some(arc_img) = cached_img {
-                                        let img_id = SharedString::from(format!(
-                                            "chat-media-{idx}-{}-{}",
-                                            msg.id,
-                                            arc_img.id()
-                                        ));
-                                        img(ImageSource::Image(arc_img))
-                                            .id(img_id)
-                                            .w(px(box_w))
-                                            .h(px(box_h))
-                                            .object_fit(if known_dims {
-                                                ObjectFit::Cover
-                                            } else {
-                                                ObjectFit::Contain
-                                            })
-                                            .rounded(px(14.0))
-                                            .with_loading(move || {
-                                                div()
-                                                    .w(px(box_w))
-                                                    .h(px(box_h))
-                                                    .rounded(px(14.0))
-                                                    .bg(AstraTheme::input_recessed())
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_xs()
-                                                    .text_color(AstraTheme::text_muted())
-                                                    .child("⏳ Декодирование...")
-                                                    .into_any_element()
-                                            })
-                                            .with_fallback(move || {
-                                                div()
-                                                    .w(px(box_w))
-                                                    .h(px(box_h))
-                                                    .rounded(px(14.0))
-                                                    .bg(AstraTheme::danger_soft_bg())
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_xs()
-                                                    .text_color(AstraTheme::danger_text())
-                                                    .child("⚠️ Не удалось декодировать")
-                                                    .into_any_element()
-                                            })
-                                            .into_any_element()
-                                    } else if is_img_loading {
-                                        div()
-                                            .w(px(box_w))
-                                            .h(px(box_h))
-                                            .rounded(px(14.0))
-                                            .bg(AstraTheme::input_recessed())
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_xs()
-                                            .text_color(AstraTheme::text_muted())
-                                            .child("⏳ Загрузка GIF / фото...")
-                                            .into_any_element()
-                                    } else if is_img_failed {
-                                        div()
-                                            .w(px(box_w))
-                                            .h(px(box_h))
-                                            .rounded(px(14.0))
-                                            .bg(AstraTheme::danger_soft_bg())
-                                            .flex()
-                                            .flex_col()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(AstraTheme::danger_text())
-                                                    .child("⚠️ Превью не загрузилось"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(retry_id)
-                                                    .px_3()
-                                                    .py(px(4.0))
-                                                    .rounded(px(8.0))
-                                                    .cursor_pointer()
-                                                    .bg(AstraTheme::pill_idle())
-                                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(AstraTheme::text_primary())
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.retry_image_preview(
-                                                                retry_key.clone(),
-                                                                retry_att.clone(),
-                                                                retry_meta.clone(),
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child("↻ Повторить"),
-                                            )
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .w(px(box_w))
-                                            .h(px(box_h))
-                                            .rounded(px(14.0))
-                                            .bg(AstraTheme::input_recessed())
-                                            .into_any_element()
-                                    };
+                                    let slot: gpui::AnyElement =
+                                        if let Some(render_img) = cached_img {
+                                            let img_id = SharedString::from(format!(
+                                                "chat-media-{}-{}",
+                                                msg.id, render_img.id.0
+                                            ));
+                                            img(ImageSource::Render(render_img))
+                                                .id(img_id)
+                                                .w(px(box_w))
+                                                .h(px(box_h))
+                                                .object_fit(if known_dims {
+                                                    ObjectFit::Cover
+                                                } else {
+                                                    ObjectFit::Contain
+                                                })
+                                                .rounded(px(14.0))
+                                                .into_any_element()
+                                        } else if is_img_loading {
+                                            div()
+                                                .w(px(box_w))
+                                                .h(px(box_h))
+                                                .rounded(px(14.0))
+                                                .bg(AstraTheme::input_recessed())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(AstraTheme::text_muted())
+                                                .child(if is_gif_msg {
+                                                    "⏳ Загрузка GIF..."
+                                                } else {
+                                                    "⏳ Загрузка фото..."
+                                                })
+                                                .into_any_element()
+                                        } else if let Some(err_msg) = img_fail_error {
+                                            div()
+                                                .w(px(box_w))
+                                                .h(px(box_h))
+                                                .p_3()
+                                                .rounded(px(14.0))
+                                                .bg(AstraTheme::danger_soft_bg())
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(AstraTheme::danger_text())
+                                                        .child(if is_gif_msg {
+                                                            "⚠️ Не удалось загрузить GIF"
+                                                        } else {
+                                                            "⚠️ Превью не загрузилось"
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .max_w_full()
+                                                        .truncate()
+                                                        .text_size(px(10.5))
+                                                        .text_color(AstraTheme::text_secondary())
+                                                        .child(err_msg),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(retry_id)
+                                                        .px_3()
+                                                        .py(px(4.0))
+                                                        .rounded(px(8.0))
+                                                        .cursor_pointer()
+                                                        .bg(AstraTheme::pill_idle())
+                                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(AstraTheme::text_primary())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.retry_image_preview(
+                                                                    retry_key.clone(),
+                                                                    retry_att.clone(),
+                                                                    retry_meta.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("↻ Повторить"),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .id(load_id)
+                                                .w(px(box_w))
+                                                .h(px(box_h))
+                                                .rounded(px(14.0))
+                                                .cursor_pointer()
+                                                .bg(AstraTheme::input_recessed())
+                                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(AstraTheme::text_secondary())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.retry_image_preview(
+                                                        load_key.clone(),
+                                                        load_att.clone(),
+                                                        load_meta.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(if is_gif_msg {
+                                                    "▶ Загрузить GIF"
+                                                } else {
+                                                    "🖼️ Загрузить превью"
+                                                })
+                                                .into_any_element()
+                                        };
 
                                     main_col = main_col.child(
                                         div()
@@ -9248,7 +9268,7 @@ impl AstraWorkspaceView {
                                                         .child("🔐"),
                                                 )
                                             })
-                                            .when(!att.url.is_empty(), |card| {
+                                            .when(!att.url.is_empty() && !is_gif_msg, |card| {
                                                 card.child(
                                                     div()
                                                         .id(dl_id)
@@ -12724,6 +12744,32 @@ fn guess_mime_from_filename(name: &str) -> &'static str {
     }
 }
 
+pub(crate) fn detect_attachment_image_format(
+    att: &NexusAttachment,
+    meta: Option<&E2eeAttachmentMetaItem>,
+) -> Option<ImageFormat> {
+    let effective_mime = meta
+        .as_ref()
+        .map(|m| m.mime.as_str())
+        .or(att.file_type.as_deref())
+        .unwrap_or("");
+    if let Some(fmt) = image_format_from_mime_or_name(effective_mime, "") {
+        return Some(fmt);
+    }
+    let candidates = [
+        meta.as_ref().map(|m| m.name.as_str()),
+        att.file_name.as_deref(),
+        Some(att.url.as_str()),
+        att.thumb_url.as_deref(),
+    ];
+    for name in candidates.into_iter().flatten() {
+        if let Some(fmt) = image_format_from_mime_or_name("", name) {
+            return Some(fmt);
+        }
+    }
+    None
+}
+
 fn image_format_from_mime_or_name(mime: &str, name: &str) -> Option<ImageFormat> {
     let lower_mime = mime
         .split(';')
@@ -12780,9 +12826,20 @@ fn is_gif_attachment(
     if mime.trim().eq_ignore_ascii_case("image/gif") {
         return true;
     }
-    let clean_url = att.url.split(['?', '#']).next().unwrap_or(&att.url);
-    clean_url.to_ascii_lowercase().ends_with(".gif")
-        || clean_url.to_ascii_lowercase().contains("/gifcache/")
+    let url_and_thumb = [
+        Some(att.url.as_str()),
+        att.thumb_url.as_deref(),
+        att.file_name.as_deref(),
+        meta.map(|m| m.name.as_str()),
+    ];
+    url_and_thumb.into_iter().flatten().any(|raw| {
+        let lower = raw
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(raw)
+            .to_ascii_lowercase();
+        lower.ends_with(".gif") || lower.contains("/gifcache/")
+    })
 }
 
 fn extract_first_gif_frame_as_png(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -13201,16 +13258,46 @@ async fn spawn_image_preview_fetch(
 ) {
     let Ok(_permit) = sem.acquire_owned().await else {
         let _ = tx_c
-            .send(DesktopCoreEvent::ImagePreviewFailed { cache_key })
+            .send(DesktopCoreEvent::ImagePreviewFailed {
+                cache_key,
+                error: "Отменено".into(),
+            })
             .await;
         return;
     };
     let total_start = Instant::now();
     let is_e2ee = meta.is_some() || att.encrypted.unwrap_or(false);
+    let is_sticker = is_sticker_attachment(&att, meta.as_ref());
+    let decode_limits = if is_sticker {
+        RenderImageDecodeLimits::chat_sticker()
+    } else {
+        RenderImageDecodeLimits::chat_media()
+    };
     let is_gif = is_gif_attachment(&att, meta.as_ref(), expected_fmt);
     let (rel_path, use_preview) = normalize_media_preview_target(&att, is_gif, is_e2ee);
     let (full_rel_path, _) = extract_upload_path_and_preview_flag(&att.url);
+    let raw_target_url = att
+        .thumb_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(att.url.as_str())
+        .trim()
+        .to_string();
     let origin = eng.http().active_origin();
+    let active_host = url::Url::parse(&origin)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
+    let is_external_http = !is_e2ee
+        && (raw_target_url.starts_with("https://") || raw_target_url.starts_with("http://"))
+        && url::Url::parse(&raw_target_url).ok().is_none_or(|parsed| {
+            let host_matches = active_host.as_deref().is_some_and(|h| {
+                parsed
+                    .host_str()
+                    .is_some_and(|ph| ph.eq_ignore_ascii_case(h))
+            });
+            !(host_matches && parsed.path().starts_with("/uploads/"))
+        });
     let capped = eng.http().is_route_16k_capped();
     let proxy_set = std::env::var_os("HTTPS_PROXY").is_some()
         || std::env::var_os("https_proxy").is_some()
@@ -13223,78 +13310,88 @@ async fn spawn_image_preview_fetch(
     let mut ttfb_ms: u64 = 0;
     let mut download_ms: u64 = 0;
 
-    // 0. Persistent disk cache check (STRICTLY non-E2EE only — never persist E2EE plaintext!)
-    if !is_e2ee && !rel_path.is_empty() {
-        let dc = disk_cache.clone();
-        let rp = rel_path.clone();
-        if let Ok(Some(cached)) =
-            tokio::task::spawn_blocking(move || dc.get(&rp, use_preview)).await
-            && !cached.is_empty()
-            && detect_image_format_from_bytes(&cached).is_some()
+    if is_external_http {
+        if let Some(bytes) =
+            fetch_public_media_bytes_cached(&eng, &disk_cache, &raw_target_url).await
         {
-            mode = "disk_cache";
-            downloaded_bytes = Some(cached);
-        }
-    }
-
-    // 1. Direct pooled HTTP keep-alive fast-path on uncapped routes (avoids chunking + TLS close tax)
-    if downloaded_bytes.is_none()
-        && !is_e2ee
-        && !rel_path.is_empty()
-        && rel_path.starts_with("/uploads/")
-        && !capped
-        && let Some((bytes, t_ttfb, t_dl)) =
-            try_pooled_direct_upload_get(&eng, &rel_path, use_preview).await
-    {
-        ttfb_ms = t_ttfb;
-        download_ms = t_dl;
-        mode = if use_preview {
-            "direct_keepalive_preview"
-        } else {
-            "direct_keepalive_full"
-        };
-        downloaded_bytes = Some(bytes);
-    }
-
-    // 2. Chunked preview fallback (handles anti-TSPU routes or failed direct request)
-    if downloaded_bytes.is_none() && !is_e2ee && !rel_path.is_empty() {
-        let t_chunk = Instant::now();
-        if let Ok(Ok(media)) = tokio::time::timeout(
-            Duration::from_secs(15),
-            eng.http().download_media(&rel_path, use_preview),
-        )
-        .await
-            && !media.bytes.is_empty()
-            && detect_image_format_from_bytes(&media.bytes).is_some()
-        {
-            download_ms = t_chunk.elapsed().as_millis() as u64;
-            mode = if use_preview {
-                "chunk_preview"
-            } else {
-                "chunk_full"
-            };
-            downloaded_bytes = Some(media.bytes);
-        }
-    }
-
-    // 3. Full attachment / E2EE decryption fallback
-    if downloaded_bytes.is_none() {
-        let t_full = Instant::now();
-        if let Ok(Ok(dec)) = tokio::time::timeout(
-            Duration::from_secs(25),
-            eng.download_and_decrypt_attachment(&att, meta.as_ref()),
-        )
-        .await
-            && !dec.bytes.is_empty()
-        {
-            download_ms = t_full.elapsed().as_millis() as u64;
+            mode = "external_cached";
             actual_preview_used = false;
-            mode = if is_e2ee {
-                "e2ee_full"
+            downloaded_bytes = Some(bytes);
+        }
+    } else {
+        // 0. Persistent disk cache check (STRICTLY non-E2EE only — never persist E2EE plaintext!)
+        if !is_e2ee && !rel_path.is_empty() {
+            let dc = disk_cache.clone();
+            let rp = rel_path.clone();
+            if let Ok(Some(cached)) =
+                tokio::task::spawn_blocking(move || dc.get(&rp, use_preview)).await
+                && !cached.is_empty()
+                && detect_image_format_from_bytes(&cached).is_some()
+            {
+                mode = "disk_cache";
+                downloaded_bytes = Some(cached);
+            }
+        }
+
+        // 1. Direct pooled HTTP keep-alive fast-path on uncapped routes (avoids chunking + TLS close tax)
+        if downloaded_bytes.is_none()
+            && !is_e2ee
+            && !rel_path.is_empty()
+            && rel_path.starts_with("/uploads/")
+            && !capped
+            && let Some((bytes, t_ttfb, t_dl)) =
+                try_pooled_direct_upload_get(&eng, &rel_path, use_preview).await
+        {
+            ttfb_ms = t_ttfb;
+            download_ms = t_dl;
+            mode = if use_preview {
+                "direct_keepalive_preview"
             } else {
-                "full_fallback"
+                "direct_keepalive_full"
             };
-            downloaded_bytes = Some(dec.bytes);
+            downloaded_bytes = Some(bytes);
+        }
+
+        // 2. Chunked preview fallback (handles anti-TSPU routes or failed direct request)
+        if downloaded_bytes.is_none() && !is_e2ee && !rel_path.is_empty() {
+            let t_chunk = Instant::now();
+            if let Ok(Ok(media)) = tokio::time::timeout(
+                Duration::from_secs(15),
+                eng.http().download_media(&rel_path, use_preview),
+            )
+            .await
+                && !media.bytes.is_empty()
+                && detect_image_format_from_bytes(&media.bytes).is_some()
+            {
+                download_ms = t_chunk.elapsed().as_millis() as u64;
+                mode = if use_preview {
+                    "chunk_preview"
+                } else {
+                    "chunk_full"
+                };
+                downloaded_bytes = Some(media.bytes);
+            }
+        }
+
+        // 3. Full attachment / E2EE decryption fallback
+        if downloaded_bytes.is_none() {
+            let t_full = Instant::now();
+            if let Ok(Ok(dec)) = tokio::time::timeout(
+                Duration::from_secs(25),
+                eng.download_and_decrypt_attachment(&att, meta.as_ref()),
+            )
+            .await
+                && !dec.bytes.is_empty()
+            {
+                download_ms = t_full.elapsed().as_millis() as u64;
+                actual_preview_used = false;
+                mode = if is_e2ee {
+                    "e2ee_full"
+                } else {
+                    "full_fallback"
+                };
+                downloaded_bytes = Some(dec.bytes);
+            }
         }
     }
 
@@ -13314,20 +13411,23 @@ async fn spawn_image_preview_fetch(
             "media preview failed"
         );
         let _ = tx_c
-            .send(DesktopCoreEvent::ImagePreviewFailed { cache_key })
+            .send(DesktopCoreEvent::ImagePreviewFailed {
+                cache_key,
+                error: "Не удалось скачать вложение (ошибка сети или таймаут)".into(),
+            })
             .await;
         return;
     };
 
-    let bytes_len = raw_bytes.len();
-    if !is_e2ee && mode != "disk_cache" {
+    let mut bytes_len = raw_bytes.len();
+    if !is_e2ee && !is_external_http && mode != "disk_cache" {
         let cache_key_path = if mode == "full_fallback" {
             full_rel_path.clone()
         } else {
             rel_path.clone()
         };
         if !cache_key_path.is_empty() {
-            let dc = disk_cache;
+            let dc = disk_cache.clone();
             let bytes_copy = raw_bytes.clone();
             tokio::task::spawn_blocking(move || {
                 dc.put(&cache_key_path, actual_preview_used, &bytes_copy);
@@ -13336,64 +13436,84 @@ async fn spawn_image_preview_fetch(
     }
 
     let decode_start = Instant::now();
-    let resolved_fmt = detect_image_format_from_bytes(&raw_bytes).unwrap_or(expected_fmt);
-    let decode_res = if resolved_fmt == ImageFormat::Gif && raw_bytes.len() > 5 * 1024 * 1024 {
-        tokio::task::spawn_blocking(move || {
-            let (fmt, bytes) = extract_first_gif_frame_as_png(&raw_bytes)
-                .map(|png| (ImageFormat::Png, png))
-                .unwrap_or((ImageFormat::Gif, raw_bytes));
-            Some(Image::from_bytes(fmt, bytes))
+    let mut decode_res =
+        tokio::task::spawn_blocking(move || decode_bounded_render_image(&raw_bytes, decode_limits))
+            .await
+            .map_err(|e| format!("Ошибка потока декодирования: {e}"))
+            .and_then(|r| r);
+
+    // If a ?preview=1 GIF response collapsed to 1 frame (or failed), fetch & decode the original GIF
+    let need_full_gif_rescue = is_gif
+        && actual_preview_used
+        && !is_e2ee
+        && !is_external_http
+        && !full_rel_path.is_empty()
+        && decode_res.as_ref().is_ok_and(|img| img.frame_count() <= 1);
+    if (need_full_gif_rescue
+        || (is_gif && actual_preview_used && !is_e2ee && !is_external_http && decode_res.is_err()))
+        && let Some(full_bytes) =
+            fetch_public_media_bytes_cached(&eng, &disk_cache, &full_rel_path).await
+    {
+        let full_len = full_bytes.len();
+        if let Ok(Ok(full_render)) = tokio::task::spawn_blocking(move || {
+            decode_bounded_render_image(&full_bytes, decode_limits)
         })
         .await
-        .ok()
-        .flatten()
-    } else if resolved_fmt == ImageFormat::Gif {
-        tokio::task::spawn_blocking(move || {
-            if image::codecs::gif::GifDecoder::new(Cursor::new(&raw_bytes)).is_ok() {
-                Some(Image::from_bytes(ImageFormat::Gif, raw_bytes))
-            } else {
-                extract_first_gif_frame_as_png(&raw_bytes)
-                    .map(|png| Image::from_bytes(ImageFormat::Png, png))
-            }
-        })
-        .await
-        .ok()
-        .flatten()
-    } else {
-        Some(Image::from_bytes(resolved_fmt, raw_bytes))
-    };
+            && (full_render.frame_count() > 1 || decode_res.is_err())
+        {
+            bytes_len = full_len;
+            mode = "gif_full_rescue";
+            actual_preview_used = false;
+            decode_res = Ok(full_render);
+        }
+    }
     let decode_ms = decode_start.elapsed().as_millis() as u64;
 
-    tracing::info!(
-        target: "astra_desktop::gif_perf",
-        url_path = %rel_path,
-        mode = mode,
-        preview = actual_preview_used,
-        is_gif = is_gif,
-        is_e2ee = is_e2ee,
-        bytes = bytes_len,
-        ttfb_ms = ttfb_ms,
-        download_ms = download_ms,
-        decode_ms = decode_ms,
-        total_ms = total_start.elapsed().as_millis() as u64,
-        origin = %origin,
-        capped = capped,
-        proxy_set = proxy_set,
-        "media preview loaded"
-    );
-
     match decode_res {
-        Some(img_asset) => {
+        Ok(render_img) => {
+            let frames = render_img.frame_count();
+            tracing::info!(
+                target: "astra_desktop::gif_perf",
+                url_path = %rel_path,
+                mode = mode,
+                preview = actual_preview_used,
+                is_gif = is_gif,
+                is_e2ee = is_e2ee,
+                frames = frames,
+                bytes = bytes_len,
+                ttfb_ms = ttfb_ms,
+                download_ms = download_ms,
+                decode_ms = decode_ms,
+                total_ms = total_start.elapsed().as_millis() as u64,
+                origin = %origin,
+                capped = capped,
+                proxy_set = proxy_set,
+                "media preview loaded"
+            );
             let _ = tx_c
                 .send(DesktopCoreEvent::ImagePreviewReady {
                     cache_key,
-                    image: Arc::new(img_asset),
+                    image: render_img,
                 })
                 .await;
         }
-        None => {
+        Err(err) => {
+            tracing::warn!(
+                target: "astra_desktop::gif_perf",
+                url_path = %rel_path,
+                mode = mode,
+                preview = actual_preview_used,
+                is_gif = is_gif,
+                is_e2ee = is_e2ee,
+                bytes = bytes_len,
+                error = %err,
+                "media decode failed"
+            );
             let _ = tx_c
-                .send(DesktopCoreEvent::ImagePreviewFailed { cache_key })
+                .send(DesktopCoreEvent::ImagePreviewFailed {
+                    cache_key,
+                    error: err,
+                })
                 .await;
         }
     }
@@ -13991,6 +14111,29 @@ mod tests {
             None
         ));
         assert!(!is_sticker_filename_caption("классный стикер!", &stk, None));
+
+        let no_ext_gif = NexusAttachment {
+            url: "/uploads/gifcache/abc123_clip".into(),
+            thumb_url: Some("/uploads/gifcache/abc123_clip?preview=1".into()),
+            file_name: Some("reaction".into()),
+            file_type: None,
+            ..Default::default()
+        };
+        let detected = detect_attachment_image_format(&no_ext_gif, None);
+        assert_eq!(detected, Some(ImageFormat::Gif));
+        assert!(is_gif_attachment(&no_ext_gif, None, ImageFormat::Webp));
+
+        let url_ext_gif = NexusAttachment {
+            url: "https://media.example.com/funny/cat.gif".into(),
+            file_name: Some("clip".into()),
+            file_type: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_attachment_image_format(&url_ext_gif, None),
+            Some(ImageFormat::Gif)
+        );
+        assert!(is_gif_attachment(&url_ext_gif, None, ImageFormat::Png));
     }
 
     #[test]

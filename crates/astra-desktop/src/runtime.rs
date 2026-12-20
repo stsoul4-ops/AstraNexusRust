@@ -63,10 +63,11 @@ pub enum DesktopCoreEvent {
     AttachmentUploadFinished(Result<(), String>),
     ImagePreviewReady {
         cache_key: String,
-        image: Arc<Image>,
+        image: Arc<RenderImage>,
     },
     ImagePreviewFailed {
         cache_key: String,
+        error: String,
     },
     AvatarImageReady {
         url: String,
