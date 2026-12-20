@@ -1067,7 +1067,8 @@ impl LocalStore {
 
     /// Logout hygiene: removes user messages, FTS index, outbox, drafts, transient receipts, and session metadata.
     /// Keeps `e2ee_peer_pins` (scoped by `my_user_id`), `account_read_cursors` (scoped by `account_user_id`),
-    /// and migration marker flags in sync, and truncates the WAL file so deleted plaintext messages do not linger on disk.
+    /// migration marker flags, and global non-account UI/audio preferences (`desktop.appearance.v1`, `desktop.voice_dsp.v1`),
+    /// and truncates the WAL file so deleted plaintext messages do not linger on disk.
     pub fn wipe_sensitive_session_data(&self) -> CoreResult<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -1079,7 +1080,9 @@ impl LocalStore {
              DELETE FROM read_receipts;
              DELETE FROM channels;
              DELETE FROM users;
-             DELETE FROM schema_meta WHERE key NOT LIKE 'migrated_%_tofu_pins_%';",
+             DELETE FROM schema_meta
+              WHERE key NOT LIKE 'migrated_%_tofu_pins_%'
+                AND key NOT IN ('desktop.appearance.v1', 'desktop.voice_dsp.v1');",
         )?;
         tx.commit()?;
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -1390,5 +1393,82 @@ mod tests {
             store.list_account_read_cursors("usr_b").unwrap()["general"].last_read_at,
             9000
         );
+    }
+
+    #[test]
+    fn wipe_sensitive_session_data_preserves_global_desktop_prefs_and_clears_account_meta() {
+        let store = LocalStore::open_in_memory().expect("open memory db");
+
+        store
+            .set_meta("desktop.appearance.v1", r#"{"amoledBlack":true}"#)
+            .unwrap();
+        store
+            .set_meta("desktop.voice_dsp.v1", r#"{"pttMode":true}"#)
+            .unwrap();
+        store.set_meta("migrated_v1_tofu_pins_u1", "1").unwrap();
+
+        store
+            .set_meta("desktop.profile_draft.v1", r#"{"displayName":"Draft"}"#)
+            .unwrap();
+        store
+            .set_meta("desktop.feedback_local.v1", r#"[{"id":"fb1"}]"#)
+            .unwrap();
+        store
+            .set_meta("desktop.custom_banners.v1", r#"{"u1":"b.png"}"#)
+            .unwrap();
+        store
+            .set_meta("desktop.recent_emojis.v1", r#"["😀"]"#)
+            .unwrap();
+        store
+            .set_meta("current_user_json", r#"{"id":"u1"}"#)
+            .unwrap();
+        store
+            .set_meta("active_origin", "https://example.invalid")
+            .unwrap();
+
+        store.wipe_sensitive_session_data().unwrap();
+
+        assert_eq!(
+            store.get_meta("desktop.appearance.v1").unwrap().as_deref(),
+            Some(r#"{"amoledBlack":true}"#)
+        );
+        assert_eq!(
+            store.get_meta("desktop.voice_dsp.v1").unwrap().as_deref(),
+            Some(r#"{"pttMode":true}"#)
+        );
+        assert_eq!(
+            store
+                .get_meta("migrated_v1_tofu_pins_u1")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        assert!(
+            store
+                .get_meta("desktop.profile_draft.v1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_meta("desktop.feedback_local.v1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_meta("desktop.custom_banners.v1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_meta("desktop.recent_emojis.v1")
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.get_meta("current_user_json").unwrap().is_none());
+        assert!(store.get_meta("active_origin").unwrap().is_none());
     }
 }

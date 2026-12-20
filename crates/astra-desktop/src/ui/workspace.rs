@@ -82,9 +82,10 @@ use crate::ui::prefs::{
     AppearancePrefs, CUSTOM_BANNER_HINT, ChatCanvasMode, DesktopPrefsStore, FeedbackStatus,
     KEY_APPEARANCE, KEY_FEEDBACK_LOCAL, KEY_PROFILE_DRAFT, KEY_RECENT_EMOJIS, KEY_VOICE_DSP,
     LocalFeedbackTicket, LocalProfileOverrides, MAX_CUSTOM_BANNER_BYTES, RenderImageDecodeLimits,
-    VoiceDspPrefs, decode_banner_render_image, decode_bounded_render_image, edit_text_on_key_down,
-    is_ctrl_shortcut, load_local_banner_bytes, load_local_banner_map, normalize_ptt_hotkey_label,
-    remove_local_banner_file, save_local_banner_file, save_local_banner_map, unix_ms_to_utc_ymdhms,
+    VoiceDspPrefs, clear_all_local_banners, decode_banner_render_image,
+    decode_bounded_render_image, edit_text_on_key_down, is_ctrl_shortcut, load_local_banner_bytes,
+    load_local_banner_map, normalize_ptt_hotkey_label, remove_local_banner_file,
+    save_local_banner_file, save_local_banner_map, unix_ms_to_utc_ymdhms,
     validate_custom_banner_bytes,
 };
 use crate::ui::profile_modal::{ProfileModalState, render_profile_modal};
@@ -666,6 +667,43 @@ fn should_timeout_ringing_call(
     !is_preview && has_ringing_call && elapsed_secs.is_some_and(|s| s >= CALL_RING_TIMEOUT_SECS)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DmSafetyCacheKey {
+    channel_id: String,
+    peer_user_id: String,
+    peer_display_name: String,
+    peer_public_key: String,
+}
+
+#[derive(Default)]
+pub(crate) struct DmSafetyInfoCache {
+    cached: Option<(DmSafetyCacheKey, Option<DmSafetyInfo>)>,
+}
+
+impl DmSafetyInfoCache {
+    pub(crate) fn get_or_compute<F>(
+        &mut self,
+        key: DmSafetyCacheKey,
+        compute: F,
+    ) -> Option<DmSafetyInfo>
+    where
+        F: FnOnce() -> Option<DmSafetyInfo>,
+    {
+        if let Some((ref cached_key, ref cached_val)) = self.cached
+            && cached_key == &key
+        {
+            return cached_val.clone();
+        }
+        let val = compute();
+        self.cached = Some((key, val.clone()));
+        val
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.cached = None;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NavSection {
     Server,
@@ -773,6 +811,7 @@ pub(crate) struct LiveWorkspaceState {
     pub(crate) highlighted_message_id: Option<String>,
     pub(crate) highlighted_message_started_at: Option<Instant>,
     pub(crate) safety_modal: Option<DmSafetyInfo>,
+    pub(crate) dm_safety_cache: DmSafetyInfoCache,
     // --- Stage 5 Voice Messages & Video Notes ---
     pub(crate) media_notes: MediaNotesUiState,
     // --- Stage 6 Liquid Glass cursor parallax throttling ---
@@ -907,6 +946,7 @@ impl LiveWorkspaceState {
             highlighted_message_id: None,
             highlighted_message_started_at: None,
             safety_modal: None,
+            dm_safety_cache: DmSafetyInfoCache::default(),
             media_notes: MediaNotesUiState::default(),
             last_parallax_mouse: None,
             composer_blink_active: false,
@@ -1046,6 +1086,7 @@ pub struct AstraWorkspaceView {
     pub(crate) voice: Arc<dyn VoiceEngine>,
     rt_handle: tokio::runtime::Handle,
     shutdown_signaled: bool,
+    logout_in_flight: bool,
     pub(crate) probe_in_flight: bool,
     pub(crate) active_origin: String,
     pub(crate) route_16k_capped: bool,
@@ -1293,6 +1334,7 @@ impl AstraWorkspaceView {
             voice,
             rt_handle,
             shutdown_signaled: false,
+            logout_in_flight: false,
             probe_in_flight: true,
             active_origin: default_origin.to_string(),
             route_16k_capped: false,
@@ -1527,6 +1569,7 @@ impl AstraWorkspaceView {
             ws.last_realtime_transport = ws.snapshot.realtime_transport.clone();
         }
         let current_user_banner_seed = ws.snapshot.current_user.clone();
+        self.logout_in_flight = false;
         self.screen = AppScreen::Workspace(Box::new(ws));
         if offline_cached {
             self.set_status_banner_with_level(
@@ -1826,21 +1869,46 @@ impl AstraWorkspaceView {
                 }
             }
             DesktopCoreEvent::SessionRevoked(reason) => {
+                self.logout_in_flight = false;
+                self.platform.set_tray_unread_count(0);
+                let _ = self.platform.set_push_to_talk_hotkey(None);
+                let disk_cache = if let AppScreen::Workspace(ref ws) = self.screen {
+                    ws.disk_cache.clone()
+                } else {
+                    Arc::new(DiskMediaCache::new(
+                        self.platform.app_data_dir().join("media_cache"),
+                    ))
+                };
+                let banners_dir = self.platform.app_data_dir().join("banners");
                 self.clear_workspace_gpu_assets(cx);
                 let cleanup = extract_shutdown_call_state(&mut self.screen);
                 let voice = self.voice.clone();
                 cx.global::<TokioBridge>().spawn(async move {
-                    let _ = voice.leave_room().await;
-                    if let Some(c) = cleanup {
-                        c.engine
-                            .shutdown_voice_and_calls(
-                                c.active_room,
-                                c.dm_peer,
-                                c.outgoing,
-                                c.incoming,
-                            )
-                            .await;
-                    }
+                    let _ = tokio::time::timeout(Duration::from_millis(1_500), async move {
+                        let ((), ()) = tokio::join!(
+                            async move {
+                                let _ = voice.leave_room().await;
+                            },
+                            async move {
+                                if let Some(c) = cleanup {
+                                    c.engine
+                                        .shutdown_voice_and_calls(
+                                            c.active_room,
+                                            c.dm_peer,
+                                            c.outgoing,
+                                            c.incoming,
+                                        )
+                                        .await;
+                                }
+                            }
+                        );
+                    })
+                    .await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        disk_cache.clear_all();
+                        clear_all_local_banners(&banners_dir);
+                    })
+                    .await;
                 });
                 self.auth.wipe_local_session_keep_e2ee_key();
                 self.screen = AppScreen::Login(Box::new(LoginScreenState {
@@ -3426,6 +3494,9 @@ impl AstraWorkspaceView {
                 }
             },
             DesktopCoreEvent::LoggedOut => {
+                self.logout_in_flight = false;
+                self.platform.set_tray_unread_count(0);
+                let _ = self.platform.set_push_to_talk_hotkey(None);
                 self.clear_workspace_gpu_assets(cx);
                 self.screen = AppScreen::Login(Box::new(LoginScreenState {
                     info_message: Some("Вы вышли из аккаунта".into()),
@@ -3610,6 +3681,8 @@ impl AstraWorkspaceView {
             ws.avatars_loading.clear();
             ws.avatars_failed.clear();
             ws.clear_all_banner_images(cx);
+            ws.local_banner_files.clear();
+            ws.dm_safety_cache.invalidate();
             ws.media_picker.drop_all_previews(cx);
             ws.voice_ui.clear_all_video_frames(cx);
             ws.media_notes.clear_gpu_and_streams(cx);
@@ -3617,19 +3690,53 @@ impl AstraWorkspaceView {
     }
 
     pub(crate) fn trigger_logout(&mut self, cx: &mut Context<Self>) {
+        if self.logout_in_flight {
+            return;
+        }
+        self.logout_in_flight = true;
+        self.platform.set_tray_unread_count(0);
+        let _ = self.platform.set_push_to_talk_hotkey(None);
+        let disk_cache = if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.settings_modal.open = false;
+            ws.disk_cache.clone()
+        } else {
+            Arc::new(DiskMediaCache::new(
+                self.platform.app_data_dir().join("media_cache"),
+            ))
+        };
+        let banners_dir = self.platform.app_data_dir().join("banners");
         self.clear_workspace_gpu_assets(cx);
         let cleanup = extract_shutdown_call_state(&mut self.screen);
         let auth = self.auth.clone();
         let voice = self.voice.clone();
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
-            let _ = voice.leave_room().await;
-            if let Some(c) = cleanup {
-                c.engine
-                    .shutdown_voice_and_calls(c.active_room, c.dm_peer, c.outgoing, c.incoming)
-                    .await;
-            }
+            let _ = tokio::time::timeout(Duration::from_millis(1_500), async move {
+                let ((), ()) = tokio::join!(
+                    async move {
+                        let _ = voice.leave_room().await;
+                    },
+                    async move {
+                        if let Some(c) = cleanup {
+                            c.engine
+                                .shutdown_voice_and_calls(
+                                    c.active_room,
+                                    c.dm_peer,
+                                    c.outgoing,
+                                    c.incoming,
+                                )
+                                .await;
+                        }
+                    }
+                );
+            })
+            .await;
             let _ = auth.logout().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                disk_cache.clear_all();
+                clear_all_local_banners(&banners_dir);
+            })
+            .await;
             let _ = tx.send(DesktopCoreEvent::LoggedOut).await;
         });
         cx.notify();
@@ -4686,6 +4793,7 @@ impl AstraWorkspaceView {
         let Some(ch_id) = ws.snapshot.active_channel_id.clone() else {
             return;
         };
+        ws.dm_safety_cache.invalidate();
         ws.safety_modal = ws.engine.inspect_dm_safety_info(&ch_id);
         cx.notify();
     }
@@ -4700,6 +4808,7 @@ impl AstraWorkspaceView {
         match ws.engine.verify_dm_peer_key(&ch_id) {
             Ok(updated) => {
                 let peer_name = updated.peer_display_name.clone();
+                ws.dm_safety_cache.invalidate();
                 ws.safety_modal = Some(updated);
                 self.set_status_banner_with_level(
                     format!("✓ E2EE-ключ {peer_name} подтверждён в локальном хранилище"),
@@ -9447,7 +9556,25 @@ impl AstraWorkspaceView {
             .and_then(|u| u.e2ee_public_key.as_deref())
             .is_some_and(|k| !k.trim().is_empty());
         let dm_safety_badge = if is_dm_active && dm_peer_has_e2ee {
-            ws.engine.inspect_dm_safety_info(&active_id)
+            let key = DmSafetyCacheKey {
+                channel_id: canonicalize_channel_id(&active_id),
+                peer_user_id: dm_peer_user
+                    .as_ref()
+                    .map(|u| u.id.clone())
+                    .unwrap_or_default(),
+                peer_display_name: dm_peer_user
+                    .as_ref()
+                    .map(|u| u.effective_display_name().to_string())
+                    .unwrap_or_default(),
+                peer_public_key: dm_peer_user
+                    .as_ref()
+                    .and_then(|u| u.e2ee_public_key.as_deref())
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
+            };
+            let eng = &ws.engine;
+            ws.dm_safety_cache
+                .get_or_compute(key, || eng.inspect_dm_safety_info(&active_id))
         } else {
             None
         };
@@ -17559,5 +17686,70 @@ mod tests {
         assert!(big_err.contains("слишком большой"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dm_safety_info_cache_reuses_entry_and_invalidates_on_channel_key_or_explicit_clear() {
+        let mut cache = DmSafetyInfoCache::default();
+        let mut calls = 0usize;
+        let sample = |ch: &str, pub_k: &str, verified: bool| DmSafetyInfo {
+            channel_id: ch.to_string(),
+            peer_user_id: "usr_bob".to_string(),
+            peer_display_name: "Bob".to_string(),
+            peer_public_key: pub_k.to_string(),
+            my_public_key: "MY_PUB".to_string(),
+            fingerprint: astra_core::crypto::compute_safety_fingerprint(
+                "usr_a", "MY_PUB", "usr_bob", pub_k,
+            ),
+            pin_status: astra_core::store::PeerKeyPinStatus {
+                key_changed: false,
+                verified,
+                previous_key: None,
+            },
+        };
+
+        let k1 = DmSafetyCacheKey {
+            channel_id: "dm:usr_a_usr_bob".into(),
+            peer_user_id: "usr_bob".into(),
+            peer_display_name: "Bob".into(),
+            peer_public_key: "PUB_1".into(),
+        };
+        let first = cache.get_or_compute(k1.clone(), || {
+            calls += 1;
+            Some(sample("dm:usr_a_usr_bob", "PUB_1", false))
+        });
+        assert_eq!(calls, 1);
+        assert!(!first.unwrap().pin_status.verified);
+
+        // Same key across repeated frames reuses cached value without calling compute closure.
+        let second = cache.get_or_compute(k1.clone(), || {
+            calls += 1;
+            Some(sample("dm:usr_a_usr_bob", "PUB_1", true))
+        });
+        assert_eq!(calls, 1);
+        assert!(!second.unwrap().pin_status.verified);
+
+        // Explicit invalidate forces recompute on next frame (e.g. after key verification).
+        cache.invalidate();
+        let third = cache.get_or_compute(k1, || {
+            calls += 1;
+            Some(sample("dm:usr_a_usr_bob", "PUB_1", true))
+        });
+        assert_eq!(calls, 2);
+        assert!(third.unwrap().pin_status.verified);
+
+        // Peer key rotation invalidates automatically even in the same DM channel.
+        let k2 = DmSafetyCacheKey {
+            channel_id: "dm:usr_a_usr_bob".into(),
+            peer_user_id: "usr_bob".into(),
+            peer_display_name: "Bob".into(),
+            peer_public_key: "PUB_2".into(),
+        };
+        let fourth = cache.get_or_compute(k2, || {
+            calls += 1;
+            Some(sample("dm:usr_a_usr_bob", "PUB_2", false))
+        });
+        assert_eq!(calls, 3);
+        assert_eq!(fourth.unwrap().peer_public_key, "PUB_2");
     }
 }

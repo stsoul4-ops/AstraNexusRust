@@ -103,6 +103,28 @@ impl DiskMediaCache {
         Self::prune_dir_locked(&self.root_dir, self.max_bytes, self.max_files);
     }
 
+    /// Logout hygiene: deletes all cached `.bin` and `.tmp` media files on disk so accounts on the
+    /// same machine do not retain another account's cached attachments/avatars/GIFs.
+    pub fn clear_all(&self) {
+        let _guard = self.io_lock.lock();
+        let Ok(entries) = fs::read_dir(&self.root_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if ext == "bin" || ext == "tmp" {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
     fn prune_dir_locked(root_dir: &Path, max_bytes: u64, max_files: usize) {
         let Ok(entries) = fs::read_dir(root_dir) else {
             return;
@@ -227,6 +249,29 @@ mod tests {
         );
         // On filesystems with sub-second mtime resolution, touching `a` keeps `a` over `b`.
         assert!(a_present || !b_present);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_all_removes_bin_and_tmp_files() {
+        let missing_dir = temp_cache_dir("clear_missing");
+        let missing_cache = DiskMediaCache::new(missing_dir);
+        missing_cache.clear_all();
+
+        let dir = temp_cache_dir("clear_all");
+        let cache = DiskMediaCache::with_limits(dir.clone(), 1024 * 1024, 32);
+        cache.put("/uploads/gif1.gif", true, b"gif_preview_bytes");
+        cache.put("/uploads/gif2.gif", false, b"gif_full_bytes");
+        fs::write(dir.join("stale.tmp"), b"partial").unwrap();
+        fs::write(dir.join("keep.txt"), b"unrelated").unwrap();
+
+        cache.clear_all();
+
+        assert!(cache.get("/uploads/gif1.gif", true).is_none());
+        assert!(cache.get("/uploads/gif2.gif", false).is_none());
+        assert!(!dir.join("stale.tmp").exists());
+        assert!(dir.join("keep.txt").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -26,6 +26,8 @@ pub const META_KEY_ROUTE_16K_CAPPED: &str = "route_16k_capped";
 pub const META_KEY_LAST_SYNC_MS: &str = "last_sync_ms";
 pub const META_KEY_SERVER_NAME: &str = "server_name";
 
+const LOGOUT_NETWORK_TIMEOUT: Duration = Duration::from_millis(2_500);
+
 pub fn e2ee_private_key_secret_name(user_id: &str) -> String {
     format!("astra_e2ee_priv_{}", user_id.trim())
 }
@@ -713,10 +715,23 @@ impl AuthManager {
         }
     }
 
-    /// Signs out on the server, deletes `astra_session_token` from OS `SecretStore`
-    /// (preserving `astra_e2ee_priv_<uid>` so E2EE history survives re-login), and wipes SQLite cache.
+    /// Signs out on the server (bounded by [`LOGOUT_NETWORK_TIMEOUT`] so offline logout never hangs),
+    /// deletes `astra_session_token` from OS `SecretStore` (preserving `astra_e2ee_priv_<uid>` so
+    /// E2EE history survives re-login), and wipes account-specific SQLite cache while keeping global prefs.
     pub async fn logout(&self) -> CoreResult<()> {
-        let _ = self.http.logout().await;
+        self.logout_with_timeout(LOGOUT_NETWORK_TIMEOUT).await
+    }
+
+    pub async fn logout_with_timeout(&self, timeout: Duration) -> CoreResult<()> {
+        if tokio::time::timeout(timeout, self.http.logout())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "Logout HTTP request timed out; wiping local session immediately"
+            );
+        }
         self.wipe_local_session_keep_e2ee_key();
         Ok(())
     }
@@ -1948,5 +1963,59 @@ mod tests {
             secrets.get_secret(SECRET_KEY_AUTH_TOKEN).as_deref(),
             Some(b"tok_reg_ok".as_slice())
         );
+    }
+
+    #[tokio::test]
+    async fn logout_times_out_promptly_when_server_stalls_and_still_wipes_local_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_stalled".to_string()));
+
+        let store = LocalStore::open_in_memory().unwrap();
+        store
+            .set_meta(META_KEY_CURRENT_USER_JSON, r#"{"id":"usr_1"}"#)
+            .unwrap();
+        store
+            .set_meta("desktop.appearance.v1", r#"{"amoledBlack":true}"#)
+            .unwrap();
+
+        let secrets = Arc::new(MemorySecretStore::default());
+        secrets
+            .set_secret(SECRET_KEY_AUTH_TOKEN, b"tok_stalled")
+            .unwrap();
+
+        let auth = AuthManager::new(http.clone(), store.clone(), secrets.clone());
+        let started = std::time::Instant::now();
+        auth.logout_with_timeout(Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "offline/stalled logout must return promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(http.bearer_token().is_none());
+        assert_eq!(secrets.get_secret(SECRET_KEY_AUTH_TOKEN), None);
+        assert!(
+            store
+                .get_meta(META_KEY_CURRENT_USER_JSON)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.get_meta("desktop.appearance.v1").unwrap().as_deref(),
+            Some(r#"{"amoledBlack":true}"#)
+        );
+
+        server.abort();
     }
 }

@@ -1451,6 +1451,23 @@ pub fn remove_local_banner_file(banners_dir: &Path, file_name: &str) {
     let _ = fs::remove_file(banners_dir.join(trimmed));
 }
 
+/// Logout hygiene: deletes all cached local banner images on disk so accounts on the same machine
+/// do not retain another user's custom banner file.
+pub fn clear_all_local_banners(banners_dir: &Path) {
+    let Ok(entries) = fs::read_dir(banners_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 pub fn load_local_banner_bytes(
     banners_dir: &Path,
     file_name: &str,
@@ -2362,5 +2379,40 @@ mod tests {
             "v",
             'м'
         ));
+    }
+
+    #[test]
+    fn clear_all_local_banners_removes_banner_files() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let missing_dir = std::env::temp_dir().join(format!(
+            "astra_banners_missing_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        clear_all_local_banners(&missing_dir);
+
+        let dir = std::env::temp_dir().join(format!(
+            "astra_banners_clear_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let img = image::RgbaImage::from_pixel(8, 4, image::Rgba([10, 20, 30, 255]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let saved = save_local_banner_file(&dir, "usr_1", BannerImageFormat::Png, &png_bytes)
+            .expect("save banner");
+        fs::write(dir.join("banner_usr_2.png.tmp"), b"partial").unwrap();
+
+        clear_all_local_banners(&dir);
+
+        assert!(!dir.join(&saved).exists());
+        assert!(!dir.join("banner_usr_2.png.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
