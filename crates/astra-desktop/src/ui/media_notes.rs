@@ -16,7 +16,7 @@ use crate::rtc::voice_notes::{
     video_note_progress_fraction,
 };
 use crate::ui::theme::AstraTheme;
-use crate::ui::workspace::AstraWorkspaceView;
+use crate::ui::workspace::{AppScreen, AstraWorkspaceView};
 
 pub const MAX_CACHED_VOICE_NOTES: usize = 30;
 pub const MAX_CACHED_VIDEO_NOTES: usize = 12;
@@ -58,10 +58,12 @@ pub struct MediaNotesUiState {
     pub voice_recorder: Option<VoiceNoteRecorder>,
     pub voice_record_tick_stop: Option<tokio::sync::oneshot::Sender<()>>,
     pub voice_sending: bool,
+    pub voice_view_once: bool,
     pub last_voice_rec_secs: f32,
     pub video_note_modal_open: bool,
     pub video_note_picking: bool,
     pub video_note_sending: bool,
+    pub video_note_view_once: bool,
     pub video_recorder: Option<VideoNoteRecorder>,
     pub video_record_tick_stop: Option<tokio::sync::oneshot::Sender<()>>,
     pub video_note_preview_frame: Option<Arc<RenderImage>>,
@@ -171,6 +173,8 @@ impl MediaNotesUiState {
         }
         self.video_note_initializing = false;
         self.video_note_error = None;
+        self.voice_view_once = false;
+        self.video_note_view_once = false;
         self.set_video_note_preview_frame(None, cx);
         if let Some(tx) = self.playback_tick_stop.take() {
             let _ = tx.send(());
@@ -233,6 +237,7 @@ impl MediaNotesUiState {
                 paused: rec.is_paused(),
                 live_bars: rec.live_bars(),
                 sending: self.voice_sending,
+                view_once: self.voice_view_once,
             })
             .or_else(|| {
                 self.voice_sending.then(|| VoiceRecSnapshot {
@@ -240,6 +245,7 @@ impl MediaNotesUiState {
                     paused: false,
                     live_bars: vec![0.25; VOICE_WAVEFORM_BAR_COUNT],
                     sending: true,
+                    view_once: self.voice_view_once,
                 })
             });
 
@@ -270,6 +276,7 @@ impl MediaNotesUiState {
             video_note_modal_open: self.video_note_modal_open,
             video_note_picking: self.video_note_picking,
             video_note_sending: self.video_note_sending,
+            video_note_view_once: self.video_note_view_once,
             video_note_initializing: self.video_note_initializing,
             video_note_recording,
             video_note_has_camera,
@@ -280,7 +287,7 @@ impl MediaNotesUiState {
     }
 }
 
-fn pick_video_frame_for_time(
+pub(crate) fn pick_video_frame_for_time(
     frames: &[(u32, Arc<RenderImage>)],
     current_sec: f32,
 ) -> Option<Arc<RenderImage>> {
@@ -302,6 +309,7 @@ pub struct VoiceRecSnapshot {
     pub paused: bool,
     pub live_bars: Vec<f32>,
     pub sending: bool,
+    pub view_once: bool,
 }
 
 #[derive(Clone)]
@@ -319,6 +327,7 @@ pub struct MediaNotesRenderSnapshot {
     pub video_note_modal_open: bool,
     pub video_note_picking: bool,
     pub video_note_sending: bool,
+    pub video_note_view_once: bool,
     pub video_note_initializing: bool,
     pub video_note_recording: bool,
     pub video_note_has_camera: bool,
@@ -930,6 +939,46 @@ pub fn render_voice_recording_bar(
         .child(wave)
         .child(
             div()
+                .id("btn-toggle-voice-view-once")
+                .flex_shrink_0()
+                .h(px(32.0))
+                .px_3()
+                .rounded_full()
+                .when(!rec.sending, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let AppScreen::Workspace(ref mut w) = this.screen {
+                                w.media_notes.voice_view_once = !w.media_notes.voice_view_once;
+                                cx.notify();
+                            }
+                        }))
+                })
+                .bg(if rec.view_once {
+                    rgba(0xf9731638)
+                } else {
+                    AstraTheme::pill_idle()
+                })
+                .border_1()
+                .border_color(if rec.view_once {
+                    AstraTheme::accent_view_once()
+                } else {
+                    AstraTheme::divider()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(if rec.view_once {
+                    rgba(0xfed7aaff)
+                } else {
+                    AstraTheme::text_secondary()
+                })
+                .child("🔥 1×"),
+        )
+        .child(
+            div()
                 .id("btn-voice-rec-pause")
                 .flex_shrink_0()
                 .size(px(32.0))
@@ -1249,6 +1298,51 @@ pub fn render_video_note_modal(
                         .child(render_circular_progress_ring(progress, is_recording)),
                 )
                 .child(preview_circle),
+        )
+        .child(
+            div()
+                .id("btn-toggle-video-view-once")
+                .w_full()
+                .h(px(32.0))
+                .px_3()
+                .rounded_full()
+                .when(!snap.video_note_sending, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let AppScreen::Workspace(ref mut w) = this.screen {
+                                w.media_notes.video_note_view_once =
+                                    !w.media_notes.video_note_view_once;
+                                cx.notify();
+                            }
+                        }))
+                })
+                .bg(if snap.video_note_view_once {
+                    rgba(0xf9731638)
+                } else {
+                    AstraTheme::pill_idle()
+                })
+                .border_1()
+                .border_color(if snap.video_note_view_once {
+                    AstraTheme::accent_view_once()
+                } else {
+                    AstraTheme::divider()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(if snap.video_note_view_once {
+                    rgba(0xfed7aaff)
+                } else {
+                    AstraTheme::text_secondary()
+                })
+                .child(if snap.video_note_view_once {
+                    "🔥 Одноразовый кружок (вкл.)"
+                } else {
+                    "🔥 Одноразовый кружок (1×)"
+                }),
         );
 
     if let Some(ref err_msg) = snap.video_note_error {

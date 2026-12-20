@@ -174,6 +174,11 @@ pub enum DesktopCoreEvent {
         error: String,
     },
     VideoNoteFilePicked(Option<Result<(PickedAttachmentFile, Option<u32>), String>>),
+    ViewOnceOpened {
+        generation: u64,
+        message_id: String,
+        res: Result<crate::ui::view_once::ViewOnceRevealedContent, (String, bool)>,
+    },
     // --- Account Profile, Admin Telemetry, Feedback & Security ---
     UserProfileFetched(Result<NexusUser, String>),
     FriendActionFinished(Result<String, String>),

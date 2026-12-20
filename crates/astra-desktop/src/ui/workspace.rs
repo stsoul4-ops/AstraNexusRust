@@ -100,6 +100,12 @@ use crate::ui::settings_modal::{
     update_active_slider_from_x, validate_e2ee_export_passphrases, validate_e2ee_import_inputs,
 };
 use crate::ui::theme::AstraTheme;
+use crate::ui::view_once::{
+    VIEW_ONCE_PLAYBACK_KEY_PREFIX, ViewOnceMediaKind, ViewOnceRevealedContent,
+    ViewOnceRevealedMedia, ViewOnceViewerState, ViewOnceViewerStatus, classify_view_once_card,
+    classify_view_once_media_kind, render_view_once_timeline_card, render_view_once_viewer_modal,
+    should_use_disk_cache_for_attachment,
+};
 use crate::ui::voice::{
     ActiveCallDockProps, CallUiPreviewMode, DmCallOverlayProps, VoiceStageProps, VoiceUiState,
     render_active_call_dock, render_dm_call_overlay, render_voice_stage_view,
@@ -936,7 +942,10 @@ pub(crate) struct LiveWorkspaceState {
     pub(crate) pending_scroll_target: Option<PendingScrollTarget>,
     pub(crate) autoload_rearm_required: bool,
     pub(crate) pending_attachment: Option<PickedAttachmentFile>,
+    pub(crate) pending_view_once: bool,
     pub(crate) uploading_attachment: bool,
+    pub(crate) view_once_viewer: Option<ViewOnceViewerState>,
+    pub(crate) view_once_viewer_gen: u64,
     /// RAM-only cache of decoded/decrypted `RenderImage` previews (NEVER written to disk for E2EE!).
     pub(crate) image_cache: HashMap<String, Arc<RenderImage>>,
     /// FIFO/LRU eviction order paired with `image_cache` (bounded to 48 render images with `cx.drop_image`).
@@ -1080,7 +1089,10 @@ impl LiveWorkspaceState {
             pending_scroll_target: None,
             autoload_rearm_required: false,
             pending_attachment: None,
+            pending_view_once: false,
             uploading_attachment: false,
+            view_once_viewer: None,
+            view_once_viewer_gen: 0,
             image_cache: HashMap::new(),
             image_lru: VecDeque::new(),
             images_loading: HashSet::new(),
@@ -2019,6 +2031,29 @@ impl AstraWorkspaceView {
                     ws.snapshot = ws.engine.snapshot_state();
                     if ws.snapshot.active_channel_id != prev_active_ch {
                         ws.trim_chat_image_cache(24, cx);
+                        ws.pending_view_once = false;
+                        ws.media_notes.voice_view_once = false;
+                        ws.media_notes.video_note_view_once = false;
+                        ws.view_once_viewer_gen = ws.view_once_viewer_gen.wrapping_add(1);
+                        if let Some(viewer) = ws.view_once_viewer.take() {
+                            viewer.drop_gpu_images(cx);
+                        }
+                        if ws
+                            .media_notes
+                            .playback
+                            .active_key()
+                            .is_some_and(|k| k.starts_with(VIEW_ONCE_PLAYBACK_KEY_PREFIX))
+                        {
+                            ws.media_notes.playback.stop();
+                        }
+                        if ws
+                            .media_notes
+                            .active_video_silent
+                            .as_ref()
+                            .is_some_and(|v| v.key.starts_with(VIEW_ONCE_PLAYBACK_KEY_PREFIX))
+                        {
+                            ws.media_notes.active_video_silent = None;
+                        }
                         ws.confirm_delete_message = None;
                         ws.confirm_unencrypted_dm = None;
                         if let Some(ref next_ch) = ws.snapshot.active_channel_id
@@ -2166,6 +2201,7 @@ impl AstraWorkspaceView {
                     );
                     if let AppScreen::Workspace(ref mut ws) = self.screen {
                         ws.pending_attachment = Some(file);
+                        ws.pending_view_once = false;
                     }
                     self.set_status_banner_with_level(attached_msg, ToastLevel::Success, cx);
                 }
@@ -3584,6 +3620,8 @@ impl AstraWorkspaceView {
                                 ws.media_notes.video_note_modal_open = false;
                                 ws.stick_to_bottom = true;
                                 ws.timeline_scroll.scroll_to_bottom();
+                                let video_vo =
+                                    std::mem::take(&mut ws.media_notes.video_note_view_once);
                                 let reply_to = ws.replying_to.take();
                                 let engine = ws.engine.clone();
                                 let tx = cx.global::<TokioBridge>().sender();
@@ -3594,13 +3632,14 @@ impl AstraWorkspaceView {
                                 );
                                 cx.global::<TokioBridge>().spawn(async move {
                                     let res = engine
-                                        .send_attachment_message_with_reply(
+                                        .send_attachment_message_with_options(
                                             &channel_id,
                                             String::new(),
                                             file_name,
                                             "video/mp4".to_string(),
                                             file.bytes,
                                             reply_to,
+                                            video_vo,
                                         )
                                         .await
                                         .map(|_| ())
@@ -3620,6 +3659,13 @@ impl AstraWorkspaceView {
                 if let Some(err) = picked_err {
                     self.set_status_banner_with_level(err, ToastLevel::Error, cx);
                 }
+            }
+            DesktopCoreEvent::ViewOnceOpened {
+                generation,
+                message_id,
+                res,
+            } => {
+                self.handle_view_once_opened_event(generation, message_id, res, cx);
             }
             DesktopCoreEvent::PollCreateFinished(res) => {
                 let mut notice: Option<(String, ToastLevel)> = None;
@@ -4084,6 +4130,10 @@ impl AstraWorkspaceView {
             ws.media_picker.drop_all_previews(cx);
             ws.voice_ui.clear_all_video_frames(cx);
             ws.media_notes.clear_gpu_and_streams(cx);
+            ws.view_once_viewer_gen = ws.view_once_viewer_gen.wrapping_add(1);
+            if let Some(viewer) = ws.view_once_viewer.take() {
+                viewer.drop_gpu_images(cx);
+            }
         }
     }
 
@@ -6867,11 +6917,16 @@ impl AstraWorkspaceView {
                 .map(|u| u.effective_display_name().to_string())
                 .unwrap_or_else(|| "Собеседник".to_string());
             let preview_label = if let Some(ref file) = ws.pending_attachment {
+                let prefix = if ws.pending_view_once {
+                    "🔥 Одноразовый файл"
+                } else {
+                    "📎 Файл"
+                };
                 if draft_trimmed.is_empty() {
-                    format!("📎 Файл: {}", file.file_name)
+                    format!("{prefix}: {}", file.file_name)
                 } else {
                     format!(
-                        "📎 {}: {}",
+                        "{prefix} {}: {}",
                         file.file_name,
                         truncate_snippet(&draft_trimmed, 100)
                     )
@@ -6895,6 +6950,12 @@ impl AstraWorkspaceView {
         ws.timeline_scroll.scroll_to_bottom();
         let caption = ws.composer.take_trimmed().unwrap_or_default();
         let pending_file = ws.pending_attachment.take();
+        let pending_view_once = if pending_file.is_some() {
+            std::mem::take(&mut ws.pending_view_once)
+        } else {
+            ws.pending_view_once = false;
+            false
+        };
         let reply_to = ws.replying_to.take();
 
         if pending_file.is_none() && caption.eq_ignore_ascii_case("/ttt") {
@@ -6911,13 +6972,14 @@ impl AstraWorkspaceView {
             let tx = cx.global::<TokioBridge>().sender();
             cx.global::<TokioBridge>().spawn(async move {
                 let res = engine
-                    .send_attachment_message_with_reply(
+                    .send_attachment_message_with_options(
                         &channel_id,
                         caption,
                         file.file_name,
                         file.mime_type,
                         file.bytes,
                         reply_to,
+                        pending_view_once,
                     )
                     .await
                     .map(|_| ())
@@ -6926,11 +6988,12 @@ impl AstraWorkspaceView {
                     .send(DesktopCoreEvent::AttachmentUploadFinished(res))
                     .await;
             });
-            self.set_status_banner_with_level(
-                format!("Загрузка {file_name} через /api/chat/upload/* (anti-TSPU)..."),
-                ToastLevel::Info,
-                cx,
-            );
+            let toast_msg = if pending_view_once {
+                format!("Загрузка одноразового вложения {file_name} через /api/chat/upload/*...")
+            } else {
+                format!("Загрузка {file_name} через /api/chat/upload/* (anti-TSPU)...")
+            };
+            self.set_status_banner_with_level(toast_msg, ToastLevel::Info, cx);
             cx.notify();
             return;
         }
@@ -6967,6 +7030,7 @@ impl AstraWorkspaceView {
         ws.composer_games_submenu_open = false;
         ws.replying_to = None;
         ws.pending_attachment = None;
+        ws.pending_view_once = false;
         ws.confirm_delete_message = None;
         ws.confirm_unencrypted_dm = None;
         let saved_draft_before_edit = match ws.editing_message.as_ref() {
@@ -8266,6 +8330,7 @@ impl AstraWorkspaceView {
         if let Some(stop_tx) = ws.media_notes.playback_tick_stop.take() {
             let _ = stop_tx.send(());
         }
+        ws.media_notes.voice_view_once = false;
         let preferred_mic = ws.voice_dsp.selected_input_id.as_deref();
         match VoiceNoteRecorder::start(preferred_mic) {
             Ok(recorder) => {
@@ -8322,6 +8387,7 @@ impl AstraWorkspaceView {
             if let Some(rec) = ws.media_notes.voice_recorder.take() {
                 rec.cancel();
             }
+            ws.media_notes.voice_view_once = false;
             self.set_status_banner_with_level(
                 "Запись голосового отменена",
                 ToastLevel::Warning,
@@ -8363,6 +8429,7 @@ impl AstraWorkspaceView {
         };
         ws.media_notes.last_voice_rec_secs = rec.elapsed_secs();
         ws.media_notes.voice_sending = true;
+        let voice_view_once = std::mem::take(&mut ws.media_notes.voice_view_once);
         ws.stick_to_bottom = true;
         ws.timeline_scroll.scroll_to_bottom();
         let reply_to = ws.replying_to.take();
@@ -8377,13 +8444,14 @@ impl AstraWorkspaceView {
                 Ok((wav_bytes, dur_sec)) => {
                     let file_name = format!("voice_{dur_sec}s_{}.wav", unix_now_ms());
                     engine
-                        .send_attachment_message_with_reply(
+                        .send_attachment_message_with_options(
                             &channel_id,
                             String::new(),
                             file_name,
                             "audio/wav".to_string(),
                             wav_bytes,
                             reply_to,
+                            voice_view_once,
                         )
                         .await
                         .map(|_| ())
@@ -8676,6 +8744,7 @@ impl AstraWorkspaceView {
             if let Some(stop_tx) = ws.media_notes.playback_tick_stop.take() {
                 let _ = stop_tx.send(());
             }
+            ws.media_notes.video_note_view_once = false;
             ws.media_notes.video_note_modal_open = true;
         }
         self.start_video_note_camera_preview(cx);
@@ -8738,6 +8807,7 @@ impl AstraWorkspaceView {
         ws.media_notes.last_video_rec_secs = rec.elapsed_secs();
         ws.media_notes.video_note_sending = true;
         ws.media_notes.video_note_error = None;
+        let video_view_once = std::mem::take(&mut ws.media_notes.video_note_view_once);
         ws.stick_to_bottom = true;
         ws.timeline_scroll.scroll_to_bottom();
         let reply_to = ws.replying_to.take();
@@ -8757,13 +8827,14 @@ impl AstraWorkspaceView {
                 Ok((mp4_bytes, dur)) => {
                     let file_name = format!("videonote_{dur}s_{}.mp4", unix_now_ms());
                     engine
-                        .send_attachment_message_with_reply(
+                        .send_attachment_message_with_options(
                             &channel_id,
                             String::new(),
                             file_name,
                             "video/mp4".to_string(),
                             mp4_bytes,
                             reply_to,
+                            video_view_once,
                         )
                         .await
                         .map(|_| ())
@@ -8786,6 +8857,7 @@ impl AstraWorkspaceView {
             ws.media_notes.video_note_initializing = false;
             ws.media_notes.video_note_error = None;
             ws.media_notes.video_note_modal_open = false;
+            ws.media_notes.video_note_view_once = false;
             ws.media_notes.set_video_note_preview_frame(None, cx);
             if let Some(rec) = ws.media_notes.video_recorder.take() {
                 cx.global::<TokioBridge>().spawn(async move {
@@ -8793,6 +8865,335 @@ impl AstraWorkspaceView {
                 });
             }
             cx.notify();
+        }
+    }
+
+    pub(crate) fn open_view_once_message(
+        &mut self,
+        channel_id: String,
+        message_id: String,
+        author_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_media_picker(cx);
+        let (generation, engine) = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            ws.composer_plus_menu_open = false;
+            ws.composer_games_submenu_open = false;
+            ws.view_once_viewer_gen = ws.view_once_viewer_gen.wrapping_add(1);
+            if let Some(prev) = ws.view_once_viewer.take() {
+                prev.drop_gpu_images(cx);
+            }
+            if ws
+                .media_notes
+                .playback
+                .active_key()
+                .is_some_and(|k| k.starts_with(VIEW_ONCE_PLAYBACK_KEY_PREFIX))
+            {
+                ws.media_notes.playback.stop();
+            }
+            if ws
+                .media_notes
+                .active_video_silent
+                .as_ref()
+                .is_some_and(|v| v.key.starts_with(VIEW_ONCE_PLAYBACK_KEY_PREFIX))
+            {
+                ws.media_notes.active_video_silent = None;
+            }
+            let generation = ws.view_once_viewer_gen;
+            ws.view_once_viewer = Some(ViewOnceViewerState {
+                channel_id: channel_id.clone(),
+                message_id: message_id.clone(),
+                author_name,
+                generation,
+                status: ViewOnceViewerStatus::Loading,
+            });
+            (generation, ws.engine.clone())
+        };
+
+        let tx = cx.global::<TokioBridge>().sender();
+        let msg_id_for_spawn = message_id.clone();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = match engine
+                .open_and_consume_view_once(&channel_id, &msg_id_for_spawn)
+                .await
+            {
+                Ok(opened) => {
+                    tokio::task::spawn_blocking(move || decode_view_once_opened_payload(opened))
+                        .await
+                        .map_err(|e| (format!("Ошибка декодирования вложения: {e}"), true))
+                }
+                Err(err) => {
+                    let can_retry = !matches!(
+                        err,
+                        astra_core::error::CoreError::HttpStatus {
+                            status: 403 | 404 | 410,
+                            ..
+                        }
+                    );
+                    let msg = match &err {
+                        astra_core::error::CoreError::Crypto(inner) => inner.clone(),
+                        other => other.api_error_message(),
+                    };
+                    Err((msg, can_retry))
+                }
+            };
+            let _ = tx
+                .send(DesktopCoreEvent::ViewOnceOpened {
+                    generation,
+                    message_id: msg_id_for_spawn,
+                    res,
+                })
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn retry_view_once_viewer(&mut self, cx: &mut Context<Self>) {
+        let target = if let AppScreen::Workspace(ref ws) = self.screen
+            && let Some(ref v) = ws.view_once_viewer
+        {
+            Some((
+                v.channel_id.clone(),
+                v.message_id.clone(),
+                v.author_name.clone(),
+            ))
+        } else {
+            None
+        };
+        if let Some((channel_id, message_id, author_name)) = target {
+            self.open_view_once_message(channel_id, message_id, author_name, cx);
+        }
+    }
+
+    pub(crate) fn close_view_once_viewer(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        ws.view_once_viewer_gen = ws.view_once_viewer_gen.wrapping_add(1);
+        if let Some(viewer) = ws.view_once_viewer.take() {
+            viewer.drop_gpu_images(cx);
+        }
+        if ws
+            .media_notes
+            .playback
+            .active_key()
+            .is_some_and(|k| k.starts_with(VIEW_ONCE_PLAYBACK_KEY_PREFIX))
+        {
+            ws.media_notes.playback.stop();
+        }
+        if ws
+            .media_notes
+            .active_video_silent
+            .as_ref()
+            .is_some_and(|v| v.key.starts_with(VIEW_ONCE_PLAYBACK_KEY_PREFIX))
+        {
+            ws.media_notes.active_video_silent = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_view_once_media_playback(&mut self, cx: &mut Context<Self>) {
+        let mut should_start_tick = false;
+        let mut pb_error: Option<String> = None;
+        {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            let Some(ref viewer) = ws.view_once_viewer else {
+                return;
+            };
+            let ViewOnceViewerStatus::Ready(ref content) = viewer.status else {
+                return;
+            };
+            let out_id = ws.voice_dsp.selected_output_id.clone();
+            match &content.media {
+                ViewOnceRevealedMedia::Audio {
+                    audio,
+                    playback_key,
+                } => {
+                    if ws.media_notes.playback.active_key() == Some(playback_key.as_str()) {
+                        if ws.media_notes.playback.toggle_pause() == Some(true) {
+                            should_start_tick = true;
+                        }
+                    } else {
+                        ws.media_notes.active_video_silent = None;
+                        match ws.media_notes.playback.start(
+                            playback_key.clone(),
+                            audio.clone(),
+                            1.0,
+                            out_id.as_deref(),
+                        ) {
+                            Ok(()) => should_start_tick = true,
+                            Err(err) => pb_error = Some(format!("Ошибка воспроизведения: {err}")),
+                        }
+                    }
+                }
+                ViewOnceRevealedMedia::Video {
+                    duration_sec,
+                    audio,
+                    playback_key,
+                    ..
+                } => {
+                    if let Some(pcm) = audio {
+                        if ws.media_notes.playback.active_key() == Some(playback_key.as_str()) {
+                            if ws.media_notes.playback.toggle_pause() == Some(true) {
+                                should_start_tick = true;
+                            }
+                        } else {
+                            ws.media_notes.active_video_silent = None;
+                            match ws.media_notes.playback.start(
+                                playback_key.clone(),
+                                pcm.clone(),
+                                1.0,
+                                out_id.as_deref(),
+                            ) {
+                                Ok(()) => should_start_tick = true,
+                                Err(err) => {
+                                    pb_error = Some(format!("Ошибка воспроизведения: {err}"));
+                                }
+                            }
+                        }
+                    } else if let Some(ref mut sv) = ws.media_notes.active_video_silent
+                        && sv.key == *playback_key
+                    {
+                        if sv.paused {
+                            if sv.is_finished() || sv.offset_sec + 0.05 >= sv.duration_sec {
+                                sv.offset_sec = 0.0;
+                            }
+                            sv.started_at = Instant::now();
+                            sv.paused = false;
+                            should_start_tick = true;
+                        } else {
+                            sv.offset_sec = sv.current_sec();
+                            sv.paused = true;
+                        }
+                    } else {
+                        ws.media_notes.playback.stop();
+                        ws.media_notes.active_video_silent = Some(SilentVideoPlayback {
+                            key: playback_key.clone(),
+                            started_at: Instant::now(),
+                            offset_sec: 0.0,
+                            duration_sec: *duration_sec,
+                            rate: 1.0,
+                            paused: false,
+                        });
+                        should_start_tick = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(err) = pb_error {
+            self.set_status_banner_with_level(err, ToastLevel::Error, cx);
+        }
+        if should_start_tick {
+            self.ensure_media_note_playback_tick(cx);
+        }
+        cx.notify();
+    }
+
+    fn handle_view_once_opened_event(
+        &mut self,
+        generation: u64,
+        message_id: String,
+        res: Result<ViewOnceRevealedContent, (String, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        enum AutoStart {
+            None,
+            Audio {
+                key: String,
+                pcm: Arc<crate::rtc::voice_notes::MediaAudioPcm>,
+            },
+            SilentVideo {
+                key: String,
+                duration_sec: f32,
+            },
+        }
+        let mut should_start_tick = false;
+        let mut pb_error: Option<String> = None;
+
+        if let AppScreen::Workspace(ref mut ws) = self.screen
+            && let Some(ref mut viewer) = ws.view_once_viewer
+            && viewer.generation == generation
+            && viewer.message_id == message_id
+        {
+            match res {
+                Ok(content) => {
+                    let autostart = match &content.media {
+                        ViewOnceRevealedMedia::Audio {
+                            audio,
+                            playback_key,
+                        } => AutoStart::Audio {
+                            key: playback_key.clone(),
+                            pcm: audio.clone(),
+                        },
+                        ViewOnceRevealedMedia::Video {
+                            audio: Some(pcm),
+                            playback_key,
+                            ..
+                        } => AutoStart::Audio {
+                            key: playback_key.clone(),
+                            pcm: pcm.clone(),
+                        },
+                        ViewOnceRevealedMedia::Video {
+                            duration_sec,
+                            audio: None,
+                            playback_key,
+                            ..
+                        } => AutoStart::SilentVideo {
+                            key: playback_key.clone(),
+                            duration_sec: *duration_sec,
+                        },
+                        _ => AutoStart::None,
+                    };
+                    viewer.status = ViewOnceViewerStatus::Ready(content);
+                    let out_id = ws.voice_dsp.selected_output_id.clone();
+                    match autostart {
+                        AutoStart::None => {}
+                        AutoStart::Audio { key, pcm } => {
+                            ws.media_notes.active_video_silent = None;
+                            match ws
+                                .media_notes
+                                .playback
+                                .start(key, pcm, 1.0, out_id.as_deref())
+                            {
+                                Ok(()) => should_start_tick = true,
+                                Err(err) => {
+                                    pb_error = Some(format!("Ошибка звука: {err}"));
+                                }
+                            }
+                        }
+                        AutoStart::SilentVideo { key, duration_sec } => {
+                            ws.media_notes.playback.stop();
+                            ws.media_notes.active_video_silent = Some(SilentVideoPlayback {
+                                key,
+                                started_at: Instant::now(),
+                                offset_sec: 0.0,
+                                duration_sec,
+                                rate: 1.0,
+                                paused: false,
+                            });
+                            should_start_tick = true;
+                        }
+                    }
+                }
+                Err((message, can_retry)) => {
+                    viewer.status = ViewOnceViewerStatus::Error { message, can_retry };
+                }
+            }
+        } else if let Ok(stale) = res {
+            stale.drop_gpu_images(cx);
+        }
+
+        if let Some(err) = pb_error {
+            self.set_status_banner_with_level(err, ToastLevel::Error, cx);
+        }
+        if should_start_tick {
+            self.ensure_media_note_playback_tick(cx);
         }
     }
 
@@ -8854,6 +9255,14 @@ impl AstraWorkspaceView {
                 LoginKeyOutcome::SubmitRegister => self.submit_register_account(cx),
             },
             AppScreen::Workspace(ws) => {
+                if ws.view_once_viewer.is_some() {
+                    match event.keystroke.key.as_str() {
+                        "escape" => self.close_view_once_viewer(cx),
+                        "space" => self.toggle_view_once_media_playback(cx),
+                        _ => {}
+                    }
+                    return;
+                }
                 if let Some(ref mut pm) = ws.profile_modal {
                     if event.keystroke.key == "escape" {
                         if pm.zoom_avatar {
@@ -10337,6 +10746,7 @@ impl AstraWorkspaceView {
         let is_editing = editing_message.is_some();
         let has_delete_confirm_modal = ws.confirm_delete_message.is_some();
         let has_unencrypted_dm_confirm_modal = ws.confirm_unencrypted_dm.is_some();
+        let has_view_once_viewer = ws.view_once_viewer.is_some();
         let search_open = ws.search_open;
         let search_query = ws.search_query.clone();
         let search_all_channels = ws.search_all_channels;
@@ -10427,6 +10837,7 @@ impl AstraWorkspaceView {
             .pending_attachment
             .as_ref()
             .map(|f| (f.file_name.clone(), f.bytes.len() as u64));
+        let pending_view_once = ws.pending_view_once;
         let uploading_att = ws.uploading_attachment;
         let scroll_handle = ws.timeline_scroll.clone();
         let image_cache_snapshot = ws.image_cache.clone();
@@ -11134,7 +11545,11 @@ impl AstraWorkspaceView {
                             let transcript_opt = msg.transcript.clone();
                             let reactions_map = msg.reactions.clone().unwrap_or_default();
                             let author_for_reply = author.clone();
-                            let snippet_for_reply: String = body_text.chars().take(90).collect();
+                            let snippet_for_reply: String = if is_vo {
+                                "🔥 Одноразовое сообщение".to_string()
+                            } else {
+                                body_text.chars().take(90).collect()
+                            };
 
                             let group_key =
                                 SharedString::from(format!("msg-grp-{idx}-{}", msg.id));
@@ -11194,25 +11609,31 @@ impl AstraWorkspaceView {
                                 && msg_attachments.first().is_some_and(|(a, m)| {
                                     is_sticker_filename_caption(&body_text, a, m.as_ref())
                                 });
-                            let is_body_suppressed = should_suppress_structured_body_text(
-                                &body_text,
-                                poll_opt.as_ref(),
-                                game_opt.is_some(),
-                            ) || is_single_sticker_caption;
-                            let is_media_only_sticker = !msg_attachments.is_empty()
+                            let is_body_suppressed = is_vo
+                                || should_suppress_structured_body_text(
+                                    &body_text,
+                                    poll_opt.as_ref(),
+                                    game_opt.is_some(),
+                                )
+                                || is_single_sticker_caption;
+                            let is_media_only_sticker = !is_vo
+                                && !msg_attachments.is_empty()
                                 && msg_attachments.iter().all(|(a, m)| {
                                     is_sticker_attachment(a, m.as_ref())
                                         || is_voice_note_attachment(a, m.as_ref())
                                         || is_video_note_attachment(a, m.as_ref())
                                 })
                                 && (body_text.trim().is_empty() || is_body_suppressed);
-                            let allow_edit = can_edit_workspace_message(
-                                msg,
-                                &me_user_id,
-                                &body_text,
-                                is_body_suppressed || is_media_only_sticker,
-                            );
+                            let allow_edit = !is_vo
+                                && can_edit_workspace_message(
+                                    msg,
+                                    &me_user_id,
+                                    &body_text,
+                                    is_body_suppressed || is_media_only_sticker,
+                                );
                             let allow_delete = can_delete_workspace_message(msg, &me_user_id);
+                            let vo_card_kind =
+                                is_vo.then(|| classify_view_once_card(msg, &me_user_id));
 
                             let reply_msg_id = msg_id_for_actions.clone();
                             let reply_author = author_for_reply.clone();
@@ -11230,7 +11651,9 @@ impl AstraWorkspaceView {
                             let edit_text = body_text.clone();
                             let del_ch = msg_ch_for_actions.clone();
                             let del_mid = msg_id_for_actions.clone();
-                            let del_preview = if is_e2ee {
+                            let del_preview = if is_vo {
+                                "🔥 Одноразовое сообщение".to_string()
+                            } else if is_e2ee {
                                 E2EE_PIN_PREVIEW_PLACEHOLDER.to_string()
                             } else if !body_text.trim().is_empty() {
                                 truncate_snippet(&body_text, 120)
@@ -11347,53 +11770,58 @@ impl AstraWorkspaceView {
                                             }))
                                             .child("↩"),
                                     )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "btn-pin-{idx}-{}",
-                                                pin_mid
-                                            )))
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .when(is_pinned, |el| el.bg(AstraTheme::pill_idle()))
-                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
-                                            .text_xs()
-                                            .text_color(if is_pinned {
-                                                AstraTheme::accent_tspu_warn()
-                                            } else {
-                                                AstraTheme::text_secondary()
-                                            })
-                                            .tooltip_show_delay(Duration::from_millis(220))
-                                            .tooltip(move |_, cx| {
-                                                cx.new(|_| MessageTooltipView {
-                                                    text: if is_pinned {
-                                                        "Открепить".into()
-                                                    } else {
-                                                        "Закрепить".into()
-                                                    },
+                                    .when(!is_vo, |bar| {
+                                        bar.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "btn-pin-{idx}-{}",
+                                                    pin_mid
+                                                )))
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(6.0))
+                                                .cursor_pointer()
+                                                .when(is_pinned, |el| el.bg(AstraTheme::pill_idle()))
+                                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                .text_xs()
+                                                .text_color(if is_pinned {
+                                                    AstraTheme::accent_tspu_warn()
+                                                } else {
+                                                    AstraTheme::text_secondary()
                                                 })
-                                                .into()
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let AppScreen::Workspace(ref w) = this.screen {
-                                                    let eng = w.engine.clone();
-                                                    let c = pin_ch.clone();
-                                                    let m = pin_mid.clone();
-                                                    let a = pin_author.clone();
-                                                    let p = pin_preview.clone();
-                                                    let next_pin = !is_pinned;
-                                                    cx.global::<TokioBridge>().spawn(async move {
-                                                        eng.toggle_pin_message(
-                                                            &c, &m, next_pin, a, p, msg_ts,
-                                                        )
-                                                        .await;
-                                                    });
-                                                }
-                                            }))
-                                            .child("📌"),
-                                    )
+                                                .tooltip_show_delay(Duration::from_millis(220))
+                                                .tooltip(move |_, cx| {
+                                                    cx.new(|_| MessageTooltipView {
+                                                        text: if is_pinned {
+                                                            "Открепить".into()
+                                                        } else {
+                                                            "Закрепить".into()
+                                                        },
+                                                    })
+                                                    .into()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let AppScreen::Workspace(ref w) = this.screen
+                                                    {
+                                                        let eng = w.engine.clone();
+                                                        let c = pin_ch.clone();
+                                                        let m = pin_mid.clone();
+                                                        let a = pin_author.clone();
+                                                        let p = pin_preview.clone();
+                                                        let next_pin = !is_pinned;
+                                                        cx.global::<TokioBridge>().spawn(
+                                                            async move {
+                                                                eng.toggle_pin_message(
+                                                                    &c, &m, next_pin, a, p, msg_ts,
+                                                                )
+                                                                .await;
+                                                            },
+                                                        );
+                                                    }
+                                                }))
+                                                .child("📌"),
+                                        )
+                                    })
                                     .when(allow_edit, |bar| {
                                         let ch_c = edit_ch.clone();
                                         let mid_c = edit_mid.clone();
@@ -11818,7 +12246,18 @@ impl AstraWorkspaceView {
                                 );
                             }
 
-                            if !msg_attachments.is_empty() {
+                            if let Some(card_kind) = vo_card_kind {
+                                main_col = main_col.child(render_view_once_timeline_card(
+                                    idx,
+                                    msg_ch_for_actions.clone(),
+                                    msg_id_for_actions.clone(),
+                                    author_for_reply.clone(),
+                                    card_kind,
+                                    cx,
+                                ));
+                            }
+
+                            if !is_vo && !msg_attachments.is_empty() {
                                 let preview_media_count = msg_attachments
                                     .iter()
                                     .filter(|(att, meta)| {
@@ -12808,7 +13247,7 @@ impl AstraWorkspaceView {
                     })
                     // Pending attachment preview chip
                     .when(!is_feedback_section && !show_voice_stage, |el| {
-                        el.when_some(pending_att_info, |el, (fname, fsize)| {
+                        el.when_some(pending_att_info.clone(), |el, (fname, fsize)| {
                             el.child(
                                 div()
                                     .mx_4()
@@ -12818,7 +13257,11 @@ impl AstraWorkspaceView {
                                     .rounded(px(12.0))
                                     .bg(AstraTheme::glass_bar_bg())
                                     .border_1()
-                                    .border_color(AstraTheme::glass_bar_contour())
+                                    .border_color(if pending_view_once {
+                                        rgba(0xf9731680)
+                                    } else {
+                                        AstraTheme::glass_bar_contour()
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -12831,9 +13274,51 @@ impl AstraWorkspaceView {
                                             .text_xs()
                                             .text_color(AstraTheme::text_primary())
                                             .child(format!(
-                                                "Файл: {fname} ({})",
+                                                "{}Файл: {fname} ({})",
+                                                if pending_view_once { "🔥 " } else { "" },
                                                 format_bytes(fsize)
                                             )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-toggle-pending-view-once")
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py(px(3.0))
+                                            .rounded(px(8.0))
+                                            .cursor_pointer()
+                                            .bg(if pending_view_once {
+                                                rgba(0xf9731638)
+                                            } else {
+                                                AstraTheme::pill_idle()
+                                            })
+                                            .border_1()
+                                            .border_color(if pending_view_once {
+                                                AstraTheme::accent_view_once()
+                                            } else {
+                                                AstraTheme::divider()
+                                            })
+                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if pending_view_once {
+                                                rgba(0xfed7aaff)
+                                            } else {
+                                                AstraTheme::text_secondary()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Workspace(ref mut w) =
+                                                    this.screen
+                                                {
+                                                    w.pending_view_once = !w.pending_view_once;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(if pending_view_once {
+                                                "🔥 Одноразовое"
+                                            } else {
+                                                "🔥 1×"
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -12853,6 +13338,7 @@ impl AstraWorkspaceView {
                                                     this.screen
                                                 {
                                                     w.pending_attachment = None;
+                                                    w.pending_view_once = false;
                                                     cx.notify();
                                                 }
                                             }))
@@ -12987,6 +13473,10 @@ impl AstraWorkspaceView {
                                             .child({
                                                 let placeholder = if is_editing {
                                                     "Введите изменённый текст (Enter — сохранить, Esc — отмена)..."
+                                                } else if pending_att_info.is_some()
+                                                    && pending_view_once
+                                                {
+                                                    "🔥 Подпись к одноразовому вложению (Enter — отправить)..."
                                                 } else if is_dm_active && dm_peer_has_e2ee {
                                                     "🔒 Зашифрованное сообщение (Enter — отправить)..."
                                                 } else if is_dm_active && dm_e2ee_status.is_unencrypted_dm() {
@@ -13297,7 +13787,8 @@ impl AstraWorkspaceView {
                     || media_picker_open
                     || has_poll_modal
                     || has_delete_confirm_modal
-                    || has_unencrypted_dm_confirm_modal,
+                    || has_unencrypted_dm_confirm_modal
+                    || has_view_once_viewer,
                 |el| {
                     let mut res = el;
                     if composer_plus_open {
@@ -13350,6 +13841,11 @@ impl AstraWorkspaceView {
                     }
                     if media_notes_snap.video_note_modal_open {
                         res = res.child(render_video_note_modal(&media_notes_snap, cx));
+                    }
+                    if let AppScreen::Workspace(ref ws_ref) = self.screen
+                        && let Some(ref vo) = ws_ref.view_once_viewer
+                    {
+                        res = res.child(render_view_once_viewer_modal(vo, &media_notes_snap, cx));
                     }
                     res
                 },
@@ -16478,7 +16974,7 @@ fn image_format_from_mime_or_name(mime: &str, name: &str) -> Option<ImageFormat>
     }
 }
 
-fn detect_image_format_from_bytes(bytes: &[u8]) -> Option<ImageFormat> {
+pub(crate) fn detect_image_format_from_bytes(bytes: &[u8]) -> Option<ImageFormat> {
     match image::guess_format(bytes).ok()? {
         image::ImageFormat::Png => Some(ImageFormat::Png),
         image::ImageFormat::Jpeg => Some(ImageFormat::Jpeg),
@@ -16945,6 +17441,16 @@ async fn spawn_image_preview_fetch(
     };
     let total_start = Instant::now();
     let is_e2ee = meta.is_some() || att.encrypted.unwrap_or(false);
+    let allow_disk_cache = should_use_disk_cache_for_attachment(&att, is_e2ee);
+    if att.view_once.unwrap_or(false) {
+        let _ = tx_c
+            .send(DesktopCoreEvent::ImagePreviewFailed {
+                cache_key,
+                error: "Предпросмотр одноразовых вложений отключён".into(),
+            })
+            .await;
+        return;
+    }
     let is_sticker = is_sticker_attachment(&att, meta.as_ref());
     let decode_limits = if is_sticker {
         RenderImageDecodeLimits::chat_sticker()
@@ -16989,16 +17495,17 @@ async fn spawn_image_preview_fetch(
     let mut download_ms: u64 = 0;
 
     if is_external_http {
-        if let Some(bytes) =
-            fetch_public_media_bytes_cached(&eng, &disk_cache, &raw_target_url).await
+        if allow_disk_cache
+            && let Some(bytes) =
+                fetch_public_media_bytes_cached(&eng, &disk_cache, &raw_target_url).await
         {
             mode = "external_cached";
             actual_preview_used = false;
             downloaded_bytes = Some(bytes);
         }
     } else {
-        // 0. Persistent disk cache check (STRICTLY non-E2EE only — never persist E2EE plaintext!)
-        if !is_e2ee && !rel_path.is_empty() {
+        // 0. Persistent disk cache check (STRICTLY non-E2EE & non-View-Once!)
+        if allow_disk_cache && !rel_path.is_empty() {
             let dc = disk_cache.clone();
             let rp = rel_path.clone();
             if let Ok(Some(cached)) =
@@ -17098,7 +17605,7 @@ async fn spawn_image_preview_fetch(
     };
 
     let mut bytes_len = raw_bytes.len();
-    if !is_e2ee && !is_external_http && mode != "disk_cache" {
+    if allow_disk_cache && !is_external_http && mode != "disk_cache" {
         let cache_key_path = if mode == "full_fallback" {
             full_rel_path.clone()
         } else {
@@ -17123,12 +17630,16 @@ async fn spawn_image_preview_fetch(
     // If a ?preview=1 GIF response collapsed to 1 frame (or failed), fetch & decode the original GIF
     let need_full_gif_rescue = is_gif
         && actual_preview_used
-        && !is_e2ee
+        && allow_disk_cache
         && !is_external_http
         && !full_rel_path.is_empty()
         && decode_res.as_ref().is_ok_and(|img| img.frame_count() <= 1);
     if (need_full_gif_rescue
-        || (is_gif && actual_preview_used && !is_e2ee && !is_external_http && decode_res.is_err()))
+        || (is_gif
+            && actual_preview_used
+            && allow_disk_cache
+            && !is_external_http
+            && decode_res.is_err()))
         && let Some(full_bytes) =
             fetch_public_media_bytes_cached(&eng, &disk_cache, &full_rel_path).await
     {
@@ -17197,6 +17708,96 @@ async fn spawn_image_preview_fetch(
     }
 }
 
+fn decode_view_once_opened_payload(
+    opened: astra_core::session::OpenedViewOncePayload,
+) -> ViewOnceRevealedContent {
+    let media = match opened.media_bytes {
+        None => ViewOnceRevealedMedia::None,
+        Some(bytes) => {
+            let size_bytes = bytes.len();
+            match classify_view_once_media_kind(&opened.mime_type, &opened.file_name, Some(&bytes))
+            {
+                ViewOnceMediaKind::Image => {
+                    match decode_bounded_render_image(&bytes, RenderImageDecodeLimits::chat_media())
+                    {
+                        Ok(img) => ViewOnceRevealedMedia::Image(img),
+                        Err(err) => ViewOnceRevealedMedia::GenericFile {
+                            size_bytes,
+                            decode_note: Some(format!(
+                                "Не удалось декодировать изображение: {err}"
+                            )),
+                        },
+                    }
+                }
+                ViewOnceMediaKind::Audio => match decode_audio_attachment_bytes(
+                    &bytes,
+                    &opened.file_name,
+                    Some(&opened.mime_type),
+                ) {
+                    Ok(pcm) => ViewOnceRevealedMedia::Audio {
+                        audio: Arc::new(pcm),
+                        playback_key: format!(
+                            "{VIEW_ONCE_PLAYBACK_KEY_PREFIX}{}",
+                            opened.message_id
+                        ),
+                    },
+                    Err(err) => ViewOnceRevealedMedia::GenericFile {
+                        size_bytes,
+                        decode_note: Some(format!("Не удалось декодировать аудио: {err}")),
+                    },
+                },
+                ViewOnceMediaKind::Video => match decode_video_note_attachment_bytes(
+                    &bytes,
+                    &opened.file_name,
+                    Some(&opened.mime_type),
+                ) {
+                    Ok(decoded) => {
+                        let mut frames = Vec::with_capacity(decoded.frames.len());
+                        for f in decoded.frames {
+                            if let Some(ri) = bgra_to_render_image(f.width, f.height, f.bgra) {
+                                frames.push((f.timestamp_ms, ri));
+                            }
+                        }
+                        if frames.is_empty() {
+                            ViewOnceRevealedMedia::GenericFile {
+                                size_bytes,
+                                decode_note: Some("Предпросмотр видеопотока недоступен.".into()),
+                            }
+                        } else {
+                            ViewOnceRevealedMedia::Video {
+                                duration_sec: decoded.duration_sec,
+                                frames,
+                                audio: decoded.audio.map(Arc::new),
+                                playback_key: format!(
+                                    "{VIEW_ONCE_PLAYBACK_KEY_PREFIX}{}",
+                                    opened.message_id
+                                ),
+                            }
+                        }
+                    }
+                    Err(err) => ViewOnceRevealedMedia::GenericFile {
+                        size_bytes,
+                        decode_note: Some(format!("Предпросмотр этого видео недоступен: {err}")),
+                    },
+                },
+                ViewOnceMediaKind::File | ViewOnceMediaKind::TextOnly => {
+                    ViewOnceRevealedMedia::GenericFile {
+                        size_bytes,
+                        decode_note: None,
+                    }
+                }
+            }
+        }
+    };
+    ViewOnceRevealedContent {
+        text: opened.text,
+        file_name: opened.file_name,
+        mime_type: opened.mime_type,
+        author_preview: opened.author_preview,
+        media,
+    }
+}
+
 async fn fetch_attachment_bytes_with_disk_cache(
     eng: &AstraSessionEngine,
     disk_cache: &Arc<DiskMediaCache>,
@@ -17204,6 +17805,7 @@ async fn fetch_attachment_bytes_with_disk_cache(
     meta: Option<&E2eeAttachmentMetaItem>,
 ) -> Result<(Vec<u8>, String, Option<String>), String> {
     let is_e2ee = meta.is_some() || att.encrypted.unwrap_or(false);
+    let allow_disk_cache = should_use_disk_cache_for_attachment(att, is_e2ee);
     let (clean_rel, _) = extract_upload_path_and_preview_flag(&att.url);
     let file_hint = meta
         .map(|m| m.name.clone())
@@ -17213,7 +17815,7 @@ async fn fetch_attachment_bytes_with_disk_cache(
         .map(|m| m.mime.clone())
         .or_else(|| att.file_type.clone());
 
-    if !is_e2ee && !clean_rel.is_empty() {
+    if allow_disk_cache && !clean_rel.is_empty() {
         let dc = disk_cache.clone();
         let rp = clean_rel.clone();
         if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || dc.get(&rp, false)).await
@@ -17231,7 +17833,7 @@ async fn fetch_attachment_bytes_with_disk_cache(
     .map_err(|_| "Таймаут загрузки медиавложения".to_string())?
     .map_err(|e| e.to_string())?;
 
-    if !is_e2ee && !clean_rel.is_empty() && !dec.bytes.is_empty() {
+    if allow_disk_cache && !clean_rel.is_empty() && !dec.bytes.is_empty() {
         let dc = disk_cache.clone();
         let rp = clean_rel;
         let copy = dec.bytes.clone();

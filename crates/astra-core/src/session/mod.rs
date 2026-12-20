@@ -23,8 +23,8 @@ use crate::models::{
     CustomEmojiItem, DmCallBanner, E2eeAttachmentMetaItem, E2eeEnvelope, FriendActionResponse,
     FriendRequestItem, FriendsState, GifItem, LivekitTokenResponse, NexusAttachment, NexusChannel,
     NexusMessage, NexusPoll, NexusUser, OutboxState, PinnedMessageRecord, ReplyToInfo,
-    SendMessageRequest, StickerPack, TicTacToeGame, UserCustomMeta, VoicePeerState,
-    canonicalize_channel_id,
+    SendMessageRequest, StickerPack, TicTacToeGame, UserCustomMeta, VIEW_ONCE_CONSUMED_TEXT,
+    VoicePeerState, canonicalize_channel_id,
 };
 use crate::net::{AstraHttpClient, ChunkedUploadRequest, MirrorDiscoveryResult};
 use crate::realtime::{
@@ -76,10 +76,23 @@ struct OutgoingAttachmentQueueSpec {
     temp_id: String,
     display_text: String,
     is_e2ee: bool,
+    view_once: bool,
     uploaded_att: NexusAttachment,
     attachments_list: Option<Vec<NexusAttachment>>,
     effective_plaintext: String,
     reply_to: Option<ReplyToInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenedViewOncePayload {
+    pub message_id: String,
+    pub channel_id: String,
+    pub text: String,
+    pub media_bytes: Option<Vec<u8>>,
+    pub mime_type: String,
+    pub file_name: String,
+    pub consumed: bool,
+    pub author_preview: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -225,6 +238,7 @@ impl AstraSessionEngine {
             if let Some(list) = app_state.messages_by_channel.get_mut(&ch_id) {
                 for m in list.iter_mut() {
                     if m.is_e2ee()
+                        && !m.is_view_once()
                         && m.decrypted_text.is_none()
                         && let Ok(dec) = bundle.e2ee_identity.decrypt_message_if_needed(
                             m,
@@ -432,7 +446,7 @@ impl AstraSessionEngine {
             for (ch_id, list) in &mut st.messages_by_channel {
                 let peer_pub = peer_pubs_by_channel.get(ch_id).and_then(|p| p.as_deref());
                 for msg in list.iter_mut() {
-                    if !msg.is_e2ee() {
+                    if !msg.is_e2ee() || msg.is_view_once() {
                         continue;
                     }
                     msg.decrypted_text = None;
@@ -813,6 +827,23 @@ impl AstraSessionEngine {
         data: Vec<u8>,
         reply_to: Option<ReplyToInfo>,
     ) -> CoreResult<String> {
+        self.send_attachment_message_with_options(
+            channel_id, caption, file_name, mime_type, data, reply_to, false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_attachment_message_with_options(
+        &self,
+        channel_id: &str,
+        caption: String,
+        file_name: String,
+        mime_type: String,
+        data: Vec<u8>,
+        reply_to: Option<ReplyToInfo>,
+        view_once: bool,
+    ) -> CoreResult<String> {
         let canon = canonicalize_channel_id(channel_id);
         let temp_id = format!("tmp_{}", Uuid::new_v4().simple());
         let is_e2ee = self.should_encrypt_channel(&canon);
@@ -835,11 +866,16 @@ impl AstraSessionEngine {
                     file_name: E2EE_ATTACHMENT_FILENAME,
                     mime_type: E2EE_ATTACHMENT_MIME,
                     data: &enc.ciphertext,
-                    view_once: false,
+                    view_once,
                 })
                 .await?;
             att.encrypted = Some(true);
             att.size = Some(data.len() as u64);
+            if view_once {
+                att.view_once = Some(true);
+                att.blur_data_url = None;
+                att.thumb_url = None;
+            }
             let meta_payload = format_payload_with_meta(&[enc.meta], caption.trim());
             (att, meta_payload)
         } else {
@@ -849,7 +885,7 @@ impl AstraSessionEngine {
                     file_name: &file_name,
                     mime_type: &mime_type,
                     data: &data,
-                    view_once: false,
+                    view_once,
                 })
                 .await?;
             if att.file_name.is_none() {
@@ -861,28 +897,41 @@ impl AstraSessionEngine {
             if att.size.is_none() {
                 att.size = Some(data.len() as u64);
             }
+            if view_once {
+                att.view_once = Some(true);
+                att.blur_data_url = None;
+                att.thumb_url = None;
+            }
             (att, caption.trim().to_string())
         };
 
         let display_text = if is_e2ee {
-            if caption.trim().is_empty() {
-                format!("🔒 Файл: {file_name}")
+            if view_once || caption.trim().is_empty() {
+                if view_once {
+                    "🔒 Зашифрованное сообщение".to_string()
+                } else {
+                    format!("🔒 Файл: {file_name}")
+                }
             } else {
                 caption.trim().to_string()
             }
+        } else if view_once {
+            "🔥 Одноразовое сообщение".to_string()
         } else if caption.trim().is_empty() {
             file_name
         } else {
             caption.trim().to_string()
         };
+        let attachments_list = view_once.then(|| vec![uploaded_att.clone()]);
 
         self.finalize_outgoing_attachment_queue(OutgoingAttachmentQueueSpec {
             canon,
             temp_id,
             display_text,
             is_e2ee,
+            view_once,
             uploaded_att,
-            attachments_list: None,
+            attachments_list,
             effective_plaintext,
             reply_to,
         })
@@ -955,6 +1004,7 @@ impl AstraSessionEngine {
                 temp_id,
                 display_text: String::new(),
                 is_e2ee: true,
+                view_once: false,
                 uploaded_att: att,
                 attachments_list: None,
                 effective_plaintext: meta_payload,
@@ -969,6 +1019,7 @@ impl AstraSessionEngine {
                 temp_id,
                 display_text: String::new(),
                 is_e2ee: false,
+                view_once: false,
                 uploaded_att: attachment,
                 attachments_list: atts_vec,
                 effective_plaintext: String::new(),
@@ -988,6 +1039,7 @@ impl AstraSessionEngine {
             temp_id,
             display_text,
             is_e2ee,
+            view_once,
             uploaded_att,
             attachments_list,
             effective_plaintext,
@@ -1004,6 +1056,11 @@ impl AstraSessionEngine {
         }
         let safe_reply = if is_e2ee {
             scrub_reply_for_e2ee(reply_to)
+        } else if view_once {
+            reply_to.map(|mut r| {
+                r.snippet = "🔥 Одноразовое сообщение".to_string();
+                r
+            })
         } else {
             reply_to
         };
@@ -1018,6 +1075,7 @@ impl AstraSessionEngine {
             attachment: Some(uploaded_att),
             attachments: attachments_list,
             reply_to: safe_reply.clone(),
+            view_once: view_once.then_some(true),
             internal_requires_e2ee: if is_e2ee { Some(true) } else { None },
             ..Default::default()
         };
@@ -2010,6 +2068,318 @@ impl AstraSessionEngine {
                 file_name,
             })
         }
+    }
+
+    pub async fn mark_view_once_consumed_local(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        consumed_by: Option<Vec<String>>,
+    ) {
+        let canon = canonicalize_channel_id(channel_id);
+        let effs = {
+            let mut st = self.state.write();
+            reduce(
+                &mut st,
+                CoreAction::MarkViewOnceConsumed {
+                    channel_id: canon,
+                    message_id: message_id.to_string(),
+                    consumed_by,
+                },
+            )
+        };
+        self.apply_effects(effs).await;
+        self.notify_ui();
+    }
+
+    async fn fetch_view_once_media_bytes(&self, media_url: &str) -> CoreResult<(Vec<u8>, String)> {
+        if let Ok(rel_path) = extract_upload_rel_path(media_url) {
+            let dl = self.http.download_media(&rel_path, false).await?;
+            return Ok((dl.bytes, dl.mime_type));
+        }
+        let clean = media_url.trim();
+        let rel_req = if clean.starts_with('/') {
+            clean.to_string()
+        } else {
+            let parsed = url::Url::parse(clean)?;
+            let mut path = parsed.path().to_string();
+            if let Some(q) = parsed.query() {
+                path.push('?');
+                path.push_str(q);
+            }
+            path
+        };
+        let bytes = self
+            .http
+            .request_bytes::<()>(reqwest::Method::GET, &rel_req, None)
+            .await?;
+        Ok((bytes, String::new()))
+    }
+
+    /// Opens and consumes a View-Once message via `POST /api/messages/:id/consume-view-once`,
+    /// decrypting any E2EE payload/media strictly in ephemeral RAM without persisting plaintext
+    /// or media bytes to `AppState` or disk cache.
+    pub async fn open_and_consume_view_once(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+    ) -> CoreResult<OpenedViewOncePayload> {
+        let canon = canonicalize_channel_id(channel_id);
+        let (orig_msg, peer_pub) = {
+            let st = self.state.read();
+            let found = st
+                .messages_by_channel
+                .get(&canon)
+                .and_then(|list| list.iter().find(|m| m.id == message_id))
+                .or_else(|| {
+                    st.messages_by_channel
+                        .values()
+                        .flat_map(|list| list.iter())
+                        .find(|m| m.id == message_id)
+                })
+                .cloned();
+            let eff_ch = found
+                .as_ref()
+                .map(|m| canonicalize_channel_id(&m.channel_id))
+                .unwrap_or_else(|| canon.clone());
+            let peer = st
+                .dm_peer_for_channel(&eff_ch)
+                .and_then(|u| u.e2ee_public_key.clone());
+            (found, peer)
+        };
+        let me_id = self.current_user.id.clone();
+
+        let consume_res = match self.http.consume_view_once(&canon, message_id).await {
+            Ok(res) => res,
+            Err(err) => {
+                let is_already_gone = matches!(
+                    err,
+                    CoreError::HttpStatus {
+                        status: 403 | 404 | 410,
+                        ..
+                    }
+                ) || {
+                    let msg = err.api_error_message().to_lowercase();
+                    msg.contains("просмотрен")
+                        || msg.contains("не найден")
+                        || msg.contains("already")
+                };
+                if is_already_gone {
+                    self.mark_view_once_consumed_local(&canon, message_id, None)
+                        .await;
+                }
+                return Err(err);
+            }
+        };
+
+        let author_preview = consume_res.author_preview.unwrap_or(false);
+        let will_consume = !author_preview && consume_res.consumed != Some(false);
+        let already_gone = consume_res.already_consumed.unwrap_or(false)
+            || (!consume_res.ok
+                && consume_res.text.is_none()
+                && consume_res.media_url.is_none()
+                && consume_res.attachment.is_none()
+                && consume_res.attachments.as_ref().is_none_or(Vec::is_empty)
+                && consume_res.e2ee.is_none());
+
+        let mut merged_by = orig_msg
+            .as_ref()
+            .and_then(|m| m.view_once_consumed_by.clone())
+            .unwrap_or_default();
+        if let Some(ref server_by) = consume_res.view_once_consumed_by {
+            for uid in server_by {
+                if !merged_by.contains(uid) {
+                    merged_by.push(uid.clone());
+                }
+            }
+        }
+        if will_consume && !me_id.is_empty() && !merged_by.contains(&me_id) {
+            merged_by.push(me_id.clone());
+        }
+        let consumed_by_opt = (!merged_by.is_empty()).then_some(merged_by);
+
+        if already_gone {
+            self.mark_view_once_consumed_local(&canon, message_id, consumed_by_opt)
+                .await;
+            let err_msg = consume_res
+                .error
+                .unwrap_or_else(|| "Одноразовое сообщение уже просмотрено".to_string());
+            return Err(CoreError::HttpStatus {
+                status: 410,
+                body: json!({ "error": err_msg }).to_string(),
+            });
+        }
+
+        if will_consume {
+            self.mark_view_once_consumed_local(&canon, message_id, consumed_by_opt)
+                .await;
+        }
+
+        let res_att = consume_res.attachment.clone().or_else(|| {
+            consume_res
+                .attachments
+                .as_ref()
+                .and_then(|v| v.first().cloned())
+        });
+        let orig_att = orig_msg.as_ref().and_then(|m| {
+            m.attachment
+                .clone()
+                .or_else(|| m.attachments.as_ref().and_then(|v| v.first().cloned()))
+        });
+
+        let eff_channel = consume_res
+            .channel_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(canonicalize_channel_id)
+            .unwrap_or_else(|| canon.clone());
+
+        let e2ee_identity = self.current_e2ee();
+        let inferred_own = orig_msg.as_ref().is_some_and(|m| m.user_id == me_id)
+            || consume_res
+                .e2ee
+                .as_ref()
+                .and_then(|e| e.sender_pub.as_deref())
+                .is_some_and(|sp| sp == e2ee_identity.public_key_base64());
+        let mut probe = NexusMessage {
+            id: message_id.to_string(),
+            channel_id: eff_channel.clone(),
+            user_id: if inferred_own {
+                me_id.clone()
+            } else {
+                orig_msg
+                    .as_ref()
+                    .map(|m| m.user_id.clone())
+                    .unwrap_or_default()
+            },
+            e2ee: consume_res
+                .e2ee
+                .clone()
+                .or_else(|| orig_msg.as_ref().and_then(|m| m.e2ee.clone())),
+            attachment: res_att.clone().or_else(|| orig_att.clone()),
+            attachments: consume_res
+                .attachments
+                .clone()
+                .or_else(|| orig_msg.as_ref().and_then(|m| m.attachments.clone())),
+            view_once: Some(true),
+            ..Default::default()
+        };
+        probe.decrypted_text = None;
+        probe.e2ee_att_meta = None;
+
+        let effective_media_url = [
+            consume_res.media_url.as_deref(),
+            res_att.as_ref().map(|a| a.url.as_str()),
+            orig_att.as_ref().map(|a| a.url.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+
+        let (effective_text, effective_e2ee_meta) = if probe.e2ee.is_some() {
+            match e2ee_identity.decrypt_message_if_needed(&probe, &me_id, peer_pub.as_deref()) {
+                Ok(dec) => (
+                    dec.decrypted_text.unwrap_or_default(),
+                    dec.e2ee_att_meta.and_then(|v| v.into_iter().next()),
+                ),
+                Err(_) => {
+                    let needs_att_key = res_att
+                        .as_ref()
+                        .or(orig_att.as_ref())
+                        .is_some_and(|a| a.encrypted.unwrap_or(false));
+                    if effective_media_url.is_empty() || needs_att_key {
+                        return Err(CoreError::Crypto(
+                            "Не удалось расшифровать одноразовое сообщение (E2EE)".into(),
+                        ));
+                    }
+                    (String::new(), None)
+                }
+            }
+        } else {
+            let fallback_text = consume_res
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !is_view_once_placeholder_text(t))
+                .or_else(|| {
+                    orig_msg
+                        .as_ref()
+                        .map(|m| m.text.trim())
+                        .filter(|t| !t.is_empty() && !is_view_once_placeholder_text(t))
+                })
+                .unwrap_or("")
+                .to_string();
+            (fallback_text, None)
+        };
+
+        let effective_mime = pick_specific_mime(&[
+            effective_e2ee_meta.as_ref().map(|m| m.mime.as_str()),
+            consume_res.mime_type.as_deref(),
+            res_att.as_ref().and_then(|a| a.file_type.as_deref()),
+            orig_att.as_ref().and_then(|a| a.file_type.as_deref()),
+        ]);
+        let url_tail = effective_media_url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.trim().is_empty());
+        let effective_file_name = pick_specific_file_name(&[
+            effective_e2ee_meta.as_ref().map(|m| m.name.as_str()),
+            consume_res.file_name.as_deref(),
+            res_att.as_ref().and_then(|a| a.file_name.as_deref()),
+            orig_att.as_ref().and_then(|a| a.file_name.as_deref()),
+            url_tail,
+        ]);
+
+        let needs_decrypt = effective_e2ee_meta.is_some()
+            || probe
+                .attachment
+                .as_ref()
+                .is_some_and(|a| a.encrypted.unwrap_or(false))
+            || effective_mime.eq_ignore_ascii_case("application/astrae2ee");
+
+        let (media_bytes, final_mime) = if effective_media_url.is_empty() {
+            (None, effective_mime)
+        } else {
+            let (raw_bytes, dl_mime) = self
+                .fetch_view_once_media_bytes(&effective_media_url)
+                .await?;
+            let plain = if needs_decrypt {
+                let meta = effective_e2ee_meta.as_ref().ok_or_else(|| {
+                    CoreError::Crypto("Не удалось получить ключ расшифровки вложения".into())
+                })?;
+                decrypt_attachment_bytes(&raw_bytes, meta)?
+            } else {
+                raw_bytes
+            };
+            let refined_mime = pick_specific_mime(&[
+                (!effective_mime.is_empty()).then_some(effective_mime.as_str()),
+                (!dl_mime.trim().is_empty()).then_some(dl_mime.as_str()),
+            ]);
+            (Some(plain), refined_mime)
+        };
+
+        if media_bytes.is_none() && effective_text.trim().is_empty() {
+            return Err(CoreError::Network(
+                "Содержимое одноразового сообщения недоступно".into(),
+            ));
+        }
+
+        Ok(OpenedViewOncePayload {
+            message_id: message_id.to_string(),
+            channel_id: eff_channel,
+            text: effective_text,
+            media_bytes,
+            mime_type: final_mime,
+            file_name: effective_file_name,
+            consumed: will_consume,
+            author_preview,
+        })
     }
 
     /// Throttled `chat:typing` emitter (at most once every 2.5 seconds per channel).
@@ -3604,10 +3974,20 @@ impl AstraSessionEngine {
                         .remove(&item.client_temp_id);
                     if let Some(pending) = self.ram_e2ee_outbox.lock().remove(&item.client_temp_id)
                     {
-                        server_msg = crate::crypto::apply_decoded_plaintext_to_message(
-                            &server_msg,
-                            &pending.plaintext,
-                        );
+                        if !req.view_once.unwrap_or(false) && !server_msg.is_view_once() {
+                            server_msg = crate::crypto::apply_decoded_plaintext_to_message(
+                                &server_msg,
+                                &pending.plaintext,
+                            );
+                        } else {
+                            server_msg.view_once = Some(true);
+                            server_msg.decrypted_text = None;
+                            server_msg.e2ee_att_meta = None;
+                        }
+                    } else if req.view_once.unwrap_or(false) {
+                        server_msg.view_once = Some(true);
+                        server_msg.decrypted_text = None;
+                        server_msg.e2ee_att_meta = None;
                     }
                     let effs = {
                         let mut st = self.state.write();
@@ -4172,7 +4552,7 @@ fn decrypt_with_state_keys(
     state: &AppState,
     msg: &NexusMessage,
 ) -> NexusMessage {
-    if !msg.is_e2ee() {
+    if !msg.is_e2ee() || msg.is_view_once() {
         return msg.clone();
     }
     let me_id = state.current_user_id.as_deref().unwrap_or("");
@@ -4346,6 +4726,68 @@ fn build_incoming_message_notice(
         attachment_hint,
         hide_preview_from_account: state.hide_notification_preview,
     })
+}
+
+fn is_view_once_placeholder_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed == VIEW_ONCE_CONSUMED_TEXT
+        || trimmed == "🔥 Одноразовое сообщение"
+        || trimmed == "🔒 Зашифрованное сообщение"
+        || trimmed == "🔒 Зашифрованное медиа"
+        || trimmed == "🔒 Зашифрованное сообщение (E2EE)"
+}
+
+fn is_generic_mime(mime: &str) -> bool {
+    let clean = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    clean.is_empty() || clean == "application/octet-stream" || clean == "application/astrae2ee"
+}
+
+fn pick_specific_mime(candidates: &[Option<&str>]) -> String {
+    let mut fallback = None;
+    for raw in candidates.iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some(trimmed.to_string());
+        }
+        if !is_generic_mime(trimmed) {
+            return trimmed.to_string();
+        }
+    }
+    fallback.unwrap_or_else(|| "application/octet-stream".to_string())
+}
+
+fn is_generic_file_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "file"
+        || lower == "attachment"
+        || lower == "attachment.bin"
+        || lower == "encrypted.bin"
+}
+
+fn pick_specific_file_name(candidates: &[Option<&str>]) -> String {
+    let mut fallback = None;
+    for raw in candidates.iter().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some(trimmed.to_string());
+        }
+        if !is_generic_file_name(trimmed) {
+            return trimmed.to_string();
+        }
+    }
+    fallback.unwrap_or_else(|| "view_once.bin".to_string())
 }
 
 fn extract_upload_rel_path(raw_url: &str) -> CoreResult<String> {
@@ -8058,5 +8500,420 @@ mod tests {
                 .as_deref(),
             Some("Секрет из прошлого устройства")
         );
+    }
+
+    #[tokio::test]
+    async fn send_view_once_attachment_sets_header_and_hides_plaintext_in_state() {
+        let alice = Arc::new(E2eeIdentity::generate().unwrap());
+        let bob = E2eeIdentity::generate().unwrap();
+        let bob_pub = bob.public_key_base64().to_string();
+
+        let saw_vo_header = Arc::new(AtomicBool::new(false));
+        let uploaded_blob = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+        let sent_reqs = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+
+        let hdr_flag = saw_vo_header.clone();
+        let blob_c = uploaded_blob.clone();
+        let sent_c = sent_reqs.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hdr_flag = hdr_flag.clone();
+                let blob_c = blob_c.clone();
+                let sent_c = sent_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                    };
+                    let hdr = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = hdr.lines();
+                    let mut first = lines.next().unwrap_or_default().split_whitespace();
+                    let _method = first.next().unwrap_or("GET");
+                    let path = first.next().unwrap_or("/").to_string();
+                    let mut content_len = 0usize;
+                    let mut has_vo_hdr = false;
+                    for l in lines {
+                        if let Some((k, v)) = l.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            } else if k
+                                .trim()
+                                .eq_ignore_ascii_case(crate::config::HEADER_ASTRA_VIEW_ONCE)
+                                && v.trim() == "1"
+                            {
+                                has_vo_hdr = true;
+                            }
+                        }
+                    }
+                    let mut body = buf[header_end + 4..].to_vec();
+                    while body.len() < content_len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(content_len);
+
+                    let (status, resp_body) = if path == "/api/chat/upload/init" {
+                        if has_vo_hdr {
+                            hdr_flag.store(true, Ordering::SeqCst);
+                        }
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let total = v["totalSize"].as_u64().unwrap() as usize;
+                        *blob_c.lock().await = vec![0u8; total];
+                        (
+                            200u16,
+                            br#"{"ok":true,"uploadId":"upl_vo","chunkSize":262144}"#.to_vec(),
+                        )
+                    } else if path.starts_with("/api/chat/upload/chunk") {
+                        let u = url::Url::parse(&format!("http://localhost{path}")).unwrap();
+                        let off: usize = u
+                            .query_pairs()
+                            .find(|(k, _)| k == "offset")
+                            .unwrap()
+                            .1
+                            .parse()
+                            .unwrap();
+                        let mut guard = blob_c.lock().await;
+                        guard[off..off + body.len()].copy_from_slice(&body);
+                        (200, br#"{"ok":true}"#.to_vec())
+                    } else if path == "/api/chat/upload/complete" {
+                        (
+                            200,
+                            br#"{"success":true,"fileUrl":"/uploads/vo_secret.bin","fileName":"secret.png","fileType":"image/png","blurDataUrl":"data:image/png;base64,AAA"}"#.to_vec(),
+                        )
+                    } else if path == "/api/messages/send" {
+                        let req: Value = serde_json::from_slice(&body).unwrap();
+                        sent_c.lock().await.push(req.clone());
+                        let id_num = sent_c.lock().await.len();
+                        let msg = json!({
+                            "id": format!("srv_vo_{id_num}"),
+                            "channelId": req["channelId"],
+                            "userId": "usr_alice",
+                            "displayName": "Alice",
+                            "text": req["text"],
+                            "e2ee": req["e2ee"],
+                            "attachment": req["attachment"],
+                            "attachments": req["attachments"],
+                            "viewOnce": req["viewOnce"],
+                            "clientTempId": req["clientTempId"],
+                            "timestamp": 4000 + (id_num as i64),
+                        });
+                        (
+                            200,
+                            serde_json::to_vec(&json!({"success": true, "message": msg})).unwrap(),
+                        )
+                    } else {
+                        (404, b"{}".to_vec())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_vo".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let dm_ch = crate::models::make_dm_channel_id("usr_alice", "usr_bob");
+        let engine = AstraSessionEngine::from_bootstrap(
+            http,
+            store,
+            BootstrapBundle {
+                token: "tok_vo".into(),
+                user: NexusUser {
+                    id: "usr_alice".into(),
+                    username: "alice".into(),
+                    display_name: "Alice".into(),
+                    ..Default::default()
+                },
+                e2ee_identity: alice,
+                initial_data: crate::models::InitialDataResponse {
+                    channels: vec![
+                        NexusChannel {
+                            id: dm_ch.clone(),
+                            name: "Bob".into(),
+                            kind: "dm".into(),
+                            member_ids: vec!["usr_alice".into(), "usr_bob".into()],
+                            ..Default::default()
+                        },
+                        NexusChannel {
+                            id: "general".into(),
+                            name: "General".into(),
+                            kind: "text".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                contacts: vec![NexusUser {
+                    id: "usr_bob".into(),
+                    username: "bob".into(),
+                    display_name: "Bob".into(),
+                    e2ee_public_key: Some(bob_pub),
+                    ..Default::default()
+                }],
+                offline_cached: false,
+            },
+        );
+
+        let png_bytes = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        engine
+            .send_attachment_message_with_options(
+                &dm_ch,
+                "Секрет для DM".into(),
+                "secret.png".into(),
+                "image/png".into(),
+                png_bytes.clone(),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(saw_vo_header.load(Ordering::SeqCst));
+
+        // Optimistic View-Once message before flush must NOT expose decrypted plaintext or meta in state/SQLite
+        let pre_snap = engine.snapshot_state();
+        let opt_msg = &pre_snap.messages_by_channel[&dm_ch][0];
+        assert!(opt_msg.is_view_once());
+        assert_eq!(opt_msg.decrypted_text, None);
+        assert_eq!(opt_msg.e2ee_att_meta, None);
+
+        engine.flush_outbox_once().await;
+
+        let post_snap = engine.snapshot_state();
+        let ack_msg = &post_snap.messages_by_channel[&dm_ch][0];
+        assert!(ack_msg.is_view_once());
+        assert_eq!(ack_msg.decrypted_text, None);
+        assert_eq!(ack_msg.e2ee_att_meta, None);
+
+        // Also verify plain channel view-once upload & send contract
+        engine
+            .send_attachment_message_with_options(
+                "general",
+                "Одноразовый тост".into(),
+                "plain.png".into(),
+                "image/png".into(),
+                png_bytes,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        engine.flush_outbox_once().await;
+
+        let sent = sent_reqs.lock().await;
+        assert_eq!(sent.len(), 2);
+        for req in sent.iter() {
+            assert_eq!(req["viewOnce"].as_bool(), Some(true));
+            assert_eq!(req["attachment"]["viewOnce"].as_bool(), Some(true));
+            assert!(req["attachment"]["blurDataUrl"].is_null());
+            assert_eq!(req["attachments"][0]["viewOnce"].as_bool(), Some(true));
+        }
+        assert_eq!(sent[1]["text"].as_str(), Some("Одноразовый тост"));
+    }
+
+    #[tokio::test]
+    async fn incoming_e2ee_view_once_skips_auto_decrypt_and_open_consumes_and_scrubs() {
+        let alice = Arc::new(E2eeIdentity::generate().unwrap());
+        let bob = E2eeIdentity::generate().unwrap();
+        let dm_ch = crate::models::make_dm_channel_id("usr_alice", "usr_bob");
+        let orig_bytes = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6];
+
+        let enc = encrypt_attachment_bytes(
+            &orig_bytes,
+            AttachmentEncryptInput {
+                mime: Some("image/png".into()),
+                name: Some("photo.png".into()),
+                width: Some(64),
+                height: Some(64),
+                blur: None,
+                spoiler: false,
+            },
+        )
+        .unwrap();
+        let raw_payload = format_payload_with_meta(&[enc.meta], "Секретный текст 1×");
+        let env = bob
+            .encrypt_dm_text(&raw_payload, alice.public_key_base64(), &dm_ch, &[])
+            .unwrap();
+
+        let att = NexusAttachment {
+            url: "/uploads/vo_e2ee_1.bin".into(),
+            file_name: Some("encrypted.bin".into()),
+            file_type: Some("application/AstraE2EE".into()),
+            encrypted: Some(true),
+            view_once: Some(true),
+            ..Default::default()
+        };
+        let incoming_vo = NexusMessage {
+            id: "msg_vo_in".into(),
+            channel_id: dm_ch.clone(),
+            user_id: "usr_bob".into(),
+            display_name: "Bob".into(),
+            text: "🔒 Зашифрованное сообщение".into(),
+            e2ee: Some(env.clone()),
+            attachment: Some(att.clone()),
+            attachments: Some(vec![att.clone()]),
+            view_once: Some(true),
+            timestamp: 5000,
+            ..Default::default()
+        };
+
+        let consume_calls = Arc::new(AtomicUsize::new(0));
+        let consume_calls_c = consume_calls.clone();
+        let env_c = env;
+        let att_c = att;
+        let ct_bytes = Arc::new(enc.ciphertext);
+        let ct_c = ct_bytes.clone();
+
+        let origin = spawn_session_mock(move |_method, path, _body| {
+            let calls = consume_calls_c.clone();
+            let env = env_c.clone();
+            let att = att_c.clone();
+            let ct = ct_c.clone();
+            async move {
+                if path == "/api/messages/msg_vo_in/consume-view-once" {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        return (
+                            200,
+                            vec![("Content-Type".into(), "application/json".into())],
+                            serde_json::to_vec(&json!({
+                                "ok": true,
+                                "consumed": true,
+                                "messageId": "msg_vo_in",
+                                "e2ee": env,
+                                "mediaUrl": "/uploads/vo_e2ee_1.bin",
+                                "attachment": att,
+                                "viewOnceConsumedBy": ["usr_alice"]
+                            }))
+                            .unwrap(),
+                        );
+                    }
+                    return (
+                        410,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        r#"{"error":"Одноразовое сообщение уже просмотрено"}"#
+                            .as_bytes()
+                            .to_vec(),
+                    );
+                }
+                if path.starts_with("/api/media/chunk") {
+                    let u = url::Url::parse(&format!("http://localhost{path}")).unwrap();
+                    let off: usize = u
+                        .query_pairs()
+                        .find(|(k, _)| k == "offset")
+                        .unwrap()
+                        .1
+                        .parse()
+                        .unwrap();
+                    let len: usize = u
+                        .query_pairs()
+                        .find(|(k, _)| k == "len")
+                        .unwrap()
+                        .1
+                        .parse()
+                        .unwrap();
+                    let end = (off + len).min(ct.len());
+                    return (
+                        200,
+                        vec![
+                            ("X-Total-Size".into(), ct.len().to_string()),
+                            ("X-Mime-Type".into(), "application/AstraE2EE".into()),
+                        ],
+                        ct[off..end].to_vec(),
+                    );
+                }
+                (404, vec![], b"{}".to_vec())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_alice".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let engine = AstraSessionEngine::from_bootstrap(
+            http,
+            store,
+            BootstrapBundle {
+                token: "tok_alice".into(),
+                user: NexusUser {
+                    id: "usr_alice".into(),
+                    username: "alice".into(),
+                    display_name: "Alice".into(),
+                    ..Default::default()
+                },
+                e2ee_identity: alice,
+                initial_data: crate::models::InitialDataResponse {
+                    channels: vec![NexusChannel {
+                        id: dm_ch.clone(),
+                        name: "Bob".into(),
+                        kind: "dm".into(),
+                        member_ids: vec!["usr_alice".into(), "usr_bob".into()],
+                        ..Default::default()
+                    }],
+                    users: vec![NexusUser {
+                        id: "usr_bob".into(),
+                        username: "bob".into(),
+                        display_name: "Bob".into(),
+                        e2ee_public_key: Some(bob.public_key_base64().to_string()),
+                        ..Default::default()
+                    }],
+                    messages: vec![incoming_vo],
+                    ..Default::default()
+                },
+                contacts: vec![],
+                offline_cached: false,
+            },
+        );
+
+        // View-Once E2EE message MUST remain un-decrypted in state before explicit open!
+        let before = &engine.snapshot_state().messages_by_channel[&dm_ch][0];
+        assert!(before.is_view_once());
+        assert_eq!(before.decrypted_text, None);
+        assert_eq!(before.e2ee_att_meta, None);
+
+        // Open consumes on server, decrypts strictly in RAM, and scrubs state + SQLite
+        let opened = engine
+            .open_and_consume_view_once(&dm_ch, "msg_vo_in")
+            .await
+            .expect("first open succeeds");
+        assert_eq!(opened.text, "Секретный текст 1×");
+        assert_eq!(opened.media_bytes.as_deref(), Some(orig_bytes.as_slice()));
+        assert_eq!(opened.file_name, "photo.png");
+        assert_eq!(opened.mime_type, "image/png");
+        assert!(opened.consumed);
+        assert!(!opened.author_preview);
+
+        let after = &engine.snapshot_state().messages_by_channel[&dm_ch][0];
+        assert_eq!(after.view_once_consumed, Some(true));
+        assert_eq!(after.text, VIEW_ONCE_CONSUMED_TEXT);
+        assert_eq!(after.decrypted_text, None);
+        assert_eq!(after.e2ee, None);
+        assert_eq!(after.attachment.as_ref().map(|a| a.url.as_str()), Some(""));
+
+        // Re-opening fails with 410 and preserves scrubbed state
+        let err = engine
+            .open_and_consume_view_once(&dm_ch, "msg_vo_in")
+            .await
+            .expect_err("second open must fail");
+        assert!(matches!(err, CoreError::HttpStatus { status: 410, .. }));
     }
 }

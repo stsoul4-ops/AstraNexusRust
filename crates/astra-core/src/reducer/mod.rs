@@ -1013,12 +1013,44 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                 })
                 .unwrap_or_else(|| ("Вы".to_string(), "🚀".to_string(), "user".to_string()));
 
-            let (optimistic_attachment, optimistic_attachments) = if !is_e2ee
-                && let Ok(wire_req) = serde_json::from_str::<SendMessageRequest>(&payload_json)
-            {
-                (wire_req.attachment, wire_req.attachments)
+            let wire_req = serde_json::from_str::<SendMessageRequest>(&payload_json).ok();
+            let is_view_once = wire_req.as_ref().is_some_and(|r| {
+                r.view_once.unwrap_or(false)
+                    || r.attachment
+                        .as_ref()
+                        .is_some_and(|a| a.view_once.unwrap_or(false))
+                    || r.attachments
+                        .as_ref()
+                        .is_some_and(|list| list.iter().any(|a| a.view_once.unwrap_or(false)))
+            });
+
+            let (optimistic_attachment, optimistic_attachments) =
+                if !is_e2ee && let Some(mut req) = wire_req {
+                    if is_view_once {
+                        if let Some(ref mut a) = req.attachment {
+                            a.view_once = Some(true);
+                            a.blur_data_url = None;
+                            a.thumb_url = None;
+                        }
+                        if let Some(ref mut atts) = req.attachments {
+                            for a in atts.iter_mut() {
+                                a.view_once = Some(true);
+                                a.blur_data_url = None;
+                                a.thumb_url = None;
+                            }
+                        }
+                    }
+                    (req.attachment, req.attachments)
+                } else {
+                    (None, None)
+                };
+
+            let stored_text = if is_e2ee {
+                "🔒 Зашифрованное сообщение".to_string()
+            } else if is_view_once {
+                "🔥 Одноразовое сообщение".to_string()
             } else {
-                (None, None)
+                text.clone()
             };
 
             let optimistic = NexusMessage {
@@ -1028,17 +1060,25 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                 display_name,
                 avatar,
                 role,
-                text: if is_e2ee {
-                    "🔒 Зашифрованное сообщение".to_string()
+                text: stored_text.clone(),
+                decrypted_text: if is_e2ee && !is_view_once {
+                    Some(text)
                 } else {
-                    text.clone()
+                    None
                 },
-                decrypted_text: if is_e2ee { Some(text.clone()) } else { None },
                 attachment: optimistic_attachment,
                 attachments: optimistic_attachments,
+                view_once: if is_view_once { Some(true) } else { None },
                 timestamp: timestamp_ms,
                 client_temp_id: Some(client_temp_id.clone()),
-                reply_to,
+                reply_to: if is_view_once {
+                    reply_to.map(|mut r| {
+                        r.snippet = "🔥 Одноразовое сообщение".to_string();
+                        r
+                    })
+                } else {
+                    reply_to
+                },
                 delivery_state: Some(DeliveryState::Sending),
                 ..Default::default()
             };
@@ -1051,11 +1091,7 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             let outbox_item = OutboxItem {
                 client_temp_id: client_temp_id.clone(),
                 channel_id: canon,
-                text: if is_e2ee {
-                    "🔒 Зашифрованное сообщение".to_string()
-                } else {
-                    text
-                },
+                text: stored_text,
                 payload_json,
                 state: OutboxState::Sending,
                 retry_count: 0,
@@ -1264,11 +1300,23 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             message_id,
             consumed_by,
         } => {
-            let canon = canonicalize_channel_id(&channel_id);
-            if let Some(list) = state.messages_by_channel.get_mut(&canon)
-                && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
-            {
-                *msg = msg.scrub_consumed_view_once(consumed_by.clone());
+            let mut updated_any = false;
+            if !channel_id.trim().is_empty() {
+                let canon = canonicalize_channel_id(&channel_id);
+                if let Some(list) = state.messages_by_channel.get_mut(&canon)
+                    && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                {
+                    *msg = msg.scrub_consumed_view_once(consumed_by.clone());
+                    updated_any = true;
+                }
+            }
+            if !updated_any {
+                for list in state.messages_by_channel.values_mut() {
+                    if let Some(msg) = list.iter_mut().find(|m| m.id == message_id) {
+                        *msg = msg.scrub_consumed_view_once(consumed_by.clone());
+                        break;
+                    }
+                }
             }
             effects.push(CoreEffect::MarkViewOnceConsumedInStore {
                 message_id: message_id.clone(),
@@ -1973,10 +2021,17 @@ fn merge_message_into_state_opts(
 
     let is_brand_new = existing_idx.is_none();
     if let Some(idx) = existing_idx {
-        // Monotonic view_once_consumed preservation!
+        // Monotonic view_once & view_once_consumed preservation!
         let prev = &list[idx];
+        let is_vo = prev.is_view_once() || incoming.is_view_once();
+        if is_vo {
+            incoming.view_once = Some(true);
+        }
         if prev.view_once_consumed.unwrap_or(false) {
             incoming = incoming.scrub_consumed_view_once(prev.view_once_consumed_by.clone());
+        } else if is_vo {
+            incoming.decrypted_text = None;
+            incoming.e2ee_att_meta = None;
         } else if incoming.decrypted_text.is_none()
             && prev.decrypted_text.is_some()
             && prev.e2ee == incoming.e2ee
@@ -1987,6 +2042,11 @@ fn merge_message_into_state_opts(
         }
         list[idx] = incoming.clone();
     } else {
+        if incoming.is_view_once() {
+            incoming.view_once = Some(true);
+            incoming.decrypted_text = None;
+            incoming.e2ee_att_meta = None;
+        }
         list.push(incoming.clone());
     }
 

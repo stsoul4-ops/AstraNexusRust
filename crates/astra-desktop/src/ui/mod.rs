@@ -11,6 +11,7 @@ pub mod prefs;
 pub mod profile_modal;
 pub mod settings_modal;
 pub mod theme;
+pub mod view_once;
 pub mod voice;
 pub mod wallpaper;
 pub mod workspace;

@@ -328,7 +328,13 @@ pub struct ViewOnceConsumeResponse {
     #[serde(default, deserialize_with = "de_null_default")]
     pub ok: bool,
     #[serde(default)]
+    pub consumed: Option<bool>,
+    #[serde(default)]
     pub already_consumed: Option<bool>,
+    #[serde(default)]
+    pub author_preview: Option<bool>,
+    #[serde(default)]
+    pub error: Option<String>,
     #[serde(default)]
     pub message_id: Option<String>,
     #[serde(default)]
