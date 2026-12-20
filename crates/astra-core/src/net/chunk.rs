@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -398,6 +399,92 @@ async fn fetch_single_media_chunk(
 /// Uploads a binary attachment via `/api/chat/upload/init` -> 4-worker `/api/chat/upload/chunk`
 /// (256 KB direct, automatic step-down to **9.2 KB** with `Connection: close` under 16 KB TSPU)
 /// -> `/api/chat/upload/complete`, forwarding `X-Astra-View-Once: 1` when `req.view_once` is set.
+struct UploadControlCtx<'a> {
+    pooled_client: &'a reqwest::Client,
+    ephemeral_client: &'a reqwest::Client,
+    bearer_token: &'a str,
+    view_once: bool,
+    timeout: Duration,
+}
+
+async fn post_upload_control_json<B: Serialize, T: DeserializeOwned>(
+    ctx: &UploadControlCtx<'_>,
+    url: &str,
+    body: &B,
+    mut use_ephemeral: bool,
+    fallback_err: &str,
+) -> CoreResult<T> {
+    let mut last_err: Option<CoreError> = None;
+    for attempt in 0..4u32 {
+        let cli = if use_ephemeral {
+            ctx.ephemeral_client
+        } else {
+            ctx.pooled_client
+        };
+        let mut req_builder = cli
+            .post(url)
+            .bearer_auth(ctx.bearer_token)
+            .header("Connection", "close")
+            .json(body)
+            .timeout(ctx.timeout);
+        if ctx.view_once {
+            req_builder = req_builder.header(HEADER_ASTRA_VIEW_ONCE, "1");
+        }
+
+        match req_builder.send().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<T>().await {
+                Ok(parsed) => return Ok(parsed),
+                Err(err) => {
+                    use_ephemeral = true;
+                    last_err = Some(CoreError::from(err));
+                }
+            },
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let ra = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|s| s.clamp(1, 15));
+                let resp_body = resp.text().await.unwrap_or_default();
+                if matches!(status, 400 | 401 | 403 | 404 | 413) {
+                    return Err(CoreError::HttpStatus {
+                        status,
+                        body: resp_body,
+                    });
+                }
+                if status == 429 {
+                    let wait_s = ra.unwrap_or(2);
+                    tokio::time::sleep(Duration::from_secs(wait_s)).await;
+                    last_err = Some(CoreError::RateLimited {
+                        retry_after_secs: ra,
+                        body: resp_body,
+                    });
+                    continue;
+                }
+                use_ephemeral = true;
+                last_err = Some(CoreError::HttpStatus {
+                    status,
+                    body: resp_body,
+                });
+            }
+            Err(err) => {
+                use_ephemeral = true;
+                last_err = Some(CoreError::from(err));
+            }
+        }
+
+        if attempt < 3 {
+            tokio::time::sleep(Duration::from_millis(150 * u64::from(attempt + 1))).await;
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| CoreError::Network(fallback_err.into())))
+}
+
+/// Uploads a binary attachment in slices (`/api/chat/upload/init` -> `/chunk` -> `/complete`).
+/// Uses up to 4 parallel workers and steps down cleanly to 9.8 KB ephemeral chunks when throttled.
 pub async fn upload_attachment_chunked(
     pooled_client: &reqwest::Client,
     ephemeral_client: &reqwest::Client,
@@ -421,33 +508,27 @@ pub async fn upload_attachment_chunked(
     }
 
     let base = origin.trim_end_matches('/');
-    let init_cli = if force_anti_tspu {
-        ephemeral_client
-    } else {
-        pooled_client
+    let init_ctx = UploadControlCtx {
+        pooled_client,
+        ephemeral_client,
+        bearer_token,
+        view_once: req.view_once,
+        timeout: request_timeout,
     };
-
-    let mut init_req = init_cli
-        .post(format!("{base}/api/chat/upload/init"))
-        .bearer_auth(bearer_token)
-        .header("Connection", "close")
-        .json(&UploadInitBody {
-            file_name: req.file_name,
-            file_type: req.mime_type,
-            total_size,
-        })
-        .timeout(request_timeout);
-    if req.view_once {
-        init_req = init_req.header(HEADER_ASTRA_VIEW_ONCE, "1");
-    }
-
-    let init_resp = init_req.send().await?;
-    if !init_resp.status().is_success() {
-        let status = init_resp.status().as_u16();
-        let body = init_resp.text().await.unwrap_or_default();
-        return Err(CoreError::HttpStatus { status, body });
-    }
-    let init_json: UploadInitResponse = init_resp.json().await?;
+    let init_url = format!("{base}/api/chat/upload/init");
+    let init_body = UploadInitBody {
+        file_name: req.file_name,
+        file_type: req.mime_type,
+        total_size,
+    };
+    let init_json: UploadInitResponse = post_upload_control_json(
+        &init_ctx,
+        &init_url,
+        &init_body,
+        force_anti_tspu,
+        "upload init failed",
+    )
+    .await?;
     if !init_json.ok || init_json.upload_id.is_empty() {
         return Err(CoreError::Network("upload init failed".into()));
     }
@@ -595,30 +676,25 @@ pub async fn upload_attachment_chunked(
         }
     }
 
-    let complete_cli = if step_down_flag.load(Ordering::Relaxed) {
-        ephemeral_client
-    } else {
-        pooled_client
+    let complete_ctx = UploadControlCtx {
+        pooled_client,
+        ephemeral_client,
+        bearer_token,
+        view_once: req.view_once,
+        timeout: request_timeout.max(Duration::from_secs(30)),
     };
-    let mut comp_req = complete_cli
-        .post(format!("{base}/api/chat/upload/complete"))
-        .bearer_auth(bearer_token)
-        .header("Connection", "close")
-        .json(&UploadCompleteBody {
-            upload_id: &upload_id,
-        })
-        .timeout(request_timeout);
-    if req.view_once {
-        comp_req = comp_req.header(HEADER_ASTRA_VIEW_ONCE, "1");
-    }
-
-    let comp_resp = comp_req.send().await?;
-    if !comp_resp.status().is_success() {
-        let status = comp_resp.status().as_u16();
-        let body = comp_resp.text().await.unwrap_or_default();
-        return Err(CoreError::HttpStatus { status, body });
-    }
-    let wrapper: UploadCompleteWrapper = comp_resp.json().await?;
+    let complete_url = format!("{base}/api/chat/upload/complete");
+    let complete_body = UploadCompleteBody {
+        upload_id: &upload_id,
+    };
+    let wrapper: UploadCompleteWrapper = post_upload_control_json(
+        &complete_ctx,
+        &complete_url,
+        &complete_body,
+        step_down_flag.load(Ordering::Relaxed),
+        "upload complete failed",
+    )
+    .await?;
     let att = wrapper.attachment.unwrap_or(wrapper.direct);
     if att.url.trim().is_empty() {
         return Err(CoreError::Protocol(
@@ -680,5 +756,129 @@ mod tests {
         let anti_q = anti_tspu_url.query().unwrap_or("");
         assert!(anti_q.contains("close=1"), "anti_tspu query={anti_q}");
         assert!(!anti_q.contains("preview=1"), "anti_tspu query={anti_q}");
+    }
+
+    #[tokio::test]
+    async fn upload_attachment_chunked_retries_transient_init_and_complete_drops() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let init_hits = Arc::new(AtomicUsize::new(0));
+        let chunk_hits = Arc::new(AtomicUsize::new(0));
+        let complete_hits = Arc::new(AtomicUsize::new(0));
+
+        let init_hits_srv = init_hits.clone();
+        let chunk_hits_srv = chunk_hits.clone();
+        let complete_hits_srv = complete_hits.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let init_c = init_hits_srv.clone();
+                let chunk_c = chunk_hits_srv.clone();
+                let complete_c = complete_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = header_str.lines();
+                    let first = lines.next().unwrap_or_default();
+                    let target = first.split_whitespace().nth(1).unwrap_or("/");
+                    let mut content_len = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = buf[header_end + 4..].to_vec();
+                    while body.len() < content_len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+
+                    let resp_body: Option<&'static [u8]> = if target == "/api/chat/upload/init" {
+                        let hit = init_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        if hit == 1 {
+                            None
+                        } else {
+                            Some(br#"{"ok":true,"uploadId":"upl_retry_1","chunkSize":65536}"#)
+                        }
+                    } else if target.starts_with("/api/chat/upload/chunk") {
+                        chunk_c.fetch_add(1, Ordering::SeqCst);
+                        Some(br#"{"ok":true}"#)
+                    } else if target == "/api/chat/upload/complete" {
+                        let hit = complete_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        if hit == 1 {
+                            None
+                        } else {
+                            Some(
+                                br#"{"success":true,"fileUrl":"/uploads/chat/retry_avatar.gif","name":"retry_avatar.gif","mimeType":"image/gif","size":16}"#,
+                            )
+                        }
+                    } else {
+                        Some(br#"{"error":"not found"}"#)
+                    };
+
+                    if let Some(json_bytes) = resp_body {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            json_bytes.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(json_bytes).await;
+                        let _ = sock.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let pooled = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("pooled");
+        let ephemeral = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .build()
+            .expect("ephemeral");
+        let origin = format!("http://{addr}");
+        let payload = vec![0x47u8; 16];
+        let att = upload_attachment_chunked(
+            &pooled,
+            &ephemeral,
+            &origin,
+            "tok_test",
+            ChunkedUploadRequest {
+                file_name: "retry_avatar.gif",
+                mime_type: "image/gif",
+                data: &payload,
+                view_once: false,
+            },
+            false,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("upload retries init and complete transient drops");
+
+        server_task.abort();
+        assert_eq!(att.url, "/uploads/chat/retry_avatar.gif");
+        assert_eq!(init_hits.load(Ordering::SeqCst), 2);
+        assert!(chunk_hits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(complete_hits.load(Ordering::SeqCst), 2);
     }
 }

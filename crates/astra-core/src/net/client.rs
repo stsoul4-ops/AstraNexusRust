@@ -1483,10 +1483,21 @@ impl AstraHttpClient {
         &self,
         req: &crate::models::UpdateProfileRequest,
     ) -> CoreResult<NexusUser> {
-        let val: serde_json::Value = self
-            .request_json(Method::POST, "/api/user/profile", Some(req))
-            .await?;
-        Self::deserialize_wrapped_field(val, "user")
+        let mut last_err = None;
+        for attempt in 0..3u32 {
+            match self
+                .request_json::<serde_json::Value, _>(Method::POST, "/api/user/profile", Some(req))
+                .await
+            {
+                Ok(val) => return Self::deserialize_wrapped_field(val, "user"),
+                Err(err) if attempt < 2 && matches!(err, CoreError::Network(_)) => {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt + 1))).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| CoreError::Network("update profile failed".into())))
     }
 
     /// Fetches an arbitrary user's profile card (`GET /api/user/info/:id`).

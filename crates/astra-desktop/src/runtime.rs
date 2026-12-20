@@ -31,6 +31,13 @@ pub struct PickedAttachmentFile {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone)]
+pub struct PickedProfileAvatar {
+    pub upload_file: PickedAttachmentFile,
+    pub preview_image: Arc<Image>,
+    pub is_animated: bool,
+}
+
 pub struct PickedProfileBanner {
     pub user_id: String,
     pub file_name: String,
@@ -109,7 +116,7 @@ pub enum DesktopCoreEvent {
     UpdateDownloadProgress(UpdateDownloadProgress),
     UpdateDownloadFinished(Result<VerifiedUpdateFile, String>),
     QrApproveFinished(Result<String, String>),
-    ProfileAvatarPicked(Option<PickedAttachmentFile>),
+    ProfileAvatarPicked(Option<Result<PickedProfileAvatar, String>>),
     ProfileBannerPicked(Option<Result<PickedProfileBanner, String>>),
     ProfileBannerLoaded {
         cache_key: String,
@@ -149,7 +156,10 @@ pub enum DesktopCoreEvent {
     VideoNoteFilePicked(Option<(PickedAttachmentFile, Option<u32>)>),
     // --- Account Profile, Admin Telemetry, Feedback & Security ---
     UserProfileFetched(Result<NexusUser, String>),
-    ProfileSaved(Result<NexusUser, String>),
+    ProfileSaved {
+        uploaded_avatar: bool,
+        res: Result<NexusUser, String>,
+    },
     AdminUsersLoaded(Result<Vec<AdminUserRecord>, String>),
     AdminActionFinished {
         user_id: String,

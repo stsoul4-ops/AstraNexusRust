@@ -1490,7 +1490,12 @@ impl AstraSessionEngine {
     }
 
     async fn emit_user_login_and_presence(&self) {
-        let u = &self.current_user;
+        let u = self
+            .state
+            .read()
+            .current_user
+            .clone()
+            .unwrap_or_else(|| self.current_user.clone());
         let _ = self
             .realtime
             .emit(ClientEvent::UserLogin(json!({
@@ -4865,5 +4870,191 @@ mod tests {
         engine.clear_active_voice_channel();
         assert!(engine.snapshot_state().active_voice_channel_id.is_none());
         assert!(!engine.active_voice_muted.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn upload_profile_avatar_and_update_profile_support_png_gif_and_surface_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reject_big = Arc::new(AtomicBool::new(false));
+        let reject_srv = reject_big.clone();
+        let seen_init = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_init_srv = seen_init.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rej = reject_srv.clone();
+                let init_log = seen_init_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let mut filled = 0usize;
+                    let header_end = loop {
+                        let n = sock.read(&mut buf[filled..]).await.unwrap_or(0);
+                        if n == 0 {
+                            break None;
+                        }
+                        filled += n;
+                        if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                        if filled == buf.len() {
+                            break None;
+                        }
+                    };
+                    let Some(hdr_end) = header_end else {
+                        return;
+                    };
+                    let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                    let content_len = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while filled < hdr_end + content_len {
+                        let need = (hdr_end + content_len) - filled;
+                        if buf.len() < hdr_end + content_len {
+                            buf.resize(hdr_end + content_len, 0);
+                        }
+                        let n = sock
+                            .read(&mut buf[filled..filled + need])
+                            .await
+                            .unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        filled += n;
+                    }
+                    let req_line = hdr_str.lines().next().unwrap_or("");
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    let body_bytes = &buf[hdr_end..(hdr_end + content_len).min(filled)];
+
+                    let (status_line, resp_body) = if path == "/api/chat/upload/init" {
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body_bytes) {
+                            init_log.lock().push(v);
+                        }
+                        if rej.load(Ordering::Acquire) {
+                            (
+                                "413 Payload Too Large",
+                                r#"{"error":"Файл слишком большой (максимум 12 МБ)"}"#.to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"ok":true,"uploadId":"upl_gif_1","chunkSize":262144}"#
+                                    .to_string(),
+                            )
+                        }
+                    } else if path.starts_with("/api/chat/upload/chunk") {
+                        ("200 OK", r#"{"ok":true}"#.to_string())
+                    } else if path == "/api/chat/upload/complete" {
+                        (
+                            "200 OK",
+                            r#"{"attachment":{"id":"att_gif_1","url":"/uploads/clip_1.gif","fileName":"anim.gif","fileType":"image/gif","fileSize":14}}"#
+                                .to_string(),
+                        )
+                    } else if path == "/api/user/profile" {
+                        let req_json: serde_json::Value =
+                            serde_json::from_slice(body_bytes).unwrap_or_default();
+                        assert_eq!(req_json["customAvatarUrl"], "/uploads/clip_1.gif");
+                        (
+                            "200 OK",
+                            r#"{"success":true,"user":{"id":"usr_me","username":"me","displayName":"Me Animated","name":"Me Animated","avatar":"/uploads/avatars/av_anim_112.webp","customAvatarUrl":"/uploads/avatars/av_anim_112.webp","role":"user","isBanned":false,"createdAt":100}}"#
+                                .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = AstraHttpClient::new(format!("http://{addr}")).unwrap();
+        http.set_bearer_token(Some("tok_av".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let me = NexusUser {
+            id: "usr_me".into(),
+            username: "me".into(),
+            display_name: "Me".into(),
+            avatar: "🦊".into(),
+            ..Default::default()
+        };
+        let engine = AstraSessionEngine::from_bootstrap(
+            http,
+            store,
+            BootstrapBundle {
+                token: "tok_av".into(),
+                user: me.clone(),
+                e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me),
+                    channels: vec![],
+                    messages: vec![],
+                    ..Default::default()
+                },
+                contacts: vec![],
+                offline_cached: false,
+            },
+        );
+
+        let att = engine
+            .upload_profile_avatar("anim.gif", "image/gif", b"GIF89a\x01\x00\x01\x00\x00\x00;")
+            .await
+            .expect("GIF chunked upload succeeds");
+        assert_eq!(att.url, "/uploads/clip_1.gif");
+        {
+            let inits = seen_init.lock();
+            assert_eq!(inits[0]["fileName"], "anim.gif");
+            assert_eq!(inits[0]["fileType"], "image/gif");
+        }
+
+        let updated = engine
+            .update_profile(crate::models::UpdateProfileRequest {
+                display_name: Some("Me Animated".into()),
+                avatar: Some(att.url.clone()),
+                custom_avatar_url: Some(att.url.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect("update_profile accepts uploaded GIF URL");
+        assert_eq!(
+            updated.custom_avatar_url.as_deref(),
+            Some("/uploads/avatars/av_anim_112.webp")
+        );
+        assert_eq!(
+            engine
+                .snapshot_state()
+                .current_user
+                .as_ref()
+                .and_then(|u| u.custom_avatar_url.as_deref()),
+            Some("/uploads/avatars/av_anim_112.webp")
+        );
+
+        reject_big.store(true, Ordering::Release);
+        let err = engine
+            .upload_profile_avatar("big.gif", "image/gif", b"GIF89a_big")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.api_error_message(),
+            "Файл слишком большой (максимум 12 МБ)"
+        );
+
+        srv.abort();
     }
 }

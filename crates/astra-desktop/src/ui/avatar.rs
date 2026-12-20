@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use astra_core::models::NexusUser;
 use gpui::{
-    Background, FontWeight, Image, ImageSource, ObjectFit, Rgba, div, img, linear_color_stop,
-    linear_gradient, prelude::*, px, rgb, rgba,
+    Background, FontWeight, Image, ImageSource, ObjectFit, Rgba, SharedString, div, img,
+    linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba,
 };
 
 use crate::ui::theme::AstraTheme;
@@ -47,6 +47,11 @@ pub fn extract_trusted_upload_path(raw: &str) -> Option<String> {
     None
 }
 
+/// Returns `true` when `raw` references a local unsaved avatar draft cached in memory.
+pub fn is_local_avatar_draft_key(raw: &str) -> bool {
+    raw.trim().starts_with("local-avatar://")
+}
+
 /// Resolves the trusted upload path for a user's avatar (`customAvatarUrl` takes priority over `avatar`).
 pub fn resolve_avatar_url(user: Option<&NexusUser>, fallback_avatar: &str) -> Option<String> {
     if let Some(u) = user {
@@ -65,6 +70,38 @@ pub fn resolve_avatar_url(user: Option<&NexusUser>, fallback_avatar: &str) -> Op
     extract_trusted_upload_path(fallback_avatar)
 }
 
+/// Resolves the in-memory `avatar_cache` lookup key for a user/draft avatar, accepting both
+/// unsaved `local-avatar://...` drafts and trusted server `/uploads/...` paths.
+pub fn resolve_cached_avatar_key(
+    user: Option<&NexusUser>,
+    fallback_avatar: &str,
+) -> Option<String> {
+    if let Some(u) = user {
+        if let Some(ref custom) = u.custom_avatar_url {
+            let t = custom.trim();
+            if !t.is_empty() {
+                if is_local_avatar_draft_key(t) {
+                    return Some(t.to_string());
+                }
+                if let Some(p) = extract_trusted_upload_path(t) {
+                    return Some(p);
+                }
+            }
+        }
+        if is_local_avatar_draft_key(&u.avatar) {
+            return Some(u.avatar.trim().to_string());
+        }
+        if let Some(p) = extract_trusted_upload_path(&u.avatar) {
+            return Some(p);
+        }
+    }
+    let fb = fallback_avatar.trim();
+    if is_local_avatar_draft_key(fb) {
+        return Some(fb.to_string());
+    }
+    extract_trusted_upload_path(fb)
+}
+
 /// Resolves a clean visual fallback (valid emoji or 1–2 uppercase initials from `display_name`),
 /// never exposing raw `/uploads/...` filesystem paths or URLs in the UI.
 pub fn fallback_avatar_text(raw_avatar: &str, display_name: &str) -> String {
@@ -78,6 +115,7 @@ pub fn fallback_avatar_text(raw_avatar: &str, display_name: &str) -> String {
         || lower.starts_with("https:")
         || lower.starts_with("data:")
         || lower.starts_with("blob:")
+        || lower.starts_with("local-avatar:")
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg"]
@@ -200,12 +238,17 @@ pub fn render_nexus_avatar(
         .justify_center();
 
     inner = if let Some(arc_img) = cached_image {
+        let img_id = arc_img.id();
         let seed_loading = seed.to_string();
         let txt_loading = fallback_txt.clone();
         let seed_fallback = seed.to_string();
         let txt_fallback = fallback_txt;
         inner.bg(rgb(0x140f26)).child(
             img(ImageSource::Image(arc_img))
+                .id(SharedString::from(format!(
+                    "nexus-av-{seed}-{img_id}-{}",
+                    size.round() as u32
+                )))
                 .size(px(size))
                 .rounded_full()
                 .object_fit(ObjectFit::Cover)
@@ -420,6 +463,30 @@ mod tests {
         assert_eq!(
             resolve_avatar_url(Some(&user), ""),
             Some("/uploads/avatars/av_1.webp".into())
+        );
+    }
+
+    #[test]
+    fn resolve_avatar_url_rejects_local_draft_while_cached_key_accepts_it() {
+        assert_eq!(resolve_avatar_url(None, "local-avatar://draft-123"), None);
+        assert_eq!(
+            resolve_cached_avatar_key(None, "local-avatar://draft-123"),
+            Some("local-avatar://draft-123".into())
+        );
+        let user_with_draft = NexusUser {
+            id: "u1".into(),
+            avatar: "🦊".into(),
+            custom_avatar_url: Some("local-avatar://draft-456".into()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_avatar_url(Some(&user_with_draft), ""), None);
+        assert_eq!(
+            resolve_cached_avatar_key(Some(&user_with_draft), ""),
+            Some("local-avatar://draft-456".into())
+        );
+        assert_eq!(
+            resolve_cached_avatar_key(None, "/uploads/avatars/av_anim.webp"),
+            Some("/uploads/avatars/av_anim.webp".into())
         );
     }
 }

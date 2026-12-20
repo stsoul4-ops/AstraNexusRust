@@ -13,8 +13,8 @@ use crate::rtc::VoiceConnectionState;
 use crate::runtime::{DesktopCoreEvent, PickedAttachmentFile, TokioBridge};
 use crate::ui::admin_modal::{AdminTab, render_server_health_section};
 use crate::ui::avatar::{
-    RoleBadgeVariant, is_staff_role, render_custom_title_badge, render_nexus_avatar,
-    render_role_badge, resolve_avatar_url,
+    RoleBadgeVariant, extract_trusted_upload_path, is_staff_role, render_custom_title_badge,
+    render_nexus_avatar, render_role_badge,
 };
 use crate::ui::login::{QrMatrixRender, copy_text_to_clipboard, render_qr_matrix_element};
 use crate::ui::prefs::{
@@ -27,7 +27,8 @@ use crate::ui::profile_modal::render_inlaid_banner_surface;
 use crate::ui::theme::AstraTheme;
 use crate::ui::workspace::{
     AppScreen, AstraWorkspaceView, LiveWorkspaceState, UpdaterUiState, compact_origin_display,
-    format_bytes, short_transport_badge, stabilized_realtime_status, unix_now_ms,
+    format_bytes, lookup_cached_avatar, short_transport_badge, stabilized_realtime_status,
+    unix_now_ms,
 };
 
 const SETTINGS_MODAL_RADIUS_PX: f32 = 24.0;
@@ -125,6 +126,7 @@ pub struct SettingsModalState {
     pub hide_role_badge: bool,
     pub avatar_picking: bool,
     pub pending_avatar_file: Option<PickedAttachmentFile>,
+    pub avatar_notice: Option<(bool, String)>,
     pub banner_picking: bool,
     pub banner_notice: Option<(bool, String)>,
     pub profile_saving: bool,
@@ -183,6 +185,7 @@ impl Default for SettingsModalState {
             hide_role_badge: false,
             avatar_picking: false,
             pending_avatar_file: None,
+            avatar_notice: None,
             banner_picking: false,
             banner_notice: None,
             profile_saving: false,
@@ -230,6 +233,7 @@ impl SettingsModalState {
         self.active_slider = None;
         self.suppress_next_backdrop_close = false;
         self.pending_avatar_file = None;
+        self.avatar_notice = None;
         self.banner_picking = false;
         self.banner_notice = None;
         self.profile_saving = false;
@@ -264,7 +268,14 @@ impl SettingsModalState {
         } else {
             raw_av.to_string()
         };
-        self.custom_avatar_url = u.custom_avatar_url.clone().unwrap_or_default();
+        self.custom_avatar_url = u
+            .custom_avatar_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| extract_trusted_upload_path(&u.avatar))
+            .unwrap_or_default();
         self.banner_preset_id = u
             .banner_preset_id
             .clone()
@@ -2766,8 +2777,7 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
         st.avatar_emoji.as_str()
     };
     let preview_cached = if !st.custom_avatar_url.trim().is_empty() {
-        resolve_avatar_url(None, &st.custom_avatar_url)
-            .and_then(|u| ws.avatar_cache.get(&u).cloned())
+        lookup_cached_avatar(None, &st.custom_avatar_url, &ws.avatar_cache)
     } else {
         None
     };
@@ -2815,18 +2825,23 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
                         .flex()
                         .items_end()
                         .gap_3()
-                        .child(div().p_1().rounded_full().bg(AstraTheme::bg_void()).child(
-                            render_nexus_avatar(
-                                60.0,
-                                me_id,
-                                preview_raw_av,
-                                preview_name,
-                                preview_cached,
-                                true,
-                                true,
-                                false,
-                            ),
-                        ))
+                        .child(
+                            div()
+                                .id("settings-profile-live-avatar")
+                                .p_1()
+                                .rounded_full()
+                                .bg(AstraTheme::bg_void())
+                                .child(render_nexus_avatar(
+                                    60.0,
+                                    me_id,
+                                    preview_raw_av,
+                                    preview_name,
+                                    preview_cached,
+                                    true,
+                                    true,
+                                    false,
+                                )),
+                        )
                         .child(
                             div()
                                 .min_w_0()
@@ -2931,17 +2946,33 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .text_color(AstraTheme::text_secondary())
-                                .child("Аватар профиля (эмодзи или локальный файл)"),
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(AstraTheme::text_secondary())
+                                        .child("Аватар профиля (эмодзи или локальный файл)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(AstraTheme::text_muted())
+                                        .child("PNG, JPG, WebP или GIF (анимация) • до 12 МБ"),
+                                ),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap_2()
@@ -2961,8 +2992,10 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
                                                 {
                                                     w.settings_modal.custom_avatar_url.clear();
                                                     w.settings_modal.pending_avatar_file = None;
-                                                    cx.notify();
+                                                    w.settings_modal.avatar_notice = None;
                                                 }
+                                                this.clear_draft_avatar_cache(cx);
+                                                cx.notify();
                                             }))
                                             .child("Убрать фото"),
                                     )
@@ -2988,6 +3021,92 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
                                         }),
                                 ),
                         ),
+                )
+                .when_some(
+                    st.avatar_notice.clone().or_else(|| {
+                        st.pending_avatar_file.as_ref().map(|f| {
+                            (
+                                true,
+                                format!("Готов к загрузке: {} — нажмите «Сохранить»", f.file_name),
+                            )
+                        })
+                    }),
+                    |card, (ok, msg)| {
+                        let has_pending = st.pending_avatar_file.is_some();
+                        let saving_now = st.profile_saving;
+                        card.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px_3()
+                                .py(px(6.0))
+                                .rounded(px(10.0))
+                                .bg(if ok {
+                                    AstraTheme::emerald_soft_bg()
+                                } else {
+                                    AstraTheme::danger_soft_bg()
+                                })
+                                .border_1()
+                                .border_color(if ok {
+                                    rgba(0x10b98144)
+                                } else {
+                                    rgba(0xef444455)
+                                })
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_size(px(11.0))
+                                        .text_color(if ok {
+                                            AstraTheme::emerald_text()
+                                        } else {
+                                            AstraTheme::danger_text()
+                                        })
+                                        .child(msg),
+                                )
+                                .when(has_pending, |row| {
+                                    row.child(
+                                        div()
+                                            .id("btn-save-avatar-inline")
+                                            .flex_shrink_0()
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(if saving_now {
+                                                AstraTheme::pill_idle()
+                                            } else {
+                                                AstraTheme::accent_primary()
+                                            })
+                                            .hover(|s| {
+                                                s.bg(if saving_now {
+                                                    AstraTheme::pill_idle()
+                                                } else {
+                                                    AstraTheme::accent_primary_hover()
+                                                })
+                                            })
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(AstraTheme::text_primary())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_profile_from_settings(cx);
+                                            }))
+                                            .child(if saving_now {
+                                                "⏳ Сохранение..."
+                                            } else if ok {
+                                                "💾 Сохранить"
+                                            } else {
+                                                "🔄 Повторить"
+                                            }),
+                                    )
+                                }),
+                        )
+                    },
                 )
                 .child(div().flex().flex_wrap().gap_2().children(
                     AVATAR_EMOJIS.iter().enumerate().map(|(i, em)| {
@@ -3019,8 +3138,10 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
                                     w.settings_modal.avatar_emoji = em_s.clone();
                                     w.settings_modal.custom_avatar_url.clear();
                                     w.settings_modal.pending_avatar_file = None;
-                                    cx.notify();
+                                    w.settings_modal.avatar_notice = None;
                                 }
+                                this.clear_draft_avatar_cache(cx);
+                                cx.notify();
                             }))
                             .child(*em)
                     }),

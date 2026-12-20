@@ -45,11 +45,13 @@ use crate::rtc::{
     ScreenShareTarget, VideoTrackKind, VoiceConnectionState, VoiceEngine, VoiceEngineEvent,
     VoiceJoinConfig, bgra_to_render_image, create_voice_engine,
 };
-use crate::runtime::{DesktopCoreEvent, PickedAttachmentFile, PickedProfileBanner, TokioBridge};
+use crate::runtime::{
+    DesktopCoreEvent, PickedAttachmentFile, PickedProfileAvatar, PickedProfileBanner, TokioBridge,
+};
 use crate::ui::admin_modal::{AdminModalState, AdminTab, render_admin_modal};
 use crate::ui::avatar::{
     RoleBadgeVariant, extract_trusted_upload_path, is_staff_role, render_custom_title_badge,
-    render_nexus_avatar, render_role_badge, resolve_avatar_url,
+    render_nexus_avatar, render_role_badge, resolve_avatar_url, resolve_cached_avatar_key,
 };
 use crate::ui::composer::{
     ComposerBuffer, ComposerKeyOutcome, PollCreateModalState, PollModalKeyOutcome,
@@ -1797,46 +1799,53 @@ impl AstraWorkspaceView {
                     self.set_status_banner_with_level(msg, ToastLevel::Success, cx);
                 }
             }
-            DesktopCoreEvent::ProfileAvatarPicked(maybe_file) => {
+            DesktopCoreEvent::ProfileAvatarPicked(maybe_res) => {
+                let mut toast_msg: Option<(String, ToastLevel)> = None;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.settings_modal.avatar_picking = false;
-                    if let Some(file) = maybe_file {
-                        let fmt = detect_image_format_from_bytes(&file.bytes).or_else(|| {
-                            image_format_from_mime_or_name(&file.mime_type, &file.file_name)
-                        });
-                        if let Some(img_fmt) = fmt {
-                            let file_name = file.file_name.clone();
-                            ws.settings_modal.pending_avatar_file = Some(file.clone());
-                            let decoded_bytes = if img_fmt == ImageFormat::Gif
-                                && file.bytes.len() > 2 * 1024 * 1024
-                            {
-                                extract_first_gif_frame_as_png(&file.bytes)
-                                    .map(|p| (ImageFormat::Png, p))
-                                    .unwrap_or((ImageFormat::Gif, file.bytes))
-                            } else {
-                                (img_fmt, file.bytes)
-                            };
-                            let key = format!("local-avatar://draft-{}", unix_now_ms());
-                            let image =
-                                Arc::new(Image::from_bytes(decoded_bytes.0, decoded_bytes.1));
+                }
+                match maybe_res {
+                    Some(Ok(picked)) => {
+                        self.clear_draft_avatar_cache(cx);
+                        let key = format!("local-avatar://draft-{}", unix_now_ms());
+                        let file_name = picked.upload_file.file_name.clone();
+                        let is_animated = picked.is_animated;
+                        if let AppScreen::Workspace(ref mut ws) = self.screen {
+                            ws.settings_modal.pending_avatar_file = Some(picked.upload_file);
                             ws.avatar_lru.retain(|k| k != &key);
                             ws.avatar_lru.push_back(key.clone());
-                            if let Some(prev) = ws.avatar_cache.insert(key.clone(), image) {
+                            if let Some(prev) =
+                                ws.avatar_cache.insert(key.clone(), picked.preview_image)
+                            {
                                 prev.remove_asset(cx);
                             }
                             ws.settings_modal.custom_avatar_url = key;
-                            ws.settings_modal.profile_notice = Some((
-                                true,
+                            let notice = if is_animated {
                                 format!(
-                                    "Файл {file_name} выбран (нажмите «Сохранить профиль» для загрузки на сервер)"
-                                ),
-                            ));
-                        } else {
-                            ws.settings_modal.pending_avatar_file = None;
-                            ws.settings_modal.profile_notice =
-                                Some((false, "Не удалось распознать формат изображения".into()));
+                                    "Анимированный аватар {file_name} выбран — нажмите «Сохранить» для загрузки"
+                                )
+                            } else {
+                                format!(
+                                    "Аватар {file_name} выбран — нажмите «Сохранить» для загрузки"
+                                )
+                            };
+                            ws.settings_modal.avatar_notice = Some((true, notice.clone()));
+                            ws.settings_modal.profile_notice = Some((true, notice.clone()));
+                            toast_msg = Some((notice, ToastLevel::Info));
                         }
                     }
+                    Some(Err(err)) => {
+                        if let AppScreen::Workspace(ref mut ws) = self.screen {
+                            ws.settings_modal.pending_avatar_file = None;
+                            ws.settings_modal.avatar_notice = Some((false, err.clone()));
+                            ws.settings_modal.profile_notice = Some((false, err.clone()));
+                        }
+                        toast_msg = Some((err, ToastLevel::Error));
+                    }
+                    None => {}
+                }
+                if let Some((msg, lvl)) = toast_msg {
+                    self.set_status_banner_with_level(msg, lvl, cx);
                 }
             }
             DesktopCoreEvent::ProfileBannerPicked(maybe_res) => {
@@ -1937,12 +1946,18 @@ impl AstraWorkspaceView {
                     self.schedule_user_banner_load(u, cx);
                 }
             }
-            DesktopCoreEvent::ProfileSaved(res) => {
+            DesktopCoreEvent::ProfileSaved {
+                uploaded_avatar,
+                res,
+            } => {
+                let mut toast_msg: Option<(String, ToastLevel)> = None;
                 let updated = match res {
                     Ok(user) => {
+                        self.clear_draft_avatar_cache(cx);
                         if let AppScreen::Workspace(ref mut ws) = self.screen {
                             ws.settings_modal.profile_saving = false;
                             ws.settings_modal.pending_avatar_file = None;
+                            ws.settings_modal.avatar_notice = None;
                             ws.settings_modal.sync_from_user(&user);
                             ws.profile_overrides = LocalProfileOverrides::default();
                             let _ = DesktopPrefsStore::save_json(
@@ -1951,29 +1966,46 @@ impl AstraWorkspaceView {
                                 &ws.profile_overrides,
                             );
                             ws.snapshot = ws.engine.snapshot_state();
+                            if let Some(new_av_url) = resolve_avatar_url(Some(&user), &user.avatar)
+                            {
+                                ws.avatars_failed.remove(&new_av_url);
+                                ws.avatars_loading.remove(&new_av_url);
+                            }
                             if let Some(ref mut pm) = ws.profile_modal
                                 && pm.user.id == user.id
                             {
                                 pm.user = user.clone();
                                 pm.loading = false;
                             }
-                            ws.settings_modal.profile_notice =
-                                Some((true, "Профиль обновлён на сервере.".into()));
+                            let msg = if uploaded_avatar {
+                                "Аватар и профиль сохранены на сервере.".to_string()
+                            } else {
+                                "Профиль обновлён на сервере.".to_string()
+                            };
+                            ws.settings_modal.profile_notice = Some((true, msg.clone()));
+                            toast_msg = Some((msg, ToastLevel::Success));
                         }
                         Some(user)
                     }
                     Err(err) => {
+                        let full_err = format!("Ошибка сохранения профиля: {err}");
                         if let AppScreen::Workspace(ref mut ws) = self.screen {
                             ws.settings_modal.profile_saving = false;
-                            ws.settings_modal.profile_notice =
-                                Some((false, format!("Ошибка сохранения профиля: {err}")));
+                            ws.settings_modal.profile_notice = Some((false, full_err.clone()));
+                            if uploaded_avatar {
+                                ws.settings_modal.avatar_notice = Some((false, full_err.clone()));
+                            }
                         }
+                        toast_msg = Some((full_err, ToastLevel::Error));
                         None
                     }
                 };
                 if let Some(ref u) = updated {
                     self.schedule_avatar_loads(cx);
                     self.schedule_user_banner_load(u, cx);
+                }
+                if let Some((msg, lvl)) = toast_msg {
+                    self.set_status_banner_with_level(msg, lvl, cx);
                 }
             }
             DesktopCoreEvent::AdminRefreshFinished(res) => {
@@ -3800,6 +3832,23 @@ impl AstraWorkspaceView {
         });
     }
 
+    pub(crate) fn clear_draft_avatar_cache(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            let draft_keys: Vec<String> = ws
+                .avatar_cache
+                .keys()
+                .filter(|k| k.starts_with("local-avatar://"))
+                .cloned()
+                .collect();
+            for key in draft_keys {
+                ws.avatar_lru.retain(|k| k != &key);
+                if let Some(img) = ws.avatar_cache.remove(&key) {
+                    img.remove_asset(cx);
+                }
+            }
+        }
+    }
+
     pub(crate) fn trigger_pick_profile_avatar(&mut self, cx: &mut Context<Self>) {
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
@@ -3808,6 +3857,7 @@ impl AstraWorkspaceView {
             return;
         }
         ws.settings_modal.avatar_picking = true;
+        ws.settings_modal.avatar_notice = None;
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
             let file_handle = rfd::AsyncFileDialog::new()
@@ -3823,17 +3873,14 @@ impl AstraWorkspaceView {
                         .and_then(|s| s.to_str())
                         .unwrap_or("avatar.png")
                         .to_string();
-                    match std::fs::read(&path) {
-                        Ok(bytes) if !bytes.is_empty() && bytes.len() <= 15 * 1024 * 1024 => {
-                            let mime_type = guess_mime_from_filename(&file_name);
-                            Some(PickedAttachmentFile {
-                                file_name,
-                                mime_type: mime_type.to_string(),
-                                bytes,
-                            })
-                        }
-                        _ => None,
-                    }
+                    let prepared =
+                        tokio::task::spawn_blocking(move || match std::fs::read(&path) {
+                            Ok(bytes) => prepare_picked_profile_avatar(file_name, bytes),
+                            Err(err) => Err(format!("Не удалось прочитать файл: {err}")),
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Ошибка обработки изображения: {e}")));
+                    Some(prepared)
                 }
                 None => None,
             };
@@ -4073,6 +4120,7 @@ impl AstraWorkspaceView {
         let custom_title_color = st.custom_title_color.trim().to_string();
         let hide_role_badge = st.hide_role_badge;
         let pending_file = st.pending_avatar_file.clone();
+        let uploaded_avatar = pending_file.is_some();
 
         let me_id = cur_user.id.clone();
         let me_is_staff = is_staff_role(&cur_user.role);
@@ -4095,9 +4143,12 @@ impl AstraWorkspaceView {
                         .map_err(|e| e.api_error_message())?;
                     let url = uploaded.url.trim().to_string();
                     (Some(url.clone()), Some(url))
-                } else if !custom_avatar_url.is_empty()
-                    && !custom_avatar_url.starts_with("local-avatar://")
-                {
+                } else if custom_avatar_url.starts_with("local-avatar://") {
+                    return Err(
+                        "Локальный файл аватара не найден — выберите изображение повторно."
+                            .to_string(),
+                    );
+                } else if !custom_avatar_url.is_empty() {
                     (Some(custom_avatar_url.clone()), Some(custom_avatar_url))
                 } else {
                     (
@@ -4135,7 +4186,12 @@ impl AstraWorkspaceView {
             }
             .await;
 
-            let _ = tx.send(DesktopCoreEvent::ProfileSaved(res)).await;
+            let _ = tx
+                .send(DesktopCoreEvent::ProfileSaved {
+                    uploaded_avatar,
+                    res,
+                })
+                .await;
         });
         cx.notify();
     }
@@ -5299,7 +5355,7 @@ impl AstraWorkspaceView {
                     let _ = tx_c.send(DesktopCoreEvent::AvatarImageFailed { url }).await;
                     return;
                 };
-                let decoded = if img_fmt == ImageFormat::Gif && media.bytes.len() > 2 * 1024 * 1024
+                let decoded = if img_fmt == ImageFormat::Gif && media.bytes.len() > 5 * 1024 * 1024
                 {
                     let raw = media.bytes;
                     tokio::task::spawn_blocking(move || {
@@ -11892,6 +11948,134 @@ fn extract_first_gif_frame_as_png(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+const MAX_PROFILE_AVATAR_BYTES: usize = 12 * 1024 * 1024;
+
+fn ensure_avatar_filename_ext(file_name: &str, ext: &str) -> String {
+    let clean = Path::new(file_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("avatar");
+    let stem = Path::new(clean)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("avatar");
+    format!("{stem}.{ext}")
+}
+
+fn prepare_picked_profile_avatar(
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<PickedProfileAvatar, String> {
+    use image::AnimationDecoder;
+
+    if bytes.is_empty() {
+        return Err("Выбранный файл аватара пуст.".to_string());
+    }
+    if bytes.len() > MAX_PROFILE_AVATAR_BYTES {
+        return Err("Файл слишком большой — максимум 12 МБ для аватара.".to_string());
+    }
+
+    let img_fmt = detect_image_format_from_bytes(&bytes)
+        .or_else(|| image_format_from_mime_or_name("", &file_name))
+        .ok_or_else(|| {
+            "Неподдерживаемый или повреждённый формат изображения. Поддерживаются PNG, JPG, WebP и GIF."
+                .to_string()
+        })?;
+
+    let (norm_name, mime_type, is_animated, preview_image) = match img_fmt {
+        ImageFormat::Gif => {
+            let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes))
+                .map_err(|_| "Повреждённый GIF-файл — выберите другое изображение.".to_string())?;
+            let mut frames = decoder.into_frames();
+            let first = frames
+                .next()
+                .transpose()
+                .map_err(|_| "Повреждённый GIF-файл — выберите другое изображение.".to_string())?;
+            if first.is_none() {
+                return Err("GIF-файл не содержит ни одного кадра.".to_string());
+            }
+            let is_animated = frames.next().transpose().ok().flatten().is_some();
+            let (preview_fmt, preview_bytes) = if bytes.len() > 5 * 1024 * 1024 {
+                extract_first_gif_frame_as_png(&bytes)
+                    .map(|png| (ImageFormat::Png, png))
+                    .unwrap_or_else(|| (ImageFormat::Gif, bytes.clone()))
+            } else {
+                (ImageFormat::Gif, bytes.clone())
+            };
+            (
+                ensure_avatar_filename_ext(&file_name, "gif"),
+                "image/gif".to_string(),
+                is_animated,
+                Arc::new(Image::from_bytes(preview_fmt, preview_bytes)),
+            )
+        }
+        ImageFormat::Webp => {
+            let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))
+                .map_err(|_| "Повреждённый WebP-файл — выберите другое изображение.".to_string())?;
+            let is_animated = decoder.has_animation();
+            if is_animated {
+                let mut frames = decoder.into_frames();
+                let first = frames.next().transpose().map_err(|_| {
+                    "Повреждённый анимированный WebP — выберите другое изображение.".to_string()
+                })?;
+                if first.is_none() {
+                    return Err("WebP-файл не содержит ни одного кадра.".to_string());
+                }
+            } else {
+                image::DynamicImage::from_decoder(decoder).map_err(|_| {
+                    "Повреждённый WebP-файл — выберите другое изображение.".to_string()
+                })?;
+            }
+            (
+                ensure_avatar_filename_ext(&file_name, "webp"),
+                "image/webp".to_string(),
+                is_animated,
+                Arc::new(Image::from_bytes(ImageFormat::Webp, bytes.clone())),
+            )
+        }
+        ImageFormat::Png => {
+            image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .map_err(|_| "Повреждённый PNG-файл — выберите другое изображение.".to_string())?;
+            (
+                ensure_avatar_filename_ext(&file_name, "png"),
+                "image/png".to_string(),
+                false,
+                Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone())),
+            )
+        }
+        ImageFormat::Jpeg => {
+            image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+                .map_err(|_| "Повреждённый JPEG-файл — выберите другое изображение.".to_string())?;
+            (
+                ensure_avatar_filename_ext(&file_name, "jpg"),
+                "image/jpeg".to_string(),
+                false,
+                Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes.clone())),
+            )
+        }
+        _ => {
+            return Err(
+                "Неподдерживаемый формат изображения для аватара. Поддерживаются PNG, JPG, WebP и GIF."
+                    .to_string(),
+            );
+        }
+    };
+
+    Ok(PickedProfileAvatar {
+        upload_file: PickedAttachmentFile {
+            file_name: norm_name,
+            mime_type,
+            bytes,
+        },
+        preview_image,
+        is_animated,
+    })
+}
+
 fn extract_upload_path_and_preview_flag(raw: &str) -> (String, bool) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -12348,14 +12532,7 @@ pub(crate) fn lookup_cached_avatar(
     fallback_raw: &str,
     avatar_cache: &HashMap<String, Arc<Image>>,
 ) -> Option<Arc<Image>> {
-    if let Some(u) = user
-        && let Some(ref custom) = u.custom_avatar_url
-        && custom.starts_with("local-avatar://")
-        && let Some(img) = avatar_cache.get(custom)
-    {
-        return Some(img.clone());
-    }
-    resolve_avatar_url(user, fallback_raw).and_then(|url| avatar_cache.get(&url).cloned())
+    resolve_cached_avatar_key(user, fallback_raw).and_then(|key| avatar_cache.get(&key).cloned())
 }
 
 fn compute_media_preview_box(width: Option<u32>, height: Option<u32>) -> (f32, f32) {
@@ -12880,5 +13057,67 @@ mod tests {
         assert!(!should_timeout_ringing_call(Some(60), false, false));
         assert!(!should_timeout_ringing_call(Some(60), true, true));
         assert!(!should_timeout_ringing_call(None, true, false));
+    }
+
+    #[test]
+    fn prepare_picked_profile_avatar_validates_png_animated_gif_and_errors() {
+        use image::{Delay, Frame, ImageEncoder, RgbaImage};
+
+        // 1. Valid PNG
+        let mut png_bytes = Vec::new();
+        let img = RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 128, 255]));
+        image::codecs::png::PngEncoder::new(&mut png_bytes)
+            .write_image(&img, 4, 4, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let picked_png = prepare_picked_profile_avatar("photo.bin".into(), png_bytes).unwrap();
+        assert_eq!(picked_png.upload_file.file_name, "photo.png");
+        assert_eq!(picked_png.upload_file.mime_type, "image/png");
+        assert!(!picked_png.is_animated);
+        assert_eq!(picked_png.preview_image.format(), ImageFormat::Png);
+
+        // 2. Valid 2-frame animated GIF with mismatched extension normalized to .gif + image/gif
+        let mut gif_bytes = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            enc.encode_frames([
+                Frame::from_parts(
+                    RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])),
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(100, 1),
+                ),
+                Frame::from_parts(
+                    RgbaImage::from_pixel(2, 2, image::Rgba([0, 255, 0, 255])),
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(100, 1),
+                ),
+            ])
+            .unwrap();
+        }
+        let picked_gif =
+            prepare_picked_profile_avatar("anim_avatar.png".into(), gif_bytes).unwrap();
+        assert_eq!(picked_gif.upload_file.file_name, "anim_avatar.gif");
+        assert_eq!(picked_gif.upload_file.mime_type, "image/gif");
+        assert!(picked_gif.is_animated);
+        assert_eq!(picked_gif.preview_image.format(), ImageFormat::Gif);
+
+        // 3. Error cases: empty, oversize > 12 MB, corrupt
+        assert!(prepare_picked_profile_avatar("empty.png".into(), vec![]).is_err());
+        let too_big = vec![0u8; MAX_PROFILE_AVATAR_BYTES + 1];
+        assert!(prepare_picked_profile_avatar("huge.png".into(), too_big).is_err());
+        assert!(prepare_picked_profile_avatar("bad.png".into(), b"not-an-image".to_vec()).is_err());
+    }
+
+    #[test]
+    fn lookup_cached_avatar_resolves_local_draft_without_user() {
+        let mut cache = HashMap::new();
+        let img = Arc::new(Image::from_bytes(ImageFormat::Png, vec![1, 2, 3, 4]));
+        cache.insert("local-avatar://draft-99".to_string(), img.clone());
+
+        let hit = lookup_cached_avatar(None, "local-avatar://draft-99", &cache);
+        assert!(hit.is_some());
+        assert_eq!(hit.unwrap().id(), img.id());
+        assert!(lookup_cached_avatar(None, "local-avatar://missing", &cache).is_none());
     }
 }
