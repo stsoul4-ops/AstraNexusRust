@@ -181,9 +181,11 @@ pub fn query_installer_registry_hints() -> (Option<String>, Vec<PathBuf>) {
     const APP_SUBKEY: &str = r"Software\AstraNexusRust";
     const INSTALLER_SUBKEYS: &[&str] = &[
         r"Software\AstraNexusRust",
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ru.arlekin.AstraNexus.Rust_is1",
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ru.arlekin.AstraNexus.Rust",
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AstraNexusRust",
         r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AstraNexus",
+        r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\ru.arlekin.AstraNexus.Rust_is1",
         r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\ru.arlekin.AstraNexus.Rust",
         r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\AstraNexusRust",
     ];

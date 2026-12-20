@@ -12,11 +12,76 @@ param(
     [string]$Version = "2.0.1",
     [string]$Target = "x86_64-pc-windows-msvc",
     [string]$Ed25519KeyPath = $env:ASTRA_UPDATE_SIGNING_KEY,
+    [switch]$BuildInstaller,
+    [switch]$SkipInstaller,
     [switch]$SkipTests,
     [switch]$SkipChecks
 )
 
 $ErrorActionPreference = "Stop"
+
+function Get-Sha512Base64 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $Alg = [System.Security.Cryptography.SHA512]::Create()
+    try {
+        $Stream = [System.IO.File]::OpenRead($Path)
+        try {
+            return [Convert]::ToBase64String($Alg.ComputeHash($Stream))
+        } finally {
+            $Stream.Dispose()
+        }
+    } finally {
+        $Alg.Dispose()
+    }
+}
+
+function Assert-NoLocalPathLeaks {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string[]]$ForbiddenSubstrings
+    )
+    $RawBytes = [System.IO.File]::ReadAllBytes($Path)
+    $Latin1 = [System.Text.Encoding]::GetEncoding(28591)
+    $Blob = $Latin1.GetString($RawBytes)
+    $Encodings = @(
+        @{ Label = "UTF-8"; Enc = [System.Text.Encoding]::UTF8 },
+        @{ Label = "UTF-16LE"; Enc = [System.Text.Encoding]::Unicode }
+    )
+    foreach ($needle in $ForbiddenSubstrings) {
+        if ([string]::IsNullOrWhiteSpace($needle)) { continue }
+        $variants = @($needle, $needle.ToLowerInvariant()) | Select-Object -Unique
+        foreach ($variant in $variants) {
+            foreach ($encInfo in $Encodings) {
+                $patBytes = $encInfo.Enc.GetBytes($variant)
+                if ($patBytes.Length -eq 0 -or $RawBytes.Length -lt $patBytes.Length) { continue }
+                $patStr = $Latin1.GetString($patBytes)
+                $cmp = if ($encInfo.Label -eq "UTF-8") { [System.StringComparison]::OrdinalIgnoreCase } else { [System.StringComparison]::Ordinal }
+                $idx = $Blob.IndexOf($patStr, $cmp)
+                if ($idx -ge 0) {
+                    throw "Binary hygiene check FAILED: local path '$needle' ($($encInfo.Label)) found in $Path at byte offset $idx"
+                }
+            }
+        }
+    }
+}
+
+function Find-InnoSetupCompiler {
+    $Cmd = Get-Command "iscc.exe" -ErrorAction SilentlyContinue
+    if ($Cmd -and (Test-Path $Cmd.Source)) {
+        return $Cmd.Source
+    }
+    foreach ($Candidate in @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+        (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace($Candidate) -and (Test-Path $Candidate)) {
+            return $Candidate
+        }
+    }
+    return $null
+}
+
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $PrevEncodedRustflags = $env:CARGO_ENCODED_RUSTFLAGS
 $PrevCflags = $env:CFLAGS
@@ -86,6 +151,19 @@ try {
         throw "Release binary not found at $BuiltExe"
     }
 
+    $LeakNeedles = [System.Collections.Generic.List[string]]::new()
+    foreach ($candidate in @($env:USERPROFILE, $RepoRoot)) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate)) {
+            $clean = $candidate.TrimEnd('\', '/')
+            if (-not $LeakNeedles.Contains($clean)) { $LeakNeedles.Add($clean) }
+            $fwd = $clean -replace '\\', '/'
+            if (-not $LeakNeedles.Contains($fwd)) { $LeakNeedles.Add($fwd) }
+        }
+    }
+
+    Write-Host ">>> Checking release binary for leaked local paths..." -ForegroundColor Yellow
+    Assert-NoLocalPathLeaks -Path $BuiltExe -ForbiddenSubstrings $LeakNeedles.ToArray()
+
     $DistDir = Join-Path $RepoRoot "dist\windows"
     New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
@@ -93,37 +171,89 @@ try {
     $PortablePath = Join-Path $DistDir $PortableName
     Copy-Item -Force $BuiltExe $PortablePath
 
-    # Compute SHA-256 (hex lowercase) and SHA-512 (base64, electron-updater / latest.yml format)
-    $Sha256 = (Get-FileHash -Algorithm SHA256 -Path $PortablePath).Hash.ToLowerInvariant()
-    $Sha512Alg = [System.Security.Cryptography.SHA512]::Create()
-    try {
-        $Stream = [System.IO.File]::OpenRead($PortablePath)
-        try {
-            $Sha512Bytes = $Sha512Alg.ComputeHash($Stream)
-            $Sha512B64 = [Convert]::ToBase64String($Sha512Bytes)
-        } finally {
-            $Stream.Dispose()
+    # Compute SHA-256 (hex lowercase) and SHA-512 (base64) for Portable binary
+    $PortableSha256 = (Get-FileHash -Algorithm SHA256 -Path $PortablePath).Hash.ToLowerInvariant()
+    $PortableSha512B64 = Get-Sha512Base64 -Path $PortablePath
+    $PortableSizeBytes = (Get-Item $PortablePath).Length
+
+    # Build Inno Setup installer when ISCC.exe is available (or required via -BuildInstaller)
+    $SetupName = "AstraNexus-Setup-$Version.exe"
+    $SetupPath = Join-Path $DistDir $SetupName
+    $SetupBuilt = $false
+    $SetupSha256 = $null
+    $SetupSha512B64 = $null
+    $SetupSizeBytes = 0
+
+    if (-not $SkipInstaller) {
+        $IsccPath = Find-InnoSetupCompiler
+        if (-not $IsccPath) {
+            if ($BuildInstaller) {
+                throw "Inno Setup compiler (ISCC.exe) not found. Install via: winget install --id JRSoftware.InnoSetup --exact --scope user"
+            }
+            Write-Warning "ISCC.exe not found; skipping Setup installer build. Install Inno Setup 6 (`winget install --id JRSoftware.InnoSetup --scope user`) or pass -BuildInstaller."
+        } else {
+            $IssPath = Join-Path $RepoRoot "installer\AstraNexus.iss"
+            if (-not (Test-Path $IssPath)) {
+                throw "Inno Setup script not found at $IssPath"
+            }
+            Write-Host ">>> Building Inno Setup installer ($SetupName) via $IsccPath..." -ForegroundColor Yellow
+            & $IsccPath /Q `
+                "/DMyAppVersion=$Version" `
+                "/DMySourceExe=$PortablePath" `
+                "/DMyOutputDir=$DistDir" `
+                "/DMyOutputBaseFilename=AstraNexus-Setup-$Version" `
+                $IssPath
+            if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+            if (-not (Test-Path $SetupPath)) {
+                throw "Expected Setup installer was not created at $SetupPath"
+            }
+
+            Write-Host ">>> Checking Setup installer for leaked local paths..." -ForegroundColor Yellow
+            Assert-NoLocalPathLeaks -Path $SetupPath -ForbiddenSubstrings $LeakNeedles.ToArray()
+
+            $SetupSha256 = (Get-FileHash -Algorithm SHA256 -Path $SetupPath).Hash.ToLowerInvariant()
+            $SetupSha512B64 = Get-Sha512Base64 -Path $SetupPath
+            $SetupSizeBytes = (Get-Item $SetupPath).Length
+            $SetupBuilt = $true
         }
-    } finally {
-        $Sha512Alg.Dispose()
     }
-    $SizeBytes = (Get-Item $PortablePath).Length
+
     $ReleaseDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
 
     # Emit latest.yml with LF line endings (UTF-8 without BOM), compatible with
     # both GitHub Releases (`/releases/latest/download/latest.yml`) and server mirrors.
-    $LatestYml = @"
+    if ($SetupBuilt) {
+        $LatestYml = @"
+version: $Version
+files:
+  - url: $SetupName
+    sha512: $SetupSha512B64
+    size: $SetupSizeBytes
+path: $SetupName
+sha512: $SetupSha512B64
+sha256: $SetupSha256
+size: $SetupSizeBytes
+portableSha256: $PortableSha256
+portableSha512: $PortableSha512B64
+portableSize: $PortableSizeBytes
+releaseDate: '$ReleaseDate'
+"@
+    } else {
+        $LatestYml = @"
 version: $Version
 files:
   - url: $PortableName
-    sha512: $Sha512B64
-    size: $SizeBytes
+    sha512: $PortableSha512B64
+    size: $PortableSizeBytes
 path: $PortableName
-sha512: $Sha512B64
-sha256: $Sha256
-portableSha256: $Sha256
+sha512: $PortableSha512B64
+sha256: $PortableSha256
+portableSha256: $PortableSha256
+size: $PortableSizeBytes
+portableSize: $PortableSizeBytes
 releaseDate: '$ReleaseDate'
 "@
+    }
     $LatestYml = ($LatestYml -replace "`r`n", "`n").TrimEnd("`n") + "`n"
     $LatestYmlPath = Join-Path $DistDir "latest.yml"
     [System.IO.File]::WriteAllText($LatestYmlPath, $LatestYml, [System.Text.UTF8Encoding]::new($false))
@@ -140,35 +270,53 @@ releaseDate: '$ReleaseDate'
     }
 
     # Emit astra-nexus-version.json manifest
+    $WinManifestObj = [ordered]@{
+        version           = $Version
+        fileName          = if ($SetupBuilt) { $SetupName } else { $PortableName }
+        sha256            = if ($SetupBuilt) { $SetupSha256 } else { $PortableSha256 }
+        sha512            = if ($SetupBuilt) { $SetupSha512B64 } else { $PortableSha512B64 }
+        size              = if ($SetupBuilt) { $SetupSizeBytes } else { $PortableSizeBytes }
+        portableFileName  = $PortableName
+        portableSha256    = $PortableSha256
+        portableSha512    = $PortableSha512B64
+        portableSize      = $PortableSizeBytes
+        releaseDate       = $ReleaseDate
+    }
     $VersionJsonObj = [ordered]@{
         version = $Version
-        windows = [ordered]@{
-            version        = $Version
-            fileName       = $PortableName
-            sha256         = $Sha256
-            portableSha256 = $Sha256
-            sha512         = $Sha512B64
-            size           = $SizeBytes
-            releaseDate    = $ReleaseDate
-        }
+        windows = $WinManifestObj
     } | ConvertTo-Json -Depth 5
     [System.IO.File]::WriteAllText((Join-Path $DistDir "astra-nexus-version.json"), $VersionJsonObj, [System.Text.UTF8Encoding]::new($false))
 
     # Emit SHA256SUMS.txt
-    [System.IO.File]::WriteAllText((Join-Path $DistDir "SHA256SUMS.txt"), "$Sha256  $PortableName`n", [System.Text.UTF8Encoding]::new($false))
+    $SumsLines = [System.Collections.Generic.List[string]]::new()
+    if ($SetupBuilt) {
+        $SumsLines.Add("$SetupSha256  $SetupName")
+    }
+    $SumsLines.Add("$PortableSha256  $PortableName")
+    [System.IO.File]::WriteAllText((Join-Path $DistDir "SHA256SUMS.txt"), (($SumsLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
 
     Write-Host ""
     Write-Host "=== Windows Release Build Complete ===" -ForegroundColor Green
-    Write-Host "  Artifact : $PortablePath ($([Math]::Round($SizeBytes / 1MB, 2)) MB)"
-    Write-Host "  SHA-256  : $Sha256"
+    if ($SetupBuilt) {
+        Write-Host "  Setup    : $SetupPath ($([Math]::Round($SetupSizeBytes / 1MB, 2)) MB)"
+        Write-Host "  Setup256 : $SetupSha256"
+    }
+    Write-Host "  Portable : $PortablePath ($([Math]::Round($PortableSizeBytes / 1MB, 2)) MB)"
+    Write-Host "  Port256  : $PortableSha256"
     Write-Host "  Manifest : $LatestYmlPath (Signed Ed25519: $SignedEd25519)"
     Write-Host ""
     Write-Host "=== Release Upload Checklist (GitHub Releases -> Fallback Mirror) ===" -ForegroundColor Cyan
     Write-Host "  1) GitHub Release (tag v$Version -> https://github.com/stsoul4-ops/AstraNexusRust/releases/new):"
-    Write-Host "     Upload EXACTLY these 2 files:"
+    if ($SetupBuilt) {
+        Write-Host "       - $SetupPath"
+    }
     Write-Host "       - $PortablePath"
     Write-Host "       - $LatestYmlPath"
     Write-Host "  2) Optional backup server mirror (/opt/astra-nexus/public/uploads/):"
+    if ($SetupBuilt) {
+        Write-Host "       - win/$SetupName"
+    }
     Write-Host "       - win/$PortableName"
     Write-Host "       - win/latest.yml"
     Write-Host "       - astra-nexus-version.json"

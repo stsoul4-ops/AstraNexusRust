@@ -1489,6 +1489,8 @@ impl AstraWorkspaceView {
         focus_handle.focus(window, cx);
 
         let platform = create_platform_hooks();
+        let install_mode = platform.detect_install_mode();
+        tracing::info!(?install_mode, "Detected Astra installation mode");
         let voice = create_voice_engine();
         let db_path = platform.app_data_dir().join("astra_desktop.sqlite3");
         let store = LocalStore::open(&db_path).unwrap_or_else(|err| {

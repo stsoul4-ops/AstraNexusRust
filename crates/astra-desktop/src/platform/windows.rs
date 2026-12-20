@@ -21,9 +21,10 @@ use tokio::sync::broadcast;
 use crate::platform::delete_dev_secret_file;
 use crate::platform::{
     DesktopPlatformHooks, PlatformEvent, ScreenCaptureCapability, ScreenCaptureSource,
-    WINDOWS_PORTABLE_UPDATE_SCRIPT, build_windows_self_update_raw_arg, delete_encrypted_secret_map,
-    is_windows_setup_installer, read_encrypted_secret_map_status,
-    save_encrypted_secret_map_with_optional_dev_fallback, verify_windows_pe_executable,
+    WINDOWS_PORTABLE_UPDATE_SCRIPT, WINDOWS_SETUP_SILENT_UPDATE_ARGS,
+    build_windows_self_update_raw_arg, delete_encrypted_secret_map, is_windows_setup_installer,
+    read_encrypted_secret_map_status, save_encrypted_secret_map_with_optional_dev_fallback,
+    verify_windows_pe_executable,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -259,6 +260,7 @@ impl DesktopPlatformHooks for WindowsPlatformHooks {
         // Dedicated Setup installers handle replacing installed files on their own.
         if is_windows_setup_installer(installer_path) {
             Command::new(installer_path)
+                .args(WINDOWS_SETUP_SILENT_UPDATE_ARGS)
                 .spawn()
                 .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
             self.stop_tray_and_hotkeys();

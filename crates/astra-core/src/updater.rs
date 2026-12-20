@@ -280,6 +280,7 @@ pub struct ParsedUpdateManifest {
     pub portable_sha256: Option<String>,
     pub portable_sha512: Option<String>,
     pub size: Option<u64>,
+    pub portable_size: Option<u64>,
     pub notes: Option<String>,
     pub ed25519_signature: Option<String>,
 }
@@ -477,6 +478,12 @@ pub fn parse_version_json_manifest(raw: &str) -> Option<ParsedUpdateManifest> {
         src.get("portableSha256")
             .or_else(|| obj.get("portableSha256"))
     });
+    let portable_sha512 = clean_sha512(if win.is_some() {
+        src.get("portableSha512")
+    } else {
+        src.get("portableSha512")
+            .or_else(|| obj.get("portableSha512"))
+    });
     let file_name = src
         .get("fileName")
         .or_else(|| src.get("setupUrl"))
@@ -496,6 +503,25 @@ pub fn parse_version_json_manifest(raw: &str) -> Option<ParsedUpdateManifest> {
             }
         })
         .and_then(|v| v.as_u64());
+    let mut portable_size = src
+        .get("portableSizeBytes")
+        .or_else(|| src.get("portableSize"))
+        .or_else(|| {
+            if win.is_none() {
+                obj.get("portableSizeBytes")
+                    .or_else(|| obj.get("portableSize"))
+            } else {
+                None
+            }
+        })
+        .and_then(|v| v.as_u64());
+    if portable_size.is_none()
+        && file_name
+            .as_deref()
+            .is_some_and(|name| name.starts_with("AstraNexus-Portable-"))
+    {
+        portable_size = size;
+    }
     let notes = src
         .get("changelog")
         .or_else(|| src.get("notes"))
@@ -510,8 +536,9 @@ pub fn parse_version_json_manifest(raw: &str) -> Option<ParsedUpdateManifest> {
         setup_sha256,
         setup_sha512,
         portable_sha256,
-        portable_sha512: None,
+        portable_sha512,
         size,
+        portable_size,
         notes,
         ed25519_signature: None,
     })
@@ -574,7 +601,9 @@ pub fn parse_latest_yml_manifest(yml: &str) -> Option<ParsedUpdateManifest> {
     let mut setup_sha512: Option<String> = None;
     let mut setup_sha256: Option<String> = None;
     let mut portable_sha256: Option<String> = None;
+    let mut portable_sha512: Option<String> = None;
     let mut size: Option<u64> = None;
+    let mut portable_size: Option<u64> = None;
     let mut ed25519_signature: Option<String> = None;
 
     for raw_line in yml.lines() {
@@ -612,6 +641,11 @@ pub fn parse_latest_yml_manifest(yml: &str) -> Option<ParsedUpdateManifest> {
             if v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) {
                 portable_sha256 = Some(v);
             }
+        } else if let Some(rest) = line.strip_prefix("portableSha512:") {
+            let v = clean_val(rest);
+            if v.len() >= 40 {
+                portable_sha512 = Some(v);
+            }
         } else if let Some(rest) = line.strip_prefix("ed25519Signature:") {
             let v = clean_val(rest);
             if !v.is_empty() {
@@ -621,19 +655,26 @@ pub fn parse_latest_yml_manifest(yml: &str) -> Option<ParsedUpdateManifest> {
             && let Ok(n) = clean_val(rest).parse::<u64>()
         {
             size = Some(n);
+        } else if let Some(rest) = line.strip_prefix("portableSize:")
+            && let Ok(n) = clean_val(rest).parse::<u64>()
+        {
+            portable_size = Some(n);
         }
     }
 
     let file_looks_portable = file_name
         .as_deref()
         .is_some_and(|name| name.starts_with("AstraNexus-Portable-"));
-    let portable_sha512 = if file_looks_portable {
-        setup_sha512.clone()
-    } else {
-        None
-    };
-    if file_looks_portable && portable_sha256.is_none() {
-        portable_sha256 = setup_sha256.clone();
+    if file_looks_portable {
+        if portable_sha512.is_none() {
+            portable_sha512 = setup_sha512.clone();
+        }
+        if portable_sha256.is_none() {
+            portable_sha256 = setup_sha256.clone();
+        }
+        if portable_size.is_none() {
+            portable_size = size;
+        }
     }
 
     Some(ParsedUpdateManifest {
@@ -644,6 +685,7 @@ pub fn parse_latest_yml_manifest(yml: &str) -> Option<ParsedUpdateManifest> {
         portable_sha256,
         portable_sha512,
         size,
+        portable_size,
         notes: None,
         ed25519_signature,
     })
@@ -778,6 +820,14 @@ impl AntiTspuUpdater {
         }
     }
 
+    fn select_manifest_expected_size(&self, mf: &ParsedUpdateManifest) -> Option<u64> {
+        if self.is_portable {
+            mf.portable_size
+        } else {
+            mf.size
+        }
+    }
+
     /// Stage 1: Checks GitHub Releases `latest.yml` first with a short timeout,
     /// falling back automatically to trusted static Astra mirrors on any transport/HTTP failure.
     pub async fn check_for_update(&self) -> CoreResult<UpdateCheckOutcome> {
@@ -816,6 +866,7 @@ impl AntiTspuUpdater {
                             )));
                         }
                         let download_url = format!("{trusted_gh_base}{installer_path}");
+                        let expected_size = self.select_manifest_expected_size(&manifest);
                         return Ok(UpdateCheckOutcome::Available(UpdateArtifactInfo {
                             version: manifest.version,
                             origin: trusted_gh_base,
@@ -823,7 +874,7 @@ impl AntiTspuUpdater {
                             download_url,
                             sha256: expected_sha256,
                             sha512: expected_sha512,
-                            expected_size: manifest.size,
+                            expected_size,
                             is_portable: self.is_portable,
                             notes: manifest.notes,
                             source: UpdateSourceKind::GitHubReleases,
@@ -889,6 +940,7 @@ impl AntiTspuUpdater {
                         .filter(|&(i, _)| i != idx)
                         .map(|(_, o)| o.clone())
                         .collect();
+                    let expected_size = self.select_manifest_expected_size(&manifest);
                     return Ok(UpdateCheckOutcome::Available(UpdateArtifactInfo {
                         version: manifest.version,
                         origin: trusted_origin,
@@ -896,7 +948,7 @@ impl AntiTspuUpdater {
                         download_url,
                         sha256: expected_sha256,
                         sha512: expected_sha512,
-                        expected_size: manifest.size,
+                        expected_size,
                         is_portable: self.is_portable,
                         notes: manifest.notes,
                         source: UpdateSourceKind::StaticMirror,
@@ -3585,6 +3637,93 @@ mod tests {
             updater.check_for_update().await,
             Err(CoreError::Crypto(_))
         ));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn dual_artifact_latest_yml_serves_both_setup_and_portable_independently() {
+        let setup_sha256 = "1".repeat(64);
+        let setup_sha512 = "A".repeat(88);
+        let portable_sha256 = "2".repeat(64);
+        let portable_sha512 = "B".repeat(88);
+
+        let dual_yml = format!(
+            "version: 2.0.9\nfiles:\n  - url: AstraNexus-Setup-2.0.9.exe\n    sha512: {setup_sha512}\n    size: 72000000\npath: AstraNexus-Setup-2.0.9.exe\nsha512: {setup_sha512}\nsha256: {setup_sha256}\nsize: 72000000\nportableSha256: {portable_sha256}\nportableSha512: {portable_sha512}\nportableSize: 69500000\nreleaseDate: '2026-12-21T03:00:00.000Z'\n"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let yml_srv = dual_yml.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = yml_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let gh_base = format!(
+            "http://{addr}/{GITHUB_RELEASES_OWNER}/{GITHUB_RELEASES_REPO}/releases/latest/download"
+        );
+        let http = AstraHttpClient::new(format!("http://{addr}")).unwrap();
+
+        let setup_updater = AntiTspuUpdater::with_github_and_mirrors(
+            http.clone(),
+            Some(gh_base.clone()),
+            Vec::new(),
+            "2.0.1",
+            false,
+        )
+        .unwrap();
+        let UpdateCheckOutcome::Available(setup_art) =
+            setup_updater.check_for_update().await.unwrap()
+        else {
+            panic!("expected Available Setup update");
+        };
+        assert!(!setup_art.is_portable);
+        assert_eq!(setup_art.installer_path, "/AstraNexus-Setup-2.0.9.exe");
+        assert_eq!(setup_art.sha256.as_deref(), Some(setup_sha256.as_str()));
+        assert_eq!(setup_art.sha512.as_deref(), Some(setup_sha512.as_str()));
+        assert_eq!(setup_art.expected_size, Some(72_000_000));
+
+        let portable_updater = AntiTspuUpdater::with_github_and_mirrors(
+            http,
+            Some(gh_base),
+            Vec::new(),
+            "2.0.1",
+            true,
+        )
+        .unwrap();
+        let UpdateCheckOutcome::Available(portable_art) =
+            portable_updater.check_for_update().await.unwrap()
+        else {
+            panic!("expected Available Portable update");
+        };
+        assert!(portable_art.is_portable);
+        assert_eq!(
+            portable_art.installer_path,
+            "/AstraNexus-Portable-2.0.9.exe"
+        );
+        assert_eq!(
+            portable_art.sha256.as_deref(),
+            Some(portable_sha256.as_str())
+        );
+        assert_eq!(
+            portable_art.sha512.as_deref(),
+            Some(portable_sha512.as_str())
+        );
+        assert_eq!(portable_art.expected_size, Some(69_500_000));
 
         srv.abort();
     }

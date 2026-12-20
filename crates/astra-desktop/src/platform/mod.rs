@@ -540,6 +540,14 @@ pub(crate) const WINDOWS_PORTABLE_UPDATE_SCRIPT: &str = concat!(
 );
 
 #[cfg(any(target_os = "windows", test))]
+pub(crate) const WINDOWS_SETUP_SILENT_UPDATE_ARGS: &[&str] = &[
+    "/VERYSILENT",
+    "/NORESTART",
+    "/CLOSEAPPLICATIONS",
+    "/RELAUNCH",
+];
+
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn is_windows_setup_installer(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
@@ -654,6 +662,15 @@ mod tests {
         assert!(!is_windows_setup_installer(Path::new(
             "AstraNexus-Portable-2.0.2.exe"
         )));
+        assert_eq!(
+            WINDOWS_SETUP_SILENT_UPDATE_ARGS,
+            &[
+                "/VERYSILENT",
+                "/NORESTART",
+                "/CLOSEAPPLICATIONS",
+                "/RELAUNCH"
+            ]
+        );
 
         assert_eq!(
             sanitize_windows_cmd_path(Path::new(r"\\?\C:\Apps\Astra Nexus\Astra.exe")).unwrap(),
