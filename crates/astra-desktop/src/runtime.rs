@@ -204,6 +204,12 @@ pub enum DesktopCoreEvent {
         cache_key: String,
     },
     PickerMediaSendFinished(Result<(), String>),
+    MessageEditFinished(Result<(), String>),
+    MessageDeleteFinished {
+        is_local: bool,
+        res: Result<(), String>,
+    },
+    FailedMessageRetryFinished(Result<(), String>),
     LoggedOut,
     StatusNotice(String),
 }

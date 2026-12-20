@@ -16,10 +16,11 @@ use crate::crypto::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    CustomEmojiItem, DmCallBanner, E2eeAttachmentMetaItem, FriendActionResponse, FriendRequestItem,
-    FriendsState, GifItem, LivekitTokenResponse, NexusAttachment, NexusChannel, NexusMessage,
-    NexusPoll, NexusUser, OutboxState, PinnedMessageRecord, ReplyToInfo, SendMessageRequest,
-    StickerPack, TicTacToeGame, UserCustomMeta, VoicePeerState, canonicalize_channel_id,
+    CustomEmojiItem, DmCallBanner, E2eeAttachmentMetaItem, E2eeEnvelope, FriendActionResponse,
+    FriendRequestItem, FriendsState, GifItem, LivekitTokenResponse, NexusAttachment, NexusChannel,
+    NexusMessage, NexusPoll, NexusUser, OutboxState, PinnedMessageRecord, ReplyToInfo,
+    SendMessageRequest, StickerPack, TicTacToeGame, UserCustomMeta, VoicePeerState,
+    canonicalize_channel_id,
 };
 use crate::net::{AstraHttpClient, ChunkedUploadRequest};
 use crate::realtime::{
@@ -924,6 +925,454 @@ impl AstraSessionEngine {
         }
     }
 
+    pub async fn edit_message(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        new_text: String,
+    ) -> CoreResult<()> {
+        let canon = canonicalize_channel_id(channel_id);
+        let trimmed = new_text.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Текст сообщения не может быть пустым".into(),
+            ));
+        }
+
+        let (effective_canon, prev_msg, prev_pin, peer_has_e2ee) = {
+            let st = self.state.read();
+            let mut found: Option<(String, NexusMessage)> = if !canon.is_empty() {
+                st.messages_by_channel
+                    .get(&canon)
+                    .and_then(|list| list.iter().find(|m| m.id == message_id))
+                    .map(|m| (canon.clone(), m.clone()))
+            } else {
+                None
+            };
+            if found.is_none() {
+                for (ch_id, list) in &st.messages_by_channel {
+                    if let Some(m) = list.iter().find(|m| m.id == message_id) {
+                        found = Some((ch_id.clone(), m.clone()));
+                        break;
+                    }
+                }
+            }
+            let Some((ch_found, msg)) = found else {
+                return Err(CoreError::InvalidArgument("Сообщение не найдено".into()));
+            };
+            let pin = st
+                .pinned_messages
+                .get(&ch_found)
+                .and_then(|pins| pins.iter().find(|p| p.id == message_id).cloned());
+            let peer_e2ee = ch_found.starts_with("dm:")
+                && st
+                    .dm_peer_for_channel(&ch_found)
+                    .and_then(|u| u.e2ee_public_key.as_deref())
+                    .is_some_and(|k| !k.trim().is_empty());
+            (ch_found, msg, pin, peer_e2ee)
+        };
+
+        if prev_msg.user_id != self.current_user.id {
+            return Err(CoreError::InvalidArgument(
+                "Можно редактировать только свои сообщения".into(),
+            ));
+        }
+        if prev_msg.id.starts_with("tmp_") || prev_msg.delivery_state.is_some() {
+            return Err(CoreError::InvalidArgument(
+                "Нельзя редактировать неотправленное сообщение".into(),
+            ));
+        }
+        if prev_msg.is_view_once() {
+            return Err(CoreError::InvalidArgument(
+                "View-Once сообщения нельзя редактировать".into(),
+            ));
+        }
+        if prev_msg.call_info.is_some() {
+            return Err(CoreError::InvalidArgument(
+                "Карточку звонка нельзя редактировать".into(),
+            ));
+        }
+
+        let is_dm_e2ee =
+            effective_canon.starts_with("dm:") && (prev_msg.is_e2ee() || peer_has_e2ee);
+        let (wire_text, e2ee_env, decrypted_text, e2ee_att_meta) = if is_dm_e2ee {
+            let (peer_pub_opt, extra_pubs) = self.collect_e2ee_target_keys(&effective_canon);
+            let peer_pub = peer_pub_opt
+                .or_else(|| {
+                    prev_msg
+                        .e2ee
+                        .as_ref()
+                        .and_then(|e| e.recipient_pub.clone())
+                })
+                .filter(|k| !k.trim().is_empty())
+                .ok_or_else(|| {
+                    CoreError::Crypto(
+                        "Невозможно зашифровать изменение: публичный ключ E2EE собеседника ещё не опубликован.".into(),
+                    )
+                })?;
+            let raw_plain = match prev_msg.e2ee_att_meta.as_deref() {
+                Some(meta) if !meta.is_empty() => format_payload_with_meta(meta, &trimmed),
+                _ => trimmed.clone(),
+            };
+            let env =
+                self.e2ee
+                    .encrypt_dm_text(&raw_plain, &peer_pub, &effective_canon, &extra_pubs)?;
+            (
+                "🔒 Зашифрованное сообщение (E2EE)".to_string(),
+                Some(env),
+                Some(trimmed.clone()),
+                prev_msg.e2ee_att_meta.clone(),
+            )
+        } else {
+            (trimmed.clone(), None, None, None)
+        };
+
+        let edited_at = unix_now_ms();
+        let effs = {
+            let mut st = self.state.write();
+            reduce(
+                &mut st,
+                CoreAction::ApplyMessageEdited {
+                    channel_id: effective_canon.clone(),
+                    message_id: message_id.to_string(),
+                    edited_text: wire_text.clone(),
+                    edited_at,
+                    e2ee: e2ee_env.clone(),
+                    decrypted_text,
+                    e2ee_att_meta,
+                    attachments: None,
+                },
+            )
+        };
+        self.apply_effects(effs).await;
+        self.notify_ui();
+
+        let mut payload = json!({
+            "channelId": effective_canon,
+            "messageId": message_id,
+            "newText": wire_text,
+            "editedText": wire_text,
+        });
+        if let Some(ref env) = e2ee_env {
+            payload["e2ee"] = serde_json::to_value(env)?;
+        }
+
+        if let Err(err) = self
+            .realtime
+            .emit(ClientEvent::ChatEditMessage(payload))
+            .await
+        {
+            {
+                let mut st = self.state.write();
+                if let Some(list) = st.messages_by_channel.get_mut(&effective_canon)
+                    && let Some(slot) = list.iter_mut().find(|m| m.id == message_id)
+                {
+                    *slot = prev_msg.clone();
+                }
+                if let Some(ref old_pin) = prev_pin
+                    && let Some(pins) = st.pinned_messages.get_mut(&effective_canon)
+                    && let Some(pin_slot) = pins.iter_mut().find(|p| p.id == message_id)
+                {
+                    *pin_slot = old_pin.clone();
+                }
+            }
+            let _ = self.store.upsert_message(&prev_msg);
+            self.notify_ui();
+            return Err(err);
+        }
+
+        Ok(())
+    }
+
+    pub async fn delete_failed_message(
+        &self,
+        channel_id: &str,
+        client_temp_id: &str,
+    ) -> CoreResult<()> {
+        let canon = canonicalize_channel_id(channel_id);
+        self.ram_e2ee_outbox.lock().remove(client_temp_id);
+        self.outbox_retry_not_before_ms
+            .lock()
+            .remove(client_temp_id);
+        let effs = {
+            let mut st = self.state.write();
+            reduce(
+                &mut st,
+                CoreAction::DeleteMessage {
+                    channel_id: canon,
+                    message_id: client_temp_id.to_string(),
+                },
+            )
+        };
+        self.apply_effects(effs).await;
+        let _ = self.store.remove_outbox(client_temp_id);
+        let _ = self.store.delete_message(client_temp_id);
+        self.notify_ui();
+        Ok(())
+    }
+
+    pub async fn delete_message(&self, channel_id: &str, message_id: &str) -> CoreResult<()> {
+        let canon = canonicalize_channel_id(channel_id);
+        let (is_local_or_outbox, effective_canon, prev_msg, prev_pin) = {
+            let st = self.state.read();
+            let mut found: Option<(String, NexusMessage)> = if !canon.is_empty() {
+                st.messages_by_channel
+                    .get(&canon)
+                    .and_then(|list| list.iter().find(|m| m.id == message_id))
+                    .map(|m| (canon.clone(), m.clone()))
+            } else {
+                None
+            };
+            if found.is_none() {
+                for (ch_id, list) in &st.messages_by_channel {
+                    if let Some(m) = list.iter().find(|m| m.id == message_id) {
+                        found = Some((ch_id.clone(), m.clone()));
+                        break;
+                    }
+                }
+            }
+            let in_outbox = st.outbox.iter().any(|o| o.client_temp_id == message_id);
+            let is_local = message_id.starts_with("tmp_")
+                || in_outbox
+                || found
+                    .as_ref()
+                    .is_some_and(|(_, m)| m.delivery_state.is_some());
+            let ch_found = found
+                .as_ref()
+                .map(|(ch, _)| ch.clone())
+                .unwrap_or_else(|| canon.clone());
+            let pin = st
+                .pinned_messages
+                .get(&ch_found)
+                .and_then(|pins| pins.iter().find(|p| p.id == message_id).cloned());
+            (is_local, ch_found, found.map(|(_, m)| m), pin)
+        };
+
+        if is_local_or_outbox {
+            return self
+                .delete_failed_message(&effective_canon, message_id)
+                .await;
+        }
+
+        if let Some(ref msg) = prev_msg
+            && msg.user_id != self.current_user.id
+            && !self.current_user.is_staff()
+        {
+            return Err(CoreError::InvalidArgument(
+                "Можно удалять только свои сообщения".into(),
+            ));
+        }
+
+        let effs = {
+            let mut st = self.state.write();
+            reduce(
+                &mut st,
+                CoreAction::DeleteMessage {
+                    channel_id: effective_canon.clone(),
+                    message_id: message_id.to_string(),
+                },
+            )
+        };
+        self.apply_effects(effs).await;
+        self.notify_ui();
+
+        let send_res = match self
+            .http
+            .delete_message_http(message_id, Some(&effective_canon))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(CoreError::HttpStatus { status, ref body })
+                if status == 405
+                    || (status == 404
+                        && (body.contains("Cannot POST") || body.trim().is_empty())) =>
+            {
+                self.realtime
+                    .emit(ClientEvent::AdminDeleteMessage(json!({
+                        "messageId": message_id,
+                        "channelId": effective_canon,
+                    })))
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+
+        if let Err(err) = send_res {
+            if let Some(ref restored) = prev_msg {
+                {
+                    let mut st = self.state.write();
+                    let list = st
+                        .messages_by_channel
+                        .entry(effective_canon.clone())
+                        .or_default();
+                    if !list.iter().any(|m| m.id == restored.id) {
+                        list.push(restored.clone());
+                        list.sort_by_key(|m| m.timestamp);
+                    }
+                    if let Some(ref old_pin) = prev_pin {
+                        let pins = st
+                            .pinned_messages
+                            .entry(effective_canon.clone())
+                            .or_default();
+                        if !pins.iter().any(|p| p.id == old_pin.id) {
+                            pins.push(old_pin.clone());
+                        }
+                    }
+                }
+                let _ = self.store.upsert_message(restored);
+                self.notify_ui();
+            }
+            return Err(err);
+        }
+
+        Ok(())
+    }
+
+    pub async fn retry_failed_message(
+        &self,
+        channel_id: &str,
+        client_temp_id: &str,
+    ) -> CoreResult<()> {
+        let canon = canonicalize_channel_id(channel_id);
+        self.outbox_retry_not_before_ms
+            .lock()
+            .remove(client_temp_id);
+
+        if self.store.has_outbox_item(client_temp_id).unwrap_or(false) {
+            let row = self
+                .store
+                .list_outbox_fifo()?
+                .into_iter()
+                .find(|r| r.client_temp_id == client_temp_id);
+            if let Some(item) = row {
+                if let Ok(req) = serde_json::from_str::<SendMessageRequest>(&item.payload_json) {
+                    let must_encrypt = req.internal_requires_e2ee.unwrap_or(false)
+                        || (req.e2ee.is_none()
+                            && (req.text == "🔒 Зашифрованное сообщение"
+                                || req.text == "🔒 Зашифрованное медиа"));
+                    if must_encrypt && !self.ram_e2ee_outbox.lock().contains_key(client_temp_id) {
+                        let recovered = {
+                            let st = self.state.read();
+                            st.messages_by_channel
+                                .values()
+                                .flat_map(|list| list.iter())
+                                .find(|m| {
+                                    m.id == client_temp_id
+                                        || m.client_temp_id.as_deref() == Some(client_temp_id)
+                                })
+                                .and_then(|m| {
+                                    m.decrypted_text.as_ref().map(|pt| {
+                                        let effective = match m.e2ee_att_meta.as_deref() {
+                                            Some(meta) if !meta.is_empty() => {
+                                                format_payload_with_meta(meta, pt)
+                                            }
+                                            _ => pt.clone(),
+                                        };
+                                        (effective, m.attachment.clone())
+                                    })
+                                })
+                        };
+                        if let Some((effective_plain, att)) = recovered {
+                            self.ram_e2ee_outbox.lock().insert(
+                                client_temp_id.to_string(),
+                                PendingE2eePayload {
+                                    plaintext: effective_plain,
+                                    attachment: att.or(req.attachment),
+                                },
+                            );
+                        } else {
+                            return Err(CoreError::Crypto(
+                                "E2EE-сообщение было потеряно после перезапуска — отправьте его заново."
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+
+                let effs = {
+                    let mut st = self.state.write();
+                    reduce(
+                        &mut st,
+                        CoreAction::RetryOutboxMessage {
+                            client_temp_id: client_temp_id.to_string(),
+                            channel_id: item.channel_id.clone(),
+                            now_ms: unix_now_ms(),
+                        },
+                    )
+                };
+                self.apply_effects(effs).await;
+                self.notify_ui();
+                self.outbox_notify.notify_one();
+                return Ok(());
+            }
+        }
+
+        // Terminal failure case where outbox SQLite row was removed, but failed message remains in RAM.
+        let (target_ch, retry_text, reply_to) = {
+            let st = self.state.read();
+            let mut found: Option<(String, NexusMessage)> = if !canon.is_empty() {
+                st.messages_by_channel
+                    .get(&canon)
+                    .and_then(|list| {
+                        list.iter().find(|m| {
+                            m.id == client_temp_id
+                                || m.client_temp_id.as_deref() == Some(client_temp_id)
+                        })
+                    })
+                    .map(|m| (canon.clone(), m.clone()))
+            } else {
+                None
+            };
+            if found.is_none() {
+                for (ch_id, list) in &st.messages_by_channel {
+                    if let Some(m) = list.iter().find(|m| {
+                        m.id == client_temp_id
+                            || m.client_temp_id.as_deref() == Some(client_temp_id)
+                    }) {
+                        found = Some((ch_id.clone(), m.clone()));
+                        break;
+                    }
+                }
+            }
+            let Some((ch_found, msg)) = found else {
+                return Err(CoreError::InvalidArgument(
+                    "Упавшее сообщение не найдено".into(),
+                ));
+            };
+            if msg.attachment.is_some() || msg.attachments.as_ref().is_some_and(|a| !a.is_empty()) {
+                return Err(CoreError::InvalidArgument(
+                    "Вложение не удалось отправить — прикрепите и отправьте файл заново.".into(),
+                ));
+            }
+            if msg.is_e2ee() && msg.decrypted_text.is_none() {
+                return Err(CoreError::Crypto(
+                    "Исходный текст E2EE-сообщения недоступен — отправьте его заново.".into(),
+                ));
+            }
+            let text = msg
+                .decrypted_text
+                .clone()
+                .or_else(|| msg.edited_text.clone())
+                .unwrap_or_else(|| msg.text.clone());
+            if text.trim().is_empty()
+                || text == "🔒 Зашифрованное сообщение"
+                || text == "🔒 Зашифрованное сообщение (E2EE)"
+                || text == "🔒 Зашифрованное медиа"
+            {
+                return Err(CoreError::InvalidArgument(
+                    "Невозможно повторить отправку этого сообщения — отправьте его заново.".into(),
+                ));
+            }
+            (ch_found, text, msg.reply_to)
+        };
+
+        self.delete_failed_message(&target_ch, client_temp_id)
+            .await?;
+        self.send_text_message_with_reply(&target_ch, retry_text, reply_to)
+            .await?;
+        Ok(())
+    }
+
     pub async fn vote_poll(
         &self,
         channel_id: &str,
@@ -1706,14 +2155,50 @@ impl AstraSessionEngine {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let edited = val
-                    .get("editedText")
+                    .get("newText")
+                    .or_else(|| val.get("editedText"))
                     .or_else(|| val.get("text"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let edited_at = val.get("editedAt").and_then(|v| v.as_i64()).unwrap_or(now);
-                if !ch.is_empty() && !mid.is_empty() {
+                let e2ee_opt: Option<E2eeEnvelope> = val
+                    .get("e2ee")
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                if !mid.is_empty() {
                     let effs = {
                         let mut st = self.state.write();
+                        let (dec_text, dec_meta, dec_atts) = if let Some(ref env) = e2ee_opt {
+                            let canon_ch = if !ch.trim().is_empty() {
+                                Some(canonicalize_channel_id(ch))
+                            } else {
+                                None
+                            };
+                            let existing = canon_ch
+                                .as_deref()
+                                .and_then(|cid| st.messages_by_channel.get(cid))
+                                .and_then(|list| list.iter().find(|m| m.id == mid))
+                                .or_else(|| {
+                                    st.messages_by_channel
+                                        .values()
+                                        .flat_map(|list| list.iter())
+                                        .find(|m| m.id == mid)
+                                })
+                                .cloned();
+                            if let Some(mut probe) = existing {
+                                probe.text = edited.to_string();
+                                probe.edited_text = Some(edited.to_string());
+                                probe.edited_at = Some(edited_at);
+                                probe.e2ee = Some(env.clone());
+                                probe.decrypted_text = None;
+                                let dec = decrypt_with_state_keys(&self.e2ee, &st, &probe);
+                                (dec.decrypted_text, dec.e2ee_att_meta, dec.attachments)
+                            } else {
+                                (None, None, None)
+                            }
+                        } else {
+                            (None, None, None)
+                        };
                         reduce(
                             &mut st,
                             CoreAction::ApplyMessageEdited {
@@ -1721,6 +2206,10 @@ impl AstraSessionEngine {
                                 message_id: mid.to_string(),
                                 edited_text: edited.to_string(),
                                 edited_at,
+                                e2ee: e2ee_opt,
+                                decrypted_text: dec_text,
+                                e2ee_att_meta: dec_meta,
+                                attachments: dec_atts,
                             },
                         )
                     };
@@ -1731,9 +2220,12 @@ impl AstraSessionEngine {
             ServerEvent::ChatMessageDeleted(val) => {
                 let ch = val.get("channelId").and_then(|v| v.as_str()).unwrap_or("");
                 let mid = val
-                    .get("messageId")
-                    .or_else(|| val.get("id"))
-                    .and_then(|v| v.as_str())
+                    .as_str()
+                    .or_else(|| {
+                        val.get("messageId")
+                            .or_else(|| val.get("id"))
+                            .and_then(|v| v.as_str())
+                    })
                     .unwrap_or("");
                 if !mid.is_empty() {
                     let effs = {
@@ -2787,6 +3279,18 @@ impl AstraSessionEngine {
                             now_ms,
                         );
                     }
+                }
+                CoreEffect::ResetOutboxForRetry {
+                    client_temp_id,
+                    now_ms,
+                } => {
+                    let _ = self.store.update_outbox_state(
+                        &client_temp_id,
+                        OutboxState::Sending,
+                        0,
+                        None,
+                        now_ms,
+                    );
                 }
                 CoreEffect::RemoveOutbox { client_temp_id } => {
                     self.ram_e2ee_outbox.lock().remove(&client_temp_id);
@@ -5661,5 +6165,458 @@ mod tests {
         engine
             .handle_server_event(ServerEvent::FriendsUpdated(json!({})))
             .await;
+    }
+
+    #[tokio::test]
+    async fn session_edit_message_plain_e2ee_and_rollback_preserve_meta_and_scrub_sqlite() {
+        let alice = Arc::new(E2eeIdentity::generate().unwrap());
+        let bob = Arc::new(E2eeIdentity::generate().unwrap());
+        let bob_pub = bob.public_key_base64().to_string();
+
+        let fail_edit = Arc::new(AtomicBool::new(false));
+        let fail_c = fail_edit.clone();
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let captured_c = captured.clone();
+
+        let origin = spawn_session_mock(move |method, path, body| {
+            let f = fail_c.clone();
+            let cap = captured_c.clone();
+            async move {
+                if method == "POST" && path == "/api/socket-action" {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    if f.load(Ordering::SeqCst) {
+                        return (500, vec![], br#"{"error":"server fail"}"#.to_vec());
+                    }
+                    cap.lock().await.push(v);
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true}"#.to_vec(),
+                    );
+                }
+                (404, vec![], b"{}".to_vec())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_edit".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let me = NexusUser {
+            id: "usr_alice".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            e2ee_public_key: Some(alice.public_key_base64().to_string()),
+            ..Default::default()
+        };
+        let bob_user = NexusUser {
+            id: "usr_bob".into(),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            e2ee_public_key: Some(bob_pub.clone()),
+            ..Default::default()
+        };
+        let dm_ch = "dm:usr_alice_usr_bob".to_string();
+        let att_meta = vec![E2eeAttachmentMetaItem {
+            k: "key123".into(),
+            iv: "iv123".into(),
+            mime: "image/png".into(),
+            name: "secret.png".into(),
+            w: Some(120),
+            h: Some(90),
+            blur: None,
+            spoiler: None,
+        }];
+        let initial_plain = format_payload_with_meta(&att_meta, "Старая подпись");
+        let initial_env = alice
+            .encrypt_dm_text(&initial_plain, &bob_pub, &dm_ch, &[])
+            .unwrap();
+
+        let engine = AstraSessionEngine::from_bootstrap(
+            http,
+            store.clone(),
+            BootstrapBundle {
+                token: "tok_edit".into(),
+                user: me.clone(),
+                e2ee_identity: alice.clone(),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me),
+                    channels: vec![
+                        NexusChannel {
+                            id: "general".into(),
+                            name: "Общий".into(),
+                            kind: "text".into(),
+                            ..Default::default()
+                        },
+                        NexusChannel {
+                            id: dm_ch.clone(),
+                            name: "Bob".into(),
+                            kind: "dm".into(),
+                            member_ids: vec!["usr_alice".into(), "usr_bob".into()],
+                            ..Default::default()
+                        },
+                    ],
+                    messages: vec![
+                        NexusMessage {
+                            id: "m_pub".into(),
+                            channel_id: "general".into(),
+                            user_id: "usr_alice".into(),
+                            text: "До правки".into(),
+                            timestamp: 100,
+                            ..Default::default()
+                        },
+                        NexusMessage {
+                            id: "m_dm".into(),
+                            channel_id: dm_ch.clone(),
+                            user_id: "usr_alice".into(),
+                            text: "🔒 Зашифрованное сообщение".into(),
+                            decrypted_text: Some("Старая подпись".into()),
+                            e2ee_att_meta: Some(att_meta.clone()),
+                            e2ee: Some(initial_env),
+                            timestamp: 200,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                contacts: vec![bob_user],
+                offline_cached: false,
+            },
+        );
+
+        // 1. Plain edit succeeds & updates RAM + SQLite
+        engine
+            .edit_message("general", "m_pub", "После правки".into())
+            .await
+            .expect("plain edit");
+        {
+            let st = engine.snapshot_state();
+            assert_eq!(
+                st.messages_by_channel["general"][0].display_text(),
+                "После правки"
+            );
+            let db_msgs = store.list_messages("general", 10).unwrap();
+            assert_eq!(db_msgs[0].edited_text.as_deref(), Some("После правки"));
+        }
+
+        // 2. Rollback on server error restores previous text in RAM & SQLite
+        fail_edit.store(true, Ordering::SeqCst);
+        let err = engine
+            .edit_message("general", "m_pub", "Сломанная правка".into())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("500") || err.to_string().contains("server fail"));
+        assert_eq!(
+            engine.snapshot_state().messages_by_channel["general"][0].display_text(),
+            "После правки"
+        );
+        fail_edit.store(false, Ordering::SeqCst);
+
+        // 3. E2EE DM edit re-encrypts with _e2eeAttMeta, sends E2EE payload, and scrubs SQLite!
+        engine
+            .edit_message(&dm_ch, "m_dm", "Новая секретная подпись".into())
+            .await
+            .expect("e2ee edit");
+        {
+            let st = engine.snapshot_state();
+            let dm_msg = &st.messages_by_channel[&dm_ch][0];
+            assert_eq!(dm_msg.display_text(), "Новая секретная подпись");
+            assert_eq!(dm_msg.e2ee_att_meta.as_ref(), Some(&att_meta));
+            let db_raw = store.list_messages_raw_json(&dm_ch, 10).unwrap();
+            assert!(
+                !db_raw.join("\n").contains("Новая секретная подпись"),
+                "SQLite must never store edited E2EE plaintext"
+            );
+        }
+
+        let reqs = captured.lock().await;
+        let e2ee_req = &reqs[1];
+        assert_eq!(e2ee_req["event"], "chat:edit_message");
+        assert_eq!(
+            e2ee_req["data"]["newText"],
+            "🔒 Зашифрованное сообщение (E2EE)"
+        );
+        assert_eq!(
+            e2ee_req["data"]["editedText"],
+            "🔒 Зашифрованное сообщение (E2EE)"
+        );
+        let env: E2eeEnvelope = serde_json::from_value(e2ee_req["data"]["e2ee"].clone()).unwrap();
+        let peer_decoded = bob
+            .decrypt_envelope(&env, &dm_ch, false, Some(alice.public_key_base64()))
+            .unwrap();
+        let parsed = crate::crypto::attachments::parse_payload_with_meta(&peer_decoded);
+        assert_eq!(parsed.text, "Новая секретная подпись");
+        assert_eq!(parsed.atts.unwrap()[0].name, "secret.png");
+
+        // 4. Incoming ServerEvent::ChatEditMessage with `newText`, `e2ee`, and omitted `channelId`
+        let peer_edit_env = bob
+            .encrypt_dm_text(
+                "Ответил правкой с телефона",
+                alice.public_key_base64(),
+                &dm_ch,
+                &[],
+            )
+            .unwrap();
+        engine
+            .handle_server_event(ServerEvent::ChatEditMessage(json!({
+                "messageId": "m_dm",
+                "newText": "🔒 Зашифрованное сообщение (E2EE)",
+                "e2ee": peer_edit_env,
+                "editedAt": 999
+            })))
+            .await;
+        let dm_after = &engine.snapshot_state().messages_by_channel[&dm_ch][0];
+        assert_eq!(dm_after.display_text(), "Ответил правкой с телефона");
+    }
+
+    #[tokio::test]
+    async fn session_delete_and_retry_failed_messages_cover_http_fallback_local_and_terminal() {
+        use crate::models::DeliveryState;
+        let http_delete_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_delete_calls = Arc::new(AtomicUsize::new(0));
+        let send_mode = Arc::new(AtomicUsize::new(0)); // 0 -> 422 terminal, 1 -> 503 transient, 2 -> 200 ok
+        let delete_404_mode = Arc::new(AtomicBool::new(false));
+        let delete_403_mode = Arc::new(AtomicBool::new(false));
+
+        let del_c = http_delete_calls.clone();
+        let fb_c = fallback_delete_calls.clone();
+        let send_c = send_mode.clone();
+        let d404_c = delete_404_mode.clone();
+        let d403_c = delete_403_mode.clone();
+
+        let origin = spawn_session_mock(move |method, path, body| {
+            let dc = del_c.clone();
+            let fbc = fb_c.clone();
+            let sc = send_c.clone();
+            let d404 = d404_c.clone();
+            let d403 = d403_c.clone();
+            async move {
+                if method == "POST" && path == "/api/messages/delete" {
+                    if d403.load(Ordering::SeqCst) {
+                        return (403, vec![], br#"{"error":"forbidden"}"#.to_vec());
+                    }
+                    if d404.load(Ordering::SeqCst) {
+                        return (404, vec![], b"Cannot POST /api/messages/delete".to_vec());
+                    }
+                    dc.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"success":true}"#.to_vec(),
+                    );
+                }
+                if method == "POST" && path == "/api/socket-action" {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    if v["event"] == "admin:delete_message" {
+                        fbc.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true}"#.to_vec(),
+                    );
+                }
+                if method == "POST" && path == "/api/messages/send" {
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    let mode = sc.load(Ordering::SeqCst);
+                    if mode == 0 {
+                        return (422, vec![], br#"{"error":"bad payload"}"#.to_vec());
+                    }
+                    if mode == 1 {
+                        sc.store(2, Ordering::SeqCst);
+                        return (503, vec![], br#"{"error":"timeout"}"#.to_vec());
+                    }
+                    let msg = json!({
+                        "id": format!("srv_{}", req["clientTempId"].as_str().unwrap_or("x")),
+                        "channelId": req["channelId"],
+                        "userId": "usr_alice",
+                        "displayName": "Alice",
+                        "text": req["text"],
+                        "clientTempId": req["clientTempId"],
+                        "timestamp": 5000
+                    });
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&json!({"success": true, "message": msg})).unwrap(),
+                    );
+                }
+                (404, vec![], b"{}".to_vec())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_del".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let me = NexusUser {
+            id: "usr_alice".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            ..Default::default()
+        };
+        let engine = AstraSessionEngine::from_bootstrap(
+            http,
+            store.clone(),
+            BootstrapBundle {
+                token: "tok_del".into(),
+                user: me.clone(),
+                e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me),
+                    channels: vec![NexusChannel {
+                        id: "general".into(),
+                        name: "Общий".into(),
+                        kind: "text".into(),
+                        ..Default::default()
+                    }],
+                    messages: vec![
+                        NexusMessage {
+                            id: "srv_del_1".into(),
+                            channel_id: "general".into(),
+                            user_id: "usr_alice".into(),
+                            text: "Удали меня HTTP".into(),
+                            timestamp: 100,
+                            ..Default::default()
+                        },
+                        NexusMessage {
+                            id: "srv_del_2".into(),
+                            channel_id: "general".into(),
+                            user_id: "usr_alice".into(),
+                            text: "Удали меня fallback".into(),
+                            timestamp: 200,
+                            ..Default::default()
+                        },
+                        NexusMessage {
+                            id: "srv_del_rt".into(),
+                            channel_id: "general".into(),
+                            user_id: "usr_alice".into(),
+                            text: "Удали через WS string".into(),
+                            timestamp: 300,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                contacts: vec![],
+                offline_cached: false,
+            },
+        );
+
+        // 1. Delete via HTTP + bare-string ServerEvent delete + 404 Cannot POST fallback
+        engine.delete_message("general", "srv_del_1").await.unwrap();
+        assert_eq!(http_delete_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !engine.snapshot_state().messages_by_channel["general"]
+                .iter()
+                .any(|m| m.id == "srv_del_1")
+        );
+
+        delete_404_mode.store(true, Ordering::SeqCst);
+        engine.delete_message("general", "srv_del_2").await.unwrap();
+        assert_eq!(fallback_delete_calls.load(Ordering::SeqCst), 1);
+        delete_404_mode.store(false, Ordering::SeqCst);
+
+        delete_403_mode.store(true, Ordering::SeqCst);
+        assert!(
+            engine
+                .delete_message("general", "srv_del_rt")
+                .await
+                .is_err()
+        );
+        assert!(
+            engine.snapshot_state().messages_by_channel["general"]
+                .iter()
+                .any(|m| m.id == "srv_del_rt"),
+            "failed server delete must restore message optimistically"
+        );
+        delete_403_mode.store(false, Ordering::SeqCst);
+
+        engine
+            .handle_server_event(ServerEvent::ChatMessageDeleted(Value::String(
+                "srv_del_rt".into(),
+            )))
+            .await;
+        assert!(engine.snapshot_state().messages_by_channel["general"].is_empty());
+
+        // 2. Transient outbox failure -> retry_failed_message -> delivers on 2nd attempt
+        send_mode.store(1, Ordering::SeqCst);
+        let tmp_transient = engine
+            .send_text_message("general", "Повтор трансиентный".into())
+            .await
+            .unwrap();
+        engine.flush_outbox_once().await;
+        {
+            let st = engine.snapshot_state();
+            let msg = &st.messages_by_channel["general"][0];
+            assert_eq!(msg.delivery_state, Some(DeliveryState::Failed));
+            assert!(msg.delivery_error.as_deref().unwrap_or("").contains("503"));
+        }
+        engine
+            .retry_failed_message("general", &tmp_transient)
+            .await
+            .unwrap();
+        engine.flush_outbox_once().await;
+        {
+            let st = engine.snapshot_state();
+            let msg = &st.messages_by_channel["general"][0];
+            assert_eq!(msg.delivery_state, None);
+            assert_eq!(msg.id, format!("srv_{tmp_transient}"));
+        }
+
+        // 3. Terminal failure (HTTP 422) purges outbox row; retry re-queues and delivers when server recovers
+        send_mode.store(0, Ordering::SeqCst);
+        let tmp_terminal = engine
+            .send_text_message("general", "Терминальная ошибка".into())
+            .await
+            .unwrap();
+        engine.flush_outbox_once().await;
+        assert!(!store.has_outbox_item(&tmp_terminal).unwrap());
+        {
+            let st = engine.snapshot_state();
+            let failed = st.messages_by_channel["general"]
+                .iter()
+                .find(|m| m.id == tmp_terminal)
+                .unwrap();
+            assert_eq!(failed.delivery_state, Some(DeliveryState::Failed));
+        }
+
+        send_mode.store(2, Ordering::SeqCst);
+        engine
+            .retry_failed_message("general", &tmp_terminal)
+            .await
+            .unwrap();
+        engine.flush_outbox_once().await;
+        {
+            let st = engine.snapshot_state();
+            assert!(
+                !st.messages_by_channel["general"]
+                    .iter()
+                    .any(|m| m.id == tmp_terminal)
+            );
+            assert!(
+                st.messages_by_channel["general"]
+                    .iter()
+                    .any(|m| m.text == "Терминальная ошибка" && m.delivery_state.is_none())
+            );
+        }
+
+        // 4. Local failed message deletion cleans SQLite & RAM without network
+        send_mode.store(0, Ordering::SeqCst);
+        let tmp_local_del = engine
+            .send_text_message("general", "Удалить локально".into())
+            .await
+            .unwrap();
+        engine.flush_outbox_once().await;
+        engine
+            .delete_message("general", &tmp_local_del)
+            .await
+            .unwrap();
+        assert!(
+            !engine.snapshot_state().messages_by_channel["general"]
+                .iter()
+                .any(|m| m.id == tmp_local_del)
+        );
+        assert!(!store.has_outbox_item(&tmp_local_del).unwrap());
     }
 }

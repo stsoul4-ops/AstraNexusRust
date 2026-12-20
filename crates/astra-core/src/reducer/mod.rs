@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::models::{
-    BackgroundSyncPayload, DeliveryState, DmCallBanner, FriendRequestItem, FriendsState,
-    FriendshipStatus, InitialDataResponse, NexusChannel, NexusMessage, NexusPoll, NexusUser,
-    OutboxItem, OutboxState, PinnedMessageRecord, ReplyToInfo, SendMessageRequest, TicTacToeGame,
-    UserCustomMeta, VoicePeerState, canonicalize_channel_id, make_dm_channel_id,
-    make_saved_channel_id, split_dm_pair,
+    BackgroundSyncPayload, DeliveryState, DmCallBanner, E2eeAttachmentMetaItem, E2eeEnvelope,
+    FriendRequestItem, FriendsState, FriendshipStatus, InitialDataResponse, NexusAttachment,
+    NexusChannel, NexusMessage, NexusPoll, NexusUser, OutboxItem, OutboxState, PinnedMessageRecord,
+    ReplyToInfo, SendMessageRequest, TicTacToeGame, UserCustomMeta, VoicePeerState,
+    canonicalize_channel_id, make_dm_channel_id, make_saved_channel_id, split_dm_pair,
 };
 
 pub const TYPING_TTL_MS: i64 = 5_000;
@@ -178,6 +178,10 @@ pub enum CoreAction {
         message_id: String,
         edited_text: String,
         edited_at: i64,
+        e2ee: Option<E2eeEnvelope>,
+        decrypted_text: Option<String>,
+        e2ee_att_meta: Option<Vec<E2eeAttachmentMetaItem>>,
+        attachments: Option<Vec<NexusAttachment>>,
     },
     ApplyReactionUpdated {
         channel_id: String,
@@ -224,6 +228,11 @@ pub enum CoreAction {
         client_temp_id: String,
         channel_id: String,
         error: String,
+        now_ms: i64,
+    },
+    RetryOutboxMessage {
+        client_temp_id: String,
+        channel_id: String,
         now_ms: i64,
     },
     DeleteMessage {
@@ -339,6 +348,10 @@ pub enum CoreEffect {
     MarkOutboxFailedInStore {
         client_temp_id: String,
         error: String,
+        now_ms: i64,
+    },
+    ResetOutboxForRetry {
+        client_temp_id: String,
         now_ms: i64,
     },
     RemoveOutbox {
@@ -774,14 +787,58 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             message_id,
             edited_text,
             edited_at,
+            e2ee,
+            decrypted_text,
+            e2ee_att_meta,
+            attachments,
         } => {
-            let canon = canonicalize_channel_id(&channel_id);
-            if let Some(list) = state.messages_by_channel.get_mut(&canon)
-                && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
-            {
-                msg.edited_text = Some(edited_text);
+            let mut found_info: Option<(String, bool)> = None;
+            let mut apply_edit = |msg: &mut NexusMessage| -> bool {
+                msg.edited_text = Some(edited_text.clone());
                 msg.edited_at = Some(edited_at);
+                if let Some(env) = e2ee.clone() {
+                    msg.text = edited_text.clone();
+                    msg.e2ee = Some(env);
+                    msg.decrypted_text = decrypted_text.clone();
+                    if e2ee_att_meta.is_some() {
+                        msg.e2ee_att_meta = e2ee_att_meta.clone();
+                    }
+                    if let Some(atts) = attachments.clone() {
+                        if msg.attachment.is_some() {
+                            msg.attachment = atts.first().cloned();
+                        }
+                        msg.attachments = Some(atts);
+                    }
+                }
                 effects.push(CoreEffect::PersistMessage(Box::new(msg.clone())));
+                msg.is_e2ee()
+            };
+
+            if !channel_id.trim().is_empty() {
+                let canon = canonicalize_channel_id(&channel_id);
+                if let Some(list) = state.messages_by_channel.get_mut(&canon)
+                    && let Some(msg) = list.iter_mut().find(|m| m.id == message_id)
+                {
+                    found_info = Some((canon, apply_edit(msg)));
+                }
+            }
+            if found_info.is_none() {
+                for (ch_id, list) in state.messages_by_channel.iter_mut() {
+                    if let Some(msg) = list.iter_mut().find(|m| m.id == message_id) {
+                        found_info = Some((ch_id.clone(), apply_edit(msg)));
+                        break;
+                    }
+                }
+            }
+            if let Some((found_ch, msg_is_e2ee)) = found_info
+                && let Some(pins) = state.pinned_messages.get_mut(&found_ch)
+                && let Some(pin) = pins.iter_mut().find(|p| p.id == message_id)
+            {
+                pin.preview_text = if msg_is_e2ee {
+                    "🔒 Зашифрованное сообщение".to_string()
+                } else {
+                    edited_text
+                };
             }
         }
 
@@ -1036,13 +1093,91 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             });
         }
 
+        CoreAction::RetryOutboxMessage {
+            client_temp_id,
+            channel_id,
+            now_ms,
+        } => {
+            let mut updated_msg = false;
+            if !channel_id.trim().is_empty() {
+                let canon = canonicalize_channel_id(&channel_id);
+                if let Some(list) = state.messages_by_channel.get_mut(&canon)
+                    && let Some(msg) = list.iter_mut().find(|m| {
+                        m.id == client_temp_id
+                            || (m.client_temp_id.as_deref() == Some(&client_temp_id)
+                                && m.delivery_state.is_some())
+                    })
+                {
+                    msg.delivery_state = Some(DeliveryState::Sending);
+                    msg.delivery_error = None;
+                    updated_msg = true;
+                }
+            }
+            if !updated_msg {
+                for list in state.messages_by_channel.values_mut() {
+                    if let Some(msg) = list.iter_mut().find(|m| {
+                        m.id == client_temp_id
+                            || (m.client_temp_id.as_deref() == Some(&client_temp_id)
+                                && m.delivery_state.is_some())
+                    }) {
+                        msg.delivery_state = Some(DeliveryState::Sending);
+                        msg.delivery_error = None;
+                        break;
+                    }
+                }
+            }
+            if let Some(item) = state
+                .outbox
+                .iter_mut()
+                .find(|o| o.client_temp_id == client_temp_id)
+            {
+                item.state = OutboxState::Sending;
+                item.retry_count = 0;
+                item.last_error = None;
+                item.updated_at = now_ms;
+            }
+            effects.push(CoreEffect::ResetOutboxForRetry {
+                client_temp_id,
+                now_ms,
+            });
+        }
+
         CoreAction::DeleteMessage {
             channel_id,
             message_id,
         } => {
-            let canon = canonicalize_channel_id(&channel_id);
-            if let Some(list) = state.messages_by_channel.get_mut(&canon) {
-                list.retain(|m| m.id != message_id);
+            let mut removed_any = false;
+            if !channel_id.trim().is_empty() {
+                let canon = canonicalize_channel_id(&channel_id);
+                if let Some(list) = state.messages_by_channel.get_mut(&canon) {
+                    let before = list.len();
+                    list.retain(|m| {
+                        m.id != message_id && m.client_temp_id.as_deref() != Some(&message_id)
+                    });
+                    removed_any = list.len() != before;
+                }
+            }
+            if !removed_any || channel_id.trim().is_empty() {
+                for list in state.messages_by_channel.values_mut() {
+                    list.retain(|m| {
+                        m.id != message_id && m.client_temp_id.as_deref() != Some(&message_id)
+                    });
+                }
+            }
+            state.pinned_messages.retain(|_, pins| {
+                pins.retain(|p| p.id != message_id);
+                !pins.is_empty()
+            });
+            state.unread_mentions.retain(|_, ids| {
+                ids.retain(|id| id != &message_id);
+                !ids.is_empty()
+            });
+            let had_outbox = state.outbox.iter().any(|o| o.client_temp_id == message_id);
+            if had_outbox {
+                state.outbox.retain(|o| o.client_temp_id != message_id);
+                effects.push(CoreEffect::RemoveOutbox {
+                    client_temp_id: message_id.clone(),
+                });
             }
             effects.push(CoreEffect::DeleteMessageFromStore {
                 message_id: message_id.clone(),
@@ -1054,12 +1189,32 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             channel_id,
             message_ids,
         } => {
-            let canon = canonicalize_channel_id(&channel_id);
             let id_set: HashSet<&str> = message_ids.iter().map(String::as_str).collect();
-            if let Some(list) = state.messages_by_channel.get_mut(&canon) {
-                list.retain(|m| !id_set.contains(m.id.as_str()));
+            if !channel_id.trim().is_empty() {
+                let canon = canonicalize_channel_id(&channel_id);
+                if let Some(list) = state.messages_by_channel.get_mut(&canon) {
+                    list.retain(|m| !id_set.contains(m.id.as_str()));
+                }
+            } else {
+                for list in state.messages_by_channel.values_mut() {
+                    list.retain(|m| !id_set.contains(m.id.as_str()));
+                }
             }
+            state.pinned_messages.retain(|_, pins| {
+                pins.retain(|p| !id_set.contains(p.id.as_str()));
+                !pins.is_empty()
+            });
+            state.unread_mentions.retain(|_, ids| {
+                ids.retain(|id| !id_set.contains(id.as_str()));
+                !ids.is_empty()
+            });
             for message_id in message_ids {
+                if state.outbox.iter().any(|o| o.client_temp_id == message_id) {
+                    state.outbox.retain(|o| o.client_temp_id != message_id);
+                    effects.push(CoreEffect::RemoveOutbox {
+                        client_temp_id: message_id.clone(),
+                    });
+                }
                 effects.push(CoreEffect::DeleteMessageFromStore {
                     message_id: message_id.clone(),
                 });
@@ -2526,5 +2681,228 @@ mod tests {
         );
         assert_eq!(state.friendship_status("usr_eva"), FriendshipStatus::None);
         assert_eq!(state.friendship_status("usr_bob"), FriendshipStatus::Friend);
+    }
+
+    #[test]
+    fn apply_message_edited_scans_channels_updates_pins_and_redacts_e2ee_pin() {
+        let mut state = AppState {
+            current_user_id: Some("usr_me".into()),
+            ..Default::default()
+        };
+        let dm_ch = "dm:usr_bob_usr_me".to_string();
+        let plain_msg = NexusMessage {
+            id: "msg_plain".into(),
+            channel_id: "general".into(),
+            user_id: "usr_me".into(),
+            text: "Старый текст".into(),
+            timestamp: 100,
+            ..Default::default()
+        };
+        let e2ee_msg = NexusMessage {
+            id: "msg_e2ee".into(),
+            channel_id: dm_ch.clone(),
+            user_id: "usr_me".into(),
+            text: "🔒 Зашифрованное сообщение".into(),
+            decrypted_text: Some("Секрет 1".into()),
+            e2ee: Some(E2eeEnvelope {
+                alg: "P256-AES256GCM".into(),
+                iv: "iv1".into(),
+                ct: "ct1".into(),
+                sender_pub: None,
+                recipient_pub: None,
+                envelopes: None,
+            }),
+            timestamp: 200,
+            ..Default::default()
+        };
+        state
+            .messages_by_channel
+            .insert("general".into(), vec![plain_msg]);
+        state
+            .messages_by_channel
+            .insert(dm_ch.clone(), vec![e2ee_msg]);
+        state.pinned_messages.insert(
+            "general".into(),
+            vec![PinnedMessageRecord {
+                id: "msg_plain".into(),
+                channel_id: "general".into(),
+                author_name: "Me".into(),
+                preview_text: "Старый текст".into(),
+                timestamp: 100,
+                pinned_at: None,
+            }],
+        );
+        state.pinned_messages.insert(
+            dm_ch.clone(),
+            vec![PinnedMessageRecord {
+                id: "msg_e2ee".into(),
+                channel_id: dm_ch.clone(),
+                author_name: "Me".into(),
+                preview_text: "🔒 Зашифрованное сообщение".into(),
+                timestamp: 200,
+                pinned_at: None,
+            }],
+        );
+
+        // Plain edit with empty channelId falls back to scanning channels and updates pin preview.
+        reduce(
+            &mut state,
+            CoreAction::ApplyMessageEdited {
+                channel_id: String::new(),
+                message_id: "msg_plain".into(),
+                edited_text: "Новый открытый текст".into(),
+                edited_at: 150,
+                e2ee: None,
+                decrypted_text: None,
+                e2ee_att_meta: None,
+                attachments: None,
+            },
+        );
+        assert_eq!(
+            state.messages_by_channel["general"][0].display_text(),
+            "Новый открытый текст"
+        );
+        assert_eq!(
+            state.pinned_messages["general"][0].preview_text,
+            "Новый открытый текст"
+        );
+
+        // E2EE edit updates ciphertext + RAM plaintext while keeping pin preview redacted!
+        let new_env = E2eeEnvelope {
+            alg: "P256-AES256GCM".into(),
+            iv: "iv2".into(),
+            ct: "ct2".into(),
+            sender_pub: None,
+            recipient_pub: None,
+            envelopes: None,
+        };
+        reduce(
+            &mut state,
+            CoreAction::ApplyMessageEdited {
+                channel_id: String::new(),
+                message_id: "msg_e2ee".into(),
+                edited_text: "🔒 Зашифрованное сообщение (E2EE)".into(),
+                edited_at: 250,
+                e2ee: Some(new_env.clone()),
+                decrypted_text: Some("Секрет 2".into()),
+                e2ee_att_meta: None,
+                attachments: None,
+            },
+        );
+        let dm_updated = &state.messages_by_channel[&dm_ch][0];
+        assert_eq!(dm_updated.display_text(), "Секрет 2");
+        assert_eq!(dm_updated.e2ee.as_ref(), Some(&new_env));
+        assert_eq!(
+            state.pinned_messages[&dm_ch][0].preview_text,
+            "🔒 Зашифрованное сообщение"
+        );
+    }
+
+    #[test]
+    fn delete_message_and_retry_outbox_clean_pins_mentions_and_reset_status() {
+        let mut state = AppState {
+            current_user_id: Some("usr_me".into()),
+            ..Default::default()
+        };
+        state.messages_by_channel.insert(
+            "general".into(),
+            vec![
+                NexusMessage {
+                    id: "srv_1".into(),
+                    channel_id: "general".into(),
+                    user_id: "usr_me".into(),
+                    text: "Удаляемое".into(),
+                    timestamp: 10,
+                    ..Default::default()
+                },
+                NexusMessage {
+                    id: "tmp_fail".into(),
+                    channel_id: "general".into(),
+                    user_id: "usr_me".into(),
+                    text: "Повторяемое".into(),
+                    client_temp_id: Some("tmp_fail".into()),
+                    delivery_state: Some(DeliveryState::Failed),
+                    delivery_error: Some("503".into()),
+                    timestamp: 20,
+                    ..Default::default()
+                },
+            ],
+        );
+        state.pinned_messages.insert(
+            "general".into(),
+            vec![PinnedMessageRecord {
+                id: "srv_1".into(),
+                channel_id: "general".into(),
+                author_name: "Me".into(),
+                preview_text: "Удаляемое".into(),
+                timestamp: 10,
+                pinned_at: None,
+            }],
+        );
+        state
+            .unread_mentions
+            .insert("general".into(), vec!["srv_1".into()]);
+        state.outbox.push(OutboxItem {
+            client_temp_id: "tmp_fail".into(),
+            channel_id: "general".into(),
+            text: "Повторяемое".into(),
+            payload_json: "{}".into(),
+            state: OutboxState::Failed,
+            retry_count: 3,
+            last_error: Some("503".into()),
+            created_at: 20,
+            updated_at: 25,
+        });
+
+        let retry_effs = reduce(
+            &mut state,
+            CoreAction::RetryOutboxMessage {
+                client_temp_id: "tmp_fail".into(),
+                channel_id: "general".into(),
+                now_ms: 99,
+            },
+        );
+        assert!(retry_effs.iter().any(|e| matches!(
+            e,
+            CoreEffect::ResetOutboxForRetry {
+                client_temp_id,
+                now_ms: 99
+            } if client_temp_id == "tmp_fail"
+        )));
+        let retrying = state.messages_by_channel["general"]
+            .iter()
+            .find(|m| m.id == "tmp_fail")
+            .unwrap();
+        assert_eq!(retrying.delivery_state, Some(DeliveryState::Sending));
+        assert_eq!(retrying.delivery_error, None);
+        assert_eq!(state.outbox[0].state, OutboxState::Sending);
+        assert_eq!(state.outbox[0].retry_count, 0);
+
+        let del_effs = reduce(
+            &mut state,
+            CoreAction::DeleteMessage {
+                channel_id: String::new(),
+                message_id: "srv_1".into(),
+            },
+        );
+        assert!(del_effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::DeleteMessageFromStore { message_id } if message_id == "srv_1")));
+        assert!(state.pinned_messages.is_empty());
+        assert!(state.unread_mentions.is_empty());
+        assert_eq!(state.messages_by_channel["general"].len(), 1);
+
+        let del_tmp_effs = reduce(
+            &mut state,
+            CoreAction::DeleteMessage {
+                channel_id: "general".into(),
+                message_id: "tmp_fail".into(),
+            },
+        );
+        assert!(del_tmp_effs
+            .iter()
+            .any(|e| matches!(e, CoreEffect::RemoveOutbox { client_temp_id } if client_temp_id == "tmp_fail")));
+        assert!(state.outbox.is_empty());
+        assert!(state.messages_by_channel["general"].is_empty());
     }
 }

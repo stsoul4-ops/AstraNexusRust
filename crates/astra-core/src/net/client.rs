@@ -1273,6 +1273,24 @@ impl AstraHttpClient {
         Ok(msg.normalize())
     }
 
+    pub async fn delete_message_http(
+        &self,
+        message_id: &str,
+        channel_id: Option<&str>,
+    ) -> CoreResult<Value> {
+        let mut body = json!({
+            "messageId": message_id,
+            "id": message_id,
+        });
+        if let Some(ch) = channel_id
+            && !ch.trim().is_empty()
+        {
+            body["channelId"] = Value::String(crate::models::canonicalize_channel_id(ch));
+        }
+        self.request_json_or_empty(Method::POST, "/api/messages/delete", Some(&body))
+            .await
+    }
+
     pub async fn consume_view_once(
         &self,
         channel_id: &str,
@@ -3333,8 +3351,7 @@ mod tests {
         let origin = spawn_mock_server(move |method, path, _hdrs, body| {
             let calls_srv = Arc::clone(&calls_srv);
             async move {
-                let json_body: Value =
-                    serde_json::from_slice(&body).unwrap_or_else(|_| Value::Null);
+                let json_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 calls_srv.lock().await.push((path.clone(), json_body));
                 match (method.as_str(), path.as_str()) {
                     ("POST", "/api/polls/create") => {
@@ -3652,8 +3669,7 @@ mod tests {
         let err_srv = force_err.clone();
 
         let origin = spawn_mock_server(move |method, path, _headers, body| {
-            let parsed_body: Value =
-                serde_json::from_slice(&body).unwrap_or_else(|_| Value::Null);
+            let parsed_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             seen_srv
                 .lock()
                 .push((method.clone(), path.clone(), parsed_body));
