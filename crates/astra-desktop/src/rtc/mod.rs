@@ -22,6 +22,13 @@ use crate::rtc::audio::{AudioDevicesSnapshot, ParticipantAudioMixer, enumerate_a
 pub const LOCAL_CAMERA_PREVIEW_IDENTITY: &str = "__local__";
 
 #[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioDeviceDirection {
+    Input,
+    Output,
+}
+
+#[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VideoTrackKind {
     Camera,
@@ -88,6 +95,15 @@ pub enum VoiceEngineEvent {
         kind: VideoTrackKind,
     },
     ScreenShareEnded {
+        reason: String,
+    },
+    MicrophoneStatusChanged {
+        unavailable_reason: Option<String>,
+    },
+    AudioDeviceFallback {
+        direction: AudioDeviceDirection,
+        previous_device: Option<String>,
+        new_device: Option<String>,
         reason: String,
     },
 }
@@ -176,6 +192,11 @@ pub trait VoiceEngine: Send + Sync {
 
     async fn prepare_room_switch(&self, _next_room_id: &str) -> Result<(), String> {
         self.leave_room().await
+    }
+    /// Stores freshly HTTP-refreshed LiveKit join credentials (JWT, ICE/TURN servers, URLs)
+    /// for the active room so reconnects use the latest token without interrupting a healthy call.
+    async fn update_refresh_config(&self, _config: VoiceJoinConfig) -> Result<(), String> {
+        Ok(())
     }
     async fn join_room(&self, config: VoiceJoinConfig) -> Result<(), String>;
     async fn leave_room(&self) -> Result<(), String>;

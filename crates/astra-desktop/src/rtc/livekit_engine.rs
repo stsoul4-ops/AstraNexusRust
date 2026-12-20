@@ -8,8 +8,9 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use livekit::options::{AudioEncoding, TrackPublishOptions, VideoCodec, VideoEncoding};
 use livekit::prelude::{
-    ConnectionQuality, DisconnectReason, LocalAudioTrack, LocalTrack, LocalTrackPublication,
-    RemoteParticipant, RemoteTrack, Room, RoomEvent, RoomOptions, TrackKind, TrackSid, TrackSource,
+    ConnectionQuality, DisconnectReason, LocalAudioTrack, LocalParticipant, LocalTrack,
+    LocalTrackPublication, RemoteParticipant, RemoteTrack, Room, RoomEvent, RoomOptions, TrackKind,
+    TrackSid, TrackSource,
 };
 use livekit::track::LocalVideoTrack;
 use livekit::webrtc::audio_frame::AudioFrame;
@@ -28,18 +29,21 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::rtc::apm::{APM_FRAME_SAMPLES, ApmReverseRingBuffer, WebRtcApmProcessor};
 use crate::rtc::audio::{
     AudioDevicesSnapshot, ParticipantAudioMixer, RnnoiseVadProcessor, VOICE_SAMPLE_RATE,
-    VoiceDspAtomic, VoiceDspConfig, enumerate_audio_devices, spawn_cpal_input_stream,
-    spawn_cpal_output_stream, validate_cpal_output_device,
+    VoiceDspAtomic, VoiceDspConfig, enumerate_audio_devices, is_recoverable_cpal_stream_failure,
+    spawn_cpal_input_stream_with_error_cb, spawn_cpal_output_stream_with_error_cb,
+    validate_cpal_output_device,
 };
 use crate::rtc::{
-    LOCAL_CAMERA_PREVIEW_IDENTITY, ScreenShareTarget, VideoTrackKind, VoiceConnectionState,
-    VoiceEngine, VoiceEngineEvent, VoiceJoinConfig, VoiceParticipantView, bgra_to_render_image,
+    AudioDeviceDirection, LOCAL_CAMERA_PREVIEW_IDENTITY, ScreenShareTarget, VideoTrackKind,
+    VoiceConnectionState, VoiceEngine, VoiceEngineEvent, VoiceJoinConfig, VoiceParticipantView,
+    bgra_to_render_image,
 };
 
 const LIVEKIT_SIGNAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const LIVEKIT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(12);
 const LIVEKIT_TOTAL_JOIN_TIMEOUT: Duration = Duration::from_secs(24);
 const LIVEKIT_PUBLISH_MIC_TIMEOUT: Duration = Duration::from_secs(6);
+const AUDIO_FALLBACK_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 const CAMERA_MAX_WIDTH: u32 = 1280;
 const CAMERA_MAX_HEIGHT: u32 = 720;
@@ -47,11 +51,35 @@ const CAMERA_PREVIEW_MAX_WIDTH: u32 = 640;
 const CAMERA_MAX_FPS: u32 = 30;
 const CAMERA_MAX_BITRATE_BPS: u64 = 1_500_000;
 
+#[derive(Debug, Clone)]
+struct AudioStreamFailure {
+    direction: AudioDeviceDirection,
+    stream_id: u64,
+    reason: String,
+}
+
+#[derive(Default)]
+struct SessionActivationMeta {
+    active_config: Option<VoiceJoinConfig>,
+    mic_unavailable_reason: Option<String>,
+    input_stream_id: u64,
+    output_stream_id: u64,
+    reconnect_timeouts: Option<(Duration, Duration, Duration)>,
+    audio_fail_channel: Option<(
+        mpsc::UnboundedSender<AudioStreamFailure>,
+        mpsc::UnboundedReceiver<AudioStreamFailure>,
+    )>,
+}
+
 struct ActiveSession {
     room: Option<Room>,
     room_id: String,
     local_identity: String,
+    connected_token: String,
+    active_config: Option<VoiceJoinConfig>,
+    pending_refresh_config: Option<VoiceJoinConfig>,
     mic_publication: Option<LocalTrackPublication>,
+    mic_unavailable_reason: Option<String>,
     camera_track_sid: Option<TrackSid>,
     camera_source: Option<NativeVideoSource>,
     camera_capture_stop: Option<Arc<AtomicBool>>,
@@ -68,6 +96,9 @@ struct ActiveSession {
     input_stream_handle: Option<SendStreamGuard>,
     #[allow(dead_code)]
     output_stream_handle: Option<SendStreamGuard>,
+    input_stream_id: u64,
+    output_stream_id: u64,
+    audio_fail_tx: mpsc::UnboundedSender<AudioStreamFailure>,
     input_pcm_tx: Option<mpsc::Sender<[i16; APM_FRAME_SAMPLES]>>,
     stop_signal: Arc<AtomicBool>,
 }
@@ -88,11 +119,15 @@ impl Drop for ActiveSession {
 /// and joining cleanly on drop so `ActiveSession` stays `Send + Sync` without leaking threads.
 struct SendStreamGuard {
     stop_tx: Option<std::sync::mpsc::Sender<()>>,
+    expected_stop: Option<Arc<AtomicBool>>,
     join_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for SendStreamGuard {
     fn drop(&mut self) {
+        if let Some(flag) = self.expected_stop.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
@@ -102,6 +137,33 @@ impl Drop for SendStreamGuard {
             let _ = handle.join();
         }
     }
+}
+
+fn format_mic_publish_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "Не удалось опубликовать микрофон".to_string()
+    } else if trimmed.starts_with("Таймаут") || trimmed.starts_with("Микрофон") {
+        trimmed.to_string()
+    } else {
+        format!("Не удалось опубликовать микрофон: {trimmed}")
+    }
+}
+
+fn should_attempt_token_refresh_reconnect(reason: DisconnectReason, has_fresh_token: bool) -> bool {
+    if !has_fresh_token {
+        return false;
+    }
+    !matches!(
+        reason,
+        DisconnectReason::ClientInitiated
+            | DisconnectReason::DuplicateIdentity
+            | DisconnectReason::ParticipantRemoved
+            | DisconnectReason::RoomDeleted
+            | DisconnectReason::RoomClosed
+            | DisconnectReason::UserUnavailable
+            | DisconnectReason::UserRejected
+    )
 }
 
 fn audio_source_options_for(cfg: VoiceDspConfig) -> AudioSourceOptions {
@@ -154,6 +216,7 @@ fn format_livekit_disconnect_reason(reason: DisconnectReason) -> String {
 
 /// Production LiveKit Rust SDK (`livekit 0.13` + `webrtc-sys` + `cpal` + `nnnoiseless` RNNoise/VAD)
 /// voice and video/screen engine.
+#[derive(Clone)]
 pub struct LiveKitVoiceEngine {
     state: Arc<RwLock<VoiceConnectionState>>,
     participants: Arc<RwLock<HashMap<String, VoiceParticipantView>>>,
@@ -162,12 +225,13 @@ pub struct LiveKitVoiceEngine {
     muted: Arc<AtomicBool>,
     dsp_config: Arc<VoiceDspAtomic>,
     active_audio_source: Arc<RwLock<Option<NativeAudioSource>>>,
-    selected_input: RwLock<Option<String>>,
-    selected_output: RwLock<Option<String>>,
-    selected_camera: RwLock<Option<String>>,
+    selected_input: Arc<RwLock<Option<String>>>,
+    selected_output: Arc<RwLock<Option<String>>>,
+    selected_camera: Arc<RwLock<Option<String>>>,
     session: Arc<tokio::sync::Mutex<Option<ActiveSession>>>,
     join_gen: Arc<AtomicU64>,
-    gen_tx: watch::Sender<u64>,
+    stream_seq: Arc<AtomicU64>,
+    gen_tx: Arc<watch::Sender<u64>>,
     events_tx: broadcast::Sender<VoiceEngineEvent>,
 }
 
@@ -184,41 +248,30 @@ impl LiveKitVoiceEngine {
             muted: Arc::new(AtomicBool::new(false)),
             dsp_config: Arc::new(VoiceDspAtomic::new(VoiceDspConfig::default())),
             active_audio_source: Arc::new(RwLock::new(None)),
-            selected_input: RwLock::new(None),
-            selected_output: RwLock::new(None),
-            selected_camera: RwLock::new(None),
+            selected_input: Arc::new(RwLock::new(None)),
+            selected_output: Arc::new(RwLock::new(None)),
+            selected_camera: Arc::new(RwLock::new(None)),
             session: Arc::new(tokio::sync::Mutex::new(None)),
             join_gen: Arc::new(AtomicU64::new(0)),
-            gen_tx,
+            stream_seq: Arc::new(AtomicU64::new(1)),
+            gen_tx: Arc::new(gen_tx),
             events_tx,
         }
     }
 
-    async fn join_room_with_timeouts(
+    fn next_stream_id(&self) -> u64 {
+        self.stream_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    async fn connect_livekit_room(
         &self,
-        config: VoiceJoinConfig,
+        config: &VoiceJoinConfig,
+        my_gen: u64,
+        gen_rx: &mut watch::Receiver<u64>,
         signal_timeout: Duration,
         attempt_timeout: Duration,
         total_timeout: Duration,
-    ) -> Result<(), String> {
-        astra_core::net::tls::ensure_rustls_provider();
-        let my_gen = self.bump_generation();
-        let mut gen_rx = self.gen_tx.subscribe();
-        self.teardown_active_session().await;
-        self.muted.store(config.start_muted, Ordering::SeqCst);
-        self.mixer.set_deafened(false);
-        self.participants.write().clear();
-        self.mixer.clear();
-        if !self.is_generation_current(my_gen) {
-            return Err("Подключение отменено".into());
-        }
-
-        let connecting = VoiceConnectionState::Connecting {
-            room_id: config.room_id.clone(),
-        };
-        *self.state.write() = connecting.clone();
-        self.emit_event(VoiceEngineEvent::StateChanged(connecting));
-
+    ) -> Result<(Room, mpsc::UnboundedReceiver<RoomEvent>, u32), String> {
         let ice_servers = parse_ice_servers(&config.ice_servers_json);
         let raw_urls = if config.urls.is_empty() {
             vec![config.ws_url.clone()]
@@ -233,13 +286,7 @@ impl LiveKitVoiceEngine {
             }
         }
         if urls.is_empty() {
-            let msg = "Сервер не вернул адрес LiveKit".to_string();
-            if self.is_generation_current(my_gen) {
-                let failed = VoiceConnectionState::Failed(msg.clone());
-                *self.state.write() = failed.clone();
-                self.emit_event(VoiceEngineEvent::StateChanged(failed));
-            }
-            return Err(msg);
+            return Err("Сервер не вернул адрес LiveKit".to_string());
         }
 
         // Try ICE `All` first, then fall back to `Relay` (Coturn :3478/:5349) across mirror URLs.
@@ -279,7 +326,7 @@ impl LiveKitVoiceEngine {
 
                 let connect_res = tokio::select! {
                     biased;
-                    _ = wait_generation_changed(&mut gen_rx, my_gen) => {
+                    _ = wait_generation_changed(gen_rx, my_gen) => {
                         return Err("Подключение отменено".into());
                     }
                     res = tokio::time::timeout(
@@ -310,13 +357,12 @@ impl LiveKitVoiceEngine {
         }
 
         let Some((room, room_events)) = connected_pair else {
-            let msg = format_livekit_connect_error(&last_err, timed_out, attempts, total_timeout);
-            if self.is_generation_current(my_gen) {
-                let failed = VoiceConnectionState::Failed(msg.clone());
-                *self.state.write() = failed.clone();
-                self.emit_event(VoiceEngineEvent::StateChanged(failed));
-            }
-            return Err(msg);
+            return Err(format_livekit_connect_error(
+                &last_err,
+                timed_out,
+                attempts,
+                total_timeout,
+            ));
         };
 
         if !self.is_generation_current(my_gen) {
@@ -325,34 +371,24 @@ impl LiveKitVoiceEngine {
         }
 
         let initial_ping_ms = (connect_start.elapsed().as_millis() as u32).clamp(4, 999);
-        let stop_signal = Arc::new(AtomicBool::new(false));
+        Ok((room, room_events, initial_ping_ms))
+    }
 
-        // Seed existing remote participants
-        {
-            let mut map = self.participants.write();
-            map.clear();
-            for (_sid, p) in room.remote_participants() {
-                let id = p.identity().to_string();
-                let name = if p.name().is_empty() {
-                    id.clone()
-                } else {
-                    p.name()
-                };
-                let mut view = VoiceParticipantView {
-                    identity: id.clone(),
-                    display_name: name,
-                    is_speaking: p.is_speaking(),
-                    is_muted: false,
-                    has_video: false,
-                    has_screen: false,
-                    volume: self.mixer.participant_volume(&id),
-                };
-                sync_remote_participant_tracks(&mut view, &p);
-                map.insert(id, view);
-            }
-        }
-
-        // Publish local microphone track backed by NativeAudioSource + cpal + nnnoiseless/DSP
+    async fn publish_local_microphone(
+        &self,
+        room: &Room,
+        opus_bitrate_bps: u32,
+        start_muted: bool,
+        my_gen: u64,
+        gen_rx: &mut watch::Receiver<u64>,
+    ) -> Result<
+        (
+            NativeAudioSource,
+            Option<LocalTrackPublication>,
+            Option<String>,
+        ),
+        String,
+    > {
         let audio_source = NativeAudioSource::new(
             audio_source_options_for(self.dsp_config.load()),
             VOICE_SAMPLE_RATE,
@@ -366,7 +402,7 @@ impl LiveKitVoiceEngine {
         let pub_opts = TrackPublishOptions {
             source: TrackSource::Microphone,
             audio_encoding: Some(AudioEncoding {
-                max_bitrate: u64::from(config.opus_bitrate_bps),
+                max_bitrate: u64::from(opus_bitrate_bps),
             }),
             dtx: true,
             red: true,
@@ -375,8 +411,7 @@ impl LiveKitVoiceEngine {
         let local_participant = room.local_participant();
         let pub_res = tokio::select! {
             biased;
-            _ = wait_generation_changed(&mut gen_rx, my_gen) => {
-                let _ = room.close().await;
+            _ = wait_generation_changed(gen_rx, my_gen) => {
                 return Err("Подключение отменено".into());
             }
             res = tokio::time::timeout(
@@ -384,20 +419,115 @@ impl LiveKitVoiceEngine {
                 local_participant.publish_track(LocalTrack::Audio(local_mic), pub_opts),
             ) => res,
         };
-        let mic_publication = match pub_res {
+        let (mic_publication, mic_err) = match pub_res {
             Ok(Ok(pub_track)) => {
-                if config.start_muted {
+                if start_muted {
                     pub_track.mute();
                 }
-                Some(pub_track)
+                (Some(pub_track), None)
             }
             Ok(Err(err)) => {
+                let msg = format_mic_publish_error(&err.to_string());
                 tracing::warn!(%err, "Failed to publish local microphone track");
-                None
+                (None, Some(msg))
             }
             Err(_elapsed) => {
+                let msg = "Таймаут публикации микрофона (6 с)".to_string();
                 tracing::warn!("Timed out publishing local microphone track");
-                None
+                (None, Some(msg))
+            }
+        };
+        Ok((audio_source, mic_publication, mic_err))
+    }
+
+    fn seed_remote_participants(&self, room: &Room) {
+        let mut map = self.participants.write();
+        map.clear();
+        for (_sid, p) in room.remote_participants() {
+            let id = p.identity().to_string();
+            let name = if p.name().is_empty() {
+                id.clone()
+            } else {
+                p.name()
+            };
+            let mut view = VoiceParticipantView {
+                identity: id.clone(),
+                display_name: name,
+                is_speaking: p.is_speaking(),
+                is_muted: false,
+                has_video: false,
+                has_screen: false,
+                volume: self.mixer.participant_volume(&id),
+            };
+            sync_remote_participant_tracks(&mut view, &p);
+            map.insert(id, view);
+        }
+    }
+
+    async fn join_room_with_timeouts(
+        &self,
+        config: VoiceJoinConfig,
+        signal_timeout: Duration,
+        attempt_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Result<(), String> {
+        astra_core::net::tls::ensure_rustls_provider();
+        let my_gen = self.bump_generation();
+        let mut gen_rx = self.gen_tx.subscribe();
+        self.teardown_active_session().await;
+        self.muted.store(config.start_muted, Ordering::SeqCst);
+        self.mixer.set_deafened(false);
+        self.participants.write().clear();
+        self.mixer.clear();
+        if !self.is_generation_current(my_gen) {
+            return Err("Подключение отменено".into());
+        }
+
+        let connecting = VoiceConnectionState::Connecting {
+            room_id: config.room_id.clone(),
+        };
+        *self.state.write() = connecting.clone();
+        self.emit_event(VoiceEngineEvent::StateChanged(connecting));
+
+        let (room, room_events, initial_ping_ms) = match self
+            .connect_livekit_room(
+                &config,
+                my_gen,
+                &mut gen_rx,
+                signal_timeout,
+                attempt_timeout,
+                total_timeout,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(msg) => {
+                if self.is_generation_current(my_gen) {
+                    let failed = VoiceConnectionState::Failed(msg.clone());
+                    *self.state.write() = failed.clone();
+                    self.emit_event(VoiceEngineEvent::StateChanged(failed));
+                }
+                return Err(msg);
+            }
+        };
+
+        let stop_signal = Arc::new(AtomicBool::new(false));
+        self.seed_remote_participants(&room);
+
+        let (audio_source, mic_publication, mut mic_unavailable_reason) = match self
+            .publish_local_microphone(
+                &room,
+                config.opus_bitrate_bps,
+                config.start_muted,
+                my_gen,
+                &mut gen_rx,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(cancel_err) => {
+                let _ = room.close().await;
+                return Err(cancel_err);
             }
         };
 
@@ -407,10 +537,31 @@ impl LiveKitVoiceEngine {
         }
 
         self.reverse_ring.drain_discard();
+        let (audio_fail_tx, audio_fail_rx) = mpsc::unbounded_channel::<AudioStreamFailure>();
         let (pcm_tx, mut pcm_rx) = mpsc::channel::<[i16; APM_FRAME_SAMPLES]>(32);
-        let input_guard = self.start_input_device_thread(pcm_tx.clone(), true);
-        let output_guard = self.start_output_device_thread(true);
+        let initial_in_name = self.selected_input.read().clone();
+        let (input_guard, input_stream_id) = match self
+            .start_input_device_thread_checked_for_name(
+                initial_in_name,
+                pcm_tx.clone(),
+                true,
+                Some(audio_fail_tx.clone()),
+            )
+            .await
+        {
+            Ok((guard, id, _resolved)) => (Some(guard), id),
+            Err(err) => {
+                tracing::warn!(%err, "cpal microphone stream unavailable");
+                if mic_unavailable_reason.is_none() {
+                    mic_unavailable_reason = Some(format!("Микрофон недоступен: {err}"));
+                }
+                (None, 0)
+            }
+        };
+        let (output_guard, output_stream_id) =
+            self.start_output_device_thread(true, Some(audio_fail_tx.clone()));
         let session_audio_source = audio_source.clone();
+        *self.active_audio_source.write() = Some(session_audio_source.clone());
 
         // Pump captured 10 ms 48 kHz frames through WebRTC APM (AEC3 + AGC2 + HPF) -> RNNoise/Gate/EQ -> LiveKit
         let stop_mic = stop_signal.clone();
@@ -418,6 +569,7 @@ impl LiveKitVoiceEngine {
         let dsp_cfg_mic = self.dsp_config.clone();
         let muted_mic = self.muted.clone();
         let reverse_ring_mic = self.reverse_ring.clone();
+        let active_audio_src_mic = self.active_audio_source.clone();
         tokio::spawn(async move {
             let mut prev_speaking = false;
             let mut apm = WebRtcApmProcessor::new();
@@ -456,22 +608,34 @@ impl LiveKitVoiceEngine {
                     num_channels: 1,
                     samples_per_channel: APM_FRAME_SAMPLES as u32,
                 };
-                let _ = audio_source.capture_frame(&frame).await;
+                let live_src = active_audio_src_mic.read().clone();
+                if let Some(src) = live_src {
+                    let _ = src.capture_frame(&frame).await;
+                }
             }
         });
 
+        let room_id = config.room_id.clone();
         self.activate_session_and_spawn_events(
             Some(my_gen),
             Some(room),
             mic_publication,
             room_events,
-            config.room_id,
+            room_id,
             initial_ping_ms,
             input_guard,
             output_guard,
             Some(session_audio_source),
             Some(pcm_tx),
             stop_signal,
+            SessionActivationMeta {
+                active_config: Some(config),
+                mic_unavailable_reason,
+                input_stream_id,
+                output_stream_id,
+                reconnect_timeouts: None,
+                audio_fail_channel: Some((audio_fail_tx, audio_fail_rx)),
+            },
         )
         .await
     }
@@ -516,22 +680,58 @@ impl LiveKitVoiceEngine {
         list
     }
 
-    fn start_output_device_thread(&self, allow_default_fallback: bool) -> Option<SendStreamGuard> {
+    fn start_output_device_thread(
+        &self,
+        allow_default_fallback: bool,
+        fail_tx: Option<mpsc::UnboundedSender<AudioStreamFailure>>,
+    ) -> (Option<SendStreamGuard>, u64) {
         let out_name = self.selected_output.read().clone();
         let mixer = self.mixer.clone();
         let reverse_ring = self.reverse_ring.clone();
+        let stream_id = self.next_stream_id();
+        let expected_stop = Arc::new(AtomicBool::new(false));
+        let expected_stop_t = expected_stop.clone();
+        let notified = Arc::new(AtomicBool::new(false));
+        let notified_t = notified.clone();
+        let fail_tx_t = fail_tx.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("astra-cpal-out".into())
             .spawn(move || {
-                match spawn_cpal_output_stream(
+                let err_expected = expected_stop_t.clone();
+                let err_notified = notified_t.clone();
+                let err_tx = fail_tx_t.clone();
+                match spawn_cpal_output_stream_with_error_cb(
                     out_name.as_deref(),
                     mixer,
                     allow_default_fallback,
                     Some(reverse_ring),
+                    move |err| {
+                        if is_recoverable_cpal_stream_failure(err.kind())
+                            && !err_expected.load(Ordering::Acquire)
+                            && !err_notified.swap(true, Ordering::AcqRel)
+                            && let Some(ref tx) = err_tx
+                        {
+                            let _ = tx.send(AudioStreamFailure {
+                                direction: AudioDeviceDirection::Output,
+                                stream_id,
+                                reason: err.to_string(),
+                            });
+                        }
+                    },
                 ) {
-                    Ok(_stream) => {
+                    Ok((_stream, _resolved)) => {
                         let _ = stop_rx.recv();
+                        if !expected_stop_t.load(Ordering::Acquire)
+                            && !notified_t.swap(true, Ordering::AcqRel)
+                            && let Some(ref tx) = fail_tx_t
+                        {
+                            let _ = tx.send(AudioStreamFailure {
+                                direction: AudioDeviceDirection::Output,
+                                stream_id,
+                                reason: "Поток вывода звука завершился неожиданно".into(),
+                            });
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(%err, "cpal speaker stream unavailable");
@@ -539,36 +739,73 @@ impl LiveKitVoiceEngine {
                 }
             });
         match spawned {
-            Ok(handle) => Some(SendStreamGuard {
-                stop_tx: Some(stop_tx),
-                join_handle: Some(handle),
-            }),
-            Err(_) => None,
+            Ok(handle) => (
+                Some(SendStreamGuard {
+                    stop_tx: Some(stop_tx),
+                    expected_stop: Some(expected_stop),
+                    join_handle: Some(handle),
+                }),
+                stream_id,
+            ),
+            Err(_) => (None, 0),
         }
     }
 
-    async fn start_output_device_thread_checked(
+    async fn start_output_device_thread_checked_for_name(
         &self,
+        out_name: Option<String>,
         allow_default_fallback: bool,
-    ) -> Result<SendStreamGuard, String> {
-        let out_name = self.selected_output.read().clone();
+        fail_tx: Option<mpsc::UnboundedSender<AudioStreamFailure>>,
+    ) -> Result<(SendStreamGuard, u64, String), String> {
         let mixer = self.mixer.clone();
         let reverse_ring = self.reverse_ring.clone();
+        let stream_id = self.next_stream_id();
+        let expected_stop = Arc::new(AtomicBool::new(false));
+        let expected_stop_t = expected_stop.clone();
+        let notified = Arc::new(AtomicBool::new(false));
+        let notified_t = notified.clone();
+        let fail_tx_t = fail_tx.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         let (init_tx, init_rx) = tokio::sync::oneshot::channel();
 
         let spawned = std::thread::Builder::new()
             .name("astra-cpal-out".into())
             .spawn(move || {
-                match spawn_cpal_output_stream(
+                let err_expected = expected_stop_t.clone();
+                let err_notified = notified_t.clone();
+                let err_tx = fail_tx_t.clone();
+                match spawn_cpal_output_stream_with_error_cb(
                     out_name.as_deref(),
                     mixer,
                     allow_default_fallback,
                     Some(reverse_ring),
+                    move |err| {
+                        if is_recoverable_cpal_stream_failure(err.kind())
+                            && !err_expected.load(Ordering::Acquire)
+                            && !err_notified.swap(true, Ordering::AcqRel)
+                            && let Some(ref tx) = err_tx
+                        {
+                            let _ = tx.send(AudioStreamFailure {
+                                direction: AudioDeviceDirection::Output,
+                                stream_id,
+                                reason: err.to_string(),
+                            });
+                        }
+                    },
                 ) {
-                    Ok(_stream) => {
-                        let _ = init_tx.send(Ok(()));
+                    Ok((_stream, resolved_name)) => {
+                        let _ = init_tx.send(Ok(resolved_name));
                         let _ = stop_rx.recv();
+                        if !expected_stop_t.load(Ordering::Acquire)
+                            && !notified_t.swap(true, Ordering::AcqRel)
+                            && let Some(ref tx) = fail_tx_t
+                        {
+                            let _ = tx.send(AudioStreamFailure {
+                                direction: AudioDeviceDirection::Output,
+                                stream_id,
+                                reason: "Поток вывода звука завершился неожиданно".into(),
+                            });
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(%err, "cpal speaker stream unavailable");
@@ -579,10 +816,11 @@ impl LiveKitVoiceEngine {
         let handle = spawned.map_err(|e| format!("Не удалось создать поток аудиовыхода: {e}"))?;
         let mut guard = SendStreamGuard {
             stop_tx: Some(stop_tx),
+            expected_stop: Some(expected_stop),
             join_handle: Some(handle),
         };
         match tokio::time::timeout(Duration::from_secs(3), init_rx).await {
-            Ok(Ok(Ok(()))) => Ok(guard),
+            Ok(Ok(Ok(resolved_name))) => Ok((guard, stream_id, resolved_name)),
             Ok(Ok(Err(err))) => {
                 let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
                 Err(err)
@@ -592,6 +830,9 @@ impl LiveKitVoiceEngine {
                 Err("Поток аудиовыхода завершился неожиданно".into())
             }
             Err(_) => {
+                if let Some(flag) = guard.expected_stop.take() {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 if let Some(tx) = guard.stop_tx.take() {
                     let _ = tx.send(());
                 }
@@ -605,22 +846,55 @@ impl LiveKitVoiceEngine {
         &self,
         pcm_tx: mpsc::Sender<[i16; APM_FRAME_SAMPLES]>,
         allow_default_fallback: bool,
-    ) -> Option<SendStreamGuard> {
+        fail_tx: Option<mpsc::UnboundedSender<AudioStreamFailure>>,
+    ) -> (Option<SendStreamGuard>, u64) {
         let in_name = self.selected_input.read().clone();
+        let stream_id = self.next_stream_id();
+        let expected_stop = Arc::new(AtomicBool::new(false));
+        let expected_stop_t = expected_stop.clone();
+        let notified = Arc::new(AtomicBool::new(false));
+        let notified_t = notified.clone();
+        let fail_tx_t = fail_tx.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
 
         let spawned = std::thread::Builder::new()
             .name("astra-cpal-in".into())
             .spawn(move || {
-                match spawn_cpal_input_stream(
+                let err_expected = expected_stop_t.clone();
+                let err_notified = notified_t.clone();
+                let err_tx = fail_tx_t.clone();
+                match spawn_cpal_input_stream_with_error_cb(
                     in_name.as_deref(),
                     allow_default_fallback,
                     move |frame| {
                         let _ = pcm_tx.try_send(frame);
                     },
+                    move |err| {
+                        if is_recoverable_cpal_stream_failure(err.kind())
+                            && !err_expected.load(Ordering::Acquire)
+                            && !err_notified.swap(true, Ordering::AcqRel)
+                            && let Some(ref tx) = err_tx
+                        {
+                            let _ = tx.send(AudioStreamFailure {
+                                direction: AudioDeviceDirection::Input,
+                                stream_id,
+                                reason: err.to_string(),
+                            });
+                        }
+                    },
                 ) {
-                    Ok(_stream) => {
+                    Ok((_stream, _resolved)) => {
                         let _ = stop_rx.recv();
+                        if !expected_stop_t.load(Ordering::Acquire)
+                            && !notified_t.swap(true, Ordering::AcqRel)
+                            && let Some(ref tx) = fail_tx_t
+                        {
+                            let _ = tx.send(AudioStreamFailure {
+                                direction: AudioDeviceDirection::Input,
+                                stream_id,
+                                reason: "Поток захвата микрофона завершился неожиданно".into(),
+                            });
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(%err, "cpal microphone stream unavailable");
@@ -628,36 +902,73 @@ impl LiveKitVoiceEngine {
                 }
             });
         match spawned {
-            Ok(handle) => Some(SendStreamGuard {
-                stop_tx: Some(stop_tx),
-                join_handle: Some(handle),
-            }),
-            Err(_) => None,
+            Ok(handle) => (
+                Some(SendStreamGuard {
+                    stop_tx: Some(stop_tx),
+                    expected_stop: Some(expected_stop),
+                    join_handle: Some(handle),
+                }),
+                stream_id,
+            ),
+            Err(_) => (None, 0),
         }
     }
 
-    async fn start_input_device_thread_checked(
+    async fn start_input_device_thread_checked_for_name(
         &self,
+        in_name: Option<String>,
         pcm_tx: mpsc::Sender<[i16; APM_FRAME_SAMPLES]>,
         allow_default_fallback: bool,
-    ) -> Result<SendStreamGuard, String> {
-        let in_name = self.selected_input.read().clone();
+        fail_tx: Option<mpsc::UnboundedSender<AudioStreamFailure>>,
+    ) -> Result<(SendStreamGuard, u64, String), String> {
+        let stream_id = self.next_stream_id();
+        let expected_stop = Arc::new(AtomicBool::new(false));
+        let expected_stop_t = expected_stop.clone();
+        let notified = Arc::new(AtomicBool::new(false));
+        let notified_t = notified.clone();
+        let fail_tx_t = fail_tx.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         let (init_tx, init_rx) = tokio::sync::oneshot::channel();
 
         let spawned = std::thread::Builder::new()
             .name("astra-cpal-in".into())
             .spawn(move || {
-                match spawn_cpal_input_stream(
+                let err_expected = expected_stop_t.clone();
+                let err_notified = notified_t.clone();
+                let err_tx = fail_tx_t.clone();
+                match spawn_cpal_input_stream_with_error_cb(
                     in_name.as_deref(),
                     allow_default_fallback,
                     move |frame| {
                         let _ = pcm_tx.try_send(frame);
                     },
+                    move |err| {
+                        if is_recoverable_cpal_stream_failure(err.kind())
+                            && !err_expected.load(Ordering::Acquire)
+                            && !err_notified.swap(true, Ordering::AcqRel)
+                            && let Some(ref tx) = err_tx
+                        {
+                            let _ = tx.send(AudioStreamFailure {
+                                direction: AudioDeviceDirection::Input,
+                                stream_id,
+                                reason: err.to_string(),
+                            });
+                        }
+                    },
                 ) {
-                    Ok(_stream) => {
-                        let _ = init_tx.send(Ok(()));
+                    Ok((_stream, resolved_name)) => {
+                        let _ = init_tx.send(Ok(resolved_name));
                         let _ = stop_rx.recv();
+                        if !expected_stop_t.load(Ordering::Acquire)
+                            && !notified_t.swap(true, Ordering::AcqRel)
+                            && let Some(ref tx) = fail_tx_t
+                        {
+                            let _ = tx.send(AudioStreamFailure {
+                                direction: AudioDeviceDirection::Input,
+                                stream_id,
+                                reason: "Поток захвата микрофона завершился неожиданно".into(),
+                            });
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(%err, "cpal microphone stream unavailable");
@@ -668,19 +979,23 @@ impl LiveKitVoiceEngine {
         let handle = spawned.map_err(|e| format!("failed to spawn microphone thread: {e}"))?;
         let mut guard = SendStreamGuard {
             stop_tx: Some(stop_tx),
+            expected_stop: Some(expected_stop),
             join_handle: Some(handle),
         };
         match tokio::time::timeout(Duration::from_secs(3), init_rx).await {
-            Ok(Ok(Ok(()))) => Ok(guard),
+            Ok(Ok(Ok(resolved_name))) => Ok((guard, stream_id, resolved_name)),
             Ok(Ok(Err(err))) => {
-                drop(guard);
+                let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
                 Err(err)
             }
             Ok(Err(_)) => {
-                drop(guard);
+                let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
                 Err("Поток захвата микрофона завершился неожиданно".into())
             }
             Err(_) => {
+                if let Some(flag) = guard.expected_stop.take() {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 if let Some(tx) = guard.stop_tx.take() {
                     let _ = tx.send(());
                 }
@@ -688,6 +1003,263 @@ impl LiveKitVoiceEngine {
                 Err("Таймаут инициализации микрофона (3 с)".into())
             }
         }
+    }
+
+    async fn handle_audio_stream_failure(
+        &self,
+        failure: AudioStreamFailure,
+        session_stop: &Arc<AtomicBool>,
+    ) {
+        let (old_guard, pcm_tx, fail_tx, has_mic_pub, previous_device) = {
+            let mut guard = self.session.lock().await;
+            let Some(ref mut sess) = *guard else {
+                return;
+            };
+            if !Arc::ptr_eq(&sess.stop_signal, session_stop) || session_stop.load(Ordering::Relaxed)
+            {
+                return;
+            }
+            let current_id = match failure.direction {
+                AudioDeviceDirection::Input => &mut sess.input_stream_id,
+                AudioDeviceDirection::Output => &mut sess.output_stream_id,
+            };
+            if failure.stream_id == 0 || *current_id != failure.stream_id {
+                return;
+            }
+            *current_id = 0;
+            let (old_guard, previous_device) = match failure.direction {
+                AudioDeviceDirection::Input => (
+                    sess.input_stream_handle.take(),
+                    self.selected_input.read().clone(),
+                ),
+                AudioDeviceDirection::Output => (
+                    sess.output_stream_handle.take(),
+                    self.selected_output.read().clone(),
+                ),
+            };
+            (
+                old_guard,
+                sess.input_pcm_tx.clone(),
+                sess.audio_fail_tx.clone(),
+                sess.mic_publication.is_some(),
+                previous_device,
+            )
+        };
+
+        if let Some(g) = old_guard {
+            let _ = tokio::task::spawn_blocking(move || drop(g)).await;
+        }
+        match failure.direction {
+            AudioDeviceDirection::Input => *self.selected_input.write() = None,
+            AudioDeviceDirection::Output => *self.selected_output.write() = None,
+        }
+
+        let mut restart_res: Result<(SendStreamGuard, u64, String), String> = Err(String::new());
+        for attempt in 0..2 {
+            if session_stop.load(Ordering::Relaxed) {
+                return;
+            }
+            restart_res = match failure.direction {
+                AudioDeviceDirection::Input => {
+                    if let Some(tx) = pcm_tx.clone() {
+                        self.start_input_device_thread_checked_for_name(
+                            None,
+                            tx,
+                            true,
+                            Some(fail_tx.clone()),
+                        )
+                        .await
+                    } else {
+                        Err("Буфер захвата микрофона не инициализирован".into())
+                    }
+                }
+                AudioDeviceDirection::Output => {
+                    self.start_output_device_thread_checked_for_name(
+                        None,
+                        true,
+                        Some(fail_tx.clone()),
+                    )
+                    .await
+                }
+            };
+            if restart_res.is_ok() || attempt > 0 || session_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(AUDIO_FALLBACK_RETRY_DELAY).await;
+        }
+
+        let mut mic_cleared_emit = false;
+        let mut mic_failed_emit: Option<String> = None;
+        let fallback_event = {
+            let mut guard = self.session.lock().await;
+            let Some(ref mut sess) = *guard else {
+                drop(guard);
+                if let Ok((new_guard, _, _)) = restart_res {
+                    let _ = tokio::task::spawn_blocking(move || drop(new_guard)).await;
+                }
+                return;
+            };
+            let current_id = match failure.direction {
+                AudioDeviceDirection::Input => sess.input_stream_id,
+                AudioDeviceDirection::Output => sess.output_stream_id,
+            };
+            if !Arc::ptr_eq(&sess.stop_signal, session_stop)
+                || session_stop.load(Ordering::Relaxed)
+                || current_id != 0
+            {
+                drop(guard);
+                if let Ok((new_guard, _, _)) = restart_res {
+                    let _ = tokio::task::spawn_blocking(move || drop(new_guard)).await;
+                }
+                return;
+            }
+
+            match restart_res {
+                Ok((new_guard, new_id, resolved_name)) => {
+                    match failure.direction {
+                        AudioDeviceDirection::Input => {
+                            sess.input_stream_handle = Some(new_guard);
+                            sess.input_stream_id = new_id;
+                            if has_mic_pub && sess.mic_unavailable_reason.take().is_some() {
+                                mic_cleared_emit = true;
+                            }
+                        }
+                        AudioDeviceDirection::Output => {
+                            sess.output_stream_handle = Some(new_guard);
+                            sess.output_stream_id = new_id;
+                        }
+                    }
+                    VoiceEngineEvent::AudioDeviceFallback {
+                        direction: failure.direction,
+                        previous_device,
+                        new_device: Some(resolved_name),
+                        reason: failure.reason,
+                    }
+                }
+                Err(fallback_err) => {
+                    if failure.direction == AudioDeviceDirection::Input {
+                        let msg = "Микрофон отключён — доступное устройство не найдено".to_string();
+                        sess.mic_unavailable_reason = Some(msg.clone());
+                        mic_failed_emit = Some(msg);
+                    }
+                    VoiceEngineEvent::AudioDeviceFallback {
+                        direction: failure.direction,
+                        previous_device,
+                        new_device: None,
+                        reason: format!("{} ({fallback_err})", failure.reason),
+                    }
+                }
+            }
+        };
+
+        self.emit_event(fallback_event);
+        if mic_cleared_emit {
+            self.emit_event(VoiceEngineEvent::MicrophoneStatusChanged {
+                unavailable_reason: None,
+            });
+        } else if let Some(msg) = mic_failed_emit {
+            self.emit_event(VoiceEngineEvent::MicrophoneStatusChanged {
+                unavailable_reason: Some(msg),
+            });
+        }
+    }
+
+    async fn reconnect_room_with_fresh_config(
+        &self,
+        expected_gen: Option<u64>,
+        stop_ev: &Arc<AtomicBool>,
+        mut fresh_cfg: VoiceJoinConfig,
+        signal_timeout: Duration,
+        attempt_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Result<mpsc::UnboundedReceiver<RoomEvent>, String> {
+        if stop_ev.load(Ordering::Relaxed) {
+            return Err("Подключение отменено".into());
+        }
+        let watch_gen = expected_gen.unwrap_or_else(|| self.join_gen.load(Ordering::Acquire));
+        let mut gen_rx = self.gen_tx.subscribe();
+        let (new_room, new_events, ping_ms) = self
+            .connect_livekit_room(
+                &fresh_cfg,
+                watch_gen,
+                &mut gen_rx,
+                signal_timeout,
+                attempt_timeout,
+                total_timeout,
+            )
+            .await?;
+
+        if stop_ev.load(Ordering::Relaxed) {
+            let _ = new_room.close().await;
+            return Err("Подключение отменено".into());
+        }
+
+        let current_muted = self.muted.load(Ordering::Relaxed);
+        fresh_cfg.start_muted = current_muted;
+        let (new_audio_src, new_mic_pub, mut new_mic_err) = match self
+            .publish_local_microphone(
+                &new_room,
+                fresh_cfg.opus_bitrate_bps,
+                current_muted,
+                watch_gen,
+                &mut gen_rx,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(cancel_err) => {
+                let _ = new_room.close().await;
+                return Err(cancel_err);
+            }
+        };
+
+        let connected_state_out = {
+            let mut guard = self.session.lock().await;
+            let Some(ref mut sess) = *guard else {
+                drop(guard);
+                let _ = new_room.close().await;
+                return Err("Подключение отменено".into());
+            };
+            if !Arc::ptr_eq(&sess.stop_signal, stop_ev) || stop_ev.load(Ordering::Relaxed) {
+                drop(guard);
+                let _ = new_room.close().await;
+                return Err("Подключение отменено".into());
+            }
+
+            if new_mic_err.is_none() && sess.input_stream_handle.is_none() {
+                new_mic_err = Some("Локальный поток микрофона недоступен".to_string());
+            }
+
+            self.seed_remote_participants(&new_room);
+            *self.active_audio_source.write() = Some(new_audio_src);
+            sess.room = Some(new_room);
+            sess.mic_publication = new_mic_pub;
+            sess.connected_token = fresh_cfg.jwt_token.clone();
+            sess.active_config = Some(fresh_cfg);
+            sess.mic_unavailable_reason = new_mic_err.clone();
+
+            let next_connected = VoiceConnectionState::Connected {
+                room_id: sess.room_id.clone(),
+                muted: self.muted.load(Ordering::Relaxed),
+                deafened: self.mixer.is_deafened(),
+                camera_on: false,
+                screen_share_on: false,
+                noise_suppression: self.dsp_config.load().noise_suppression,
+                ping_ms,
+            };
+            *self.state.write() = next_connected.clone();
+            next_connected
+        };
+
+        self.emit_event(VoiceEngineEvent::StateChanged(connected_state_out));
+        self.emit_event(VoiceEngineEvent::ParticipantsChanged(
+            self.snapshot_participants(),
+        ));
+        self.emit_event(VoiceEngineEvent::MicrophoneStatusChanged {
+            unavailable_reason: new_mic_err,
+        });
+        tracing::info!("LiveKit room reconnected seamlessly using refreshed JWT");
+        Ok(new_events)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -704,7 +1276,19 @@ impl LiveKitVoiceEngine {
         audio_source: Option<NativeAudioSource>,
         input_pcm_tx: Option<mpsc::Sender<[i16; APM_FRAME_SAMPLES]>>,
         stop_signal: Arc<AtomicBool>,
+        mut meta: SessionActivationMeta,
     ) -> Result<(), String> {
+        let (audio_fail_tx, mut audio_fail_rx) = meta
+            .audio_fail_channel
+            .take()
+            .unwrap_or_else(mpsc::unbounded_channel);
+        let (rc_sig_timeout, rc_att_timeout, rc_tot_timeout) = meta.reconnect_timeouts.unwrap_or((
+            LIVEKIT_SIGNAL_CONNECT_TIMEOUT,
+            LIVEKIT_ATTEMPT_TIMEOUT,
+            LIVEKIT_TOTAL_JOIN_TIMEOUT,
+        ));
+        let mic_unavailable_on_join = meta.mic_unavailable_reason.take();
+
         let connected_state = VoiceConnectionState::Connected {
             room_id: room_id.clone(),
             muted: self.muted.load(Ordering::Relaxed),
@@ -720,6 +1304,11 @@ impl LiveKitVoiceEngine {
             .map(|r| r.local_participant().identity().to_string())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| LOCAL_CAMERA_PREVIEW_IDENTITY.to_string());
+        let connected_token = meta
+            .active_config
+            .as_ref()
+            .map(|c| c.jwt_token.clone())
+            .unwrap_or_default();
 
         // Commit `ActiveSession` and `Connected` state strictly BEFORE spawning the RoomEvent loop
         // so an immediate `RoomEvent::Disconnected` always finds the session and tears it down.
@@ -744,7 +1333,11 @@ impl LiveKitVoiceEngine {
                 room,
                 room_id,
                 local_identity,
+                connected_token,
+                active_config: meta.active_config,
+                pending_refresh_config: None,
                 mic_publication,
+                mic_unavailable_reason: mic_unavailable_on_join.clone(),
                 camera_track_sid: None,
                 camera_source: None,
                 camera_capture_stop: None,
@@ -756,6 +1349,9 @@ impl LiveKitVoiceEngine {
                 screen_audio_guard: None,
                 input_stream_handle: input_guard,
                 output_stream_handle: output_guard,
+                input_stream_id: meta.input_stream_id,
+                output_stream_id: meta.output_stream_id,
+                audio_fail_tx,
                 input_pcm_tx,
                 stop_signal: stop_signal.clone(),
             });
@@ -774,8 +1370,27 @@ impl LiveKitVoiceEngine {
         self.emit_event(VoiceEngineEvent::ParticipantsChanged(
             self.snapshot_participants(),
         ));
+        if let Some(reason) = mic_unavailable_on_join {
+            self.emit_event(VoiceEngineEvent::MicrophoneStatusChanged {
+                unavailable_reason: Some(reason),
+            });
+        }
 
-        // RoomEvent consumer loop (ActiveSpeakers, TrackSubscribed Audio/Video, Mute, Reconnecting, Participants)
+        let engine_audio_watch = self.clone();
+        let stop_audio_watch = stop_signal.clone();
+        tokio::spawn(async move {
+            while let Some(failure) = audio_fail_rx.recv().await {
+                if stop_audio_watch.load(Ordering::Relaxed) {
+                    break;
+                }
+                engine_audio_watch
+                    .handle_audio_stream_failure(failure, &stop_audio_watch)
+                    .await;
+            }
+        });
+
+        // RoomEvent consumer loop (ActiveSpeakers, TrackSubscribed Audio/Video, Mute, Reconnecting, Participants, TokenRefreshed)
+        let engine_ref = self.clone();
         let stop_ev = stop_signal;
         let parts_ref = self.participants.clone();
         let mixer_ref = self.mixer.clone();
@@ -1031,6 +1646,30 @@ impl LiveKitVoiceEngine {
                             }
                         }
                     }
+                    RoomEvent::TokenRefreshed { token } => {
+                        let mut guard = session_ref.lock().await;
+                        if let Some(ref mut sess) = *guard
+                            && Arc::ptr_eq(&sess.stop_signal, &stop_ev)
+                        {
+                            sess.connected_token = token.clone();
+                            if sess
+                                .pending_refresh_config
+                                .as_ref()
+                                .is_some_and(|c| c.jwt_token == token)
+                            {
+                                sess.pending_refresh_config = None;
+                            }
+                            if sess.pending_refresh_config.is_none()
+                                && let Some(ref mut cfg) = sess.active_config
+                            {
+                                cfg.jwt_token = token;
+                            }
+                            tracing::info!(
+                                room_id = %sess.room_id,
+                                "LiveKit SFU refreshed signaling token in-place"
+                            );
+                        }
+                    }
                     RoomEvent::Reconnecting => {
                         let next = {
                             let mut st = state_ref.write();
@@ -1094,7 +1733,88 @@ impl LiveKitVoiceEngine {
                         }
                     }
                     RoomEvent::Disconnected { reason } => {
-                        disconnect_reason = Some(format_livekit_disconnect_reason(reason.into()));
+                        let dc_reason: DisconnectReason = reason.into();
+                        let refresh_attempt = {
+                            let mut guard = session_ref.lock().await;
+                            if let Some(ref mut sess) = *guard
+                                && Arc::ptr_eq(&sess.stop_signal, &stop_ev)
+                                && !stop_ev.load(Ordering::Relaxed)
+                                && should_attempt_token_refresh_reconnect(
+                                    dc_reason,
+                                    sess.pending_refresh_config.is_some(),
+                                )
+                            {
+                                let fresh_cfg =
+                                    sess.pending_refresh_config.take().expect("checked");
+                                stop_session_camera_parts(sess, &ev_tx, false).await;
+                                stop_session_screen_share_parts(sess, false).await;
+                                let dead_room = sess.room.take();
+                                sess.mic_publication = None;
+                                Some((sess.room_id.clone(), fresh_cfg, dead_room))
+                            } else {
+                                None
+                            }
+                        };
+
+                        if let Some((dc_room_id, fresh_cfg, dead_room)) = refresh_attempt {
+                            let leftover: Vec<(String, VideoTrackKind, Arc<AtomicBool>)> =
+                                active_video_stoppers
+                                    .lock()
+                                    .drain()
+                                    .map(|((id, k), f)| (id, k, f))
+                                    .collect();
+                            for (id, kind, flag) in leftover {
+                                flag.store(true, Ordering::SeqCst);
+                                let _ = ev_tx.send(VoiceEngineEvent::VideoTrackClosed {
+                                    identity: id,
+                                    kind,
+                                });
+                            }
+                            parts_ref.write().clear();
+                            mixer_ref.clear();
+                            let _ = ev_tx.send(VoiceEngineEvent::ParticipantsChanged(Vec::new()));
+
+                            let reconnecting = VoiceConnectionState::Reconnecting {
+                                room_id: dc_room_id,
+                                muted: muted_ref.load(Ordering::Relaxed),
+                                deafened: mixer_ref.is_deafened(),
+                                camera_on: false,
+                                screen_share_on: false,
+                                noise_suppression: engine_ref.dsp_config.load().noise_suppression,
+                            };
+                            *state_ref.write() = reconnecting.clone();
+                            let _ = ev_tx.send(VoiceEngineEvent::StateChanged(reconnecting));
+
+                            if let Some(r) = dead_room {
+                                let _ = r.close().await;
+                            }
+
+                            match engine_ref
+                                .reconnect_room_with_fresh_config(
+                                    expected_gen,
+                                    &stop_ev,
+                                    fresh_cfg,
+                                    rc_sig_timeout,
+                                    rc_att_timeout,
+                                    rc_tot_timeout,
+                                )
+                                .await
+                            {
+                                Ok(new_room_events) => {
+                                    room_events = new_room_events;
+                                    continue;
+                                }
+                                Err(err) => {
+                                    disconnect_reason = Some(format!(
+                                        "Не удалось переподключиться с обновлённым токеном: {err}"
+                                    ));
+                                    unexpected_disconnect = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        disconnect_reason = Some(format_livekit_disconnect_reason(dc_reason));
                         unexpected_disconnect = true;
                         break;
                     }
@@ -1200,30 +1920,122 @@ impl VoiceEngine for LiveKitVoiceEngine {
         let prev_input = self.selected_input.read().clone();
         *self.selected_input.write() = normalized.clone();
 
-        let mut guard = self.session.lock().await;
-        if let Some(ref mut sess) = *guard
-            && let Some(pcm_tx) = sess.input_pcm_tx.clone()
+        let mut mic_status_to_emit: Option<Option<String>> = None;
+        let mut publish_needed_lp: Option<(LocalParticipant, u32)> = None;
+        let mut publish_gen_start = 0u64;
         {
-            // Release current WASAPI input stream before opening the replacement microphone.
-            sess.input_stream_handle = None;
-            let allow_fallback = normalized.is_none();
-            match self
-                .start_input_device_thread_checked(pcm_tx.clone(), allow_fallback)
-                .await
+            let mut guard = self.session.lock().await;
+            if let Some(ref mut sess) = *guard
+                && let Some(pcm_tx) = sess.input_pcm_tx.clone()
             {
-                Ok(new_guard) => {
-                    sess.input_stream_handle = Some(new_guard);
-                    tracing::info!(
-                        device = ?normalized,
-                        "Hot-swapped active microphone input stream"
-                    );
-                }
-                Err(err) => {
-                    *self.selected_input.write() = prev_input;
-                    sess.input_stream_handle = self.start_input_device_thread(pcm_tx, true);
-                    return Err(err);
+                let fail_tx = sess.audio_fail_tx.clone();
+                // Release current WASAPI input stream before opening the replacement microphone.
+                sess.input_stream_handle = None;
+                sess.input_stream_id = 0;
+                let allow_fallback = normalized.is_none();
+                match self
+                    .start_input_device_thread_checked_for_name(
+                        normalized.clone(),
+                        pcm_tx.clone(),
+                        allow_fallback,
+                        Some(fail_tx.clone()),
+                    )
+                    .await
+                {
+                    Ok((new_guard, new_id, _resolved)) => {
+                        sess.input_stream_handle = Some(new_guard);
+                        sess.input_stream_id = new_id;
+                        tracing::info!(
+                            device = ?normalized,
+                            "Hot-swapped active microphone input stream"
+                        );
+                        if sess.mic_publication.is_none() {
+                            if let Some(ref room) = sess.room {
+                                let bitrate = sess
+                                    .active_config
+                                    .as_ref()
+                                    .map_or(96_000, |c| c.opus_bitrate_bps);
+                                publish_needed_lp = Some((room.local_participant(), bitrate));
+                                publish_gen_start = self.join_gen.load(Ordering::Acquire);
+                            }
+                        } else if sess.mic_unavailable_reason.take().is_some() {
+                            mic_status_to_emit = Some(None);
+                        }
+                    }
+                    Err(err) => {
+                        *self.selected_input.write() = prev_input;
+                        let (rollback_guard, rollback_id) =
+                            self.start_input_device_thread(pcm_tx, true, Some(fail_tx));
+                        sess.input_stream_handle = rollback_guard;
+                        sess.input_stream_id = rollback_id;
+                        return Err(err);
+                    }
                 }
             }
+        }
+
+        if let Some((local_participant, opus_bitrate_bps)) = publish_needed_lp {
+            let audio_source = self.active_audio_source.read().clone().unwrap_or_else(|| {
+                let s = NativeAudioSource::new(
+                    audio_source_options_for(self.dsp_config.load()),
+                    VOICE_SAMPLE_RATE,
+                    1,
+                    100,
+                );
+                *self.active_audio_source.write() = Some(s.clone());
+                s
+            });
+            let local_mic =
+                LocalAudioTrack::create_audio_track("mic", RtcAudioSource::Native(audio_source));
+            let pub_opts = TrackPublishOptions {
+                source: TrackSource::Microphone,
+                audio_encoding: Some(AudioEncoding {
+                    max_bitrate: u64::from(opus_bitrate_bps),
+                }),
+                dtx: true,
+                red: true,
+                ..Default::default()
+            };
+            let mut gen_rx = self.gen_tx.subscribe();
+            let pub_res = tokio::select! {
+                biased;
+                _ = wait_generation_changed(&mut gen_rx, publish_gen_start) => None,
+                res = tokio::time::timeout(
+                    LIVEKIT_PUBLISH_MIC_TIMEOUT,
+                    local_participant.publish_track(LocalTrack::Audio(local_mic), pub_opts),
+                ) => Some(res),
+            };
+            if let Some(res) = pub_res {
+                let mut guard = self.session.lock().await;
+                if let Some(ref mut sess) = *guard
+                    && self.is_generation_current(publish_gen_start)
+                {
+                    match res {
+                        Ok(Ok(pub_track)) => {
+                            if self.muted.load(Ordering::Relaxed) {
+                                pub_track.mute();
+                            }
+                            sess.mic_publication = Some(pub_track);
+                            sess.mic_unavailable_reason = None;
+                            mic_status_to_emit = Some(None);
+                        }
+                        Ok(Err(err)) => {
+                            let msg = format_mic_publish_error(&err.to_string());
+                            sess.mic_unavailable_reason = Some(msg.clone());
+                            mic_status_to_emit = Some(Some(msg));
+                        }
+                        Err(_elapsed) => {
+                            let msg = "Таймаут публикации микрофона (6 с)".to_string();
+                            sess.mic_unavailable_reason = Some(msg.clone());
+                            mic_status_to_emit = Some(Some(msg));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(unavailable_reason) = mic_status_to_emit {
+            self.emit_event(VoiceEngineEvent::MicrophoneStatusChanged { unavailable_reason });
         }
         Ok(())
     }
@@ -1237,14 +2049,21 @@ impl VoiceEngine for LiveKitVoiceEngine {
         let mut guard = self.session.lock().await;
         if let Some(ref mut sess) = *guard {
             *self.selected_output.write() = normalized.clone();
+            let fail_tx = sess.audio_fail_tx.clone();
             sess.output_stream_handle = None;
+            sess.output_stream_id = 0;
             let allow_fallback = normalized.is_none();
             match self
-                .start_output_device_thread_checked(allow_fallback)
+                .start_output_device_thread_checked_for_name(
+                    normalized.clone(),
+                    allow_fallback,
+                    Some(fail_tx.clone()),
+                )
                 .await
             {
-                Ok(new_guard) => {
+                Ok((new_guard, new_id, _resolved)) => {
                     sess.output_stream_handle = Some(new_guard);
+                    sess.output_stream_id = new_id;
                     tracing::info!(
                         device = ?normalized,
                         "Hot-swapped active speaker output stream"
@@ -1252,7 +2071,10 @@ impl VoiceEngine for LiveKitVoiceEngine {
                 }
                 Err(err) => {
                     *self.selected_output.write() = prev_output;
-                    sess.output_stream_handle = self.start_output_device_thread(true);
+                    let (rollback_guard, rollback_id) =
+                        self.start_output_device_thread(true, Some(fail_tx));
+                    sess.output_stream_handle = rollback_guard;
+                    sess.output_stream_id = rollback_id;
                     return Err(err);
                 }
             }
@@ -1266,6 +2088,34 @@ impl VoiceEngine for LiveKitVoiceEngine {
             .map_err(|e| format!("Ошибка проверки аудиовыхода: {e}"))?;
             validated?;
             *self.selected_output.write() = normalized;
+        }
+        Ok(())
+    }
+
+    async fn update_refresh_config(&self, config: VoiceJoinConfig) -> Result<(), String> {
+        let clean_token = config.jwt_token.trim().to_string();
+        if clean_token.is_empty() {
+            return Err("Пустой LiveKit JWT при обновлении токена".into());
+        }
+        if config.urls.is_empty() && config.ws_url.trim().is_empty() {
+            return Err("Пустой URL LiveKit при обновлении токена".into());
+        }
+        let mut guard = self.session.lock().await;
+        let Some(ref mut sess) = *guard else {
+            return Ok(());
+        };
+        if sess.room_id != config.room_id {
+            return Ok(());
+        }
+        let mut normalized = config;
+        normalized.jwt_token = clean_token;
+        sess.active_config = Some(normalized.clone());
+        if normalized.jwt_token != sess.connected_token {
+            tracing::info!(
+                room_id = %sess.room_id,
+                "Stored freshly HTTP-refreshed LiveKit JWT for active session reconnect"
+            );
+            sess.pending_refresh_config = Some(normalized);
         }
         Ok(())
     }
@@ -2108,6 +2958,7 @@ async fn spawn_windows_camera_pump(
 
     let mut guard = SendStreamGuard {
         stop_tx: Some(stop_tx),
+        expected_stop: None,
         join_handle: Some(join_handle),
     };
     match tokio::time::timeout(Duration::from_secs(6), init_rx).await {
@@ -2271,6 +3122,7 @@ fn spawn_windows_wgc_pump(
     match init_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(())) => Ok(SendStreamGuard {
             stop_tx: Some(stop_tx),
+            expected_stop: None,
             join_handle: Some(join_handle),
         }),
         Ok(Err(err)) => {
@@ -2341,6 +3193,7 @@ fn spawn_windows_wasapi_loopback_pump(
 
     Ok(SendStreamGuard {
         stop_tx: Some(stop_tx),
+        expected_stop: None,
         join_handle: Some(join_handle),
     })
 }
@@ -2618,6 +3471,7 @@ mod tests {
                 None,
                 None,
                 Arc::new(AtomicBool::new(false)),
+                SessionActivationMeta::default(),
             )
             .await
             .unwrap();
@@ -2760,6 +3614,7 @@ mod tests {
                 None,
                 Some(pcm_tx),
                 Arc::new(AtomicBool::new(false)),
+                SessionActivationMeta::default(),
             )
             .await
             .unwrap();
@@ -2800,6 +3655,7 @@ mod tests {
                 None,
                 None,
                 Arc::new(AtomicBool::new(false)),
+                SessionActivationMeta::default(),
             )
             .await
             .unwrap();
@@ -2906,6 +3762,7 @@ mod tests {
                 None,
                 None,
                 Arc::new(AtomicBool::new(false)),
+                SessionActivationMeta::default(),
             )
             .await
             .unwrap();
@@ -2946,6 +3803,7 @@ mod tests {
                 None,
                 None,
                 Arc::new(AtomicBool::new(false)),
+                SessionActivationMeta::default(),
             )
             .await
             .unwrap();
@@ -2976,6 +3834,7 @@ mod tests {
                 None,
                 None,
                 Arc::new(AtomicBool::new(false)),
+                SessionActivationMeta::default(),
             )
             .await
             .unwrap();
@@ -3140,6 +3999,7 @@ mod tests {
                 None,
                 None,
                 Arc::new(AtomicBool::new(false)),
+                SessionActivationMeta::default(),
             )
             .await
             .unwrap();
@@ -3190,6 +4050,426 @@ mod tests {
                 ..
             }
         )));
+
+        engine.leave_room().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mic_publish_failure_event_and_error_formatting() {
+        assert_eq!(
+            format_mic_publish_error(""),
+            "Не удалось опубликовать микрофон"
+        );
+        assert_eq!(
+            format_mic_publish_error("permission denied"),
+            "Не удалось опубликовать микрофон: permission denied"
+        );
+        assert_eq!(
+            format_mic_publish_error("Таймаут публикации микрофона (6 с)"),
+            "Таймаут публикации микрофона (6 с)"
+        );
+
+        let engine = LiveKitVoiceEngine::new();
+        let mut rx = engine.subscribe_events();
+        let (_ev_tx, ev_rx) = mpsc::unbounded_channel::<RoomEvent>();
+        engine
+            .activate_session_and_spawn_events(
+                None,
+                None,
+                None,
+                ev_rx,
+                "voice-mic-err".into(),
+                14,
+                None,
+                None,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                SessionActivationMeta {
+                    mic_unavailable_reason: Some("нет прав на микрофон".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut saw_connected_idx = None;
+        let mut saw_mic_err_idx = None;
+        let mut idx = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                VoiceEngineEvent::StateChanged(VoiceConnectionState::Connected { .. }) => {
+                    saw_connected_idx = Some(idx);
+                }
+                VoiceEngineEvent::MicrophoneStatusChanged {
+                    unavailable_reason: Some(reason),
+                } => {
+                    assert_eq!(reason, "нет прав на микрофон");
+                    saw_mic_err_idx = Some(idx);
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        assert!(saw_connected_idx.is_some());
+        assert!(saw_mic_err_idx.is_some());
+        assert!(
+            saw_connected_idx < saw_mic_err_idx,
+            "MicrophoneStatusChanged must fire after StateChanged(Connected)"
+        );
+        {
+            let guard = engine.session.lock().await;
+            let sess = guard.as_ref().expect("active session");
+            assert_eq!(
+                sess.mic_unavailable_reason.as_deref(),
+                Some("нет прав на микрофон")
+            );
+        }
+
+        engine.leave_room().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refresh_config_storage_token_refreshed_and_reconnect_eligibility() {
+        for retryable in [
+            DisconnectReason::JoinFailure,
+            DisconnectReason::UnknownReason,
+            DisconnectReason::SignalClose,
+            DisconnectReason::ServerShutdown,
+            DisconnectReason::Migration,
+            DisconnectReason::StateMismatch,
+        ] {
+            assert!(should_attempt_token_refresh_reconnect(retryable, true));
+            assert!(!should_attempt_token_refresh_reconnect(retryable, false));
+        }
+        for terminal in [
+            DisconnectReason::ClientInitiated,
+            DisconnectReason::DuplicateIdentity,
+            DisconnectReason::ParticipantRemoved,
+            DisconnectReason::RoomDeleted,
+            DisconnectReason::RoomClosed,
+            DisconnectReason::UserUnavailable,
+            DisconnectReason::UserRejected,
+        ] {
+            assert!(!should_attempt_token_refresh_reconnect(terminal, true));
+        }
+
+        let engine = LiveKitVoiceEngine::new();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<RoomEvent>();
+        let initial_cfg = VoiceJoinConfig {
+            room_id: "voice-jwt-room".into(),
+            ws_url: "wss://lk.example.invalid".into(),
+            urls: vec!["wss://lk.example.invalid".into()],
+            jwt_token: "jwt-1".into(),
+            ice_servers_json: Vec::new(),
+            force_relay_ice: false,
+            opus_bitrate_bps: 96_000,
+            start_muted: false,
+        };
+        engine
+            .activate_session_and_spawn_events(
+                None,
+                None,
+                None,
+                ev_rx,
+                "voice-jwt-room".into(),
+                12,
+                None,
+                None,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                SessionActivationMeta {
+                    active_config: Some(initial_cfg.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Empty token errors
+        let mut bad_cfg = initial_cfg.clone();
+        bad_cfg.jwt_token = "  ".into();
+        assert!(engine.update_refresh_config(bad_cfg).await.is_err());
+
+        // Different room is ignored cleanly
+        let mut wrong_room = initial_cfg.clone();
+        wrong_room.room_id = "other-room".into();
+        wrong_room.jwt_token = "jwt-other".into();
+        engine.update_refresh_config(wrong_room).await.unwrap();
+        assert!(
+            engine
+                .session
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .pending_refresh_config
+                .is_none()
+        );
+
+        // Same token updates active_config metadata without queuing unnecessary reconnect
+        let mut same_tok = initial_cfg.clone();
+        same_tok.opus_bitrate_bps = 128_000;
+        engine.update_refresh_config(same_tok).await.unwrap();
+        {
+            let guard = engine.session.lock().await;
+            let sess = guard.as_ref().unwrap();
+            assert!(sess.pending_refresh_config.is_none());
+            assert_eq!(
+                sess.active_config.as_ref().unwrap().opus_bitrate_bps,
+                128_000
+            );
+        }
+
+        // Newer HTTP token queues pending_refresh_config
+        let mut newer_cfg = initial_cfg.clone();
+        newer_cfg.jwt_token = "jwt-2".into();
+        engine.update_refresh_config(newer_cfg).await.unwrap();
+        {
+            let guard = engine.session.lock().await;
+            let sess = guard.as_ref().unwrap();
+            assert_eq!(
+                sess.pending_refresh_config.as_ref().unwrap().jwt_token,
+                "jwt-2"
+            );
+        }
+
+        // SFU TokenRefreshed updates connected_token in-place and clears matching pending_refresh_config
+        let mut jwt_4_cfg = initial_cfg;
+        jwt_4_cfg.jwt_token = "jwt-4".into();
+        engine.update_refresh_config(jwt_4_cfg).await.unwrap();
+        ev_tx
+            .send(RoomEvent::TokenRefreshed {
+                token: "jwt-4".into(),
+            })
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while tokio::time::Instant::now() < deadline {
+            let guard = engine.session.lock().await;
+            if guard.as_ref().is_some_and(|s| s.connected_token == "jwt-4") {
+                break;
+            }
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let guard = engine.session.lock().await;
+            let sess = guard.as_ref().unwrap();
+            assert_eq!(sess.connected_token, "jwt-4");
+            assert!(sess.pending_refresh_config.is_none());
+        }
+
+        engine.leave_room().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnect_with_pending_refresh_token_transitions_to_reconnecting_and_consumes_token_once()
+     {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let engine = Arc::new(LiveKitVoiceEngine::new());
+        let mut rx = engine.subscribe_events();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<RoomEvent>();
+        let ws_url = format!("ws://{addr}");
+
+        engine
+            .activate_session_and_spawn_events(
+                None,
+                None,
+                None,
+                ev_rx,
+                "voice-token-dc".into(),
+                18,
+                None,
+                None,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                SessionActivationMeta {
+                    active_config: Some(VoiceJoinConfig {
+                        room_id: "voice-token-dc".into(),
+                        ws_url: ws_url.clone(),
+                        urls: vec![ws_url.clone()],
+                        jwt_token: "jwt-old".into(),
+                        ice_servers_json: Vec::new(),
+                        force_relay_ice: false,
+                        opus_bitrate_bps: 96_000,
+                        start_muted: false,
+                    }),
+                    reconnect_timeouts: Some((
+                        Duration::from_millis(80),
+                        Duration::from_millis(120),
+                        Duration::from_millis(250),
+                    )),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        engine
+            .update_refresh_config(VoiceJoinConfig {
+                room_id: "voice-token-dc".into(),
+                ws_url: ws_url.clone(),
+                urls: vec![ws_url],
+                jwt_token: "jwt-fresh".into(),
+                ice_servers_json: Vec::new(),
+                force_relay_ice: false,
+                opus_bitrate_bps: 96_000,
+                start_muted: false,
+            })
+            .await
+            .unwrap();
+
+        ev_tx
+            .send(RoomEvent::Disconnected {
+                reason: DisconnectReason::JoinFailure.into(),
+            })
+            .unwrap();
+
+        let mut saw_reconnecting = false;
+        let mut unexpected_dc: Option<(String, String)> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await {
+                match ev {
+                    VoiceEngineEvent::StateChanged(VoiceConnectionState::Reconnecting {
+                        ref room_id,
+                        ..
+                    }) if room_id == "voice-token-dc" => {
+                        saw_reconnecting = true;
+                    }
+                    VoiceEngineEvent::UnexpectedDisconnect { room_id, reason } => {
+                        unexpected_dc = Some((room_id, reason));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_reconnecting,
+            "disconnect with queued refreshed JWT must enter Reconnecting first"
+        );
+        let (dc_room, dc_reason) = unexpected_dc.expect("failed reconnect must emit disconnect");
+        assert_eq!(dc_room, "voice-token-dc");
+        assert!(
+            dc_reason.contains("обновлённым токеном"),
+            "unexpected reason: {dc_reason}"
+        );
+        assert_eq!(engine.state(), VoiceConnectionState::Disconnected);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audio_stream_failure_ignores_stale_id_and_falls_back_to_default() {
+        let engine = Arc::new(LiveKitVoiceEngine::new());
+        let mut rx = engine.subscribe_events();
+        *engine.selected_input.write() = Some("USB Headset".to_string());
+
+        let (pcm_tx, _pcm_rx) = mpsc::channel::<[i16; APM_FRAME_SAMPLES]>(4);
+        let (_ev_tx, ev_rx) = mpsc::unbounded_channel::<RoomEvent>();
+        let (fail_tx, fail_rx) = mpsc::unbounded_channel::<AudioStreamFailure>();
+        let stop_signal = Arc::new(AtomicBool::new(false));
+        engine
+            .activate_session_and_spawn_events(
+                None,
+                None,
+                None,
+                ev_rx,
+                "voice-fallback-test".into(),
+                10,
+                None,
+                None,
+                None,
+                Some(pcm_tx),
+                stop_signal.clone(),
+                SessionActivationMeta {
+                    input_stream_id: 42,
+                    audio_fail_channel: Some((fail_tx, fail_rx)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Drain initial events
+        while rx.try_recv().is_ok() {}
+
+        // 1. Stale stream ID must be ignored completely
+        engine
+            .handle_audio_stream_failure(
+                AudioStreamFailure {
+                    direction: AudioDeviceDirection::Input,
+                    stream_id: 99,
+                    reason: "stale callback".into(),
+                },
+                &stop_signal,
+            )
+            .await;
+        assert_eq!(engine.selected_input.read().as_deref(), Some("USB Headset"));
+        assert!(
+            rx.try_recv().is_err(),
+            "stale stream failure must not emit events"
+        );
+
+        // 2. Active stream ID resets selected_input to system default and emits AudioDeviceFallback
+        engine
+            .handle_audio_stream_failure(
+                AudioStreamFailure {
+                    direction: AudioDeviceDirection::Input,
+                    stream_id: 42,
+                    reason: "device disconnected".into(),
+                },
+                &stop_signal,
+            )
+            .await;
+
+        assert_eq!(*engine.selected_input.read(), None);
+        let mut fallback_ev = None;
+        let mut mic_err_ev = None;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                VoiceEngineEvent::AudioDeviceFallback {
+                    direction,
+                    previous_device,
+                    new_device,
+                    reason,
+                } => {
+                    fallback_ev = Some((direction, previous_device, new_device, reason));
+                }
+                VoiceEngineEvent::MicrophoneStatusChanged { unavailable_reason } => {
+                    mic_err_ev = Some(unavailable_reason);
+                }
+                _ => {}
+            }
+        }
+        let (dir, prev_dev, new_dev, reason) =
+            fallback_ev.expect("must emit AudioDeviceFallback event");
+        assert_eq!(dir, AudioDeviceDirection::Input);
+        assert_eq!(prev_dev.as_deref(), Some("USB Headset"));
+        assert!(reason.contains("device disconnected"), "reason={reason}");
+        if let Some(resolved_name) = new_dev {
+            assert!(!resolved_name.trim().is_empty());
+            let guard = engine.session.lock().await;
+            let sess = guard.as_ref().unwrap();
+            assert_ne!(sess.input_stream_id, 0);
+            assert_ne!(sess.input_stream_id, 42);
+        } else {
+            assert!(
+                matches!(mic_err_ev, Some(Some(_))),
+                "missing default input device must also emit MicrophoneStatusChanged"
+            );
+        }
 
         engine.leave_room().await.unwrap();
     }

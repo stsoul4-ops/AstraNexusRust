@@ -23,7 +23,9 @@ use astra_core::updater::{UpdateCheckOutcome, UpdateDownloadProgress, VerifiedUp
 use crate::platform::PlatformEvent;
 use crate::rtc::audio::AudioDevicesSnapshot;
 use crate::rtc::voice_notes::{CameraDeviceEntry, MediaAudioPcm, VideoNoteRecorder};
-use crate::rtc::{VideoTrackKind, VoiceConnectionState, VoiceParticipantView};
+use crate::rtc::{
+    AudioDeviceDirection, VideoTrackKind, VoiceConnectionState, VoiceParticipantView,
+};
 use crate::ui::prefs::LocalFeedbackTicket;
 
 #[derive(Debug, Clone)]
@@ -108,6 +110,14 @@ pub enum DesktopCoreEvent {
     VoiceCameraNotice {
         message: String,
         is_error: bool,
+    },
+    VoiceMicrophoneStatusChanged(Option<String>),
+    VoiceAudioDeviceFallback {
+        direction: AudioDeviceDirection,
+        previous_device: Option<String>,
+        new_device: Option<String>,
+        reason: String,
+        snap: AudioDevicesSnapshot,
     },
     IncomingCallReceived(Box<DmCallBanner>),
     CallAccepted {

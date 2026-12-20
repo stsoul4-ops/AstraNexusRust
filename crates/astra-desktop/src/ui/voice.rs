@@ -90,6 +90,7 @@ pub struct VoiceUiState {
     pub camera_devices: Vec<CameraDeviceEntry>,
     pub camera_devices_loaded: bool,
     pub camera_devices_error: Option<String>,
+    pub mic_unavailable_reason: Option<String>,
     pub video_frames: HashMap<(String, VideoTrackKind), Arc<RenderImage>>,
     // UI-only call presentation state (timers, animation phase, minimize toggle, preview)
     pub connected_at: Option<Instant>,
@@ -123,6 +124,7 @@ impl Default for VoiceUiState {
             camera_devices: Vec::new(),
             camera_devices_loaded: false,
             camera_devices_error: None,
+            mic_unavailable_reason: None,
             video_frames: HashMap::new(),
             connected_at: None,
             ringing_started_at: None,
@@ -1065,6 +1067,7 @@ pub struct ActiveCallDockProps<'a> {
     pub selected_source_id: Option<&'a str>,
     pub capture_process_audio: bool,
     pub devices: &'a AudioDevicesSnapshot,
+    pub mic_unavailable_reason: Option<&'a str>,
 }
 
 fn render_dock_icon_circle(
@@ -1221,6 +1224,7 @@ pub fn render_active_call_dock(
     let is_reconnecting = matches!(props.connection, VoiceConnectionState::Reconnecting { .. });
     let can_control_media = is_connected || is_reconnecting;
     let is_failed = matches!(props.connection, VoiceConnectionState::Failed(_));
+    let mic_broken = can_control_media && props.mic_unavailable_reason.is_some();
 
     let (
         status_text,
@@ -1734,13 +1738,37 @@ pub fn render_active_call_dock(
                     Corners::all(px(26.0)),
                     AstraTheme::call_dock_glass_params(accent_hex),
                 ))
+                .when(mic_broken, |row| {
+                    row.child(
+                        div()
+                            .id("voice-dock-mic-unavailable")
+                            .relative()
+                            .h(px(32.0))
+                            .px(px(10.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(AstraTheme::danger_soft_bg())
+                            .border_1()
+                            .border_color(rgba(0xef444478))
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(AstraTheme::danger_text())
+                            .child("⚠ Микрофон не подключён"),
+                    )
+                })
                 .when(can_control_media, |row| {
                     row.child(render_dock_icon_circle(
                         "btn-voice-mute",
                         36.0,
-                        if muted { "🔇" } else { "🎙️" },
+                        if muted || mic_broken {
+                            "🔇"
+                        } else {
+                            "🎙️"
+                        },
                         false,
-                        muted,
+                        muted || mic_broken,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_voice_mute(cx);
                         }),
@@ -2003,8 +2031,19 @@ pub fn render_active_call_dock(
                                     .truncate()
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(status_color)
-                                    .child(status_text),
+                                    .text_color(if mic_broken {
+                                        AstraTheme::danger_text()
+                                    } else {
+                                        status_color
+                                    })
+                                    .child(if mic_broken {
+                                        format!(
+                                            "⚠ Микрофон не подключён • Участников: {}",
+                                            props.participants_count
+                                        )
+                                    } else {
+                                        status_text
+                                    }),
                             ),
                     ),
             )
@@ -2020,9 +2059,13 @@ pub fn render_active_call_dock(
                         row.child(render_dock_icon_circle(
                             "btn-voice-mute",
                             32.0,
-                            if muted { "🔇" } else { "🎙️" },
+                            if muted || mic_broken {
+                                "🔇"
+                            } else {
+                                "🎙️"
+                            },
                             false,
-                            muted,
+                            muted || mic_broken,
                             cx.listener(|this, _, _, cx| {
                                 this.toggle_voice_mute(cx);
                             }),
@@ -2147,6 +2190,7 @@ pub struct VoiceStageProps<'a> {
     pub can_retry: bool,
     pub participants: &'a [VoiceParticipantView],
     pub video_frames: &'a [(String, VideoTrackKind, Arc<RenderImage>)],
+    pub mic_unavailable_reason: Option<&'a str>,
 }
 
 /// Full-stage Liquid Glass view for an active DM call or voice room inside the Center Island.
@@ -2213,7 +2257,8 @@ pub fn render_voice_stage_view(
         } => (*muted, *deafened, *camera_on, *screen_share_on),
         _ => (false, false, false, false),
     };
-    let local_is_speaking = props.local_speaking && !local_muted;
+    let local_is_speaking =
+        props.local_speaking && !local_muted && props.mic_unavailable_reason.is_none();
     let is_dm_call_stage = props.room_id.is_some_and(|id| id.starts_with("dm:"))
         && props.video_frames.is_empty()
         && props.participants.len() <= 1;
@@ -2266,6 +2311,30 @@ pub fn render_voice_stage_view(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(stage_badge_color)
                                 .child(stage_badge_text),
+                        )
+                        .when(
+                            props.mic_unavailable_reason.is_some()
+                                && matches!(
+                                    props.connection,
+                                    VoiceConnectionState::Connected { .. }
+                                        | VoiceConnectionState::Reconnecting { .. }
+                                ),
+                            |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_3()
+                                        .py(px(3.5))
+                                        .rounded_full()
+                                        .bg(AstraTheme::danger_soft_bg())
+                                        .border_1()
+                                        .border_color(AstraTheme::accent_danger())
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(AstraTheme::danger_text())
+                                        .child("⚠ Микрофон не подключён"),
+                                )
+                            },
                         ),
                 )
                 .child(

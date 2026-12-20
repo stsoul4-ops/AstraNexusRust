@@ -47,8 +47,9 @@ use crate::rtc::voice_notes::{
     is_voice_note_attachment, list_camera_devices, probe_video_duration_secs,
 };
 use crate::rtc::{
-    LOCAL_CAMERA_PREVIEW_IDENTITY, ScreenShareTarget, VideoTrackKind, VoiceConnectionState,
-    VoiceEngine, VoiceEngineEvent, VoiceJoinConfig, bgra_to_render_image, create_voice_engine,
+    AudioDeviceDirection, LOCAL_CAMERA_PREVIEW_IDENTITY, ScreenShareTarget, VideoTrackKind,
+    VoiceConnectionState, VoiceEngine, VoiceEngineEvent, VoiceJoinConfig, bgra_to_render_image,
+    create_voice_engine,
 };
 use crate::runtime::{
     DesktopCoreEvent, PickedAttachmentFile, PickedProfileAvatar, PickedProfileBanner, TokioBridge,
@@ -753,6 +754,7 @@ fn extract_shutdown_call_state(screen: &mut AppScreen) -> Option<ShutdownCallCle
     ws.voice_ui.show_voice_stage = false;
     ws.voice_ui.show_audio_picker = false;
     ws.voice_ui.show_screen_picker = false;
+    ws.voice_ui.mic_unavailable_reason = None;
     ws.voice_ui.capture_sources.clear();
 
     Some(ShutdownCallCleanup {
@@ -802,6 +804,35 @@ fn voice_state_transition_toast(
             Some((format!("Ошибка голоса: {err}"), ToastLevel::Error))
         }
         VoiceConnectionState::Disconnected => None,
+    }
+}
+
+fn compute_livekit_refresh_delay_secs(ttl_seconds: Option<u64>, last_failed: bool) -> u64 {
+    let normal = ttl_seconds
+        .map(|t| (t * 3 / 4).clamp(60, 1_350))
+        .unwrap_or(1_350);
+    if last_failed { normal.min(60) } else { normal }
+}
+
+fn format_audio_device_fallback_toast(
+    direction: AudioDeviceDirection,
+    new_device: Option<&str>,
+) -> (String, ToastLevel) {
+    if let Some(name) = new_device.map(str::trim).filter(|s| !s.is_empty()) {
+        (
+            format!("Устройство отключено — переключено на {name}"),
+            ToastLevel::Warning,
+        )
+    } else {
+        let msg = match direction {
+            AudioDeviceDirection::Input => {
+                "Устройство ввода отключено — доступный микрофон не найден"
+            }
+            AudioDeviceDirection::Output => {
+                "Устройство вывода отключено — доступные динамики не найдены"
+            }
+        };
+        (msg.to_string(), ToastLevel::Error)
     }
 }
 
@@ -1420,6 +1451,7 @@ impl AstraWorkspaceView {
 
         // Forward `VoiceEngine` events (connection state, participants, VAD, ping, coalesced video frames) to GPUI
         let mut voice_rx = voice.subscribe_events();
+        let voice_for_events = voice.clone();
         let voice_tx = cx.global::<TokioBridge>().sender();
         let (video_slot, video_wake) = cx.global::<TokioBridge>().latest_video_slot();
         cx.global::<TokioBridge>().spawn(async move {
@@ -1472,6 +1504,33 @@ impl AstraWorkspaceView {
                     Ok(VoiceEngineEvent::ScreenShareEnded { reason }) => {
                         let _ = voice_tx
                             .send(DesktopCoreEvent::VoiceScreenShareEnded(reason))
+                            .await;
+                    }
+                    Ok(VoiceEngineEvent::MicrophoneStatusChanged { unavailable_reason }) => {
+                        let _ = voice_tx
+                            .send(DesktopCoreEvent::VoiceMicrophoneStatusChanged(
+                                unavailable_reason,
+                            ))
+                            .await;
+                    }
+                    Ok(VoiceEngineEvent::AudioDeviceFallback {
+                        direction,
+                        previous_device,
+                        new_device,
+                        reason,
+                    }) => {
+                        let v = voice_for_events.clone();
+                        let snap = tokio::task::spawn_blocking(move || v.list_audio_devices())
+                            .await
+                            .unwrap_or_default();
+                        let _ = voice_tx
+                            .send(DesktopCoreEvent::VoiceAudioDeviceFallback {
+                                direction,
+                                previous_device,
+                                new_device,
+                                reason,
+                                snap,
+                            })
                             .await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -2334,6 +2393,7 @@ impl AstraWorkspaceView {
                             ws.voice_ui.show_voice_stage = false;
                             ws.voice_ui.show_audio_picker = false;
                             ws.voice_ui.show_screen_picker = false;
+                            ws.voice_ui.mic_unavailable_reason = None;
                             ws.voice_ui.connected_at = None;
                             ws.voice_ui.capture_sources.clear();
                             if let Some(stop_tx) = ws.voice_refresh_stop.take() {
@@ -2341,6 +2401,7 @@ impl AstraWorkspaceView {
                             }
                         }
                         VoiceConnectionState::Connecting { .. } => {
+                            ws.voice_ui.mic_unavailable_reason = None;
                             ws.voice_ui.connected_at = None;
                         }
                     }
@@ -2378,6 +2439,7 @@ impl AstraWorkspaceView {
                     ws.voice_ui.show_voice_stage = false;
                     ws.voice_ui.show_audio_picker = false;
                     ws.voice_ui.show_screen_picker = false;
+                    ws.voice_ui.mic_unavailable_reason = None;
                     ws.voice_ui.connected_at = None;
                     ws.voice_ui.capture_sources.clear();
                     cleanup_target = Some((ws.engine.clone(), dm_peer));
@@ -2516,6 +2578,46 @@ impl AstraWorkspaceView {
                     },
                     cx,
                 );
+            }
+            DesktopCoreEvent::VoiceMicrophoneStatusChanged(reason) => {
+                let toast_reason = if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.voice_ui.mic_unavailable_reason = reason.clone();
+                    reason
+                } else {
+                    None
+                };
+                if let Some(err) = toast_reason {
+                    self.set_status_banner_with_level(
+                        format!("Микрофон не подключён: {err}"),
+                        ToastLevel::Error,
+                        cx,
+                    );
+                }
+            }
+            DesktopCoreEvent::VoiceAudioDeviceFallback {
+                direction,
+                previous_device: _,
+                new_device,
+                reason,
+                snap,
+            } => {
+                tracing::warn!(
+                    ?direction,
+                    ?new_device,
+                    %reason,
+                    "cpal stream disconnected — fallback applied"
+                );
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.voice_ui.audio_devices = snap;
+                    match direction {
+                        AudioDeviceDirection::Input => ws.voice_dsp.selected_input_id = None,
+                        AudioDeviceDirection::Output => ws.voice_dsp.selected_output_id = None,
+                    }
+                    let _ = DesktopPrefsStore::save_json(&self.store, KEY_VOICE_DSP, &ws.voice_dsp);
+                }
+                let (msg, lvl) =
+                    format_audio_device_fallback_toast(direction, new_device.as_deref());
+                self.set_status_banner_with_level(msg, lvl, cx);
             }
             DesktopCoreEvent::IncomingCallReceived(banner) => {
                 let kind_label = if banner.with_video {
@@ -4232,6 +4334,7 @@ impl AstraWorkspaceView {
         ws.voice_ui.connection = VoiceConnectionState::Connecting {
             room_id: channel_id.clone(),
         };
+        ws.voice_ui.mic_unavailable_reason = None;
         ws.voice_ui.connected_at = None;
         ws.voice_ui.call_card_minimized = false;
         ws.voice_ui.show_voice_stage = true;
@@ -4303,10 +4406,11 @@ impl AstraWorkspaceView {
                         return;
                     };
                     cfg.start_muted = start_muted;
-                    let refresh_sec = resp
-                        .ttl_seconds
-                        .map(|t| (t * 3 / 4).clamp(60, 1_350))
-                        .unwrap_or(1_350);
+                    let mut current_ttl = resp.ttl_seconds;
+                    let mut next_sleep_sec =
+                        compute_livekit_refresh_delay_secs(current_ttl, false);
+                    let initial_force_relay = cfg.force_relay_ice;
+                    let initial_opus_bitrate_bps = cfg.opus_bitrate_bps;
 
                     let join_res = tokio::select! {
                         biased;
@@ -4362,9 +4466,42 @@ impl AstraWorkspaceView {
                             loop {
                                 tokio::select! {
                                     _ = &mut stop_rx => break,
-                                    _ = tokio::time::sleep(std::time::Duration::from_secs(refresh_sec)) => {
-                                        if let Err(err) = engine.refresh_livekit_token(&ch).await {
-                                            tracing::warn!(%err, "LiveKit JWT refresh failed");
+                                    _ = tokio::time::sleep(std::time::Duration::from_secs(next_sleep_sec)) => {
+                                        match engine.refresh_livekit_token(&ch).await {
+                                            Ok(refreshed_resp) => {
+                                                if refreshed_resp.enabled == Some(false) {
+                                                    tracing::warn!("LiveKit JWT refresh returned enabled=false");
+                                                    next_sleep_sec =
+                                                        compute_livekit_refresh_delay_secs(current_ttl, false);
+                                                    continue;
+                                                }
+                                                if refreshed_resp.ttl_seconds.is_some() {
+                                                    current_ttl = refreshed_resp.ttl_seconds;
+                                                }
+                                                next_sleep_sec =
+                                                    compute_livekit_refresh_delay_secs(current_ttl, false);
+                                                if let Some(mut next_cfg) =
+                                                    VoiceJoinConfig::from_token_response(
+                                                        ch.clone(),
+                                                        &refreshed_resp,
+                                                    )
+                                                {
+                                                    next_cfg.force_relay_ice = initial_force_relay;
+                                                    next_cfg.opus_bitrate_bps = initial_opus_bitrate_bps;
+                                                    if let Err(err) =
+                                                        voice.update_refresh_config(next_cfg).await
+                                                    {
+                                                        tracing::warn!(%err, "Failed to apply refreshed LiveKit JWT");
+                                                    }
+                                                } else {
+                                                    tracing::warn!("LiveKit JWT refresh returned invalid token payload");
+                                                }
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(%err, "LiveKit JWT refresh failed");
+                                                next_sleep_sec =
+                                                    compute_livekit_refresh_delay_secs(current_ttl, true);
+                                            }
                                         }
                                     }
                                 }
@@ -4501,6 +4638,7 @@ impl AstraWorkspaceView {
         ws.voice_ui.show_voice_stage = false;
         ws.voice_ui.show_audio_picker = false;
         ws.voice_ui.show_screen_picker = false;
+        ws.voice_ui.mic_unavailable_reason = None;
         ws.voice_ui.connected_at = None;
         ws.voice_ui.capture_sources.clear();
 
@@ -10993,6 +11131,7 @@ impl AstraWorkspaceView {
         let selected_capture_source_id = ws.voice_ui.selected_capture_source_id.clone();
         let capture_process_audio = ws.voice_ui.capture_process_audio;
         let audio_devices = ws.voice_ui.audio_devices.clone();
+        let voice_mic_unavailable_reason = ws.voice_ui.mic_unavailable_reason.clone();
         let mut video_frames: Vec<(String, VideoTrackKind, Arc<gpui::RenderImage>)> = ws
             .voice_ui
             .video_frames
@@ -11416,6 +11555,7 @@ impl AstraWorkspaceView {
                                 can_retry: voice_can_retry,
                                 participants: &voice_participants,
                                 video_frames: &video_frames,
+                                mic_unavailable_reason: voice_mic_unavailable_reason.as_deref(),
                             },
                             cx,
                         ))
@@ -13641,6 +13781,7 @@ impl AstraWorkspaceView {
                                 selected_source_id: selected_capture_source_id.as_deref(),
                                 capture_process_audio,
                                 devices: &audio_devices,
+                                mic_unavailable_reason: voice_mic_unavailable_reason.as_deref(),
                             },
                             cx,
                         ))
@@ -19385,6 +19526,57 @@ mod tests {
         assert_eq!(
             needs_unencrypted_dm_confirmation(&state, &dm_id, &fresh_confirmed),
             None
+        );
+    }
+
+    #[test]
+    fn livekit_refresh_delay_computes_three_quarters_ttl_and_retry_backoff() {
+        assert_eq!(compute_livekit_refresh_delay_secs(None, false), 1_350);
+        assert_eq!(
+            compute_livekit_refresh_delay_secs(Some(1_800), false),
+            1_350
+        );
+        assert_eq!(compute_livekit_refresh_delay_secs(Some(600), false), 450);
+        assert_eq!(compute_livekit_refresh_delay_secs(Some(40), false), 60);
+        assert_eq!(
+            compute_livekit_refresh_delay_secs(Some(3_600), false),
+            1_350
+        );
+
+        // Failure triggers prompt 60s retry instead of waiting 22.5 minutes
+        assert_eq!(compute_livekit_refresh_delay_secs(None, true), 60);
+        assert_eq!(compute_livekit_refresh_delay_secs(Some(1_800), true), 60);
+    }
+
+    #[test]
+    fn audio_device_fallback_toast_formats_switched_and_missing_devices() {
+        assert_eq!(
+            format_audio_device_fallback_toast(AudioDeviceDirection::Input, Some("Микрофон ПК")),
+            (
+                "Устройство отключено — переключено на Микрофон ПК".to_string(),
+                ToastLevel::Warning
+            )
+        );
+        assert_eq!(
+            format_audio_device_fallback_toast(AudioDeviceDirection::Output, Some("Динамики")),
+            (
+                "Устройство отключено — переключено на Динамики".to_string(),
+                ToastLevel::Warning
+            )
+        );
+        assert_eq!(
+            format_audio_device_fallback_toast(AudioDeviceDirection::Input, Some("   ")),
+            (
+                "Устройство ввода отключено — доступный микрофон не найден".to_string(),
+                ToastLevel::Error
+            )
+        );
+        assert_eq!(
+            format_audio_device_fallback_toast(AudioDeviceDirection::Output, None),
+            (
+                "Устройство вывода отключено — доступные динамики не найдены".to_string(),
+                ToastLevel::Error
+            )
         );
     }
 }

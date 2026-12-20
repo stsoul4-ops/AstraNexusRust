@@ -957,26 +957,52 @@ fn resolve_output_device(
         .ok_or_else(|| "Не найдено устройство вывода звука".to_string())
 }
 
+/// Classifies `cpal` stream callback errors: transient buffer xruns, thread-priority notices,
+/// and backend auto-reroutes leave the stream operational and do not warrant teardown/fallback.
+pub fn is_recoverable_cpal_stream_failure(kind: cpal::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged
+    )
+}
+
+fn device_display_name(device: &cpal::Device, fallback_label: &str) -> String {
+    device
+        .description()
+        .ok()
+        .map(|d| d.name().to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| fallback_label.to_string())
+}
+
 fn build_output_stream_for_device<F>(
     device: &cpal::Device,
     sample_format: SampleFormat,
     stream_cfg: cpal::StreamConfig,
     mut fill_f32: F,
+    on_error: Arc<dyn Fn(cpal::Error) + Send + Sync>,
 ) -> Result<cpal::Stream, String>
 where
     F: FnMut(&mut [f32]) + Send + 'static,
 {
     match sample_format {
-        SampleFormat::F32 => device
-            .build_output_stream(
-                stream_cfg,
-                move |data: &mut [f32], _| fill_f32(data),
-                |err| tracing::warn!(%err, "cpal f32 output stream error"),
-                None,
-            )
-            .map_err(|e| format!("Не удалось открыть аудиовыход (f32): {e}")),
+        SampleFormat::F32 => {
+            let err_cb = Arc::clone(&on_error);
+            device
+                .build_output_stream(
+                    stream_cfg,
+                    move |data: &mut [f32], _| fill_f32(data),
+                    move |err| {
+                        tracing::warn!(%err, kind = ?err.kind(), "cpal f32 output stream error");
+                        err_cb(err);
+                    },
+                    None,
+                )
+                .map_err(|e| format!("Не удалось открыть аудиовыход (f32): {e}"))
+        }
         SampleFormat::I16 => {
             let mut f32_scratch = Vec::<f32>::with_capacity(4_096);
+            let err_cb = Arc::clone(&on_error);
             device
                 .build_output_stream(
                     stream_cfg,
@@ -985,13 +1011,17 @@ where
                         fill_f32(&mut f32_scratch[..data.len()]);
                         write_f32_to_i16_slice(&f32_scratch[..data.len()], data);
                     },
-                    |err| tracing::warn!(%err, "cpal i16 output stream error"),
+                    move |err| {
+                        tracing::warn!(%err, kind = ?err.kind(), "cpal i16 output stream error");
+                        err_cb(err);
+                    },
                     None,
                 )
                 .map_err(|e| format!("Не удалось открыть аудиовыход (i16): {e}"))
         }
         SampleFormat::U16 => {
             let mut f32_scratch = Vec::<f32>::with_capacity(4_096);
+            let err_cb = Arc::clone(&on_error);
             device
                 .build_output_stream(
                     stream_cfg,
@@ -1000,13 +1030,17 @@ where
                         fill_f32(&mut f32_scratch[..data.len()]);
                         write_f32_to_u16_slice(&f32_scratch[..data.len()], data);
                     },
-                    |err| tracing::warn!(%err, "cpal u16 output stream error"),
+                    move |err| {
+                        tracing::warn!(%err, kind = ?err.kind(), "cpal u16 output stream error");
+                        err_cb(err);
+                    },
                     None,
                 )
                 .map_err(|e| format!("Не удалось открыть аудиовыход (u16): {e}"))
         }
         SampleFormat::I32 => {
             let mut f32_scratch = Vec::<f32>::with_capacity(4_096);
+            let err_cb = Arc::clone(&on_error);
             device
                 .build_output_stream(
                     stream_cfg,
@@ -1015,7 +1049,10 @@ where
                         fill_f32(&mut f32_scratch[..data.len()]);
                         write_f32_to_i32_slice(&f32_scratch[..data.len()], data);
                     },
-                    |err| tracing::warn!(%err, "cpal i32 output stream error"),
+                    move |err| {
+                        tracing::warn!(%err, kind = ?err.kind(), "cpal i32 output stream error");
+                        err_cb(err);
+                    },
                     None,
                 )
                 .map_err(|e| format!("Не удалось открыть аудиовыход (i32): {e}"))
@@ -1040,22 +1077,33 @@ pub fn validate_cpal_output_device(
         sample_rate: default_cfg.sample_rate().max(8_000),
         buffer_size: cpal::BufferSize::Default,
     };
-    let stream =
-        build_output_stream_for_device(&device, sample_format, stream_cfg, |data| data.fill(0.0))?;
+    let stream = build_output_stream_for_device(
+        &device,
+        sample_format,
+        stream_cfg,
+        |data| data.fill(0.0),
+        Arc::new(|_| {}),
+    )?;
     drop(stream);
     Ok(())
 }
 
 /// Manages active `cpal` speaker playback stream reading from `ParticipantAudioMixer`,
-/// pushing mixed 48 kHz mono reference frames lock-free into `reverse_ring` for WebRTC AEC3.
-pub fn spawn_cpal_output_stream(
+/// pushing mixed 48 kHz mono reference frames lock-free into `reverse_ring` for WebRTC AEC3,
+/// and notifying `on_error` on backend/device disconnects.
+pub fn spawn_cpal_output_stream_with_error_cb<E>(
     device_name: Option<&str>,
     mixer: ParticipantAudioMixer,
     allow_default_fallback: bool,
     reverse_ring: Option<Arc<ApmReverseRingBuffer>>,
-) -> Result<cpal::Stream, String> {
+    on_error: E,
+) -> Result<(cpal::Stream, String), String>
+where
+    E: Fn(cpal::Error) + Send + Sync + 'static,
+{
     let host = cpal::default_host();
     let device = resolve_output_device(&host, device_name, allow_default_fallback)?;
+    let resolved_name = device_display_name(&device, "системное устройство вывода");
 
     let default_cfg = device
         .default_output_config()
@@ -1084,11 +1132,31 @@ pub fn spawn_cpal_output_stream(
                 reverse_ring.as_deref(),
             );
         },
+        Arc::new(on_error),
     )?;
     build_res
         .play()
         .map_err(|e| format!("Не удалось запустить поток вывода: {e}"))?;
-    Ok(build_res)
+    Ok((build_res, resolved_name))
+}
+
+/// Manages active `cpal` speaker playback stream reading from `ParticipantAudioMixer`,
+/// pushing mixed 48 kHz mono reference frames lock-free into `reverse_ring` for WebRTC AEC3.
+#[allow(dead_code)]
+pub fn spawn_cpal_output_stream(
+    device_name: Option<&str>,
+    mixer: ParticipantAudioMixer,
+    allow_default_fallback: bool,
+    reverse_ring: Option<Arc<ApmReverseRingBuffer>>,
+) -> Result<cpal::Stream, String> {
+    spawn_cpal_output_stream_with_error_cb(
+        device_name,
+        mixer,
+        allow_default_fallback,
+        reverse_ring,
+        |_| {},
+    )
+    .map(|(stream, _)| stream)
 }
 
 fn resolve_input_device(
@@ -1120,17 +1188,21 @@ fn resolve_input_device(
 }
 
 /// Manages active `cpal` microphone capture stream emitting 10 ms (480-sample) 48 kHz mono
-/// `i16` frames without performing locks or heavy DSP inside the real-time audio callback.
-pub fn spawn_cpal_input_stream<F>(
+/// `i16` frames without performing locks or heavy DSP inside the real-time audio callback,
+/// and notifying `on_error` when the underlying capture stream stops or loses its device.
+pub fn spawn_cpal_input_stream_with_error_cb<F, E>(
     device_name: Option<&str>,
     allow_default_fallback: bool,
     mut on_frame: F,
-) -> Result<cpal::Stream, String>
+    on_error: E,
+) -> Result<(cpal::Stream, String), String>
 where
     F: FnMut([i16; RNNOISE_FRAME_SIZE]) + Send + 'static,
+    E: Fn(cpal::Error) + Send + Sync + 'static,
 {
     let host = cpal::default_host();
     let device = resolve_input_device(&host, device_name, allow_default_fallback)?;
+    let resolved_name = device_display_name(&device, "системный микрофон");
 
     let default_cfg = device
         .default_input_config()
@@ -1164,46 +1236,65 @@ where
         }
     };
 
+    let err_arc: Arc<dyn Fn(cpal::Error) + Send + Sync> = Arc::new(on_error);
     let stream = match sample_format {
-        SampleFormat::F32 => device.build_input_stream(
-            stream_cfg,
-            move |data: &[f32], _| process_f32(data),
-            |err| tracing::warn!(%err, "cpal f32 input stream error"),
-            None,
-        ),
+        SampleFormat::F32 => {
+            let err_cb = Arc::clone(&err_arc);
+            device.build_input_stream(
+                stream_cfg,
+                move |data: &[f32], _| process_f32(data),
+                move |err| {
+                    tracing::warn!(%err, kind = ?err.kind(), "cpal f32 input stream error");
+                    err_cb(err);
+                },
+                None,
+            )
+        }
         SampleFormat::I16 => {
             let mut f32_scratch = Vec::<f32>::with_capacity(4_096);
+            let err_cb = Arc::clone(&err_arc);
             device.build_input_stream(
                 stream_cfg,
                 move |data: &[i16], _| {
                     convert_i16_slice_to_f32(data, &mut f32_scratch);
                     process_f32(&f32_scratch);
                 },
-                |err| tracing::warn!(%err, "cpal i16 input stream error"),
+                move |err| {
+                    tracing::warn!(%err, kind = ?err.kind(), "cpal i16 input stream error");
+                    err_cb(err);
+                },
                 None,
             )
         }
         SampleFormat::U16 => {
             let mut f32_scratch = Vec::<f32>::with_capacity(4_096);
+            let err_cb = Arc::clone(&err_arc);
             device.build_input_stream(
                 stream_cfg,
                 move |data: &[u16], _| {
                     convert_u16_slice_to_f32(data, &mut f32_scratch);
                     process_f32(&f32_scratch);
                 },
-                |err| tracing::warn!(%err, "cpal u16 input stream error"),
+                move |err| {
+                    tracing::warn!(%err, kind = ?err.kind(), "cpal u16 input stream error");
+                    err_cb(err);
+                },
                 None,
             )
         }
         SampleFormat::I32 => {
             let mut f32_scratch = Vec::<f32>::with_capacity(4_096);
+            let err_cb = Arc::clone(&err_arc);
             device.build_input_stream(
                 stream_cfg,
                 move |data: &[i32], _| {
                     convert_i32_slice_to_f32(data, &mut f32_scratch);
                     process_f32(&f32_scratch);
                 },
-                |err| tracing::warn!(%err, "cpal i32 input stream error"),
+                move |err| {
+                    tracing::warn!(%err, kind = ?err.kind(), "cpal i32 input stream error");
+                    err_cb(err);
+                },
                 None,
             )
         }
@@ -1215,7 +1306,22 @@ where
     stream
         .play()
         .map_err(|e| format!("input stream play failed: {e}"))?;
-    Ok(stream)
+    Ok((stream, resolved_name))
+}
+
+/// Manages active `cpal` microphone capture stream emitting 10 ms (480-sample) 48 kHz mono
+/// `i16` frames without performing locks or heavy DSP inside the real-time audio callback.
+#[allow(dead_code)]
+pub fn spawn_cpal_input_stream<F>(
+    device_name: Option<&str>,
+    allow_default_fallback: bool,
+    on_frame: F,
+) -> Result<cpal::Stream, String>
+where
+    F: FnMut([i16; RNNOISE_FRAME_SIZE]) + Send + 'static,
+{
+    spawn_cpal_input_stream_with_error_cb(device_name, allow_default_fallback, on_frame, |_| {})
+        .map(|(stream, _)| stream)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1382,6 +1488,7 @@ impl CallTonePlayer {
                                 }
                             }
                         },
+                        Arc::new(|_| {}),
                     )?;
                     stream
                         .play()
@@ -1880,5 +1987,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cpal_stream_failure_classifier_ignores_xrun_and_flags_disconnects() {
+        assert!(!is_recoverable_cpal_stream_failure(cpal::ErrorKind::Xrun));
+        assert!(!is_recoverable_cpal_stream_failure(
+            cpal::ErrorKind::RealtimeDenied
+        ));
+        assert!(!is_recoverable_cpal_stream_failure(
+            cpal::ErrorKind::DeviceChanged
+        ));
+
+        assert!(is_recoverable_cpal_stream_failure(
+            cpal::ErrorKind::DeviceNotAvailable
+        ));
+        assert!(is_recoverable_cpal_stream_failure(
+            cpal::ErrorKind::StreamInvalidated
+        ));
+        assert!(is_recoverable_cpal_stream_failure(
+            cpal::ErrorKind::BackendError
+        ));
+        assert!(is_recoverable_cpal_stream_failure(
+            cpal::ErrorKind::DeviceBusy
+        ));
     }
 }
