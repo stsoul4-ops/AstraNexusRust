@@ -44,6 +44,12 @@ pub struct WindowsPlatformHooks {
 
 impl Drop for WindowsPlatformHooks {
     fn drop(&mut self) {
+        self.stop_tray_and_hotkeys();
+    }
+}
+
+impl WindowsPlatformHooks {
+    fn stop_tray_and_hotkeys(&self) {
         if let Some(mut tray) = self.tray.lock().take() {
             tray.stop();
         }
@@ -57,10 +63,9 @@ impl Drop for WindowsPlatformHooks {
             let _ = h.join();
         }
     }
-}
 
-impl WindowsPlatformHooks {
     pub fn new() -> Self {
+        let _ = toast::ensure_aumid_registered();
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
@@ -173,6 +178,27 @@ impl DesktopPlatformHooks for WindowsPlatformHooks {
             .collect()
     }
 
+    fn detect_install_mode(&self) -> astra_core::updater::InstallMode {
+        let (reg_mode, reg_dirs) = astra_win32::registry::query_installer_registry_hints();
+        let exe_path = std::env::current_exe().ok();
+        astra_core::updater::detect_install_mode_for_exe(exe_path.as_deref(), reg_mode, reg_dirs)
+    }
+
+    fn validate_verified_update(&self, installer_path: &Path) -> Result<(), String> {
+        verify_windows_pe_executable(installer_path)?;
+        if !is_windows_setup_installer(installer_path) {
+            let current_exe = std::env::current_exe()
+                .map_err(|e| format!("Не удалось определить путь текущего .exe: {e}"))?;
+            build_windows_self_update_raw_arg(
+                &std::env::temp_dir().join("astra_update_probe.cmd"),
+                std::process::id(),
+                &current_exe,
+                installer_path,
+            )?;
+        }
+        Ok(())
+    }
+
     fn launch_verified_update(&self, installer_path: &Path) -> Result<(), String> {
         verify_windows_pe_executable(installer_path)?;
 
@@ -181,12 +207,13 @@ impl DesktopPlatformHooks for WindowsPlatformHooks {
             Command::new(installer_path)
                 .spawn()
                 .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
+            self.stop_tray_and_hotkeys();
             return Ok(());
         }
 
         // Portable build self-replacement: spawn a hidden temporary `.cmd` script that waits for
-        // our PID to exit, swaps the verified `.exe` over `current_exe()`, relaunches it, and
-        // deletes itself.
+        // our PID to exit cleanly (via GPUI `cx.quit()`), swaps the verified `.exe` over
+        // `current_exe()`, relaunches it, and deletes itself.
         let pid = std::process::id();
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("Не удалось определить путь текущего .exe: {e}"))?;
@@ -216,14 +243,8 @@ impl DesktopPlatformHooks for WindowsPlatformHooks {
             return Err(format!("Не удалось запустить скрипт самообновления: {err}"));
         }
 
-        // Release tray icon and global keyboard hook cleanly before exiting the process.
-        if let Some(mut tray) = self.tray.lock().take() {
-            tray.stop();
-        }
-        if let Some(mut hook) = self.hotkey_hook.lock().take() {
-            hook.stop();
-        }
-        std::process::exit(0)
+        self.stop_tray_and_hotkeys();
+        Ok(())
     }
 
     fn protect_secret(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {

@@ -19,6 +19,8 @@ pub mod hotkeys;
 #[cfg(target_os = "windows")]
 pub mod media_decode;
 #[cfg(target_os = "windows")]
+pub mod registry;
+#[cfg(target_os = "windows")]
 pub mod single_instance;
 #[cfg(target_os = "windows")]
 pub mod toast;

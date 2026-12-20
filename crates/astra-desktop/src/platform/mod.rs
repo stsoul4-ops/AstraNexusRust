@@ -70,6 +70,20 @@ pub trait DesktopPlatformHooks: Send + Sync {
     /// Lists available displays and top-level windows (with `PID` for WASAPI Process Loopback).
     fn list_capture_sources(&self) -> Vec<ScreenCaptureSource>;
 
+    /// Detects whether this build was installed via Setup installer or runs as Portable.
+    fn detect_install_mode(&self) -> astra_core::updater::InstallMode {
+        astra_core::updater::detect_install_mode_for_exe(
+            std::env::current_exe().ok().as_deref(),
+            None,
+            Vec::new(),
+        )
+    }
+
+    /// Validates update artifact & launch preconditions before stopping active calls/DB handles.
+    fn validate_verified_update(&self, _installer_path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Launches a cryptographically verified (SHA-256) update installer cleanly on the host OS.
     fn launch_verified_update(&self, installer_path: &Path) -> Result<(), String>;
 

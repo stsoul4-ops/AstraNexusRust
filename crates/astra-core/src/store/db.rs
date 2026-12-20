@@ -5,7 +5,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
 use crate::models::{
     ChannelSettingsRecord, CloudDraftRecord, NexusChannel, NexusMessage, NexusUser, OutboxItem,
     OutboxState, canonicalize_channel_id,
@@ -40,7 +40,7 @@ pub struct StoredChannelRow {
 /// Replaces legacy flat JSON snapshots + IndexedDB + localStorage across all platforms.
 #[derive(Clone)]
 pub struct LocalStore {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<Mutex<Option<Connection>>>,
 }
 
 impl LocalStore {
@@ -53,7 +53,7 @@ impl LocalStore {
         let conn = Connection::open(path)?;
         apply_migrations(&conn)?;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(Mutex::new(Some(conn))),
         })
     }
 
@@ -61,172 +61,200 @@ impl LocalStore {
         let conn = Connection::open_in_memory()?;
         apply_migrations(&conn)?;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Arc::new(Mutex::new(Some(conn))),
         })
     }
 
+    fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> CoreResult<T>) -> CoreResult<T> {
+        let mut guard = self.conn.lock();
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| CoreError::Storage("local SQLite store is closed".to_string()))?;
+        f(conn)
+    }
+
+    /// Flushes WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) and immediately closes the underlying
+    /// SQLite connection so updater/installer processes never encounter locked DB/WAL handles.
+    pub fn checkpoint_and_close(&self) {
+        if let Some(conn) = self.conn.lock().take() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let _ = conn.close();
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.conn.lock().is_none()
+    }
+
     pub fn schema_version(&self) -> CoreResult<u32> {
-        let conn = self.conn.lock();
-        let v: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        Ok(v)
+        self.with_conn(|conn| {
+            let v: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            Ok(v)
+        })
     }
 
     // --- schema_meta ---
 
     pub fn get_meta(&self, key: &str) -> CoreResult<Option<String>> {
-        let conn = self.conn.lock();
-        let val = conn
-            .query_row(
-                "SELECT value FROM schema_meta WHERE key = ?1",
-                params![key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(val)
+        self.with_conn(|conn| {
+            let val = conn
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(val)
+        })
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> CoreResult<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO schema_meta(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO schema_meta(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
     }
 
     // --- users ---
 
     pub fn upsert_users(&self, users: &[NexusUser]) -> CoreResult<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO users (
-                    id, username, display_name, role, avatar, custom_avatar_url,
-                    e2ee_public_key, e2ee_public_keys_json, last_seen, raw_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(id) DO UPDATE SET
-                    username = excluded.username,
-                    display_name = excluded.display_name,
-                    role = excluded.role,
-                    avatar = excluded.avatar,
-                    custom_avatar_url = excluded.custom_avatar_url,
-                    e2ee_public_key = excluded.e2ee_public_key,
-                    e2ee_public_keys_json = excluded.e2ee_public_keys_json,
-                    last_seen = COALESCE(excluded.last_seen, users.last_seen),
-                    raw_json = excluded.raw_json",
-            )?;
-            for u in users {
-                let keys_json = serde_json::to_string(&u.e2ee_public_keys)?;
-                let raw_json = serde_json::to_string(u)?;
-                stmt.execute(params![
-                    u.id,
-                    u.username,
-                    u.display_name,
-                    u.role,
-                    u.avatar,
-                    u.custom_avatar_url,
-                    u.e2ee_public_key,
-                    keys_json,
-                    u.last_seen,
-                    raw_json,
-                ])?;
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO users (
+                        id, username, display_name, role, avatar, custom_avatar_url,
+                        e2ee_public_key, e2ee_public_keys_json, last_seen, raw_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(id) DO UPDATE SET
+                        username = excluded.username,
+                        display_name = excluded.display_name,
+                        role = excluded.role,
+                        avatar = excluded.avatar,
+                        custom_avatar_url = excluded.custom_avatar_url,
+                        e2ee_public_key = excluded.e2ee_public_key,
+                        e2ee_public_keys_json = excluded.e2ee_public_keys_json,
+                        last_seen = COALESCE(excluded.last_seen, users.last_seen),
+                        raw_json = excluded.raw_json",
+                )?;
+                for u in users {
+                    let keys_json = serde_json::to_string(&u.e2ee_public_keys)?;
+                    let raw_json = serde_json::to_string(u)?;
+                    stmt.execute(params![
+                        u.id,
+                        u.username,
+                        u.display_name,
+                        u.role,
+                        u.avatar,
+                        u.custom_avatar_url,
+                        u.e2ee_public_key,
+                        keys_json,
+                        u.last_seen,
+                        raw_json,
+                    ])?;
+                }
             }
-        }
-        tx.commit()?;
-        Ok(())
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn list_users(&self) -> CoreResult<Vec<NexusUser>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT raw_json FROM users ORDER BY display_name ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let raw = row?;
-            if let Ok(u) = serde_json::from_str::<NexusUser>(&raw) {
-                out.push(u);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT raw_json FROM users ORDER BY display_name ASC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row?;
+                if let Ok(u) = serde_json::from_str::<NexusUser>(&raw) {
+                    out.push(u);
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     // --- channels ---
 
     pub fn upsert_channels(&self, channels: &[NexusChannel]) -> CoreResult<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO channels (
-                    id, name, kind, icon, owner_id, sort_order, raw_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    kind = excluded.kind,
-                    icon = excluded.icon,
-                    owner_id = excluded.owner_id,
-                    sort_order = excluded.sort_order,
-                    raw_json = excluded.raw_json",
-            )?;
-            for (idx, ch) in channels.iter().enumerate() {
-                let canon_id = canonicalize_channel_id(&ch.id);
-                let mut ch_norm = ch.clone();
-                ch_norm.id = canon_id.clone();
-                let raw_json = serde_json::to_string(&ch_norm)?;
-                stmt.execute(params![
-                    canon_id,
-                    ch.name,
-                    ch.kind,
-                    ch.icon,
-                    ch.owner_id,
-                    idx as i64,
-                    raw_json,
-                ])?;
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO channels (
+                        id, name, kind, icon, owner_id, sort_order, raw_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        kind = excluded.kind,
+                        icon = excluded.icon,
+                        owner_id = excluded.owner_id,
+                        sort_order = excluded.sort_order,
+                        raw_json = excluded.raw_json",
+                )?;
+                for (idx, ch) in channels.iter().enumerate() {
+                    let canon_id = canonicalize_channel_id(&ch.id);
+                    let mut ch_norm = ch.clone();
+                    ch_norm.id = canon_id.clone();
+                    let raw_json = serde_json::to_string(&ch_norm)?;
+                    stmt.execute(params![
+                        canon_id,
+                        ch.name,
+                        ch.kind,
+                        ch.icon,
+                        ch.owner_id,
+                        idx as i64,
+                        raw_json,
+                    ])?;
+                }
             }
-        }
-        tx.commit()?;
-        Ok(())
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn list_channels(&self) -> CoreResult<Vec<StoredChannelRow>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT sort_order, last_activity_ms, unread_count, unread_mentions_json, settings_json, raw_json
-             FROM channels
-             ORDER BY sort_order ASC, last_activity_ms DESC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, u32>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, String>(5)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (sort_order, last_activity_ms, unread_count, mentions_json, settings_json, raw) =
-                row?;
-            if let Ok(channel) = serde_json::from_str::<NexusChannel>(&raw) {
-                let unread_mentions = serde_json::from_str(&mentions_json).unwrap_or_default();
-                let settings = settings_json
-                    .as_deref()
-                    .and_then(|s| serde_json::from_str(s).ok());
-                out.push(StoredChannelRow {
-                    channel,
-                    sort_order,
-                    last_activity_ms,
-                    unread_count,
-                    unread_mentions,
-                    settings,
-                });
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT sort_order, last_activity_ms, unread_count, unread_mentions_json, settings_json, raw_json
+                 FROM channels
+                 ORDER BY sort_order ASC, last_activity_ms DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, u32>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (sort_order, last_activity_ms, unread_count, mentions_json, settings_json, raw) =
+                    row?;
+                if let Ok(channel) = serde_json::from_str::<NexusChannel>(&raw) {
+                    let unread_mentions = serde_json::from_str(&mentions_json).unwrap_or_default();
+                    let settings = settings_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok());
+                    out.push(StoredChannelRow {
+                        channel,
+                        sort_order,
+                        last_activity_ms,
+                        unread_count,
+                        unread_mentions,
+                        settings,
+                    });
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn update_channel_activity(
@@ -237,29 +265,30 @@ impl LocalStore {
         unread_mentions: Option<&[String]>,
     ) -> CoreResult<()> {
         let canon = canonicalize_channel_id(channel_id);
-        let conn = self.conn.lock();
-        if let Some(unread) = unread_count {
-            let mentions_json = match unread_mentions {
-                Some(m) => serde_json::to_string(m)?,
-                None => "[]".to_string(),
-            };
-            conn.execute(
-                "UPDATE channels
-                 SET last_activity_ms = MAX(last_activity_ms, ?2),
-                     unread_count = ?3,
-                     unread_mentions_json = ?4
-                 WHERE id = ?1",
-                params![canon, timestamp_ms, unread, mentions_json],
-            )?;
-        } else {
-            conn.execute(
-                "UPDATE channels
-                 SET last_activity_ms = MAX(last_activity_ms, ?2)
-                 WHERE id = ?1",
-                params![canon, timestamp_ms],
-            )?;
-        }
-        Ok(())
+        self.with_conn(|conn| {
+            if let Some(unread) = unread_count {
+                let mentions_json = match unread_mentions {
+                    Some(m) => serde_json::to_string(m)?,
+                    None => "[]".to_string(),
+                };
+                conn.execute(
+                    "UPDATE channels
+                     SET last_activity_ms = MAX(last_activity_ms, ?2),
+                         unread_count = ?3,
+                         unread_mentions_json = ?4
+                     WHERE id = ?1",
+                    params![canon, timestamp_ms, unread, mentions_json],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE channels
+                     SET last_activity_ms = MAX(last_activity_ms, ?2)
+                     WHERE id = ?1",
+                    params![canon, timestamp_ms],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     // --- messages + FTS5 (with strict E2EE / View-Once scrubbing) ---
@@ -269,132 +298,135 @@ impl LocalStore {
     }
 
     pub fn upsert_messages(&self, messages: &[NexusMessage]) -> CoreResult<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        for raw_msg in messages {
-            let canon_ch = canonicalize_channel_id(&raw_msg.channel_id);
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            for raw_msg in messages {
+                let canon_ch = canonicalize_channel_id(&raw_msg.channel_id);
 
-            // Enforce monotonic view_once_consumed: never revert a consumed message back to unconsumed!
-            let already_consumed: bool = tx
-                .query_row(
-                    "SELECT view_once_consumed FROM messages WHERE id = ?1",
-                    params![raw_msg.id],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional()?
-                .unwrap_or(0)
-                != 0;
+                // Enforce monotonic view_once_consumed: never revert a consumed message back to unconsumed!
+                let already_consumed: bool = tx
+                    .query_row(
+                        "SELECT view_once_consumed FROM messages WHERE id = ?1",
+                        params![raw_msg.id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0)
+                    != 0;
 
-            let mut prepared = raw_msg.clone();
-            prepared.channel_id = canon_ch.clone();
-            if already_consumed {
-                prepared = prepared.scrub_consumed_view_once(None);
-            }
-            // Security invariant: scrub RAM-only decrypted plaintext, E2EE att metadata & View-Once content.
-            let clean = prepared.scrub_for_offline_storage();
+                let mut prepared = raw_msg.clone();
+                prepared.channel_id = canon_ch.clone();
+                if already_consumed {
+                    prepared = prepared.scrub_consumed_view_once(None);
+                }
+                // Security invariant: scrub RAM-only decrypted plaintext, E2EE att metadata & View-Once content.
+                let clean = prepared.scrub_for_offline_storage();
 
-            // If this real server message replaces an optimistic temp row, remove the temp row first.
-            if let Some(ref temp_id) = clean.client_temp_id
-                && temp_id != &clean.id
-            {
+                // If this real server message replaces an optimistic temp row, remove the temp row first.
+                if let Some(ref temp_id) = clean.client_temp_id
+                    && temp_id != &clean.id
+                {
+                    tx.execute(
+                        "DELETE FROM messages WHERE id = ?1 OR (client_temp_id = ?1 AND id != ?2)",
+                        params![temp_id, clean.id],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM messages_fts WHERE message_id = ?1",
+                        params![temp_id],
+                    )?;
+                }
+
+                let is_e2ee = i32::from(clean.is_e2ee());
+                let is_view_once = i32::from(clean.is_view_once());
+                let vo_consumed =
+                    i32::from(clean.view_once_consumed.unwrap_or(false) || already_consumed);
+                let raw_json = serde_json::to_string(&clean)?;
+                let indexed_text = clean.edited_text.as_deref().unwrap_or(&clean.text);
+
                 tx.execute(
-                    "DELETE FROM messages WHERE id = ?1 OR (client_temp_id = ?1 AND id != ?2)",
-                    params![temp_id, clean.id],
+                    "INSERT INTO messages (
+                        id, client_temp_id, channel_id, user_id, timestamp, edited_at,
+                        text, view_once, view_once_consumed, expires_at, is_e2ee, raw_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                     ON CONFLICT(id) DO UPDATE SET
+                        client_temp_id = COALESCE(excluded.client_temp_id, messages.client_temp_id),
+                        channel_id = excluded.channel_id,
+                        timestamp = excluded.timestamp,
+                        edited_at = excluded.edited_at,
+                        text = excluded.text,
+                        view_once = MAX(messages.view_once, excluded.view_once),
+                        view_once_consumed = MAX(messages.view_once_consumed, excluded.view_once_consumed),
+                        expires_at = excluded.expires_at,
+                        is_e2ee = excluded.is_e2ee,
+                        raw_json = excluded.raw_json",
+                    params![
+                        clean.id,
+                        clean.client_temp_id,
+                        canon_ch,
+                        clean.user_id,
+                        clean.timestamp,
+                        clean.edited_at,
+                        indexed_text,
+                        is_view_once,
+                        vo_consumed,
+                        clean.expires_at,
+                        is_e2ee,
+                        raw_json,
+                    ],
                 )?;
+
+                // FTS5 index invariant: NEVER index E2EE, View-Once, or unacked optimistic `tmp_` messages!
                 tx.execute(
                     "DELETE FROM messages_fts WHERE message_id = ?1",
-                    params![temp_id],
+                    params![clean.id],
                 )?;
-            }
+                let is_unacked_optimistic =
+                    clean.id.starts_with("tmp_") || clean.delivery_state.is_some();
+                if is_e2ee == 0
+                    && is_view_once == 0
+                    && !is_unacked_optimistic
+                    && !indexed_text.trim().is_empty()
+                {
+                    tx.execute(
+                        "INSERT INTO messages_fts(message_id, channel_id, text) VALUES (?1, ?2, ?3)",
+                        params![clean.id, canon_ch, indexed_text],
+                    )?;
+                }
 
-            let is_e2ee = i32::from(clean.is_e2ee());
-            let is_view_once = i32::from(clean.is_view_once());
-            let vo_consumed =
-                i32::from(clean.view_once_consumed.unwrap_or(false) || already_consumed);
-            let raw_json = serde_json::to_string(&clean)?;
-            let indexed_text = clean.edited_text.as_deref().unwrap_or(&clean.text);
-
-            tx.execute(
-                "INSERT INTO messages (
-                    id, client_temp_id, channel_id, user_id, timestamp, edited_at,
-                    text, view_once, view_once_consumed, expires_at, is_e2ee, raw_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(id) DO UPDATE SET
-                    client_temp_id = COALESCE(excluded.client_temp_id, messages.client_temp_id),
-                    channel_id = excluded.channel_id,
-                    timestamp = excluded.timestamp,
-                    edited_at = excluded.edited_at,
-                    text = excluded.text,
-                    view_once = MAX(messages.view_once, excluded.view_once),
-                    view_once_consumed = MAX(messages.view_once_consumed, excluded.view_once_consumed),
-                    expires_at = excluded.expires_at,
-                    is_e2ee = excluded.is_e2ee,
-                    raw_json = excluded.raw_json",
-                params![
-                    clean.id,
-                    clean.client_temp_id,
-                    canon_ch,
-                    clean.user_id,
-                    clean.timestamp,
-                    clean.edited_at,
-                    indexed_text,
-                    is_view_once,
-                    vo_consumed,
-                    clean.expires_at,
-                    is_e2ee,
-                    raw_json,
-                ],
-            )?;
-
-            // FTS5 index invariant: NEVER index E2EE, View-Once, or unacked optimistic `tmp_` messages!
-            tx.execute(
-                "DELETE FROM messages_fts WHERE message_id = ?1",
-                params![clean.id],
-            )?;
-            let is_unacked_optimistic =
-                clean.id.starts_with("tmp_") || clean.delivery_state.is_some();
-            if is_e2ee == 0
-                && is_view_once == 0
-                && !is_unacked_optimistic
-                && !indexed_text.trim().is_empty()
-            {
                 tx.execute(
-                    "INSERT INTO messages_fts(message_id, channel_id, text) VALUES (?1, ?2, ?3)",
-                    params![clean.id, canon_ch, indexed_text],
+                    "UPDATE channels SET last_activity_ms = MAX(last_activity_ms, ?2) WHERE id = ?1",
+                    params![canon_ch, clean.timestamp],
                 )?;
             }
-
-            tx.execute(
-                "UPDATE channels SET last_activity_ms = MAX(last_activity_ms, ?2) WHERE id = ?1",
-                params![canon_ch, clean.timestamp],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn list_users_raw_json(&self) -> CoreResult<Vec<String>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT raw_json FROM users ORDER BY display_name ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT raw_json FROM users ORDER BY display_name ASC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn list_channels_raw_json(&self) -> CoreResult<Vec<String>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT raw_json FROM channels ORDER BY sort_order ASC, last_activity_ms DESC",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT raw_json FROM channels ORDER BY sort_order ASC, last_activity_ms DESC",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn list_messages_raw_json(
@@ -403,68 +435,72 @@ impl LocalStore {
         limit: usize,
     ) -> CoreResult<Vec<String>> {
         let canon = canonicalize_channel_id(channel_id);
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT raw_json FROM (
-                SELECT raw_json, timestamp FROM messages
-                WHERE channel_id = ?1
-                ORDER BY timestamp DESC
-                LIMIT ?2
-             ) ORDER BY timestamp ASC",
-        )?;
-        let rows = stmt.query_map(params![canon, limit as i64], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT raw_json FROM (
+                    SELECT raw_json, timestamp FROM messages
+                    WHERE channel_id = ?1
+                    ORDER BY timestamp DESC
+                    LIMIT ?2
+                 ) ORDER BY timestamp ASC",
+            )?;
+            let rows = stmt.query_map(params![canon, limit as i64], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn list_messages(&self, channel_id: &str, limit: usize) -> CoreResult<Vec<NexusMessage>> {
         let canon = canonicalize_channel_id(channel_id);
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT raw_json FROM (
-                SELECT raw_json, timestamp FROM messages
-                WHERE channel_id = ?1
-                ORDER BY timestamp DESC
-                LIMIT ?2
-             ) ORDER BY timestamp ASC",
-        )?;
-        let rows = stmt.query_map(params![canon, limit as i64], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let raw = row?;
-            if let Ok(m) = serde_json::from_str::<NexusMessage>(&raw) {
-                out.push(m);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT raw_json FROM (
+                    SELECT raw_json, timestamp FROM messages
+                    WHERE channel_id = ?1
+                    ORDER BY timestamp DESC
+                    LIMIT ?2
+                 ) ORDER BY timestamp ASC",
+            )?;
+            let rows = stmt.query_map(params![canon, limit as i64], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row?;
+                if let Ok(m) = serde_json::from_str::<NexusMessage>(&raw) {
+                    out.push(m);
+                }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn delete_message(&self, message_id: &str) -> CoreResult<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
-        tx.execute(
-            "DELETE FROM messages_fts WHERE message_id = ?1",
-            params![message_id],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+            tx.execute(
+                "DELETE FROM messages_fts WHERE message_id = ?1",
+                params![message_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn clear_channel_messages(&self, channel_id: &str) -> CoreResult<()> {
         let canon = canonicalize_channel_id(channel_id);
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM messages WHERE channel_id = ?1", params![canon])?;
-        tx.execute(
-            "DELETE FROM messages_fts WHERE channel_id = ?1",
-            params![canon],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM messages WHERE channel_id = ?1", params![canon])?;
+            tx.execute(
+                "DELETE FROM messages_fts WHERE channel_id = ?1",
+                params![canon],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     /// Monotonically marks a View-Once message consumed and scrubs its stored payload & FTS entry.
@@ -473,33 +509,34 @@ impl LocalStore {
         message_id: &str,
         consumed_by: Option<Vec<String>>,
     ) -> CoreResult<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let existing_raw: Option<String> = tx
-            .query_row(
-                "SELECT raw_json FROM messages WHERE id = ?1",
-                params![message_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(raw) = existing_raw
-            && let Ok(msg) = serde_json::from_str::<NexusMessage>(&raw)
-        {
-            let scrubbed = msg.scrub_consumed_view_once(consumed_by);
-            let next_raw = serde_json::to_string(&scrubbed)?;
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            let existing_raw: Option<String> = tx
+                .query_row(
+                    "SELECT raw_json FROM messages WHERE id = ?1",
+                    params![message_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = existing_raw
+                && let Ok(msg) = serde_json::from_str::<NexusMessage>(&raw)
+            {
+                let scrubbed = msg.scrub_consumed_view_once(consumed_by);
+                let next_raw = serde_json::to_string(&scrubbed)?;
+                tx.execute(
+                    "UPDATE messages
+                     SET view_once = 1, view_once_consumed = 1, text = ?2, raw_json = ?3
+                     WHERE id = ?1",
+                    params![message_id, scrubbed.text, next_raw],
+                )?;
+            }
             tx.execute(
-                "UPDATE messages
-                 SET view_once = 1, view_once_consumed = 1, text = ?2, raw_json = ?3
-                 WHERE id = ?1",
-                params![message_id, scrubbed.text, next_raw],
+                "DELETE FROM messages_fts WHERE message_id = ?1",
+                params![message_id],
             )?;
-        }
-        tx.execute(
-            "DELETE FROM messages_fts WHERE message_id = ?1",
-            params![message_id],
-        )?;
-        tx.commit()?;
-        Ok(())
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     /// Full-text search across non-E2EE, non-View-Once messages using SQLite FTS5.
@@ -513,109 +550,113 @@ impl LocalStore {
         if clean_q.is_empty() {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock();
-        let mut out = Vec::new();
-        if let Some(ch) = channel_id {
-            let canon = canonicalize_channel_id(ch);
-            let mut stmt = conn.prepare(
-                "SELECT m.raw_json
-                 FROM messages_fts f
-                 JOIN messages m ON m.id = f.message_id
-                 WHERE messages_fts MATCH ?1
-                   AND f.channel_id = ?2
-                   AND m.is_e2ee = 0
-                   AND m.view_once = 0
-                 ORDER BY m.timestamp DESC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![clean_q, canon, limit as i64], |r| {
-                r.get::<_, String>(0)
-            })?;
-            for row in rows {
-                if let Ok(m) = serde_json::from_str::<NexusMessage>(&row?) {
-                    out.push(m);
+        self.with_conn(|conn| {
+            let mut out = Vec::new();
+            if let Some(ch) = channel_id {
+                let canon = canonicalize_channel_id(ch);
+                let mut stmt = conn.prepare(
+                    "SELECT m.raw_json
+                     FROM messages_fts f
+                     JOIN messages m ON m.id = f.message_id
+                     WHERE messages_fts MATCH ?1
+                       AND f.channel_id = ?2
+                       AND m.is_e2ee = 0
+                       AND m.view_once = 0
+                     ORDER BY m.timestamp DESC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![clean_q, canon, limit as i64], |r| {
+                    r.get::<_, String>(0)
+                })?;
+                for row in rows {
+                    if let Ok(m) = serde_json::from_str::<NexusMessage>(&row?) {
+                        out.push(m);
+                    }
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT m.raw_json
+                     FROM messages_fts f
+                     JOIN messages m ON m.id = f.message_id
+                     WHERE messages_fts MATCH ?1
+                       AND m.is_e2ee = 0
+                       AND m.view_once = 0
+                     ORDER BY m.timestamp DESC
+                     LIMIT ?2",
+                )?;
+                let rows =
+                    stmt.query_map(params![clean_q, limit as i64], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    if let Ok(m) = serde_json::from_str::<NexusMessage>(&row?) {
+                        out.push(m);
+                    }
                 }
             }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT m.raw_json
-                 FROM messages_fts f
-                 JOIN messages m ON m.id = f.message_id
-                 WHERE messages_fts MATCH ?1
-                   AND m.is_e2ee = 0
-                   AND m.view_once = 0
-                 ORDER BY m.timestamp DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![clean_q, limit as i64], |r| r.get::<_, String>(0))?;
-            for row in rows {
-                if let Ok(m) = serde_json::from_str::<NexusMessage>(&row?) {
-                    out.push(m);
-                }
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     // --- outbox (FIFO persistent queue; E2EE plaintext must be kept in RAM only!) ---
 
     pub fn enqueue_outbox(&self, item: &OutboxItem) -> CoreResult<()> {
         let canon_ch = canonicalize_channel_id(&item.channel_id);
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO outbox (
-                client_temp_id, channel_id, text, payload_json, state,
-                retry_count, last_error, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT(client_temp_id) DO UPDATE SET
-                text = excluded.text,
-                payload_json = excluded.payload_json,
-                state = excluded.state,
-                retry_count = excluded.retry_count,
-                last_error = excluded.last_error,
-                updated_at = excluded.updated_at",
-            params![
-                item.client_temp_id,
-                canon_ch,
-                item.text,
-                item.payload_json,
-                item.state.as_str(),
-                item.retry_count,
-                item.last_error,
-                item.created_at,
-                item.updated_at,
-            ],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO outbox (
+                    client_temp_id, channel_id, text, payload_json, state,
+                    retry_count, last_error, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(client_temp_id) DO UPDATE SET
+                    text = excluded.text,
+                    payload_json = excluded.payload_json,
+                    state = excluded.state,
+                    retry_count = excluded.retry_count,
+                    last_error = excluded.last_error,
+                    updated_at = excluded.updated_at",
+                params![
+                    item.client_temp_id,
+                    canon_ch,
+                    item.text,
+                    item.payload_json,
+                    item.state.as_str(),
+                    item.retry_count,
+                    item.last_error,
+                    item.created_at,
+                    item.updated_at,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn list_outbox_fifo(&self) -> CoreResult<Vec<OutboxItem>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT client_temp_id, channel_id, text, payload_json, state,
-                    retry_count, last_error, created_at, updated_at
-             FROM outbox
-             ORDER BY created_at ASC, rowid ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let state_str: String = r.get(4)?;
-            Ok(OutboxItem {
-                client_temp_id: r.get(0)?,
-                channel_id: r.get(1)?,
-                text: r.get(2)?,
-                payload_json: r.get(3)?,
-                state: OutboxState::parse_str(&state_str),
-                retry_count: r.get(5)?,
-                last_error: r.get(6)?,
-                created_at: r.get(7)?,
-                updated_at: r.get(8)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT client_temp_id, channel_id, text, payload_json, state,
+                        retry_count, last_error, created_at, updated_at
+                 FROM outbox
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let state_str: String = r.get(4)?;
+                Ok(OutboxItem {
+                    client_temp_id: r.get(0)?,
+                    channel_id: r.get(1)?,
+                    text: r.get(2)?,
+                    payload_json: r.get(3)?,
+                    state: OutboxState::parse_str(&state_str),
+                    retry_count: r.get(5)?,
+                    last_error: r.get(6)?,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
     }
 
     pub fn update_outbox_state(
@@ -626,39 +667,42 @@ impl LocalStore {
         last_error: Option<&str>,
         updated_at: i64,
     ) -> CoreResult<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE outbox
-             SET state = ?2, retry_count = ?3, last_error = ?4, updated_at = ?5
-             WHERE client_temp_id = ?1",
-            params![
-                client_temp_id,
-                state.as_str(),
-                retry_count,
-                last_error,
-                updated_at
-            ],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE outbox
+                 SET state = ?2, retry_count = ?3, last_error = ?4, updated_at = ?5
+                 WHERE client_temp_id = ?1",
+                params![
+                    client_temp_id,
+                    state.as_str(),
+                    retry_count,
+                    last_error,
+                    updated_at
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn has_outbox_item(&self, client_temp_id: &str) -> CoreResult<bool> {
-        let conn = self.conn.lock();
-        let exists: i64 = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox WHERE client_temp_id = ?1)",
-            params![client_temp_id],
-            |r| r.get(0),
-        )?;
-        Ok(exists != 0)
+        self.with_conn(|conn| {
+            let exists: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE client_temp_id = ?1)",
+                params![client_temp_id],
+                |r| r.get(0),
+            )?;
+            Ok(exists != 0)
+        })
     }
 
     pub fn remove_outbox(&self, client_temp_id: &str) -> CoreResult<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "DELETE FROM outbox WHERE client_temp_id = ?1",
-            params![client_temp_id],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM outbox WHERE client_temp_id = ?1",
+                params![client_temp_id],
+            )?;
+            Ok(())
+        })
     }
 
     // --- read_receipts (monotonic MAX(timestamp)) ---
@@ -670,56 +714,60 @@ impl LocalStore {
         timestamp: i64,
     ) -> CoreResult<()> {
         let canon = canonicalize_channel_id(channel_id);
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO read_receipts(channel_id, user_id, timestamp) VALUES (?1, ?2, ?3)
-             ON CONFLICT(channel_id, user_id) DO UPDATE SET
-                timestamp = MAX(read_receipts.timestamp, excluded.timestamp)",
-            params![canon, user_id, timestamp],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO read_receipts(channel_id, user_id, timestamp) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(channel_id, user_id) DO UPDATE SET
+                    timestamp = MAX(read_receipts.timestamp, excluded.timestamp)",
+                params![canon, user_id, timestamp],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn list_read_receipts(&self, channel_id: &str) -> CoreResult<HashMap<String, i64>> {
         let canon = canonicalize_channel_id(channel_id);
-        let conn = self.conn.lock();
-        let mut stmt =
-            conn.prepare("SELECT user_id, timestamp FROM read_receipts WHERE channel_id = ?1")?;
-        let rows = stmt.query_map(params![canon], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })?;
-        let mut map = HashMap::new();
-        for row in rows {
-            let (uid, ts) = row?;
-            map.insert(uid, ts);
-        }
-        Ok(map)
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT user_id, timestamp FROM read_receipts WHERE channel_id = ?1")?;
+            let rows = stmt.query_map(params![canon], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            let mut map = HashMap::new();
+            for row in rows {
+                let (uid, ts) = row?;
+                map.insert(uid, ts);
+            }
+            Ok(map)
+        })
     }
 
     pub fn list_all_read_receipts(&self) -> CoreResult<HashMap<String, HashMap<String, i64>>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT channel_id, user_id, timestamp FROM read_receipts")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })?;
-        let mut out: HashMap<String, HashMap<String, i64>> = HashMap::new();
-        for row in rows {
-            let (ch, uid, ts) = row?;
-            if uid.trim().is_empty() || ts <= 0 {
-                continue;
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT channel_id, user_id, timestamp FROM read_receipts")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            let mut out: HashMap<String, HashMap<String, i64>> = HashMap::new();
+            for row in rows {
+                let (ch, uid, ts) = row?;
+                if uid.trim().is_empty() || ts <= 0 {
+                    continue;
+                }
+                let canon = canonicalize_channel_id(&ch);
+                out.entry(canon)
+                    .or_default()
+                    .entry(uid)
+                    .and_modify(|cur| *cur = (*cur).max(ts))
+                    .or_insert(ts);
             }
-            let canon = canonicalize_channel_id(&ch);
-            out.entry(canon)
-                .or_default()
-                .entry(uid)
-                .and_modify(|cur| *cur = (*cur).max(ts))
-                .or_insert(ts);
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     pub fn upsert_account_read_cursor(
@@ -737,37 +785,8 @@ impl LocalStore {
         let clean_msg_id = last_read_message_id
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO account_read_cursors(account_user_id, channel_id, last_read_at, last_read_message_id)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(account_user_id, channel_id) DO UPDATE SET
-                last_read_at = MAX(account_read_cursors.last_read_at, excluded.last_read_at),
-                last_read_message_id = CASE
-                    WHEN excluded.last_read_at > account_read_cursors.last_read_at THEN
-                        COALESCE(excluded.last_read_message_id, account_read_cursors.last_read_message_id)
-                    WHEN excluded.last_read_at = account_read_cursors.last_read_at AND excluded.last_read_message_id IS NOT NULL THEN
-                        excluded.last_read_message_id
-                    ELSE account_read_cursors.last_read_message_id
-                END",
-            params![clean_uid, canon, last_read_at, clean_msg_id],
-        )?;
-        Ok(())
-    }
-
-    pub fn upsert_account_read_cursors_batch(
-        &self,
-        account_user_id: &str,
-        entries: &[(String, i64, Option<String>)],
-    ) -> CoreResult<()> {
-        let clean_uid = account_user_id.trim();
-        if clean_uid.is_empty() || entries.is_empty() {
-            return Ok(());
-        }
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(
+        self.with_conn(|conn| {
+            conn.execute(
                 "INSERT INTO account_read_cursors(account_user_id, channel_id, last_read_at, last_read_message_id)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(account_user_id, channel_id) DO UPDATE SET
@@ -779,18 +798,49 @@ impl LocalStore {
                             excluded.last_read_message_id
                         ELSE account_read_cursors.last_read_message_id
                     END",
+                params![clean_uid, canon, last_read_at, clean_msg_id],
             )?;
-            for (ch, ts, msg_id) in entries {
-                if *ts <= 0 {
-                    continue;
-                }
-                let canon = canonicalize_channel_id(ch);
-                let clean_msg = msg_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                stmt.execute(params![clean_uid, canon, ts, clean_msg])?;
-            }
+            Ok(())
+        })
+    }
+
+    pub fn upsert_account_read_cursors_batch(
+        &self,
+        account_user_id: &str,
+        entries: &[(String, i64, Option<String>)],
+    ) -> CoreResult<()> {
+        let clean_uid = account_user_id.trim();
+        if clean_uid.is_empty() || entries.is_empty() {
+            return Ok(());
         }
-        tx.commit()?;
-        Ok(())
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO account_read_cursors(account_user_id, channel_id, last_read_at, last_read_message_id)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(account_user_id, channel_id) DO UPDATE SET
+                        last_read_at = MAX(account_read_cursors.last_read_at, excluded.last_read_at),
+                        last_read_message_id = CASE
+                            WHEN excluded.last_read_at > account_read_cursors.last_read_at THEN
+                                COALESCE(excluded.last_read_message_id, account_read_cursors.last_read_message_id)
+                            WHEN excluded.last_read_at = account_read_cursors.last_read_at AND excluded.last_read_message_id IS NOT NULL THEN
+                                excluded.last_read_message_id
+                            ELSE account_read_cursors.last_read_message_id
+                        END",
+                )?;
+                for (ch, ts, msg_id) in entries {
+                    if *ts <= 0 {
+                        continue;
+                    }
+                    let canon = canonicalize_channel_id(ch);
+                    let clean_msg = msg_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                    stmt.execute(params![clean_uid, canon, ts, clean_msg])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn list_account_read_cursors(
@@ -801,36 +851,37 @@ impl LocalStore {
         if clean_uid.is_empty() {
             return Ok(HashMap::new());
         }
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            "SELECT channel_id, last_read_at, last_read_message_id
-             FROM account_read_cursors
-             WHERE account_user_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![clean_uid], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })?;
-        let mut out = HashMap::new();
-        for row in rows {
-            let (ch, ts, msg_id) = row?;
-            if ts <= 0 {
-                continue;
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT channel_id, last_read_at, last_read_message_id
+                 FROM account_read_cursors
+                 WHERE account_user_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![clean_uid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut out = HashMap::new();
+            for row in rows {
+                let (ch, ts, msg_id) = row?;
+                if ts <= 0 {
+                    continue;
+                }
+                let canon = canonicalize_channel_id(&ch);
+                out.insert(
+                    canon.clone(),
+                    StoredReadCursor {
+                        channel_id: canon,
+                        last_read_at: ts,
+                        last_read_message_id: msg_id,
+                    },
+                );
             }
-            let canon = canonicalize_channel_id(&ch);
-            out.insert(
-                canon.clone(),
-                StoredReadCursor {
-                    channel_id: canon,
-                    last_read_at: ts,
-                    last_read_message_id: msg_id,
-                },
-            );
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     // --- drafts (NEVER persisted for E2EE channels!) ---
@@ -842,39 +893,41 @@ impl LocalStore {
         is_e2ee_channel: bool,
     ) -> CoreResult<()> {
         let canon = canonicalize_channel_id(channel_id);
-        let conn = self.conn.lock();
-        if is_e2ee_channel || draft.text.trim().is_empty() {
-            conn.execute("DELETE FROM drafts WHERE channel_id = ?1", params![canon])?;
-            return Ok(());
-        }
-        conn.execute(
-            "INSERT INTO drafts(channel_id, text, reply_to_id, updated_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(channel_id) DO UPDATE SET
-                text = excluded.text,
-                reply_to_id = excluded.reply_to_id,
-                updated_at = excluded.updated_at",
-            params![canon, draft.text, draft.reply_to_id, draft.updated_at],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            if is_e2ee_channel || draft.text.trim().is_empty() {
+                conn.execute("DELETE FROM drafts WHERE channel_id = ?1", params![canon])?;
+                return Ok(());
+            }
+            conn.execute(
+                "INSERT INTO drafts(channel_id, text, reply_to_id, updated_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(channel_id) DO UPDATE SET
+                    text = excluded.text,
+                    reply_to_id = excluded.reply_to_id,
+                    updated_at = excluded.updated_at",
+                params![canon, draft.text, draft.reply_to_id, draft.updated_at],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn load_draft(&self, channel_id: &str) -> CoreResult<Option<CloudDraftRecord>> {
         let canon = canonicalize_channel_id(channel_id);
-        let conn = self.conn.lock();
-        let rec = conn
-            .query_row(
-                "SELECT text, reply_to_id, updated_at FROM drafts WHERE channel_id = ?1",
-                params![canon],
-                |r| {
-                    Ok(CloudDraftRecord {
-                        text: r.get(0)?,
-                        reply_to_id: r.get(1)?,
-                        updated_at: r.get(2)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(rec)
+        self.with_conn(|conn| {
+            let rec = conn
+                .query_row(
+                    "SELECT text, reply_to_id, updated_at FROM drafts WHERE channel_id = ?1",
+                    params![canon],
+                    |r| {
+                        Ok(CloudDraftRecord {
+                            text: r.get(0)?,
+                            reply_to_id: r.get(1)?,
+                            updated_at: r.get(2)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(rec)
+        })
     }
 
     // --- e2ee_peer_pins (Safety Number TOFU / change detection) ---
@@ -894,62 +947,63 @@ impl LocalStore {
                 previous_key: None,
             });
         }
-        let conn = self.conn.lock();
-        let existing: Option<(String, Option<String>, Option<String>)> = conn
-            .query_row(
-                "SELECT last_seen_pub, verified_pub, changed_from_pub
-                 FROM e2ee_peer_pins WHERE my_user_id = ?1 AND peer_user_id = ?2",
-                params![my_user_id, peer_user_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
+        self.with_conn(|conn| {
+            let existing: Option<(String, Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT last_seen_pub, verified_pub, changed_from_pub
+                     FROM e2ee_peer_pins WHERE my_user_id = ?1 AND peer_user_id = ?2",
+                    params![my_user_id, peer_user_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
 
-        match existing {
-            None => {
-                conn.execute(
-                    "INSERT INTO e2ee_peer_pins(my_user_id, peer_user_id, last_seen_pub, updated_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![my_user_id, peer_user_id, clean_pub, now_ms],
-                )?;
-                Ok(PeerKeyPinStatus {
-                    key_changed: false,
-                    verified: false,
-                    previous_key: None,
-                })
+            match existing {
+                None => {
+                    conn.execute(
+                        "INSERT INTO e2ee_peer_pins(my_user_id, peer_user_id, last_seen_pub, updated_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![my_user_id, peer_user_id, clean_pub, now_ms],
+                    )?;
+                    Ok(PeerKeyPinStatus {
+                        key_changed: false,
+                        verified: false,
+                        previous_key: None,
+                    })
+                }
+                Some((last_seen, verified_pub, changed_from)) if last_seen != clean_pub => {
+                    let prev_key = changed_from.unwrap_or(last_seen);
+                    let still_verified = verified_pub.as_deref() == Some(clean_pub);
+                    let next_verified = if still_verified {
+                        Some(clean_pub.to_string())
+                    } else {
+                        None
+                    };
+                    conn.execute(
+                        "UPDATE e2ee_peer_pins
+                         SET last_seen_pub = ?3, verified_pub = ?4, changed_from_pub = ?5, updated_at = ?6
+                         WHERE my_user_id = ?1 AND peer_user_id = ?2",
+                        params![
+                            my_user_id,
+                            peer_user_id,
+                            clean_pub,
+                            next_verified,
+                            prev_key,
+                            now_ms
+                        ],
+                    )?;
+                    Ok(PeerKeyPinStatus {
+                        key_changed: true,
+                        verified: still_verified,
+                        previous_key: Some(prev_key),
+                    })
+                }
+                Some((_, verified_pub, changed_from)) => Ok(PeerKeyPinStatus {
+                    key_changed: changed_from.is_some(),
+                    verified: verified_pub.as_deref() == Some(clean_pub),
+                    previous_key: changed_from,
+                }),
             }
-            Some((last_seen, verified_pub, changed_from)) if last_seen != clean_pub => {
-                let prev_key = changed_from.unwrap_or(last_seen);
-                let still_verified = verified_pub.as_deref() == Some(clean_pub);
-                let next_verified = if still_verified {
-                    Some(clean_pub.to_string())
-                } else {
-                    None
-                };
-                conn.execute(
-                    "UPDATE e2ee_peer_pins
-                     SET last_seen_pub = ?3, verified_pub = ?4, changed_from_pub = ?5, updated_at = ?6
-                     WHERE my_user_id = ?1 AND peer_user_id = ?2",
-                    params![
-                        my_user_id,
-                        peer_user_id,
-                        clean_pub,
-                        next_verified,
-                        prev_key,
-                        now_ms
-                    ],
-                )?;
-                Ok(PeerKeyPinStatus {
-                    key_changed: true,
-                    verified: still_verified,
-                    previous_key: Some(prev_key),
-                })
-            }
-            Some((_, verified_pub, changed_from)) => Ok(PeerKeyPinStatus {
-                key_changed: changed_from.is_some(),
-                verified: verified_pub.as_deref() == Some(clean_pub),
-                previous_key: changed_from,
-            }),
-        }
+        })
     }
 
     pub fn mark_peer_key_verified(
@@ -972,97 +1026,102 @@ impl LocalStore {
     ) -> CoreResult<()> {
         let clean_pub = current_peer_pub.trim();
         let verified_pub: Option<&str> = if verified { Some(clean_pub) } else { None };
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO e2ee_peer_pins(my_user_id, peer_user_id, last_seen_pub, verified_pub, changed_from_pub, updated_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, ?5)
-             ON CONFLICT(my_user_id, peer_user_id) DO UPDATE SET
-                last_seen_pub = excluded.last_seen_pub,
-                verified_pub = CASE WHEN ?4 IS NOT NULL THEN ?4 ELSE e2ee_peer_pins.verified_pub END,
-                changed_from_pub = NULL,
-                updated_at = excluded.updated_at",
-            params![my_user_id, peer_user_id, clean_pub, verified_pub, now_ms],
-        )?;
-        Ok(())
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO e2ee_peer_pins(my_user_id, peer_user_id, last_seen_pub, verified_pub, changed_from_pub, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5)
+                 ON CONFLICT(my_user_id, peer_user_id) DO UPDATE SET
+                    last_seen_pub = excluded.last_seen_pub,
+                    verified_pub = CASE WHEN ?4 IS NOT NULL THEN ?4 ELSE e2ee_peer_pins.verified_pub END,
+                    changed_from_pub = NULL,
+                    updated_at = excluded.updated_at",
+                params![my_user_id, peer_user_id, clean_pub, verified_pub, now_ms],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn delete_messages_batch(&self, message_ids: &[String]) -> CoreResult<()> {
         if message_ids.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        {
-            let mut del_msg = tx.prepare("DELETE FROM messages WHERE id = ?1")?;
-            let mut del_fts = tx.prepare("DELETE FROM messages_fts WHERE message_id = ?1")?;
-            for id in message_ids {
-                del_msg.execute(params![id])?;
-                del_fts.execute(params![id])?;
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut del_msg = tx.prepare("DELETE FROM messages WHERE id = ?1")?;
+                let mut del_fts = tx.prepare("DELETE FROM messages_fts WHERE message_id = ?1")?;
+                for id in message_ids {
+                    del_msg.execute(params![id])?;
+                    del_fts.execute(params![id])?;
+                }
             }
-        }
-        tx.commit()?;
-        Ok(())
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn clear_channels_batch(&self, channel_ids: &[String]) -> CoreResult<()> {
         if channel_ids.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        {
-            let mut del_msg = tx.prepare("DELETE FROM messages WHERE channel_id = ?1")?;
-            let mut del_fts = tx.prepare("DELETE FROM messages_fts WHERE channel_id = ?1")?;
-            for ch in channel_ids {
-                let canon = canonicalize_channel_id(ch);
-                del_msg.execute(params![canon])?;
-                del_fts.execute(params![canon])?;
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut del_msg = tx.prepare("DELETE FROM messages WHERE channel_id = ?1")?;
+                let mut del_fts = tx.prepare("DELETE FROM messages_fts WHERE channel_id = ?1")?;
+                for ch in channel_ids {
+                    let canon = canonicalize_channel_id(ch);
+                    del_msg.execute(params![canon])?;
+                    del_fts.execute(params![canon])?;
+                }
             }
-        }
-        tx.commit()?;
-        Ok(())
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn update_channels_activity_batch(&self, entries: &[(String, i64)]) -> CoreResult<()> {
         if entries.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "UPDATE channels
-                 SET last_activity_ms = MAX(last_activity_ms, ?2)
-                 WHERE id = ?1",
-            )?;
-            for (ch, ts) in entries {
-                let canon = canonicalize_channel_id(ch);
-                stmt.execute(params![canon, ts])?;
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "UPDATE channels
+                     SET last_activity_ms = MAX(last_activity_ms, ?2)
+                     WHERE id = ?1",
+                )?;
+                for (ch, ts) in entries {
+                    let canon = canonicalize_channel_id(ch);
+                    stmt.execute(params![canon, ts])?;
+                }
             }
-        }
-        tx.commit()?;
-        Ok(())
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn upsert_read_receipts_batch(&self, entries: &[(String, String, i64)]) -> CoreResult<()> {
         if entries.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO read_receipts(channel_id, user_id, timestamp) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(channel_id, user_id) DO UPDATE SET
-                    timestamp = MAX(read_receipts.timestamp, excluded.timestamp)",
-            )?;
-            for (ch, uid, ts) in entries {
-                let canon = canonicalize_channel_id(ch);
-                stmt.execute(params![canon, uid, ts])?;
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO read_receipts(channel_id, user_id, timestamp) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(channel_id, user_id) DO UPDATE SET
+                        timestamp = MAX(read_receipts.timestamp, excluded.timestamp)",
+                )?;
+                for (ch, uid, ts) in entries {
+                    let canon = canonicalize_channel_id(ch);
+                    stmt.execute(params![canon, uid, ts])?;
+                }
             }
-        }
-        tx.commit()?;
-        Ok(())
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     /// Logout hygiene: removes user messages, FTS index, outbox, drafts, transient receipts, and session metadata.
@@ -1070,23 +1129,24 @@ impl LocalStore {
     /// migration marker flags, and global non-account UI/audio preferences (`desktop.appearance.v1`, `desktop.voice_dsp.v1`),
     /// and truncates the WAL file so deleted plaintext messages do not linger on disk.
     pub fn wipe_sensitive_session_data(&self) -> CoreResult<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute_batch(
-            "DELETE FROM messages;
-             DELETE FROM messages_fts;
-             DELETE FROM outbox;
-             DELETE FROM drafts;
-             DELETE FROM read_receipts;
-             DELETE FROM channels;
-             DELETE FROM users;
-             DELETE FROM schema_meta
-              WHERE key NOT LIKE 'migrated_%_tofu_pins_%'
-                AND key NOT IN ('desktop.appearance.v1', 'desktop.voice_dsp.v1');",
-        )?;
-        tx.commit()?;
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        Ok(())
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "DELETE FROM messages;
+                 DELETE FROM messages_fts;
+                 DELETE FROM outbox;
+                 DELETE FROM drafts;
+                 DELETE FROM read_receipts;
+                 DELETE FROM channels;
+                 DELETE FROM users;
+                 DELETE FROM schema_meta
+                  WHERE key NOT LIKE 'migrated_%_tofu_pins_%'
+                    AND key NOT IN ('desktop.appearance.v1', 'desktop.voice_dsp.v1');",
+            )?;
+            tx.commit()?;
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            Ok(())
+        })
     }
 }
 
@@ -1470,5 +1530,33 @@ mod tests {
         );
         assert!(store.get_meta("current_user_json").unwrap().is_none());
         assert!(store.get_meta("active_origin").unwrap().is_none());
+    }
+
+    #[test]
+    fn checkpoint_and_close_flushes_wal_closes_handle_and_rejects_further_queries() {
+        let dir = std::env::temp_dir().join(format!(
+            "astra_db_close_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("store.sqlite3");
+
+        {
+            let store = LocalStore::open(&db_path).expect("open disk db");
+            store.set_meta("shutdown_check", "ok_v1").unwrap();
+            assert!(!store.is_closed());
+            store.checkpoint_and_close();
+            assert!(store.is_closed());
+            let err = store.get_meta("shutdown_check").unwrap_err();
+            assert!(matches!(err, CoreError::Storage(_)));
+        }
+
+        let reopened = LocalStore::open(&db_path).expect("reopen disk db cleanly");
+        assert_eq!(
+            reopened.get_meta("shutdown_check").unwrap().as_deref(),
+            Some("ok_v1")
+        );
+        reopened.checkpoint_and_close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

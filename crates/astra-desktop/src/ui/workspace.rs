@@ -861,6 +861,34 @@ fn extract_shutdown_call_state(screen: &mut AppScreen) -> Option<ShutdownCallCle
     })
 }
 
+async fn shutdown_calls_engine_and_store(
+    voice: Arc<dyn VoiceEngine>,
+    cleanup: Option<ShutdownCallCleanup>,
+    store: LocalStore,
+    timeout_ms: u64,
+) {
+    let engine_stop = cleanup.as_ref().map(|c| c.engine.clone());
+    let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), async move {
+        let ((), ()) = tokio::join!(
+            async move {
+                let _ = voice.leave_room().await;
+            },
+            async move {
+                if let Some(c) = cleanup {
+                    c.engine
+                        .shutdown_voice_and_calls(c.active_room, c.dm_peer, c.outgoing, c.incoming)
+                        .await;
+                }
+            }
+        );
+    })
+    .await;
+    if let Some(engine) = engine_stop {
+        engine.stop();
+    }
+    let _ = tokio::task::spawn_blocking(move || store.checkpoint_and_close()).await;
+}
+
 fn voice_state_transition_toast(
     prev: &VoiceConnectionState,
     next: &VoiceConnectionState,
@@ -1421,6 +1449,7 @@ pub struct AstraWorkspaceView {
     status_toast_gen: u64,
     status_toast_shown_at: Option<Instant>,
     pub(crate) updater_state: UpdaterUiState,
+    update_install_in_flight: bool,
 }
 
 impl Focusable for AstraWorkspaceView {
@@ -1432,37 +1461,22 @@ impl Focusable for AstraWorkspaceView {
 impl Drop for AstraWorkspaceView {
     fn drop(&mut self) {
         if self.shutdown_signaled {
+            self.store.checkpoint_and_close();
             return;
         }
         self.shutdown_signaled = true;
         self.call_tone.stop();
+        self.platform.set_tray_unread_count(0);
         let _ = self.platform.set_push_to_talk_hotkey(None);
         let cleanup = extract_shutdown_call_state(&mut self.screen);
         let voice = self.voice.clone();
         if cleanup.is_some() || !matches!(voice.state(), VoiceConnectionState::Disconnected) {
-            let rt = self.rt_handle.clone();
-            rt.spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_millis(1_500), async move {
-                    let ((), ()) = tokio::join!(
-                        async move {
-                            let _ = voice.leave_room().await;
-                        },
-                        async move {
-                            if let Some(c) = cleanup {
-                                c.engine
-                                    .shutdown_voice_and_calls(
-                                        c.active_room,
-                                        c.dm_peer,
-                                        c.outgoing,
-                                        c.incoming,
-                                    )
-                                    .await;
-                            }
-                        }
-                    );
-                })
-                .await;
-            });
+            let store = self.store.clone();
+            self.rt_handle.spawn(shutdown_calls_engine_and_store(
+                voice, cleanup, store, 1_500,
+            ));
+        } else {
+            self.store.checkpoint_and_close();
         }
     }
 }
@@ -1485,45 +1499,36 @@ impl AstraWorkspaceView {
         let secret_adapter = Arc::new(PlatformSecretStoreAdapter::new(platform.clone()));
         let auth = AuthManager::new(http.clone(), store.clone(), secret_adapter);
 
-        // Register clean app-quit hook so LiveKit, WGC, WASAPI, and session tasks stop before exit.
+        // Register clean app-quit hook so LiveKit, WGC, WASAPI, session tasks, and SQLite stop before exit.
         let voice_on_quit = voice.clone();
+        let store_on_quit = store.clone();
         let tokio_handle_on_quit = cx.global::<TokioBridge>().handle();
         let rt_handle = tokio_handle_on_quit.clone();
         cx.on_app_quit(move |view, cx| {
+            let already_signaled = view.shutdown_signaled;
             view.shutdown_signaled = true;
-            view.call_tone.stop();
-            let _ = view.platform.set_push_to_talk_hotkey(None);
-            view.clear_workspace_gpu_assets(cx);
-            let cleanup = extract_shutdown_call_state(&mut view.screen);
+            if !already_signaled {
+                view.call_tone.stop();
+                view.platform.set_tray_unread_count(0);
+                let _ = view.platform.set_push_to_talk_hotkey(None);
+                view.clear_workspace_gpu_assets(cx);
+            }
+            let cleanup = if already_signaled {
+                None
+            } else {
+                extract_shutdown_call_state(&mut view.screen)
+            };
             let voice_q = voice_on_quit.clone();
+            let store_q = store_on_quit.clone();
             let rt_q = tokio_handle_on_quit.clone();
             async move {
+                if already_signaled {
+                    return;
+                }
                 let _ = rt_q
-                    .spawn(async move {
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_millis(1_500),
-                            async move {
-                                let ((), ()) = tokio::join!(
-                                    async move {
-                                        let _ = voice_q.leave_room().await;
-                                    },
-                                    async move {
-                                        if let Some(c) = cleanup {
-                                            c.engine
-                                                .shutdown_voice_and_calls(
-                                                    c.active_room,
-                                                    c.dm_peer,
-                                                    c.outgoing,
-                                                    c.incoming,
-                                                )
-                                                .await;
-                                        }
-                                    }
-                                );
-                            },
-                        )
-                        .await;
-                    })
+                    .spawn(shutdown_calls_engine_and_store(
+                        voice_q, cleanup, store_q, 2_000,
+                    ))
                     .await;
             }
         })
@@ -1708,6 +1713,7 @@ impl AstraWorkspaceView {
             status_toast_gen: 0,
             status_toast_shown_at: None,
             updater_state: UpdaterUiState::Idle,
+            update_install_in_flight: false,
         }
     }
 
@@ -2900,6 +2906,25 @@ impl AstraWorkspaceView {
                         ToastLevel::Error,
                         cx,
                     );
+                }
+            },
+            DesktopCoreEvent::UpdateInstallPrepared { version, res } => match res {
+                Ok(()) => {
+                    tracing::info!(
+                        version = %version,
+                        "Verified update launched after clean shutdown; quitting Astra Desktop"
+                    );
+                    cx.quit();
+                }
+                Err(err) => {
+                    self.update_install_in_flight = false;
+                    self.shutdown_signaled = false;
+                    self.set_status_banner_with_level(
+                        format!("Ошибка запуска обновления v{version}: {err}"),
+                        ToastLevel::Error,
+                        cx,
+                    );
+                    cx.notify();
                 }
             },
             DesktopCoreEvent::QrApproveFinished(res) => {
@@ -5337,19 +5362,26 @@ impl AstraWorkspaceView {
     }
 
     pub(crate) fn trigger_check_updates(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.updater_state,
-            UpdaterUiState::Checking | UpdaterUiState::Downloading { .. }
-        ) {
+        if self.update_install_in_flight
+            || matches!(
+                self.updater_state,
+                UpdaterUiState::Checking | UpdaterUiState::Downloading { .. }
+            )
+        {
             return;
         }
+        let install_mode = self.platform.detect_install_mode();
+        tracing::info!(
+            ?install_mode,
+            "Detected installation mode before update check"
+        );
         self.updater_state = UpdaterUiState::Checking;
         self.set_status_banner_with_level(
             "Этап 1/3: Проверка обновлений со статических хостов Astra...",
             ToastLevel::Info,
             cx,
         );
-        let updater = AntiTspuUpdater::new(self.http.clone(), true);
+        let updater = AntiTspuUpdater::new(self.http.clone(), install_mode.is_portable());
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
             let res = updater.check_for_update().await.map_err(|e| e.to_string());
@@ -5393,26 +5425,54 @@ impl AstraWorkspaceView {
         verified: VerifiedUpdateFile,
         cx: &mut Context<Self>,
     ) {
-        match self.platform.launch_verified_update(&verified.path) {
-            Ok(()) => {
-                self.set_status_banner_with_level(
-                    format!(
-                        "🚀 Запущено обновление v{} ({})",
-                        verified.version,
-                        verified.path.display()
-                    ),
-                    ToastLevel::Success,
-                    cx,
-                );
-            }
-            Err(err) => {
-                self.set_status_banner_with_level(
-                    format!("Ошибка запуска обновления: {err}"),
-                    ToastLevel::Error,
-                    cx,
-                );
-            }
+        if self.update_install_in_flight {
+            return;
         }
+        if let Err(err) = self.platform.validate_verified_update(&verified.path) {
+            self.set_status_banner_with_level(
+                format!("Ошибка запуска обновления: {err}"),
+                ToastLevel::Error,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        self.update_install_in_flight = true;
+        self.shutdown_signaled = true;
+        self.call_tone.stop();
+        self.platform.set_tray_unread_count(0);
+        let _ = self.platform.set_push_to_talk_hotkey(None);
+        self.clear_workspace_gpu_assets(cx);
+        let cleanup = extract_shutdown_call_state(&mut self.screen);
+        let voice = self.voice.clone();
+        let store = self.store.clone();
+        let platform = Arc::clone(&self.platform);
+        let version = verified.version.clone();
+        let installer_path = verified.path.clone();
+
+        self.set_status_banner_with_level(
+            format!(
+                "🚀 Завершение звонков, закрытие базы и запуск обновления v{}...",
+                verified.version
+            ),
+            ToastLevel::Info,
+            cx,
+        );
+
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            shutdown_calls_engine_and_store(voice, cleanup, store, 2_000).await;
+            let res = tokio::task::spawn_blocking(move || {
+                platform.launch_verified_update(&installer_path)
+            })
+            .await
+            .map_err(|err| format!("Ошибка потока запуска обновления: {err}"))
+            .and_then(|inner| inner);
+            let _ = tx
+                .send(DesktopCoreEvent::UpdateInstallPrepared { version, res })
+                .await;
+        });
         cx.notify();
     }
 

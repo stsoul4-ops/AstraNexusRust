@@ -40,6 +40,11 @@ fn main() {
         }
     };
 
+    #[cfg(target_os = "windows")]
+    if let Err(err) = astra_win32::toast::ensure_aumid_registered() {
+        tracing::warn!(%err, "Windows HKCU AUMID registration skipped");
+    }
+
     application().run(|cx: &mut App| {
         cx.set_global(TokioBridge::new());
 

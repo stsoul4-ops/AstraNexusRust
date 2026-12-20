@@ -160,6 +160,10 @@ pub enum DesktopCoreEvent {
     UpdateCheckFinished(Result<UpdateCheckOutcome, String>),
     UpdateDownloadProgress(UpdateDownloadProgress),
     UpdateDownloadFinished(Result<VerifiedUpdateFile, String>),
+    UpdateInstallPrepared {
+        version: String,
+        res: Result<(), String>,
+    },
     QrApproveFinished(Result<String, String>),
     ProfileAvatarPicked(Option<Result<PickedProfileAvatar, String>>),
     ProfileBannerPicked(Option<Result<PickedProfileBanner, String>>),
@@ -271,12 +275,20 @@ pub enum DesktopCoreEvent {
 pub type LatestVideoFramesMap = Arc<Mutex<HashMap<(String, VideoTrackKind), Arc<RenderImage>>>>;
 
 pub struct TokioBridge {
-    _runtime: Runtime,
+    runtime: Option<Runtime>,
     handle: Handle,
     event_tx: Sender<DesktopCoreEvent>,
     event_rx: Mutex<Option<Receiver<DesktopCoreEvent>>>,
     latest_video_frames: LatestVideoFramesMap,
     video_wake_pending: Arc<AtomicBool>,
+}
+
+impl Drop for TokioBridge {
+    fn drop(&mut self) {
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_timeout(std::time::Duration::from_millis(500));
+        }
+    }
 }
 
 impl Global for TokioBridge {}
@@ -292,7 +304,7 @@ impl TokioBridge {
         let handle = runtime.handle().clone();
         let (event_tx, event_rx) = async_channel::unbounded();
         Self {
-            _runtime: runtime,
+            runtime: Some(runtime),
             handle,
             event_tx,
             event_rx: Mutex::new(Some(event_rx)),

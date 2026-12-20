@@ -30,6 +30,178 @@ const MAX_INSTALLER_BYTES: u64 = 350 * 1024 * 1024;
 const SMALL_CHUNK_WORKERS: usize = 6;
 const DIRECT_CHUNK_WORKERS: usize = 4;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallMode {
+    Setup,
+    Portable,
+}
+
+impl InstallMode {
+    pub fn is_portable(self) -> bool {
+        matches!(self, InstallMode::Portable)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InstallModeSignals {
+    pub env_override: Option<String>,
+    pub exe_path: Option<PathBuf>,
+    pub exe_dir_files: Vec<String>,
+    pub registry_install_mode: Option<String>,
+    pub registry_install_dirs: Vec<PathBuf>,
+    pub setup_root_dirs: Vec<PathBuf>,
+}
+
+fn normalize_windows_dir(path: &Path) -> Option<String> {
+    let raw = path.to_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let clean = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string()
+    };
+    let slash_norm = clean.replace('/', "\\");
+    let trimmed = if slash_norm.len() == 3 && slash_norm.as_bytes()[1] == b':' {
+        slash_norm
+    } else {
+        slash_norm.trim_end_matches('\\').to_string()
+    };
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
+    }
+}
+
+pub fn detect_install_mode_from_signals(signals: &InstallModeSignals) -> InstallMode {
+    if let Some(ref ov) = signals.env_override {
+        match ov.trim().to_ascii_lowercase().as_str() {
+            "setup" => return InstallMode::Setup,
+            "portable" => return InstallMode::Portable,
+            _ => {}
+        }
+    }
+
+    let lower_files: Vec<String> = signals
+        .exe_dir_files
+        .iter()
+        .map(|f| f.trim().to_ascii_lowercase())
+        .filter(|f| !f.is_empty())
+        .collect();
+
+    if lower_files
+        .iter()
+        .any(|f| f == ".astra-setup" || f == "setup.marker")
+    {
+        return InstallMode::Setup;
+    }
+    if lower_files
+        .iter()
+        .any(|f| f == ".astra-portable" || f == "portable.marker")
+    {
+        return InstallMode::Portable;
+    }
+
+    if lower_files.iter().any(|f| {
+        f == "unins000.exe"
+            || f == "unins001.exe"
+            || f == "uninstall.exe"
+            || (f.starts_with("uninstall") && f.ends_with(".exe"))
+    }) {
+        return InstallMode::Setup;
+    }
+
+    let exe_dir = signals
+        .exe_path
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(normalize_windows_dir);
+    let exe_name_lower = signals
+        .exe_path
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if let Some(ref dir) = exe_dir
+        && signals
+            .registry_install_dirs
+            .iter()
+            .filter_map(|p| normalize_windows_dir(p))
+            .any(|reg_dir| reg_dir == *dir)
+    {
+        return InstallMode::Setup;
+    }
+
+    if let Some(ref reg_mode) = signals.registry_install_mode {
+        match reg_mode.trim().to_ascii_lowercase().as_str() {
+            "portable" => return InstallMode::Portable,
+            "setup" if !exe_name_lower.contains("portable") => return InstallMode::Setup,
+            _ => {}
+        }
+    }
+
+    if exe_name_lower.contains("portable") {
+        return InstallMode::Portable;
+    }
+
+    if let Some(ref dir) = exe_dir {
+        for root in &signals.setup_root_dirs {
+            if let Some(root_norm) = normalize_windows_dir(root) {
+                let prefix = format!("{root_norm}\\");
+                if dir == &root_norm || dir.starts_with(&prefix) {
+                    return InstallMode::Setup;
+                }
+            }
+        }
+    }
+
+    InstallMode::Portable
+}
+
+pub fn detect_install_mode_for_exe(
+    exe_path: Option<&Path>,
+    registry_install_mode: Option<String>,
+    registry_install_dirs: Vec<PathBuf>,
+) -> InstallMode {
+    let env_override = std::env::var("ASTRA_INSTALL_MODE").ok();
+    let mut exe_dir_files = Vec::new();
+    if let Some(dir) = exe_path.and_then(Path::parent)
+        && let Ok(entries) = fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                exe_dir_files.push(name.to_string());
+            }
+        }
+    }
+    let mut setup_root_dirs = Vec::new();
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(val) = std::env::var_os(var)
+            && !val.is_empty()
+        {
+            setup_root_dirs.push(PathBuf::from(val));
+        }
+    }
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA")
+        && !local_app.is_empty()
+    {
+        setup_root_dirs.push(PathBuf::from(local_app).join("Programs"));
+    }
+
+    detect_install_mode_from_signals(&InstallModeSignals {
+        env_override,
+        exe_path: exe_path.map(Path::to_path_buf),
+        exe_dir_files,
+        registry_install_mode,
+        registry_install_dirs,
+        setup_root_dirs,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateArtifactInfo {
@@ -1827,5 +1999,123 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_dir);
         srv.abort();
+    }
+
+    #[test]
+    fn detect_install_mode_honors_markers_uninstallers_registry_and_portable_names() {
+        let pf = PathBuf::from(r"C:\Program Files");
+        let pf_x86 = PathBuf::from(r"C:\Program Files (x86)");
+        let local_prog = PathBuf::from(r"C:\Users\Arlekin\AppData\Local\Programs");
+        let setup_roots = vec![pf, pf_x86, local_prog];
+
+        // 1. Default portable fallback
+        assert_eq!(
+            detect_install_mode_from_signals(&InstallModeSignals {
+                exe_path: Some(PathBuf::from(r"D:\Tools\astra-desktop.exe")),
+                setup_root_dirs: setup_roots.clone(),
+                ..Default::default()
+            }),
+            InstallMode::Portable
+        );
+
+        // 2. Program Files / LocalAppData\Programs directory -> Setup
+        assert_eq!(
+            detect_install_mode_from_signals(&InstallModeSignals {
+                exe_path: Some(PathBuf::from(
+                    r"C:\Program Files\Astra Nexus\astra-desktop.exe"
+                )),
+                setup_root_dirs: setup_roots.clone(),
+                ..Default::default()
+            }),
+            InstallMode::Setup
+        );
+        // Unrelated directory sharing prefix without backslash must NOT match Program Files
+        assert_eq!(
+            detect_install_mode_from_signals(&InstallModeSignals {
+                exe_path: Some(PathBuf::from(
+                    r"C:\Program Files Portable\astra-desktop.exe"
+                )),
+                setup_root_dirs: setup_roots.clone(),
+                ..Default::default()
+            }),
+            InstallMode::Portable
+        );
+
+        // 3. Running a Portable exe from Downloads while Setup is registered in HKLM/HKCU stays Portable!
+        assert_eq!(
+            detect_install_mode_from_signals(&InstallModeSignals {
+                exe_path: Some(PathBuf::from(
+                    r"C:\Users\Arlekin\Downloads\AstraNexus-Portable-2.0.1.exe"
+                )),
+                registry_install_mode: Some("setup".into()),
+                registry_install_dirs: vec![PathBuf::from(r"D:\Apps\AstraNexus")],
+                setup_root_dirs: setup_roots.clone(),
+                ..Default::default()
+            }),
+            InstallMode::Portable
+        );
+
+        // 4. Matching registry InstallLocation -> Setup (case & slash insensitive, \\?\ stripped)
+        assert_eq!(
+            detect_install_mode_from_signals(&InstallModeSignals {
+                exe_path: Some(PathBuf::from(r"\\?\d:\Apps\AstraNexus\astra-desktop.exe")),
+                registry_install_dirs: vec![PathBuf::from(r"D:/Apps/AstraNexus/")],
+                setup_root_dirs: setup_roots.clone(),
+                ..Default::default()
+            }),
+            InstallMode::Setup
+        );
+
+        // 5. Uninstaller binary in exe dir -> Setup even outside Program Files
+        assert_eq!(
+            detect_install_mode_from_signals(&InstallModeSignals {
+                exe_path: Some(PathBuf::from(r"D:\CustomInstall\astra-desktop.exe")),
+                exe_dir_files: vec!["astra-desktop.exe".into(), "unins000.exe".into()],
+                setup_root_dirs: setup_roots.clone(),
+                ..Default::default()
+            }),
+            InstallMode::Setup
+        );
+        assert_eq!(
+            detect_install_mode_from_signals(&InstallModeSignals {
+                exe_path: Some(PathBuf::from(r"D:\CustomInstall\astra-desktop.exe")),
+                exe_dir_files: vec!["Uninstall Astra Nexus.exe".into()],
+                setup_root_dirs: setup_roots.clone(),
+                ..Default::default()
+            }),
+            InstallMode::Setup
+        );
+
+        // 6. Explicit marker files override directory / uninstaller heuristics
+        assert_eq!(
+            detect_install_mode_from_signals(&InstallModeSignals {
+                exe_path: Some(PathBuf::from(r"C:\Program Files\Astra\astra-desktop.exe")),
+                exe_dir_files: vec![".astra-portable".into(), "unins000.exe".into()],
+                setup_root_dirs: setup_roots.clone(),
+                ..Default::default()
+            }),
+            InstallMode::Portable
+        );
+        assert_eq!(
+            detect_install_mode_from_signals(&InstallModeSignals {
+                exe_path: Some(PathBuf::from(r"D:\Downloads\AstraNexus-Portable-2.0.exe")),
+                exe_dir_files: vec![".astra-setup".into()],
+                setup_root_dirs: setup_roots.clone(),
+                ..Default::default()
+            }),
+            InstallMode::Setup
+        );
+
+        // 7. Environment override takes highest precedence
+        assert_eq!(
+            detect_install_mode_from_signals(&InstallModeSignals {
+                env_override: Some("setup".into()),
+                exe_path: Some(PathBuf::from(r"D:\Downloads\AstraNexus-Portable-2.0.exe")),
+                exe_dir_files: vec![".astra-portable".into()],
+                setup_root_dirs: setup_roots,
+                ..Default::default()
+            }),
+            InstallMode::Setup
+        );
     }
 }
