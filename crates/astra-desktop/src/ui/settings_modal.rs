@@ -1145,64 +1145,41 @@ pub fn render_settings_modal(
                                 .flex()
                                 .flex_col()
                                 .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.0))
-                                        .children(tabs.into_iter().enumerate().map(|(i, (tab, title))| {
-                                            let is_sel = active_tab == tab;
-                                            div()
-                                                .id(SharedString::from(format!("settings-tab-{i}")))
-                                                .px_3()
-                                                .py(px(8.0))
-                                                .rounded(px(10.0))
-                                                .cursor_pointer()
-                                                .bg(if is_sel {
-                                                    AstraTheme::active_channel_bg()
-                                                } else {
-                                                    rgba(0x00000000)
-                                                })
-                                                .when(is_sel, |el| el.shadow(AstraTheme::active_channel_glow()))
-                                                .hover(|s| s.bg(AstraTheme::hover_row()))
-                                                .text_xs()
-                                                .font_weight(if is_sel {
-                                                    FontWeight::BOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(if is_sel {
-                                                    AstraTheme::text_primary()
-                                                } else {
-                                                    AstraTheme::text_secondary()
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let AppScreen::Workspace(ref mut w) = this.screen {
-                                                        w.settings_modal.active_tab = tab;
-                                                        w.settings_modal.active_input = None;
-                                                        w.settings_modal.active_slider = None;
-                                                        w.settings_modal.capturing_ptt_hotkey = false;
-                                                        w.settings_modal.ptt_capture_initial_capslock = None;
-                                                    }
-                                                    if tab == SettingsTab::VoiceVideo {
-                                                        let voice = this.voice.clone();
-                                                        let tx = cx.global::<TokioBridge>().sender();
-                                                        cx.global::<TokioBridge>().spawn(async move {
-                                                            let snap = voice.list_audio_devices();
-                                                            let _ = tx
-                                                                .send(DesktopCoreEvent::VoiceAudioDevicesLoaded(snap))
-                                                                .await;
-                                                        });
-                                                    } else if tab == SettingsTab::SecurityUpdates {
-                                                        this.trigger_load_security_state(cx);
-                                                    } else if tab == SettingsTab::ServerAudit {
-                                                        this.trigger_load_server_health(cx);
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .child(title)
-                                        })),
-                                )
+                                .child(div().flex().flex_col().gap(px(4.0)).children(
+                                    tabs.into_iter().enumerate().map(|(i, (tab, title))| {
+                                        let is_sel = active_tab == tab;
+                                        div()
+                                            .id(SharedString::from(format!("settings-tab-{i}")))
+                                            .px_3()
+                                            .py(px(8.0))
+                                            .rounded(px(10.0))
+                                            .cursor_pointer()
+                                            .bg(if is_sel {
+                                                AstraTheme::active_channel_bg()
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .when(is_sel, |el| {
+                                                el.shadow(AstraTheme::active_channel_glow())
+                                            })
+                                            .hover(|s| s.bg(AstraTheme::hover_row()))
+                                            .text_xs()
+                                            .font_weight(if is_sel {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if is_sel {
+                                                AstraTheme::text_primary()
+                                            } else {
+                                                AstraTheme::text_secondary()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_settings_tab(tab, cx);
+                                            }))
+                                            .child(title)
+                                    }),
+                                ))
                                 .child(
                                     div()
                                         .id("btn-settings-logout")
@@ -1255,7 +1232,9 @@ pub fn render_settings_modal(
                                             this.trigger_logout(cx);
                                         }))
                                         .child(render_logout_vector_icon(14.0, rgba(0xff8a93e6)))
-                                        .child(div().whitespace_nowrap().child("Выйти из аккаунта")),
+                                        .child(
+                                            div().whitespace_nowrap().child("Выйти из аккаунта"),
+                                        ),
                                 ),
                         )
                         .child(
@@ -1902,7 +1881,11 @@ fn render_voice_tab(
             }
             camera_options.push(("none".to_string(), "Отключить камеру".to_string()));
 
-            let status_text = if ws.voice_ui.camera_devices_error.is_some() {
+            let status_text = if ws.voice_ui.camera_devices_refreshing
+                && ws.voice_ui.camera_devices_loaded
+            {
+                "Обновление списка камер...".to_string()
+            } else if ws.voice_ui.camera_devices_error.is_some() {
                 "Ошибка опроса камер Windows MediaFoundation".to_string()
             } else if !ws.voice_ui.camera_devices_loaded {
                 "Поиск камер Windows MediaFoundation...".to_string()

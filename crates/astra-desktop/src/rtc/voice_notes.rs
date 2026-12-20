@@ -15,6 +15,8 @@ use astra_core::models::{E2eeAttachmentMetaItem, NexusAttachment};
 pub const VOICE_NOTE_EXPORT_RATE: u32 = 24_000;
 pub const VOICE_NOTE_MAX_SECS: u32 = 300;
 pub const VOICE_WAVEFORM_BAR_COUNT: usize = 28;
+pub const VOICE_WAVEFORM_MIN_HEIGHT: f32 = 0.18;
+pub const VOICE_WAVEFORM_PLACEHOLDER_HEIGHT: f32 = 0.24;
 pub const VIDEO_NOTE_MAX_SECS: u32 = 60;
 pub const VIDEO_NOTE_PREVIEW_DIM: u32 = 248;
 const CURSOR_FP_SCALE: f64 = 1024.0;
@@ -160,20 +162,57 @@ pub fn parse_duration_hint_secs(
     None
 }
 
-/// Deterministic FNV-1a bar curve in `0.22..=0.96` matching Electron `MessageBubble.tsx`.
-pub fn deterministic_waveform_bars(seed: &str, count: usize) -> Vec<f32> {
-    let mut hash: u32 = 2_166_136_261;
-    for b in seed.as_bytes() {
-        hash ^= u32::from(*b);
-        hash = hash.wrapping_mul(16_777_619);
+/// Computes normalized RMS amplitude bars (`VOICE_WAVEFORM_MIN_HEIGHT..=1.0`) from decoded PCM samples.
+pub fn compute_rms_waveform_bars(pcm: &MediaAudioPcm, count: usize) -> Vec<f32> {
+    if count == 0 {
+        return Vec::new();
     }
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        hash = hash.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let normalized = ((hash >> 16) & 0xFFFF) as f32 / 65_535.0;
-        out.push(0.22 + normalized * 0.74);
+    let channels = usize::from(pcm.channels.max(1));
+    let total_frames = pcm.samples_f32.len() / channels;
+    if total_frames == 0 {
+        return vec![VOICE_WAVEFORM_MIN_HEIGHT; count];
     }
-    out
+
+    let mut raw_rms = Vec::with_capacity(count);
+    for bar_idx in 0..count {
+        let start_frame = ((bar_idx * total_frames) / count).min(total_frames - 1);
+        let end_frame = (((bar_idx + 1) * total_frames) / count)
+            .max(start_frame + 1)
+            .min(total_frames);
+        let start_idx = start_frame * channels;
+        let end_idx = (end_frame * channels).min(pcm.samples_f32.len());
+        let mut sum_sq = 0.0f64;
+        let mut sample_count = 0usize;
+        for &s in &pcm.samples_f32[start_idx..end_idx] {
+            if s.is_finite() {
+                let v = f64::from(s.clamp(-1.5, 1.5));
+                sum_sq += v * v;
+                sample_count += 1;
+            }
+        }
+        let rms = if sample_count > 0 {
+            (sum_sq / (sample_count as f64)).sqrt() as f32
+        } else {
+            0.0
+        };
+        raw_rms.push(rms);
+    }
+
+    let max_rms = raw_rms.iter().copied().fold(0.0f32, f32::max);
+    const SILENCE_FLOOR: f32 = 0.003;
+    let reference = max_rms.max(0.04);
+    raw_rms
+        .into_iter()
+        .map(|rms| {
+            if !rms.is_finite() || rms <= SILENCE_FLOOR {
+                VOICE_WAVEFORM_MIN_HEIGHT
+            } else {
+                let norm = (rms / reference).clamp(0.0, 1.0);
+                (VOICE_WAVEFORM_MIN_HEIGHT + norm.powf(0.75) * (1.0 - VOICE_WAVEFORM_MIN_HEIGHT))
+                    .clamp(VOICE_WAVEFORM_MIN_HEIGHT, 1.0)
+            }
+        })
+        .collect()
 }
 
 pub fn format_mm_ss(seconds: f32) -> String {
@@ -1241,14 +1280,105 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_waveform_is_stable_and_bounded() {
-        let a = deterministic_waveform_bars("msg-42", VOICE_WAVEFORM_BAR_COUNT);
-        let b = deterministic_waveform_bars("msg-42", VOICE_WAVEFORM_BAR_COUNT);
-        let c = deterministic_waveform_bars("msg-99", VOICE_WAVEFORM_BAR_COUNT);
-        assert_eq!(a, b);
-        assert_ne!(a, c);
-        assert_eq!(a.len(), VOICE_WAVEFORM_BAR_COUNT);
-        assert!(a.iter().all(|&v| (0.20..=0.98).contains(&v)));
+    fn compute_rms_waveform_bars_reflects_signal_envelope_and_handles_edge_cases() {
+        // Empty PCM falls back cleanly to flat minimum bars
+        let empty = MediaAudioPcm {
+            sample_rate: 24_000,
+            channels: 1,
+            samples_f32: Vec::new(),
+            duration_sec: 0.0,
+        };
+        assert_eq!(compute_rms_waveform_bars(&empty, 0), Vec::<f32>::new());
+        let empty_bars = compute_rms_waveform_bars(&empty, VOICE_WAVEFORM_BAR_COUNT);
+        assert_eq!(empty_bars.len(), VOICE_WAVEFORM_BAR_COUNT);
+        assert!(
+            empty_bars
+                .iter()
+                .all(|&v| (v - VOICE_WAVEFORM_MIN_HEIGHT).abs() < 1e-6)
+        );
+
+        // Near-zero silence stays flat at VOICE_WAVEFORM_MIN_HEIGHT
+        let silent = MediaAudioPcm {
+            sample_rate: 24_000,
+            channels: 1,
+            samples_f32: vec![0.0005; 24_000],
+            duration_sec: 1.0,
+        };
+        let silent_bars = compute_rms_waveform_bars(&silent, VOICE_WAVEFORM_BAR_COUNT);
+        assert!(
+            silent_bars
+                .iter()
+                .all(|&v| (v - VOICE_WAVEFORM_MIN_HEIGHT).abs() < 1e-6)
+        );
+
+        // First half silence, second half sine wave -> right bars strictly higher than left bars
+        let total = 24_000usize;
+        let half = total / 2;
+        let mut split_samples = Vec::with_capacity(total);
+        split_samples.extend(std::iter::repeat_n(0.0f32, half));
+        for i in 0..half {
+            split_samples.push(0.6 * ((i as f32) * 440.0 * std::f32::consts::TAU / 24_000.0).sin());
+        }
+        let split_pcm = MediaAudioPcm {
+            sample_rate: 24_000,
+            channels: 1,
+            samples_f32: split_samples,
+            duration_sec: 1.0,
+        };
+        let split_bars = compute_rms_waveform_bars(&split_pcm, VOICE_WAVEFORM_BAR_COUNT);
+        assert_eq!(split_bars.len(), VOICE_WAVEFORM_BAR_COUNT);
+        assert!(
+            split_bars[..VOICE_WAVEFORM_BAR_COUNT / 2]
+                .iter()
+                .all(|&v| (v - VOICE_WAVEFORM_MIN_HEIGHT).abs() < 1e-6)
+        );
+        assert!(
+            split_bars[VOICE_WAVEFORM_BAR_COUNT / 2..]
+                .iter()
+                .all(|&v| v > 0.85 && v <= 1.0)
+        );
+
+        // Stereo multi-channel, short clip (< count), and non-finite sample guard
+        let short_stereo = MediaAudioPcm {
+            sample_rate: 48_000,
+            channels: 2,
+            samples_f32: vec![
+                0.0,
+                0.0,
+                f32::NAN,
+                0.5,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                0.25,
+                -0.25,
+            ],
+            duration_sec: 0.01,
+        };
+        let short_bars = compute_rms_waveform_bars(&short_stereo, VOICE_WAVEFORM_BAR_COUNT);
+        assert_eq!(short_bars.len(), VOICE_WAVEFORM_BAR_COUNT);
+        assert!(
+            short_bars
+                .iter()
+                .all(|&v| v.is_finite() && (VOICE_WAVEFORM_MIN_HEIGHT..=1.0).contains(&v))
+        );
+
+        // Encode -> decode WAV round-trip with quiet first half and loud second half
+        let rate = 24_000u32;
+        let mut dynamic_samples = Vec::with_capacity(rate as usize);
+        for i in 0..rate {
+            let amp = if i < rate / 2 { 0.08 } else { 0.80 };
+            dynamic_samples
+                .push(amp * ((i as f32) * 330.0 * std::f32::consts::TAU / (rate as f32)).sin());
+        }
+        let (wav, _) = encode_mono_f32_to_wav_24k(&dynamic_samples, rate).expect("encode wav");
+        let decoded = decode_wav_to_pcm_f32(&wav).expect("decode wav");
+        let wav_bars = compute_rms_waveform_bars(&decoded, VOICE_WAVEFORM_BAR_COUNT);
+        let left_avg: f32 = wav_bars[..12].iter().sum::<f32>() / 12.0;
+        let right_avg: f32 = wav_bars[16..].iter().sum::<f32>() / 12.0;
+        assert!(
+            right_avg > left_avg + 0.35,
+            "loud second half ({right_avg}) should noticeably exceed quiet first half ({left_avg})"
+        );
     }
 
     #[test]

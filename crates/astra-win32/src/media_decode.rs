@@ -113,11 +113,13 @@ fn infer_origin_and_mime(
         return ("media.wav", "audio/wav");
     }
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
-        if prefer_video
-            || clean_hint.ends_with(".mp4")
+        if &bytes[8..12] == b"qt  "
             || clean_hint.ends_with(".mov")
-            || lower_mime.starts_with("video/")
+            || lower_mime == "video/quicktime"
         {
+            return ("media.mov", "video/quicktime");
+        }
+        if prefer_video || clean_hint.ends_with(".mp4") || lower_mime.starts_with("video/") {
             return ("media.mp4", "video/mp4");
         }
         return ("media.m4a", "audio/mp4");
@@ -635,6 +637,11 @@ mod tests {
         assert_eq!(
             infer_origin_and_mime(ftyp_header, "videonote_3s.mp4", Some("video/mp4"), true),
             ("media.mp4", "video/mp4")
+        );
+        let qt_header = b"\x00\x00\x00\x14ftypqt  \x20\x05\x03\x00";
+        assert_eq!(
+            infer_origin_and_mime(qt_header, "videonote_3s.mov", Some("video/quicktime"), true),
+            ("media.mov", "video/quicktime")
         );
     }
 }

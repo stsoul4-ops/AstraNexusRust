@@ -1339,11 +1339,8 @@ fn render_server_tab(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let AppScreen::Workspace(ref mut w) = this.screen {
                                         w.admin_modal.close();
-                                        let cur = w.snapshot.current_user.clone();
-                                        w.settings_modal
-                                            .open_for(cur.as_ref(), SettingsTab::ServerAudit);
                                     }
-                                    this.trigger_load_server_health(cx);
+                                    this.open_settings_modal(SettingsTab::ServerAudit, cx);
                                 }))
                                 .child("⚙️ В настройки (Сервер и аудит)"),
                         ),

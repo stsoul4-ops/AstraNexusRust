@@ -42,9 +42,10 @@ use crate::platform::{
 };
 use crate::rtc::audio::{CallToneKind, CallTonePlayer};
 use crate::rtc::voice_notes::{
-    VIDEO_NOTE_MAX_SECS, VideoNoteRecorder, VoiceNoteRecorder, decode_audio_attachment_bytes,
-    decode_video_note_attachment_bytes, is_sticker_attachment, is_video_note_attachment,
-    is_voice_note_attachment, list_camera_devices, probe_video_duration_secs,
+    VIDEO_NOTE_MAX_SECS, VOICE_WAVEFORM_BAR_COUNT, VideoNoteRecorder, VoiceNoteRecorder,
+    compute_rms_waveform_bars, decode_audio_attachment_bytes, decode_video_note_attachment_bytes,
+    is_sticker_attachment, is_video_note_attachment, is_voice_note_attachment, list_camera_devices,
+    probe_video_duration_secs,
 };
 use crate::rtc::{
     AudioDeviceDirection, LOCAL_CAMERA_PREVIEW_IDENTITY, ScreenShareTarget, VideoTrackKind,
@@ -112,6 +113,76 @@ use crate::ui::voice::{
     render_active_call_dock, render_dm_call_overlay, render_voice_stage_view,
 };
 use crate::ui::wallpaper::render_wallpaper_layer;
+
+fn resolve_picked_video_note_format(
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<(&'static str, &'static str), String> {
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && &bytes[8..12] == b"qt  " {
+        return Ok(("mov", "video/quicktime"));
+    }
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mov" => Ok(("mov", "video/quicktime")),
+        "mp4" => Ok(("mp4", "video/mp4")),
+        _ => Err("Неподдерживаемый формат видеокружка. Выберите файл .mp4 или .mov.".to_string()),
+    }
+}
+
+fn build_picked_video_note_upload_meta(
+    picked_name: &str,
+    picked_mime: &str,
+    duration_secs: u32,
+    timestamp_ms: i64,
+) -> (String, String) {
+    let dur = duration_secs.clamp(1, VIDEO_NOTE_MAX_SECS);
+    let picked_ext = Path::new(picked_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (ext, mime) = if picked_mime.eq_ignore_ascii_case("video/quicktime") || picked_ext == "mov"
+    {
+        ("mov", "video/quicktime")
+    } else {
+        ("mp4", "video/mp4")
+    };
+    (
+        format!("videonote_{dur}s_{timestamp_ms}.{ext}"),
+        mime.to_string(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SettingsTabRefreshPlan {
+    pub effective_tab: SettingsTab,
+    pub refresh_audio_devices: bool,
+    pub refresh_camera_devices: bool,
+    pub load_security_state: bool,
+    pub load_server_health: bool,
+}
+
+pub(crate) fn settings_tab_refresh_plan(
+    tab: SettingsTab,
+    is_admin: bool,
+) -> SettingsTabRefreshPlan {
+    let effective_tab = if tab == SettingsTab::ServerAudit && !is_admin {
+        SettingsTab::VoiceVideo
+    } else {
+        tab
+    };
+    SettingsTabRefreshPlan {
+        effective_tab,
+        refresh_audio_devices: effective_tab == SettingsTab::VoiceVideo,
+        refresh_camera_devices: effective_tab == SettingsTab::VoiceVideo,
+        load_security_state: effective_tab == SettingsTab::SecurityUpdates,
+        load_server_health: effective_tab == SettingsTab::ServerAudit,
+    }
+}
 
 const TOAST_HOLD_MS: u64 = 3_650;
 const TOAST_FADE_MS: u64 = 350;
@@ -3444,6 +3515,7 @@ impl AstraWorkspaceView {
             DesktopCoreEvent::CameraDevicesLoaded(res) => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.voice_ui.camera_devices_loaded = true;
+                    ws.voice_ui.camera_devices_refreshing = false;
                     match res {
                         Ok(list) => {
                             ws.voice_ui.camera_devices = list;
@@ -3577,16 +3649,16 @@ impl AstraWorkspaceView {
             DesktopCoreEvent::VoiceNoteLoaded {
                 cache_key,
                 audio,
-                autoplay,
+                waveform,
             } => {
                 let mut should_start_tick = false;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
-                    ws.media_notes
-                        .insert_voice_audio(cache_key.clone(), audio.clone());
-                    if autoplay
-                        && ws.media_notes.pending_autoplay_key.as_deref()
-                            == Some(cache_key.as_str())
-                    {
+                    ws.media_notes.insert_voice_audio_with_waveform(
+                        cache_key.clone(),
+                        audio.clone(),
+                        Some(waveform),
+                    );
+                    if ws.media_notes.pending_autoplay_key.as_deref() == Some(cache_key.as_str()) {
                         ws.media_notes.pending_autoplay_key = None;
                         ws.media_notes.active_video_silent = None;
                         let rate = ws.media_notes.rate_for(&cache_key);
@@ -3617,8 +3689,14 @@ impl AstraWorkspaceView {
                     ws.media_notes.voice_loading.remove(&cache_key);
                     if ws.media_notes.pending_autoplay_key.as_deref() == Some(cache_key.as_str()) {
                         ws.media_notes.pending_autoplay_key = None;
+                        ws.media_notes.voice_failed.insert(cache_key, error);
+                    } else {
+                        tracing::debug!(
+                            cache_key = %cache_key,
+                            error = %error,
+                            "voice note waveform background prefetch failed"
+                        );
                     }
-                    ws.media_notes.voice_failed.insert(cache_key, error);
                 }
             }
             DesktopCoreEvent::VideoNoteLoaded {
@@ -3717,7 +3795,12 @@ impl AstraWorkspaceView {
                                     });
                                 }
                                 let dur = dur_opt.unwrap_or(5).clamp(1, 60);
-                                let file_name = format!("videonote_{dur}s_{}.mp4", unix_now_ms());
+                                let (file_name, mime_type) = build_picked_video_note_upload_meta(
+                                    &file.file_name,
+                                    &file.mime_type,
+                                    dur,
+                                    unix_now_ms(),
+                                );
                                 ws.media_notes.video_note_sending = true;
                                 ws.media_notes.video_note_modal_open = false;
                                 ws.stick_to_bottom = true;
@@ -3738,7 +3821,7 @@ impl AstraWorkspaceView {
                                             &channel_id,
                                             String::new(),
                                             file_name,
-                                            "video/mp4".to_string(),
+                                            mime_type,
                                             file.bytes,
                                             reply_to,
                                             video_vo,
@@ -8303,21 +8386,25 @@ impl AstraWorkspaceView {
         }
     }
 
-    /// Automatically loads and decrypts (in RAM!) the most recent `<= 45` image attachments and
-    /// `<= 6` video notes in the active channel.
+    /// Automatically loads and decrypts (in RAM!) the most recent `<= 45` image attachments,
+    /// `<= 6` video notes, and `<= 12` voice notes (for RMS waveform bars) in the active channel.
     fn schedule_image_previews(&mut self, cx: &mut Context<Self>) {
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
         const MAX_SCHEDULED_IMAGES_PER_CHANNEL: usize = 45;
         const MAX_SCHEDULED_VIDEONOTES_PER_CHANNEL: usize = 6;
+        const MAX_SCHEDULED_VOICENOTES_PER_CHANNEL: usize = 12;
         let mut to_fetch = Vec::new();
         let mut video_to_fetch = Vec::new();
+        let mut voice_to_fetch = Vec::new();
         let mut eligible_seen = 0usize;
         let mut video_seen = 0usize;
+        let mut voice_seen = 0usize;
         for msg in ws.snapshot.active_messages().iter().rev() {
             if eligible_seen >= MAX_SCHEDULED_IMAGES_PER_CHANNEL
                 && video_seen >= MAX_SCHEDULED_VIDEONOTES_PER_CHANNEL
+                && voice_seen >= MAX_SCHEDULED_VOICENOTES_PER_CHANNEL
             {
                 break;
             }
@@ -8331,6 +8418,7 @@ impl AstraWorkspaceView {
             for (att, meta) in msg_atts {
                 if eligible_seen >= MAX_SCHEDULED_IMAGES_PER_CHANNEL
                     && video_seen >= MAX_SCHEDULED_VIDEONOTES_PER_CHANNEL
+                    && voice_seen >= MAX_SCHEDULED_VOICENOTES_PER_CHANNEL
                 {
                     break;
                 }
@@ -8352,6 +8440,20 @@ impl AstraWorkspaceView {
                     continue;
                 }
                 if is_voice_note_attachment(&att, meta.as_ref()) {
+                    if voice_seen < MAX_SCHEDULED_VOICENOTES_PER_CHANNEL {
+                        voice_seen += 1;
+                        let cache_key = attachment_cache_key(&msg.id, &att.url);
+                        if !ws.media_notes.voice_waveforms.contains_key(&cache_key)
+                            && !ws.media_notes.voice_loading.contains(&cache_key)
+                            && !ws.media_notes.voice_prefetch_attempted.contains(&cache_key)
+                        {
+                            ws.media_notes
+                                .voice_prefetch_attempted
+                                .insert(cache_key.clone());
+                            ws.media_notes.voice_loading.insert(cache_key.clone());
+                            voice_to_fetch.push((cache_key, att, meta));
+                        }
+                    }
                     continue;
                 }
                 if eligible_seen >= MAX_SCHEDULED_IMAGES_PER_CHANNEL {
@@ -8399,6 +8501,17 @@ impl AstraWorkspaceView {
                 att,
                 meta,
                 false,
+            ));
+        }
+        for (cache_key, att, meta) in voice_to_fetch {
+            cx.global::<TokioBridge>().spawn(spawn_voice_note_load(
+                engine.clone(),
+                disk_cache.clone(),
+                sem.clone(),
+                tx.clone(),
+                cache_key,
+                att,
+                meta,
             ));
         }
     }
@@ -8650,7 +8763,10 @@ impl AstraWorkspaceView {
                         );
                     }
                 }
-            } else if !ws.media_notes.voice_loading.contains(&cache_key) && !att.url.is_empty() {
+            } else if ws.media_notes.voice_loading.contains(&cache_key) {
+                ws.media_notes.voice_failed.remove(&cache_key);
+                ws.media_notes.pending_autoplay_key = Some(cache_key);
+            } else if !att.url.is_empty() {
                 ws.media_notes.voice_failed.remove(&cache_key);
                 ws.media_notes.voice_loading.insert(cache_key.clone());
                 ws.media_notes.pending_autoplay_key = Some(cache_key.clone());
@@ -8659,7 +8775,7 @@ impl AstraWorkspaceView {
                 let sem = ws.preview_semaphore.clone();
                 let tx = cx.global::<TokioBridge>().sender();
                 cx.global::<TokioBridge>().spawn(spawn_voice_note_load(
-                    engine, disk_cache, sem, tx, cache_key, att, meta, true,
+                    engine, disk_cache, sem, tx, cache_key, att, meta,
                 ));
             }
         }
@@ -8811,6 +8927,14 @@ impl AstraWorkspaceView {
     }
 
     pub(crate) fn refresh_camera_devices(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            if ws.voice_ui.camera_devices_refreshing {
+                return;
+            }
+            ws.voice_ui.camera_devices_refreshing = true;
+        } else {
+            return;
+        }
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
             let res = tokio::task::spawn_blocking(list_camera_devices)
@@ -8819,6 +8943,72 @@ impl AstraWorkspaceView {
                 .and_then(|inner| inner);
             let _ = tx.send(DesktopCoreEvent::CameraDevicesLoaded(res)).await;
         });
+        cx.notify();
+    }
+
+    fn apply_settings_tab_refresh_plan(
+        &mut self,
+        plan: SettingsTabRefreshPlan,
+        cx: &mut Context<Self>,
+    ) {
+        if plan.refresh_audio_devices {
+            let voice = self.voice.clone();
+            let tx = cx.global::<TokioBridge>().sender();
+            cx.global::<TokioBridge>().spawn(async move {
+                let snap = voice.list_audio_devices();
+                let _ = tx
+                    .send(DesktopCoreEvent::VoiceAudioDevicesLoaded(snap))
+                    .await;
+            });
+        }
+        if plan.refresh_camera_devices {
+            self.refresh_camera_devices(cx);
+        }
+        if plan.load_security_state {
+            self.trigger_load_security_state(cx);
+        }
+        if plan.load_server_health {
+            self.trigger_load_server_health(cx);
+        }
+    }
+
+    pub(crate) fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        let plan = if let AppScreen::Workspace(ref mut w) = self.screen {
+            let is_admin = w
+                .snapshot
+                .current_user
+                .as_ref()
+                .map(|u| is_staff_role(u.role.as_str()))
+                .unwrap_or(false);
+            let plan = settings_tab_refresh_plan(tab, is_admin);
+            w.settings_modal.active_tab = plan.effective_tab;
+            w.settings_modal.active_input = None;
+            w.settings_modal.active_slider = None;
+            w.settings_modal.capturing_ptt_hotkey = false;
+            w.settings_modal.ptt_capture_initial_capslock = None;
+            plan
+        } else {
+            return;
+        };
+        self.apply_settings_tab_refresh_plan(plan, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_settings_modal(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        let plan = if let AppScreen::Workspace(ref mut w) = self.screen {
+            let cur = w.snapshot.current_user.clone();
+            let is_admin = cur
+                .as_ref()
+                .map(|u| is_staff_role(u.role.as_str()))
+                .unwrap_or(false);
+            let plan = settings_tab_refresh_plan(tab, is_admin);
+            w.settings_modal.open_for(cur.as_ref(), plan.effective_tab);
+            plan
+        } else {
+            return;
+        };
+        self.apply_settings_tab_refresh_plan(plan, cx);
+        cx.notify();
     }
 
     fn start_video_note_camera_preview(&mut self, cx: &mut Context<Self>) {
@@ -9360,11 +9550,12 @@ impl AstraWorkspaceView {
                         .to_string();
                     let res = tokio::task::spawn_blocking(move || {
                         let b = read_file_within_limit(&path, MAX_UPLOAD_BYTES, "видеофайл")?;
-                        let dur = probe_video_duration_secs(&b, &file_name, Some("video/mp4"));
+                        let (_ext, mime) = resolve_picked_video_note_format(&file_name, &b)?;
+                        let dur = probe_video_duration_secs(&b, &file_name, Some(mime));
                         Ok((
                             PickedAttachmentFile {
                                 file_name,
-                                mime_type: "video/mp4".to_string(),
+                                mime_type: mime.to_string(),
                                 bytes: b,
                             },
                             dur,
@@ -14652,23 +14843,7 @@ impl AstraWorkspaceView {
                                     .text_xs()
                                     .text_color(AstraTheme::text_secondary())
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                                            let cur = w.snapshot.current_user.clone();
-                                            w.settings_modal
-                                                .open_for(cur.as_ref(), SettingsTab::VoiceVideo);
-                                        }
-                                        let voice = this.voice.clone();
-                                        let tx = cx.global::<TokioBridge>().sender();
-                                        cx.global::<TokioBridge>().spawn(async move {
-                                            let snap = voice.list_audio_devices();
-                                            let _ = tx
-                                                .send(DesktopCoreEvent::VoiceAudioDevicesLoaded(
-                                                    snap,
-                                                ))
-                                                .await;
-                                        });
-                                        this.refresh_camera_devices(cx);
-                                        cx.notify();
+                                        this.open_settings_modal(SettingsTab::VoiceVideo, cx);
                                     }))
                                     .child("⚙️"),
                             ),
@@ -17992,7 +18167,6 @@ async fn spawn_voice_note_load(
     cache_key: String,
     att: NexusAttachment,
     meta: Option<E2eeAttachmentMetaItem>,
-    autoplay: bool,
 ) {
     let Ok(_permit) = sem.acquire_owned().await else {
         let _ = tx_c
@@ -18007,7 +18181,10 @@ async fn spawn_voice_note_load(
         fetch_attachment_bytes_with_disk_cache(&eng, &disk_cache, &att, meta.as_ref()).await;
     let res = match fetched {
         Ok((bytes, fname, mime)) => tokio::task::spawn_blocking(move || {
-            decode_audio_attachment_bytes(&bytes, &fname, mime.as_deref()).map(Arc::new)
+            let audio = decode_audio_attachment_bytes(&bytes, &fname, mime.as_deref())?;
+            let waveform: Arc<[f32]> =
+                Arc::from(compute_rms_waveform_bars(&audio, VOICE_WAVEFORM_BAR_COUNT));
+            Ok((Arc::new(audio), waveform))
         })
         .await
         .map_err(|e| format!("Ошибка потока декодирования ГС: {e}"))
@@ -18015,12 +18192,12 @@ async fn spawn_voice_note_load(
         Err(err) => Err(err),
     };
     match res {
-        Ok(audio) => {
+        Ok((audio, waveform)) => {
             let _ = tx_c
                 .send(DesktopCoreEvent::VoiceNoteLoaded {
                     cache_key,
                     audio,
-                    autoplay,
+                    waveform,
                 })
                 .await;
         }
@@ -19578,5 +19755,71 @@ mod tests {
                 ToastLevel::Error
             )
         );
+    }
+
+    #[test]
+    fn video_note_format_resolver_preserves_mov_and_rejects_unsupported() {
+        let mp4_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00";
+        let qt_bytes = b"\x00\x00\x00\x14ftypqt  \x20\x05\x03\x00";
+
+        assert_eq!(
+            resolve_picked_video_note_format("clip.mov", &[]),
+            Ok(("mov", "video/quicktime"))
+        );
+        assert_eq!(
+            resolve_picked_video_note_format("clip.MP4", mp4_bytes),
+            Ok(("mp4", "video/mp4"))
+        );
+        // QuickTime container header wins even if filename says .mp4
+        assert_eq!(
+            resolve_picked_video_note_format("mislabeled.mp4", qt_bytes),
+            Ok(("mov", "video/quicktime"))
+        );
+        assert!(resolve_picked_video_note_format("clip.avi", mp4_bytes).is_err());
+        assert!(resolve_picked_video_note_format("clip.mkv", mp4_bytes).is_err());
+
+        assert_eq!(
+            build_picked_video_note_upload_meta("clip.mov", "video/quicktime", 12, 1700000000),
+            (
+                "videonote_12s_1700000000.mov".into(),
+                "video/quicktime".into()
+            )
+        );
+        assert_eq!(
+            build_picked_video_note_upload_meta("clip.mp4", "video/mp4", 999, 1700000001),
+            ("videonote_60s_1700000001.mp4".into(), "video/mp4".into())
+        );
+    }
+
+    #[test]
+    fn settings_tab_refresh_plan_triggers_cameras_whenever_entering_voice_tab() {
+        let voice_plan = settings_tab_refresh_plan(SettingsTab::VoiceVideo, false);
+        assert_eq!(voice_plan.effective_tab, SettingsTab::VoiceVideo);
+        assert!(voice_plan.refresh_camera_devices);
+        assert!(voice_plan.refresh_audio_devices);
+        assert!(!voice_plan.load_security_state);
+        assert!(!voice_plan.load_server_health);
+
+        let profile_plan = settings_tab_refresh_plan(SettingsTab::Profile, false);
+        assert!(!profile_plan.refresh_camera_devices);
+        assert!(!profile_plan.refresh_audio_devices);
+
+        let appearance_plan = settings_tab_refresh_plan(SettingsTab::Appearance, true);
+        assert!(!appearance_plan.refresh_camera_devices);
+
+        let sec_plan = settings_tab_refresh_plan(SettingsTab::SecurityUpdates, false);
+        assert!(sec_plan.load_security_state);
+        assert!(!sec_plan.refresh_camera_devices);
+
+        let admin_srv = settings_tab_refresh_plan(SettingsTab::ServerAudit, true);
+        assert_eq!(admin_srv.effective_tab, SettingsTab::ServerAudit);
+        assert!(admin_srv.load_server_health);
+        assert!(!admin_srv.refresh_camera_devices);
+
+        // Non-admin falling back from ServerAudit -> VoiceVideo must also refresh cameras
+        let non_admin_fallback = settings_tab_refresh_plan(SettingsTab::ServerAudit, false);
+        assert_eq!(non_admin_fallback.effective_tab, SettingsTab::VoiceVideo);
+        assert!(non_admin_fallback.refresh_camera_devices);
+        assert!(non_admin_fallback.refresh_audio_devices);
     }
 }

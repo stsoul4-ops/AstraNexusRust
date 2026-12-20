@@ -11,14 +11,15 @@ use astra_core::models::{E2eeAttachmentMetaItem, NexusAttachment};
 
 use crate::rtc::voice_notes::{
     MediaAudioPcm, MediaNotePlaybackEngine, PlaybackSnapshot, VIDEO_NOTE_MAX_SECS,
-    VOICE_NOTE_MAX_SECS, VOICE_WAVEFORM_BAR_COUNT, VideoNoteRecorder, VoiceNoteRecorder,
-    deterministic_waveform_bars, format_mm_ss, parse_duration_hint_secs,
-    video_note_progress_fraction,
+    VOICE_NOTE_MAX_SECS, VOICE_WAVEFORM_BAR_COUNT, VOICE_WAVEFORM_PLACEHOLDER_HEIGHT,
+    VideoNoteRecorder, VoiceNoteRecorder, compute_rms_waveform_bars, format_mm_ss,
+    parse_duration_hint_secs, video_note_progress_fraction,
 };
 use crate::ui::theme::AstraTheme;
 use crate::ui::workspace::{AppScreen, AstraWorkspaceView};
 
 pub const MAX_CACHED_VOICE_NOTES: usize = 30;
+pub const MAX_CACHED_VOICE_WAVEFORMS: usize = 512;
 pub const MAX_CACHED_VIDEO_NOTES: usize = 12;
 
 pub struct CachedVideoNote {
@@ -77,6 +78,10 @@ pub struct MediaNotesUiState {
     pub pending_autoplay_key: Option<String>,
     pub voice_cache: HashMap<String, Arc<MediaAudioPcm>>,
     pub voice_lru: VecDeque<String>,
+    pub voice_waveforms: HashMap<String, Arc<[f32]>>,
+    pub voice_waveform_lru: VecDeque<String>,
+    pub voice_durations_cache: HashMap<String, f32>,
+    pub voice_prefetch_attempted: HashSet<String>,
     pub voice_loading: HashSet<String>,
     pub voice_failed: HashMap<String, String>,
     pub video_cache: HashMap<String, CachedVideoNote>,
@@ -104,9 +109,37 @@ impl MediaNotesUiState {
         self.playback_rates.get(key).copied().unwrap_or(1.0)
     }
 
+    #[cfg(test)]
     pub fn insert_voice_audio(&mut self, key: String, audio: Arc<MediaAudioPcm>) {
+        self.insert_voice_audio_with_waveform(key, audio, None);
+    }
+
+    pub fn insert_voice_audio_with_waveform(
+        &mut self,
+        key: String,
+        audio: Arc<MediaAudioPcm>,
+        waveform: Option<Arc<[f32]>>,
+    ) {
         self.voice_loading.remove(&key);
         self.voice_failed.remove(&key);
+
+        let bars = waveform.unwrap_or_else(|| {
+            Arc::from(compute_rms_waveform_bars(&audio, VOICE_WAVEFORM_BAR_COUNT))
+        });
+        while self.voice_waveforms.len() >= MAX_CACHED_VOICE_WAVEFORMS {
+            if let Some(oldest_wf) = self.voice_waveform_lru.pop_front() {
+                self.voice_waveforms.remove(&oldest_wf);
+                self.voice_durations_cache.remove(&oldest_wf);
+            } else {
+                break;
+            }
+        }
+        self.voice_waveform_lru.retain(|k| k != &key);
+        self.voice_waveform_lru.push_back(key.clone());
+        self.voice_waveforms.insert(key.clone(), bars);
+        self.voice_durations_cache
+            .insert(key.clone(), audio.duration_sec);
+
         while self.voice_cache.len() >= MAX_CACHED_VOICE_NOTES {
             if let Some(oldest) = self.voice_lru.pop_front() {
                 self.voice_cache.remove(&oldest);
@@ -184,6 +217,10 @@ impl MediaNotesUiState {
         self.pending_autoplay_key = None;
         self.voice_cache.clear();
         self.voice_lru.clear();
+        self.voice_waveforms.clear();
+        self.voice_waveform_lru.clear();
+        self.voice_durations_cache.clear();
+        self.voice_prefetch_attempted.clear();
         self.voice_loading.clear();
         self.voice_failed.clear();
         for (_, note) in self.video_cache.drain() {
@@ -207,11 +244,10 @@ impl MediaNotesUiState {
                 v.rate,
             )
         });
-        let voice_durations = self
-            .voice_cache
-            .iter()
-            .map(|(k, a)| (k.clone(), a.duration_sec))
-            .collect();
+        let mut voice_durations = self.voice_durations_cache.clone();
+        for (k, a) in &self.voice_cache {
+            voice_durations.insert(k.clone(), a.duration_sec);
+        }
 
         let mut video_frames_current = HashMap::new();
         for (key, note) in &self.video_cache {
@@ -267,6 +303,8 @@ impl MediaNotesUiState {
             silent_video,
             rates: self.playback_rates.clone(),
             voice_durations,
+            voice_waveforms: self.voice_waveforms.clone(),
+            voice_pending_autoplay: self.pending_autoplay_key.clone(),
             voice_loading: self.voice_loading.clone(),
             voice_failed: self.voice_failed.clone(),
             video_loading: self.video_loading.clone(),
@@ -318,6 +356,8 @@ pub struct MediaNotesRenderSnapshot {
     pub silent_video: Option<(String, f32, f32, bool, f32)>,
     pub rates: HashMap<String, f32>,
     pub voice_durations: HashMap<String, f32>,
+    pub voice_waveforms: HashMap<String, Arc<[f32]>>,
+    pub voice_pending_autoplay: Option<String>,
     pub voice_loading: HashSet<String>,
     pub voice_failed: HashMap<String, String>,
     pub video_loading: HashSet<String>,
@@ -350,7 +390,8 @@ pub fn render_voice_note_player(
 ) -> gpui::Div {
     let active_pb = snap.playback.as_ref().filter(|p| p.key == cache_key);
     let is_playing = active_pb.is_some_and(|p| p.is_playing);
-    let is_loading = snap.voice_loading.contains(cache_key);
+    let is_loading = snap.voice_loading.contains(cache_key)
+        && snap.voice_pending_autoplay.as_deref() == Some(cache_key);
     let err_opt = snap.voice_failed.get(cache_key).cloned();
     let loaded_dur = snap.voice_durations.get(cache_key).copied();
     let hint_dur = parse_duration_hint_secs(att, meta).map(|s| s as f32);
@@ -377,7 +418,13 @@ pub fn render_voice_note_player(
         "1x"
     };
 
-    let bars = deterministic_waveform_bars(cache_key, VOICE_WAVEFORM_BAR_COUNT);
+    let placeholder = [VOICE_WAVEFORM_PLACEHOLDER_HEIGHT; VOICE_WAVEFORM_BAR_COUNT];
+    let bars: &[f32] = snap
+        .voice_waveforms
+        .get(cache_key)
+        .map(Arc::as_ref)
+        .unwrap_or(&placeholder);
+    let bar_count = bars.len().max(1) as f32;
     let play_id = SharedString::from(format!("vn-play-{msg_idx}-{msg_id}"));
     let rate_id = SharedString::from(format!("vn-rate-{msg_idx}-{msg_id}"));
     let dl_id = SharedString::from(format!("vn-dl-{msg_idx}-{msg_id}"));
@@ -406,8 +453,8 @@ pub fn render_voice_note_player(
         .flex()
         .items_center()
         .gap(px(2.5));
-    for (bar_idx, height_frac) in bars.into_iter().enumerate() {
-        let bar_frac = (bar_idx as f32 + 0.5) / (VOICE_WAVEFORM_BAR_COUNT as f32);
+    for (bar_idx, height_frac) in bars.iter().copied().enumerate() {
+        let bar_frac = (bar_idx as f32 + 0.5) / bar_count;
         let filled = bar_frac <= progress && progress > 0.001;
         let seek_id = SharedString::from(format!("vn-bar-{msg_idx}-{msg_id}-{bar_idx}"));
         let seek_key = cache_key.to_string();
@@ -1540,4 +1587,55 @@ pub fn render_video_note_modal(
         )
         .child(card)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtc::voice_notes::VOICE_WAVEFORM_MIN_HEIGHT;
+
+    #[test]
+    fn voice_waveform_and_duration_survive_pcm_lru_eviction() {
+        let mut state = MediaNotesUiState::default();
+        let mut half_samples = vec![0.0f32; 24_000];
+        for (i, sample) in half_samples[12_000..].iter_mut().enumerate() {
+            *sample = 0.7 * ((i as f32) * 440.0 * std::f32::consts::TAU / 24_000.0).sin();
+        }
+        let target_pcm = Arc::new(MediaAudioPcm {
+            sample_rate: 24_000,
+            channels: 1,
+            samples_f32: half_samples,
+            duration_sec: 1.0,
+        });
+        state.insert_voice_audio("msg-0:url".to_string(), target_pcm);
+
+        // Insert enough extra entries to force LRU eviction of "msg-0:url" from voice_cache
+        for idx in 1..=(MAX_CACHED_VOICE_NOTES + 5) {
+            let pcm = Arc::new(MediaAudioPcm {
+                sample_rate: 24_000,
+                channels: 1,
+                samples_f32: vec![0.25; 2_400],
+                duration_sec: 0.1,
+            });
+            state.insert_voice_audio(format!("msg-{idx}:url"), pcm);
+        }
+
+        assert!(
+            !state.voice_cache.contains_key("msg-0:url"),
+            "full PCM buffer should be evicted past MAX_CACHED_VOICE_NOTES"
+        );
+        let snap = state.snapshot();
+        let wf = snap
+            .voice_waveforms
+            .get("msg-0:url")
+            .expect("waveform must survive PCM eviction");
+        assert_eq!(wf.len(), VOICE_WAVEFORM_BAR_COUNT);
+        assert!(
+            wf[..VOICE_WAVEFORM_BAR_COUNT / 2]
+                .iter()
+                .all(|&v| (v - VOICE_WAVEFORM_MIN_HEIGHT).abs() < 1e-6)
+        );
+        assert!(wf[VOICE_WAVEFORM_BAR_COUNT / 2..].iter().all(|&v| v > 0.85));
+        assert_eq!(snap.voice_durations.get("msg-0:url").copied(), Some(1.0));
+    }
 }

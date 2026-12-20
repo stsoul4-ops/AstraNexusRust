@@ -579,12 +579,9 @@ pub fn render_profile_modal(
                                 .text_color(AstraTheme::text_primary())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let AppScreen::Workspace(ref mut w) = this.screen {
-                                        let cur_u = w.snapshot.current_user.clone();
                                         w.profile_modal = None;
-                                        w.settings_modal
-                                            .open_for(cur_u.as_ref(), SettingsTab::Profile);
-                                        cx.notify();
                                     }
+                                    this.open_settings_modal(SettingsTab::Profile, cx);
                                 }))
                                 .child("✏️ Редактировать свой профиль")
                                 .into_any_element()

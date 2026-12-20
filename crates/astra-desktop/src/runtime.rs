@@ -166,7 +166,7 @@ pub enum DesktopCoreEvent {
     VoiceNoteLoaded {
         cache_key: String,
         audio: Arc<MediaAudioPcm>,
-        autoplay: bool,
+        waveform: Arc<[f32]>,
     },
     VoiceNoteFailed {
         cache_key: String,
