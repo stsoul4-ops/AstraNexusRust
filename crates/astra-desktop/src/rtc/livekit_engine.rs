@@ -2502,7 +2502,19 @@ impl VoiceEngine for LiveKitVoiceEngine {
         };
         stop_session_screen_share_parts(sess, true).await;
 
+        #[cfg(target_os = "windows")]
+        let tgt = match validate_windows_screen_share_target(target.as_ref()) {
+            Ok(t) => t.clone(),
+            Err(err) => {
+                drop(guard);
+                set_state_screen_share_on(&self.state, &self.events_tx, false);
+                return Err(err);
+            }
+        };
+
         let Some(room) = sess.room.as_ref() else {
+            drop(guard);
+            set_state_screen_share_on(&self.state, &self.events_tx, false);
             return Err("LiveKit room not active".into());
         };
         let video_source = NativeVideoSource::new(
@@ -2531,7 +2543,9 @@ impl VoiceEngine for LiveKitVoiceEngine {
                 sess.screen_track_sid = Some(pub_track.sid());
             }
             Err(err) => {
-                return Err(format!("ScreenShare publish failed: {err}"));
+                drop(guard);
+                set_state_screen_share_on(&self.state, &self.events_tx, false);
+                return Err(format!("Не удалось опубликовать видеопоток экрана: {err}"));
             }
         }
 
@@ -2542,26 +2556,24 @@ impl VoiceEngine for LiveKitVoiceEngine {
         // and optionally pair WASAPI Process Loopback (either target process tree for a window or
         // exclude Astra PID for full-monitor system audio with zero voice echo).
         #[cfg(target_os = "windows")]
-        if let Some(ref tgt) = target {
-            if tgt.handle_raw != 0 {
-                match spawn_windows_wgc_pump(
-                    tgt.is_monitor,
-                    tgt.handle_raw,
-                    video_source,
-                    self.session.clone(),
-                    self.state.clone(),
-                    self.events_tx.clone(),
-                    cap_stop.clone(),
-                ) {
-                    Ok(wgc_guard) => {
-                        sess.screen_wgc_guard = Some(wgc_guard);
-                    }
-                    Err(err) => {
-                        stop_session_screen_share_parts(sess, true).await;
-                        drop(guard);
-                        set_state_screen_share_on(&self.state, &self.events_tx, false);
-                        return Err(format!("Не удалось начать захват экрана: {err}"));
-                    }
+        {
+            match spawn_windows_wgc_pump(
+                tgt.is_monitor,
+                tgt.handle_raw,
+                video_source,
+                self.session.clone(),
+                self.state.clone(),
+                self.events_tx.clone(),
+                cap_stop.clone(),
+            ) {
+                Ok(wgc_guard) => {
+                    sess.screen_wgc_guard = Some(wgc_guard);
+                }
+                Err(err) => {
+                    stop_session_screen_share_parts(sess, true).await;
+                    drop(guard);
+                    set_state_screen_share_on(&self.state, &self.events_tx, false);
+                    return Err(format!("Не удалось начать захват экрана (WGC): {err}"));
                 }
             }
 
@@ -2601,43 +2613,57 @@ impl VoiceEngine for LiveKitVoiceEngine {
                     red: true,
                     ..Default::default()
                 };
-                if let Some(room) = sess.room.as_ref() {
-                    match room
-                        .local_participant()
-                        .publish_track(LocalTrack::Audio(screen_audio_track), audio_opts)
-                        .await
-                    {
-                        Ok(pub_audio) => {
-                            let audio_sid = pub_audio.sid();
-                            sess.screen_audio_track_sid = Some(audio_sid.clone());
-                            match spawn_windows_wasapi_loopback_pump(
-                                pid,
-                                exclude_pid,
-                                screen_audio_src,
-                                cap_stop,
-                            ) {
-                                Ok(aud_guard) => {
-                                    sess.screen_audio_guard = Some(aud_guard);
-                                }
-                                Err(err) => {
-                                    if let (Some(sid), Some(room)) =
-                                        (sess.screen_audio_track_sid.take(), sess.room.as_ref())
-                                    {
-                                        let _ =
-                                            room.local_participant().unpublish_track(&sid).await;
-                                    }
-                                    tracing::warn!(
-                                        pid,
-                                        exclude_pid,
-                                        %err,
-                                        "WASAPI Process Loopback start failed"
-                                    );
-                                }
+                let publish_audio_res = if let Some(room) = sess.room.as_ref() {
+                    Some(
+                        room.local_participant()
+                            .publish_track(LocalTrack::Audio(screen_audio_track), audio_opts)
+                            .await,
+                    )
+                } else {
+                    None
+                };
+                match publish_audio_res {
+                    Some(Ok(pub_audio)) => {
+                        sess.screen_audio_track_sid = Some(pub_audio.sid());
+                        match spawn_windows_wasapi_loopback_pump(
+                            pid,
+                            exclude_pid,
+                            screen_audio_src,
+                            cap_stop,
+                        ) {
+                            Ok(aud_guard) => {
+                                sess.screen_audio_guard = Some(aud_guard);
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    pid,
+                                    exclude_pid,
+                                    %err,
+                                    "WASAPI Process Loopback start failed; rolling back screen share"
+                                );
+                                stop_session_screen_share_parts(sess, true).await;
+                                drop(guard);
+                                set_state_screen_share_on(&self.state, &self.events_tx, false);
+                                return Err(format!(
+                                    "Не удалось запустить захват звука (WASAPI loopback): {err}"
+                                ));
                             }
                         }
-                        Err(err) => {
-                            tracing::warn!(%err, "ScreenshareAudio publish failed");
-                        }
+                    }
+                    Some(Err(err)) => {
+                        tracing::warn!(%err, "ScreenshareAudio publish failed; rolling back screen share");
+                        stop_session_screen_share_parts(sess, true).await;
+                        drop(guard);
+                        set_state_screen_share_on(&self.state, &self.events_tx, false);
+                        return Err(format!(
+                            "Не удалось опубликовать звук демонстрации экрана: {err}"
+                        ));
+                    }
+                    None => {
+                        stop_session_screen_share_parts(sess, true).await;
+                        drop(guard);
+                        set_state_screen_share_on(&self.state, &self.events_tx, false);
+                        return Err("LiveKit room not active".into());
                     }
                 }
             }
@@ -2651,6 +2677,35 @@ impl VoiceEngine for LiveKitVoiceEngine {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn validate_windows_screen_share_target(
+    target: Option<&ScreenShareTarget>,
+) -> Result<&ScreenShareTarget, String> {
+    let Some(tgt) = target else {
+        return Err("Не выбран источник для захвата экрана (окно или монитор)".into());
+    };
+    if tgt.handle_raw == 0 {
+        return Err("Выбран недоступный источник для захвата экрана".into());
+    }
+    Ok(tgt)
+}
+
+async fn unpublish_sids<T, F, Fut>(
+    video_sid: &mut Option<T>,
+    audio_sid: &mut Option<T>,
+    mut unpublish: F,
+) where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    if let Some(sid) = video_sid.take() {
+        unpublish(sid).await;
+    }
+    if let Some(sid) = audio_sid.take() {
+        unpublish(sid).await;
+    }
+}
+
 async fn stop_session_screen_share_parts(sess: &mut ActiveSession, unpublish: bool) {
     if let Some(flag) = sess.screen_capture_stop.take() {
         flag.store(true, Ordering::SeqCst);
@@ -2660,13 +2715,15 @@ async fn stop_session_screen_share_parts(sess: &mut ActiveSession, unpublish: bo
     if wgc_guard.is_some() || audio_guard.is_some() {
         let _ = tokio::task::spawn_blocking(move || drop((wgc_guard, audio_guard))).await;
     }
-    if unpublish {
-        if let (Some(sid), Some(room)) = (sess.screen_track_sid.take(), sess.room.as_ref()) {
-            let _ = room.local_participant().unpublish_track(&sid).await;
-        }
-        if let (Some(sid), Some(room)) = (sess.screen_audio_track_sid.take(), sess.room.as_ref()) {
-            let _ = room.local_participant().unpublish_track(&sid).await;
-        }
+    if unpublish && let Some(room) = sess.room.as_ref() {
+        unpublish_sids(
+            &mut sess.screen_track_sid,
+            &mut sess.screen_audio_track_sid,
+            |sid| async move {
+                let _ = room.local_participant().unpublish_track(&sid).await;
+            },
+        )
+        .await;
     } else {
         sess.screen_track_sid = None;
         sess.screen_audio_track_sid = None;
@@ -4470,6 +4527,137 @@ mod tests {
                 "missing default input device must also emit MicrophoneStatusChanged"
             );
         }
+
+        engine.leave_room().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn screen_share_failure_rolls_back_tracks_stops_capture_and_resets_flag() {
+        assert!(validate_windows_screen_share_target(None).is_err());
+        assert!(
+            validate_windows_screen_share_target(Some(&ScreenShareTarget {
+                is_monitor: false,
+                handle_raw: 0,
+                process_id: 123,
+                capture_process_audio: true,
+            }))
+            .is_err()
+        );
+        assert!(
+            validate_windows_screen_share_target(Some(&ScreenShareTarget {
+                is_monitor: true,
+                handle_raw: 0x1234,
+                process_id: 0,
+                capture_process_audio: false,
+            }))
+            .is_ok()
+        );
+
+        let mut vid_sid = Some("TR_VS_1".to_string());
+        let mut aud_sid = Some("TR_AS_1".to_string());
+        let unpublished = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let unpub_c = unpublished.clone();
+        unpublish_sids(&mut vid_sid, &mut aud_sid, |sid| {
+            let unpub = unpub_c.clone();
+            async move {
+                unpub.lock().push(sid);
+            }
+        })
+        .await;
+        assert_eq!(vid_sid, None);
+        assert_eq!(aud_sid, None);
+        assert_eq!(
+            *unpublished.lock(),
+            vec!["TR_VS_1".to_string(), "TR_AS_1".to_string()]
+        );
+
+        let engine = Arc::new(LiveKitVoiceEngine::new());
+        let mut rx = engine.subscribe_events();
+        let (_ev_tx, ev_rx) = mpsc::unbounded_channel::<RoomEvent>();
+        let stop_signal = Arc::new(AtomicBool::new(false));
+        engine
+            .activate_session_and_spawn_events(
+                None,
+                None,
+                None,
+                ev_rx,
+                "screen-rollback-test".into(),
+                10,
+                None,
+                None,
+                None,
+                None,
+                stop_signal,
+                SessionActivationMeta::default(),
+            )
+            .await
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        let active_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = engine.session.lock().await;
+            let sess = guard.as_mut().unwrap();
+            sess.screen_track_sid = Some("TR_VS_2".to_string().try_into().unwrap());
+            sess.screen_audio_track_sid = Some("TR_AS_2".to_string().try_into().unwrap());
+            sess.screen_capture_stop = Some(active_flag.clone());
+        }
+        set_state_screen_share_on(&engine.state, &engine.events_tx, true);
+        while rx.try_recv().is_ok() {}
+
+        // Invalid/missing target must roll back active capture/flag before publishing or error out.
+        let err = engine
+            .set_screen_share_enabled(true, None)
+            .await
+            .expect_err("missing target must fail");
+        assert!(!err.is_empty());
+        assert!(active_flag.load(Ordering::SeqCst));
+        {
+            let guard = engine.session.lock().await;
+            let sess = guard.as_ref().unwrap();
+            assert!(sess.screen_track_sid.is_none());
+            assert!(sess.screen_audio_track_sid.is_none());
+        }
+        assert!(matches!(
+            engine.state(),
+            VoiceConnectionState::Connected {
+                screen_share_on: false,
+                ..
+            }
+        ));
+        let mut saw_false_state = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let VoiceEngineEvent::StateChanged(VoiceConnectionState::Connected {
+                screen_share_on: false,
+                ..
+            }) = ev
+            {
+                saw_false_state = true;
+            }
+        }
+        assert!(saw_false_state);
+
+        // Passing a valid handle without an active room must also keep screen_share_on = false.
+        let no_room_err = engine
+            .set_screen_share_enabled(
+                true,
+                Some(ScreenShareTarget {
+                    is_monitor: true,
+                    handle_raw: 0x100,
+                    process_id: 0,
+                    capture_process_audio: true,
+                }),
+            )
+            .await
+            .expect_err("no room must fail");
+        assert!(no_room_err.contains("room"));
+        assert!(matches!(
+            engine.state(),
+            VoiceConnectionState::Connected {
+                screen_share_on: false,
+                ..
+            }
+        ));
 
         engine.leave_room().await.unwrap();
     }

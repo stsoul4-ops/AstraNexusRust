@@ -5306,6 +5306,9 @@ impl AstraWorkspaceView {
                     let _ = tx.send(DesktopCoreEvent::StatusNotice(label)).await;
                 }
                 Err(err) => {
+                    engine
+                        .emit_voice_video_state("screen", camera_on, false)
+                        .await;
                     let _ = tx
                         .send(DesktopCoreEvent::StatusNotice(format!(
                             "Ошибка демонстрации экрана: {err}"
@@ -18124,11 +18127,70 @@ pub(crate) fn normalize_media_preview_target(
     (clean_path, use_preview)
 }
 
+pub(crate) const DIRECT_IMAGE_PREVIEW_MAX_BYTES: usize = 25 * 1024 * 1024;
+pub(crate) const DIRECT_PICKER_MEDIA_MAX_BYTES: usize = 12 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedBodyError {
+    TooLarge { observed: u64, limit: usize },
+    Transport(String),
+}
+
+enum DirectImageFetchResult {
+    Ok {
+        bytes: Vec<u8>,
+        ttfb_ms: u64,
+        download_ms: u64,
+    },
+    TooLarge {
+        observed: u64,
+        limit: usize,
+    },
+    Fallback,
+}
+
+pub(crate) async fn read_reqwest_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedBodyError> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        return Err(BoundedBodyError::TooLarge {
+            observed: cl,
+            limit: max_bytes,
+        });
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|cl| usize::try_from(cl).ok())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(256 * 1024);
+    let mut out = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| BoundedBodyError::Transport(e.to_string()))?
+    {
+        let next_len = out.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Err(BoundedBodyError::TooLarge {
+                observed: next_len as u64,
+                limit: max_bytes,
+            });
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 async fn try_pooled_direct_upload_get(
     eng: &AstraSessionEngine,
     rel_path: &str,
     use_preview: bool,
-) -> Option<(Vec<u8>, u64, u64)> {
+    max_bytes: usize,
+) -> DirectImageFetchResult {
     let origin = eng.http().active_origin();
     let base = origin.trim_end_matches('/');
     let req_url = if use_preview {
@@ -18145,24 +18207,47 @@ async fn try_pooled_direct_upload_get(
         req = req.bearer_auth(tok);
     }
     let t_req = Instant::now();
-    let resp = req.send().await.ok()?;
+    let Ok(resp) = req.send().await else {
+        return DirectImageFetchResult::Fallback;
+    };
     let ttfb_ms = t_req.elapsed().as_millis() as u64;
     if !resp.status().is_success() {
-        return None;
+        return DirectImageFetchResult::Fallback;
     }
     let t_body = Instant::now();
-    let bytes = resp.bytes().await.ok()?;
-    let download_ms = t_body.elapsed().as_millis() as u64;
-    if bytes.is_empty() || detect_image_format_from_bytes(&bytes).is_none() {
-        return None;
+    match read_reqwest_body_bounded(resp, max_bytes).await {
+        Ok(bytes) => {
+            let download_ms = t_body.elapsed().as_millis() as u64;
+            if bytes.is_empty() || detect_image_format_from_bytes(&bytes).is_none() {
+                DirectImageFetchResult::Fallback
+            } else {
+                DirectImageFetchResult::Ok {
+                    bytes,
+                    ttfb_ms,
+                    download_ms,
+                }
+            }
+        }
+        Err(BoundedBodyError::TooLarge { observed, limit }) => {
+            tracing::warn!(
+                target: "astra_desktop::gif_perf",
+                url_path = %rel_path,
+                preview = use_preview,
+                observed_bytes = observed,
+                limit_bytes = limit,
+                "direct keepalive image exceeded size limit"
+            );
+            DirectImageFetchResult::TooLarge { observed, limit }
+        }
+        Err(BoundedBodyError::Transport(_)) => DirectImageFetchResult::Fallback,
     }
-    Some((bytes.to_vec(), ttfb_ms, download_ms))
 }
 
 async fn fetch_public_media_bytes_cached(
     eng: &AstraSessionEngine,
     disk_cache: &Arc<DiskMediaCache>,
     raw_url: &str,
+    max_bytes: usize,
 ) -> Option<Vec<u8>> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
@@ -18195,18 +18280,23 @@ async fn fetch_public_media_bytes_cached(
             if let Ok(Some(cached)) =
                 tokio::task::spawn_blocking(move || dc.get(&rp, want_preview)).await
                 && !cached.is_empty()
+                && cached.len() <= max_bytes
                 && detect_image_format_from_bytes(&cached).is_some()
             {
                 return Some(cached);
             }
         }
         let mut bytes_opt: Option<Vec<u8>> = None;
-        if rel_path.starts_with("/uploads/")
-            && !eng.http().is_route_16k_capped()
-            && let Some((bytes, _, _)) =
-                try_pooled_direct_upload_get(eng, &rel_path, want_preview).await
-        {
-            bytes_opt = Some(bytes);
+        if rel_path.starts_with("/uploads/") && !eng.http().is_route_16k_capped() {
+            match try_pooled_direct_upload_get(eng, &rel_path, want_preview, max_bytes).await {
+                DirectImageFetchResult::Ok { bytes, .. } => {
+                    bytes_opt = Some(bytes);
+                }
+                DirectImageFetchResult::TooLarge { .. } => {
+                    return None;
+                }
+                DirectImageFetchResult::Fallback => {}
+            }
         }
         if bytes_opt.is_none()
             && let Ok(Ok(media)) = tokio::time::timeout(
@@ -18215,6 +18305,7 @@ async fn fetch_public_media_bytes_cached(
             )
             .await
             && !media.bytes.is_empty()
+            && media.bytes.len() <= max_bytes
             && detect_image_format_from_bytes(&media.bytes).is_some()
         {
             bytes_opt = Some(media.bytes);
@@ -18236,6 +18327,7 @@ async fn fetch_public_media_bytes_cached(
         let key = trimmed.to_string();
         if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || dc.get(&key, false)).await
             && !cached.is_empty()
+            && cached.len() <= max_bytes
             && detect_image_format_from_bytes(&cached).is_some()
         {
             return Some(cached);
@@ -18252,7 +18344,20 @@ async fn fetch_public_media_bytes_cached(
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = resp.bytes().await.ok()?.to_vec();
+    let bytes = match read_reqwest_body_bounded(resp, max_bytes).await {
+        Ok(b) => b,
+        Err(BoundedBodyError::TooLarge { observed, limit }) => {
+            tracing::warn!(
+                target: "astra_desktop::gif_perf",
+                url = %trimmed,
+                observed_bytes = observed,
+                limit_bytes = limit,
+                "external direct image exceeded size limit"
+            );
+            return None;
+        }
+        Err(BoundedBodyError::Transport(_)) => return None,
+    };
     if bytes.is_empty() || detect_image_format_from_bytes(&bytes).is_none() {
         return None;
     }
@@ -18281,7 +18386,10 @@ async fn spawn_picker_preview_fetch(
             .await;
         return;
     };
-    let Some(bytes) = fetch_public_media_bytes_cached(&eng, &disk_cache, &raw_url).await else {
+    let Some(bytes) =
+        fetch_public_media_bytes_cached(&eng, &disk_cache, &raw_url, DIRECT_PICKER_MEDIA_MAX_BYTES)
+            .await
+    else {
         let _ = tx_c
             .send(DesktopCoreEvent::PickerPreviewFailed { cache_key })
             .await;
@@ -18377,6 +18485,7 @@ async fn spawn_image_preview_fetch(
         || std::env::var_os("http_proxy").is_some();
 
     let mut downloaded_bytes: Option<Vec<u8>> = None;
+    let mut too_large_error: Option<String> = None;
     let mut mode: &'static str = "unknown";
     let mut actual_preview_used = use_preview;
     let mut ttfb_ms: u64 = 0;
@@ -18384,8 +18493,13 @@ async fn spawn_image_preview_fetch(
 
     if is_external_http {
         if allow_disk_cache
-            && let Some(bytes) =
-                fetch_public_media_bytes_cached(&eng, &disk_cache, &raw_target_url).await
+            && let Some(bytes) = fetch_public_media_bytes_cached(
+                &eng,
+                &disk_cache,
+                &raw_target_url,
+                DIRECT_IMAGE_PREVIEW_MAX_BYTES,
+            )
+            .await
         {
             mode = "external_cached";
             actual_preview_used = false;
@@ -18399,6 +18513,7 @@ async fn spawn_image_preview_fetch(
             if let Ok(Some(cached)) =
                 tokio::task::spawn_blocking(move || dc.get(&rp, use_preview)).await
                 && !cached.is_empty()
+                && cached.len() <= DIRECT_IMAGE_PREVIEW_MAX_BYTES
                 && detect_image_format_from_bytes(&cached).is_some()
             {
                 mode = "disk_cache";
@@ -18412,21 +18527,46 @@ async fn spawn_image_preview_fetch(
             && !rel_path.is_empty()
             && rel_path.starts_with("/uploads/")
             && !capped
-            && let Some((bytes, t_ttfb, t_dl)) =
-                try_pooled_direct_upload_get(&eng, &rel_path, use_preview).await
         {
-            ttfb_ms = t_ttfb;
-            download_ms = t_dl;
-            mode = if use_preview {
-                "direct_keepalive_preview"
-            } else {
-                "direct_keepalive_full"
-            };
-            downloaded_bytes = Some(bytes);
+            match try_pooled_direct_upload_get(
+                &eng,
+                &rel_path,
+                use_preview,
+                DIRECT_IMAGE_PREVIEW_MAX_BYTES,
+            )
+            .await
+            {
+                DirectImageFetchResult::Ok {
+                    bytes,
+                    ttfb_ms: t_ttfb,
+                    download_ms: t_dl,
+                } => {
+                    ttfb_ms = t_ttfb;
+                    download_ms = t_dl;
+                    mode = if use_preview {
+                        "direct_keepalive_preview"
+                    } else {
+                        "direct_keepalive_full"
+                    };
+                    downloaded_bytes = Some(bytes);
+                }
+                DirectImageFetchResult::TooLarge { observed, limit } => {
+                    too_large_error = Some(format!(
+                        "Изображение слишком большое для предпросмотра ({} > {})",
+                        format_bytes(observed),
+                        format_bytes(limit as u64)
+                    ));
+                }
+                DirectImageFetchResult::Fallback => {}
+            }
         }
 
         // 2. Chunked preview fallback (handles anti-TSPU routes or failed direct request)
-        if downloaded_bytes.is_none() && !is_e2ee && !rel_path.is_empty() {
+        if downloaded_bytes.is_none()
+            && too_large_error.is_none()
+            && !is_e2ee
+            && !rel_path.is_empty()
+        {
             let t_chunk = Instant::now();
             if let Ok(Ok(media)) = tokio::time::timeout(
                 Duration::from_secs(15),
@@ -18447,7 +18587,7 @@ async fn spawn_image_preview_fetch(
         }
 
         // 3. Full attachment / E2EE decryption fallback
-        if downloaded_bytes.is_none() {
+        if downloaded_bytes.is_none() && too_large_error.is_none() {
             let t_full = Instant::now();
             if let Ok(Ok(dec)) = tokio::time::timeout(
                 Duration::from_secs(25),
@@ -18486,7 +18626,9 @@ async fn spawn_image_preview_fetch(
         let _ = tx_c
             .send(DesktopCoreEvent::ImagePreviewFailed {
                 cache_key,
-                error: "Не удалось скачать вложение (ошибка сети или таймаут)".into(),
+                error: too_large_error.unwrap_or_else(|| {
+                    "Не удалось скачать вложение (ошибка сети или таймаут)".into()
+                }),
             })
             .await;
         return;
@@ -18528,8 +18670,13 @@ async fn spawn_image_preview_fetch(
             && allow_disk_cache
             && !is_external_http
             && decode_res.is_err()))
-        && let Some(full_bytes) =
-            fetch_public_media_bytes_cached(&eng, &disk_cache, &full_rel_path).await
+        && let Some(full_bytes) = fetch_public_media_bytes_cached(
+            &eng,
+            &disk_cache,
+            &full_rel_path,
+            DIRECT_IMAGE_PREVIEW_MAX_BYTES,
+        )
+        .await
     {
         let full_len = full_bytes.len();
         if let Ok(Ok(full_render)) = tokio::task::spawn_blocking(move || {
@@ -20493,5 +20640,105 @@ mod tests {
         );
         assert_eq!(feedback_reply_owner_id("fb_42", 2, ""), "fb_42-r2");
         assert_eq!(feedback_reply_owner_id("fb_42", 2, "rep_9"), "rep_9");
+    }
+
+    #[tokio::test]
+    async fn read_reqwest_body_bounded_enforces_content_length_and_chunked_streaming_limits() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break pos;
+                                }
+                            }
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]);
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    match path {
+                        "/ok" => {
+                            let body = vec![0x42u8; 512];
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&body).await;
+                        }
+                        "/big-cl" => {
+                            let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            // Intentionally stop before sending 4096 bytes: Content-Length check
+                            // must reject immediately without waiting for the body.
+                        }
+                        "/big-chunked" => {
+                            let hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let chunk1 = vec![b'a'; 700];
+                            let chunk2 = vec![b'b'; 700];
+                            let _ = sock
+                                .write_all(format!("{:x}\r\n", chunk1.len()).as_bytes())
+                                .await;
+                            let _ = sock.write_all(&chunk1).await;
+                            let _ = sock.write_all(b"\r\n").await;
+                            let _ = sock
+                                .write_all(format!("{:x}\r\n", chunk2.len()).as_bytes())
+                                .await;
+                            let _ = sock.write_all(&chunk2).await;
+                            let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                        }
+                        _ => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        let ok_resp = client.get(format!("{base}/ok")).send().await.unwrap();
+        let ok_bytes = read_reqwest_body_bounded(ok_resp, 1024).await.unwrap();
+        assert_eq!(ok_bytes.len(), 512);
+
+        let cl_resp = client.get(format!("{base}/big-cl")).send().await.unwrap();
+        assert_eq!(
+            read_reqwest_body_bounded(cl_resp, 1024).await,
+            Err(BoundedBodyError::TooLarge {
+                observed: 4096,
+                limit: 1024,
+            })
+        );
+
+        let chunked_resp = client
+            .get(format!("{base}/big-chunked"))
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_reqwest_body_bounded(chunked_resp, 1024).await,
+            Err(BoundedBodyError::TooLarge { limit: 1024, .. })
+        ));
+
+        server.abort();
     }
 }
