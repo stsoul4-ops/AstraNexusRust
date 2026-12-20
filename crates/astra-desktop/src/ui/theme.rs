@@ -691,6 +691,139 @@ impl AstraTheme {
             light_count: 0,
         }
     }
+
+    /// Floating call card Liquid Glass optics (centered outgoing / incoming / participant / voice cards).
+    pub fn call_card_glass_params(accent_hex: u32) -> gpui::LiquidGlassParams {
+        let prefs = appearance_lock().read();
+        call_zone_glass_params(&prefs, accent_hex, false)
+    }
+
+    /// Floating compact call control dock Liquid Glass optics (active call bar & minimized banner).
+    pub fn call_dock_glass_params(accent_hex: u32) -> gpui::LiquidGlassParams {
+        let prefs = appearance_lock().read();
+        call_zone_glass_params(&prefs, accent_hex, true)
+    }
+}
+
+fn call_zone_glass_params(
+    prefs: &AppearancePrefs,
+    accent_hex: u32,
+    is_dock: bool,
+) -> gpui::LiquidGlassParams {
+    let is_matte = prefs.matte_mode || prefs.glass_preset == GlassPresetId::VelvetMatte;
+    let clarity_t = f32::from(prefs.clarity_pct.min(100)) / 100.0;
+    let blur_t = if is_matte {
+        0.0
+    } else {
+        f32::from(prefs.blur_pct.min(100)) / 100.0
+    };
+
+    let base_dark = if prefs.amoled_black {
+        if is_matte { 0x07060c } else { 0x05040a }
+    } else if is_matte {
+        0x151123
+    } else {
+        match prefs.glass_preset {
+            GlassPresetId::ArcticIce => 0x0f172a,
+            GlassPresetId::CrystalClear => 0x0c091a,
+            _ => 0x110d22,
+        }
+    };
+    let tint_mix = if is_dock { 0.08 } else { 0.10 };
+    let tint_hex = lerp_u32(base_dark, accent_hex, tint_mix);
+
+    let tint_alpha = if is_matte {
+        (0.96 + (1.0 - clarity_t) * 0.025).clamp(0.955, 0.99)
+    } else {
+        let (opaque_a, clear_a, min_a, max_a): (f32, f32, f32, f32) = if is_dock {
+            (0.85, 0.18, 0.16, 0.90)
+        } else {
+            (0.86, 0.24, 0.22, 0.92)
+        };
+        let preset_offset = match prefs.glass_preset {
+            GlassPresetId::CrystalClear => -0.04,
+            GlassPresetId::ArcticIce => 0.03,
+            _ => 0.0,
+        };
+        let linear = opaque_a + (clear_a - opaque_a) * clarity_t + preset_offset;
+        if prefs.amoled_black {
+            (linear + 0.06).clamp(min_a + 0.03, (max_a + 0.03).min(0.94))
+        } else {
+            linear.clamp(min_a, max_a)
+        }
+    };
+
+    let clarity = if is_dock {
+        (0.10 + clarity_t * 0.76).clamp(0.10, 0.86)
+    } else {
+        (0.12 + clarity_t * 0.78).clamp(0.12, 0.90)
+    };
+
+    let base_rim = if is_matte {
+        0xcbd5e1
+    } else {
+        match prefs.glass_preset {
+            GlassPresetId::ArcticIce => 0xcffafe,
+            GlassPresetId::CrystalClear => 0xf8fafc,
+            _ => prefs.accent.light_u32(),
+        }
+    };
+    let rim_hex = lerp_u32(base_rim, accent_hex, if is_matte { 0.18 } else { 0.28 });
+    let rim_alpha = if is_matte {
+        if is_dock { 0.20 } else { 0.24 }
+    } else {
+        match prefs.glass_preset {
+            GlassPresetId::CrystalClear => 0.50,
+            GlassPresetId::ArcticIce => 0.44,
+            _ => 0.42,
+        }
+    };
+
+    let (blur_strength, refraction, dispersion, rim_strength) = if is_matte {
+        (0.0, 0.0, 0.0, if is_dock { 0.34 } else { 0.38 })
+    } else {
+        let rim_s = match prefs.glass_preset {
+            GlassPresetId::CrystalClear => {
+                if is_dock {
+                    1.22
+                } else {
+                    1.18
+                }
+            }
+            GlassPresetId::ArcticIce => 1.06,
+            _ => 1.02,
+        };
+        if blur_t <= 0.001 {
+            (0.0, 0.0, 0.0, rim_s)
+        } else {
+            let refr_scale = 0.20 + 0.80 * blur_t;
+            if is_dock {
+                (blur_t * 0.98, 1.85 * refr_scale, 0.52 * blur_t, rim_s)
+            } else {
+                (blur_t * 0.96, 1.55 * refr_scale, 0.45 * blur_t, rim_s)
+            }
+        }
+    };
+
+    let ambient_hex = prefs.resolved_ambient_glow_rgb(rim_hex);
+    let cursor_hex = prefs.resolved_cursor_glow_rgb(lerp_u32(0xffffff, rim_hex, 0.22));
+
+    gpui::LiquidGlassParams {
+        tint: rgba_u32_alpha(tint_hex, tint_alpha).into(),
+        rim_color: rgba_u32_alpha(ambient_hex, rim_alpha).into(),
+        border_width: 1.15,
+        clarity,
+        blur_strength,
+        refraction,
+        dispersion,
+        rim_strength,
+        cursor_glow_color: rgb_u32_to_f32(cursor_hex),
+        cursor_glow_intensity: prefs.cursor_glow_intensity(),
+        ambient_glow_color: rgb_u32_to_f32(ambient_hex),
+        ambient_glow_intensity: prefs.ambient_glow_intensity(),
+        lights: [gpui::LiquidGlassLight::default(); gpui::MAX_LIQUID_GLASS_LIGHTS],
+        light_count: 0,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1133,6 +1266,38 @@ mod tests {
         assert_eq!(toast_faded.rim_strength, 0.0);
         assert_eq!(toast_faded.cursor_glow_intensity, 0.0);
         assert_eq!(toast_faded.ambient_glow_intensity, 0.0);
+
+        AstraTheme::apply_appearance(&crystal);
+        let c_card = AstraTheme::call_card_glass_params(0x7c3aed);
+        let c_dock = AstraTheme::call_dock_glass_params(0x10b981);
+        assert!(c_card.blur_strength > 0.3 && c_dock.blur_strength > 0.3);
+        assert!(c_dock.refraction > c_card.refraction);
+        assert_eq!(c_card.border_width, 1.15);
+        assert_eq!(c_dock.border_width, 1.15);
+
+        AstraTheme::apply_appearance(&velvet);
+        for p_call_matte in [
+            AstraTheme::call_card_glass_params(0x7c3aed),
+            AstraTheme::call_dock_glass_params(0x10b981),
+        ] {
+            assert_eq!(p_call_matte.blur_strength, 0.0);
+            assert_eq!(p_call_matte.refraction, 0.0);
+            assert_eq!(p_call_matte.dispersion, 0.0);
+            assert!(p_call_matte.tint.a >= 0.955);
+        }
+
+        AstraTheme::apply_appearance(&zero_blur);
+        for p_call_zb in [
+            AstraTheme::call_card_glass_params(0x7c3aed),
+            AstraTheme::call_dock_glass_params(0x10b981),
+        ] {
+            assert_eq!(p_call_zb.blur_strength, 0.0);
+            assert_eq!(p_call_zb.refraction, 0.0);
+            assert_eq!(p_call_zb.dispersion, 0.0);
+            assert!(p_call_zb.tint.a < 0.35);
+        }
+
+        AstraTheme::apply_appearance(&AppearancePrefs::default());
     }
 
     #[test]
