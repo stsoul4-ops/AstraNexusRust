@@ -23,9 +23,14 @@ pub mod toast;
 #[cfg(target_os = "windows")]
 pub mod tray;
 #[cfg(target_os = "windows")]
+pub mod video_note_capture;
+#[cfg(target_os = "windows")]
 pub mod wasapi_loopback;
 #[cfg(target_os = "windows")]
 pub mod wgc;
+
+#[cfg(target_os = "windows")]
+pub use video_note_capture::{VideoNoteCaptureSession, list_camera_devices_mf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -151,6 +156,335 @@ pub struct DecodedVideoNote {
     pub duration_sec: f32,
     pub frames: Vec<DecodedVideoFrameBgra>,
     pub audio: Option<DecodedAudioPcm>,
+}
+
+pub const VIDEO_NOTE_ENCODE_DIM: u32 = 384;
+pub const VIDEO_NOTE_PREVIEW_DIM: u32 = 248;
+pub const VIDEO_NOTE_FPS: u32 = 24;
+pub const VIDEO_NOTE_BITRATE_BPS: u32 = 700_000;
+pub const VIDEO_NOTE_AUDIO_RATE: u32 = 48_000;
+pub const VIDEO_NOTE_MAX_DURATION_SECS: u32 = 60;
+pub const HNS_PER_SEC: i64 = 10_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraDeviceInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoNoteCaptureConfig {
+    pub selected_camera_id: Option<String>,
+    pub selected_input_id: Option<String>,
+    pub encode_dim: u32,
+    pub preview_dim: u32,
+    pub fps: u32,
+    pub video_bitrate_bps: u32,
+    pub max_duration_secs: u32,
+}
+
+impl Default for VideoNoteCaptureConfig {
+    fn default() -> Self {
+        Self {
+            selected_camera_id: None,
+            selected_input_id: None,
+            encode_dim: VIDEO_NOTE_ENCODE_DIM,
+            preview_dim: VIDEO_NOTE_PREVIEW_DIM,
+            fps: VIDEO_NOTE_FPS,
+            video_bitrate_bps: VIDEO_NOTE_BITRATE_BPS,
+            max_duration_secs: VIDEO_NOTE_MAX_DURATION_SECS,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodedVideoNoteMp4 {
+    pub mp4_bytes: Vec<u8>,
+    pub duration_secs: u32,
+    pub frame_count: u32,
+}
+
+/// Center-crops an incoming `RGB32` (`BGRA` / `BGRX`) video frame to a centered square and resizes
+/// it to `out_dim × out_dim` top-down `BGRA` with opaque alpha (`0xFF`).
+/// Handles both positive and negative `stride` (bottom-up DIB) and tightly packed contiguous buffers,
+/// with optional horizontal mirroring (`mirror_x`) for self-view UI previews.
+pub fn crop_resize_rgb32_square_bgra(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: i32,
+    out_dim: u32,
+    mirror_x: bool,
+) -> Option<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || out_dim == 0 || stride == 0 {
+        return None;
+    }
+    let min_row_bytes = (src_w as usize).checked_mul(4)?;
+    let abs_stride = stride.unsigned_abs() as usize;
+    let effective_stride = if abs_stride >= min_row_bytes {
+        let padded_needed = abs_stride.checked_mul(src_h as usize)?;
+        if src.len() >= padded_needed {
+            abs_stride
+        } else {
+            let tight_needed = min_row_bytes.checked_mul(src_h as usize)?;
+            if src.len() >= tight_needed {
+                min_row_bytes
+            } else {
+                return None;
+            }
+        }
+    } else {
+        return None;
+    };
+
+    let crop = src_w.min(src_h) as u64;
+    let x0 = (src_w - crop as u32) / 2;
+    let y0 = (src_h - crop as u32) / 2;
+    let out_usize = out_dim as usize;
+    let mut dst = vec![0u8; out_usize.checked_mul(out_usize)?.checked_mul(4)?];
+
+    for dy in 0..out_dim {
+        let sy = y0 + ((u64::from(dy) * crop) / u64::from(out_dim)) as u32;
+        let mem_row = if stride < 0 {
+            (src_h - 1 - sy) as usize
+        } else {
+            sy as usize
+        };
+        let src_row_off = mem_row * effective_stride;
+        let dst_row_off = (dy as usize) * out_usize * 4;
+        for dx in 0..out_dim {
+            let sample_dx = if mirror_x { out_dim - 1 - dx } else { dx };
+            let sx = x0 + ((u64::from(sample_dx) * crop) / u64::from(out_dim)) as u32;
+            let s_off = src_row_off + (sx as usize) * 4;
+            let d_off = dst_row_off + (dx as usize) * 4;
+            dst[d_off] = src[s_off];
+            dst[d_off + 1] = src[s_off + 1];
+            dst[d_off + 2] = src[s_off + 2];
+            dst[d_off + 3] = 0xFF;
+        }
+    }
+    Some(dst)
+}
+
+/// Converts a top-down `BGRA` buffer (4 bytes/pixel) with even dimensions into planar `NV12`
+/// (`Y` plane followed by interleaved `UV` 4:2:0 plane) using studio-swing BT.601 coefficients.
+pub fn bgra_to_nv12_bt601(bgra: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    if width < 2 || height < 2 || (width & 1) != 0 || (height & 1) != 0 {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let expected_bgra = w.checked_mul(h)?.checked_mul(4)?;
+    if bgra.len() < expected_bgra {
+        return None;
+    }
+
+    let y_len = w.checked_mul(h)?;
+    let uv_len = y_len / 2;
+    let mut nv12 = vec![0u8; y_len.checked_add(uv_len)?];
+    let (y_plane, uv_plane) = nv12.split_at_mut(y_len);
+
+    for y in 0..h {
+        let src_row = y * w * 4;
+        let y_row = y * w;
+        for x in 0..w {
+            let p = src_row + x * 4;
+            let b = i32::from(bgra[p]);
+            let g = i32::from(bgra[p + 1]);
+            let r = i32::from(bgra[p + 2]);
+            let luma = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            y_plane[y_row + x] = luma.clamp(16, 235) as u8;
+        }
+    }
+
+    let uv_rows = h / 2;
+    let uv_cols = w / 2;
+    for by in 0..uv_rows {
+        let row0 = (by * 2) * w * 4;
+        let row1 = (by * 2 + 1) * w * 4;
+        let uv_row = by * w;
+        for bx in 0..uv_cols {
+            let p00 = row0 + (bx * 2) * 4;
+            let p01 = p00 + 4;
+            let p10 = row1 + (bx * 2) * 4;
+            let p11 = p10 + 4;
+
+            let b_sum = i32::from(bgra[p00])
+                + i32::from(bgra[p01])
+                + i32::from(bgra[p10])
+                + i32::from(bgra[p11]);
+            let g_sum = i32::from(bgra[p00 + 1])
+                + i32::from(bgra[p01 + 1])
+                + i32::from(bgra[p10 + 1])
+                + i32::from(bgra[p11 + 1]);
+            let r_sum = i32::from(bgra[p00 + 2])
+                + i32::from(bgra[p01 + 2])
+                + i32::from(bgra[p10 + 2])
+                + i32::from(bgra[p11 + 2]);
+
+            let b = (b_sum + 2) >> 2;
+            let g = (g_sum + 2) >> 2;
+            let r = (r_sum + 2) >> 2;
+
+            let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            uv_plane[uv_row + bx * 2] = u.clamp(16, 240) as u8;
+            uv_plane[uv_row + bx * 2 + 1] = v.clamp(16, 240) as u8;
+        }
+    }
+
+    Some(nv12)
+}
+
+/// Ensures non-negative, strictly monotonic 100-ns (`hns`) timestamps for a MediaFoundation stream.
+#[derive(Debug, Clone)]
+pub struct MonotonicStreamTimestamp {
+    last_ts_hns: Option<i64>,
+    min_step_hns: i64,
+}
+
+impl MonotonicStreamTimestamp {
+    pub fn new(min_step_hns: i64) -> Self {
+        Self {
+            last_ts_hns: None,
+            min_step_hns: min_step_hns.max(1),
+        }
+    }
+
+    pub fn next_hns(&mut self, raw_elapsed_hns: i64) -> i64 {
+        let clamped = raw_elapsed_hns.max(0);
+        let ts = match self.last_ts_hns {
+            None => clamped,
+            Some(prev) => clamped.max(prev.saturating_add(self.min_step_hns)),
+        };
+        self.last_ts_hns = Some(ts);
+        ts
+    }
+}
+
+pub fn audio_frames_duration_hns(frames: usize, sample_rate: u32) -> i64 {
+    if frames == 0 || sample_rate == 0 {
+        return 0;
+    }
+    let dur = (i128::try_from(frames).unwrap_or(i128::MAX) * i128::from(HNS_PER_SEC))
+        / i128::from(sample_rate);
+    i64::try_from(dur).unwrap_or(i64::MAX).max(1)
+}
+
+/// Downmixes multi-channel `f32` audio and resamples linearly to mono 16-bit PCM (`dst_rate`).
+pub fn downmix_and_resample_to_mono_i16(
+    samples_f32: &[f32],
+    channels: u16,
+    src_rate: u32,
+    dst_rate: u32,
+) -> Vec<i16> {
+    let ch = usize::from(channels.max(1));
+    if samples_f32.is_empty() || src_rate == 0 || dst_rate == 0 {
+        return Vec::new();
+    }
+    let src_frames = samples_f32.len() / ch;
+    if src_frames == 0 {
+        return Vec::new();
+    }
+
+    let mut mono = Vec::with_capacity(src_frames);
+    if ch == 1 {
+        for &s in &samples_f32[..src_frames] {
+            mono.push(if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            });
+        }
+    } else {
+        let inv = 1.0 / (ch as f32);
+        for f in 0..src_frames {
+            let base = f * ch;
+            let mut sum = 0.0f32;
+            for c in 0..ch {
+                let s = samples_f32[base + c];
+                if s.is_finite() {
+                    sum += s;
+                }
+            }
+            mono.push((sum * inv).clamp(-1.0, 1.0));
+        }
+    }
+
+    let to_i16 = |s: f32| -> i16 {
+        (s.clamp(-1.0, 1.0) * 32_767.0)
+            .round()
+            .clamp(-32_768.0, 32_767.0) as i16
+    };
+
+    if src_rate == dst_rate {
+        return mono.into_iter().map(to_i16).collect();
+    }
+
+    let ratio = f64::from(dst_rate) / f64::from(src_rate);
+    let dst_len = ((mono.len() as f64) * ratio).round().max(1.0) as usize;
+    let last_idx = mono.len() - 1;
+    let mut out = Vec::with_capacity(dst_len);
+    for i in 0..dst_len {
+        let pos = (i as f64) / ratio;
+        let idx = (pos.floor() as usize).min(last_idx);
+        let next = (idx + 1).min(last_idx);
+        let frac = (pos - idx as f64) as f32;
+        let v = mono[idx] * (1.0 - frac) + mono[next] * frac;
+        out.push(to_i16(v));
+    }
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn list_camera_devices_mf() -> Result<Vec<CameraDeviceInfo>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub struct VideoNoteCaptureSession;
+
+#[cfg(not(target_os = "windows"))]
+impl VideoNoteCaptureSession {
+    pub fn start(_config: VideoNoteCaptureConfig) -> Result<Self, String> {
+        Err("Запись видеокружков через MediaFoundation поддерживается только на Windows".into())
+    }
+
+    pub fn start_preview(_config: VideoNoteCaptureConfig) -> Result<Self, String> {
+        Err("Запись видеокружков через MediaFoundation поддерживается только на Windows".into())
+    }
+
+    pub fn begin_recording(&self) {}
+
+    pub fn is_recording(&self) -> bool {
+        false
+    }
+
+    pub fn take_latest_preview_frame(&self) -> Option<CapturedVideoFrame> {
+        None
+    }
+
+    pub fn preview_sequence(&self) -> u64 {
+        0
+    }
+
+    pub fn elapsed_secs(&self) -> f32 {
+        0.0
+    }
+
+    pub fn reached_limit(&self) -> bool {
+        false
+    }
+
+    pub fn stop_and_encode(self) -> Result<Vec<u8>, String> {
+        Err("Запись видеокружков через MediaFoundation поддерживается только на Windows".into())
+    }
+
+    pub fn stop_and_encode_detailed(self) -> Result<EncodedVideoNoteMp4, String> {
+        Err("Запись видеокружков через MediaFoundation поддерживается только на Windows".into())
+    }
+
+    pub fn cancel(self) {}
 }
 
 /// Escapes XML special characters for WinRT Toast XML templates.
@@ -595,5 +929,107 @@ mod tests {
         // Repeated close is idempotent and subsequent sends return false
         close_frame_tx_slot(&slot);
         assert!(!try_send_frame_on_slot(&slot, 99));
+    }
+
+    #[test]
+    fn crop_resize_handles_landscape_portrait_negative_stride_and_mirror() {
+        // 1. 6x4 landscape positive stride -> central 4x4 square cropped to 4x4
+        let src_w = 6u32;
+        let src_h = 4u32;
+        let mut src = vec![0u8; (src_w * src_h * 4) as usize];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let off = ((y * src_w + x) * 4) as usize;
+                src[off] = (x * 40) as u8; // B
+                src[off + 1] = (y * 60) as u8; // G
+                src[off + 2] = 123; // R
+                src[off + 3] = 0; // simulate zeroed X channel from RGB32
+            }
+        }
+        // Central 4x4 covers x = 1..5, y = 0..4
+        let normal =
+            crop_resize_rgb32_square_bgra(&src, src_w, src_h, (src_w * 4) as i32, 4, false)
+                .expect("landscape normal crop");
+        assert_eq!(normal.len(), 4 * 4 * 4);
+        assert_eq!(&normal[0..4], &[40, 0, 123, 0xFF]); // (dx=0 -> sx=1)
+        assert_eq!(&normal[12..16], &[160, 0, 123, 0xFF]); // (dx=3 -> sx=4)
+
+        let mirrored =
+            crop_resize_rgb32_square_bgra(&src, src_w, src_h, (src_w * 4) as i32, 4, true)
+                .expect("landscape mirrored crop");
+        assert_eq!(&mirrored[0..4], &[160, 0, 123, 0xFF]);
+        assert_eq!(&mirrored[12..16], &[40, 0, 123, 0xFF]);
+
+        // 2. Portrait 4x6 with padded negative stride (-20 bytes/row) -> bottom-up flipped upright
+        let pw = 4u32;
+        let ph = 6u32;
+        let p_stride = 20usize; // > 4*4 = 16
+        let mut p_src = vec![0u8; p_stride * (ph as usize)];
+        for visual_y in 0..ph {
+            let mem_y = (ph - 1 - visual_y) as usize;
+            for x in 0..pw {
+                let off = mem_y * p_stride + (x as usize) * 4;
+                p_src[off] = (visual_y * 30) as u8;
+                p_src[off + 1] = (x * 50) as u8;
+                p_src[off + 2] = 200;
+            }
+        }
+        // Central 4x4 covers visual_y = 1..5
+        let portrait = crop_resize_rgb32_square_bgra(&p_src, pw, ph, -(p_stride as i32), 4, false)
+            .expect("portrait negative stride crop");
+        assert_eq!(&portrait[0..4], &[30, 0, 200, 0xFF]); // visual_y = 1 at dy = 0
+        let last_row = (3 * 4) * 4;
+        assert_eq!(&portrait[last_row..last_row + 4], &[120, 0, 200, 0xFF]); // visual_y = 4 at dy = 3
+
+        assert!(crop_resize_rgb32_square_bgra(&p_src, 0, ph, 16, 4, false).is_none());
+        assert!(crop_resize_rgb32_square_bgra(&p_src[..10], pw, ph, 16, 4, false).is_none());
+    }
+
+    #[test]
+    fn bgra_to_nv12_validates_even_dims_and_bt601_planes() {
+        assert!(bgra_to_nv12_bt601(&[0u8; 4 * 3 * 4], 3, 4).is_none());
+        assert!(bgra_to_nv12_bt601(&[], 0, 0).is_none());
+
+        let w = VIDEO_NOTE_ENCODE_DIM;
+        let h = VIDEO_NOTE_ENCODE_DIM;
+        let white_bgra = vec![255u8; (w * h * 4) as usize];
+        let white_nv12 = bgra_to_nv12_bt601(&white_bgra, w, h).expect("white NV12");
+        assert_eq!(white_nv12.len(), (w * h * 3 / 2) as usize);
+        let y_end = (w * h) as usize;
+        assert!(white_nv12[..y_end].iter().all(|&y| y == 235));
+        assert!(
+            white_nv12[y_end..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|uv| (127..=129).contains(&uv[0]) && (127..=129).contains(&uv[1]))
+        );
+
+        let black_bgra: Vec<u8> = [0u8, 0, 0, 255]
+            .into_iter()
+            .cycle()
+            .take(4 * 4 * 4)
+            .collect();
+        let black_nv12 = bgra_to_nv12_bt601(&black_bgra, 4, 4).expect("black NV12");
+        assert!(black_nv12[..16].iter().all(|&y| y == 16));
+        assert!(black_nv12[16..].iter().all(|&uv| uv == 128));
+    }
+
+    #[test]
+    fn monotonic_timestamps_and_pcm_resampler_stay_ordered() {
+        let mut ts = MonotonicStreamTimestamp::new(1);
+        assert_eq!(ts.next_hns(-500), 0);
+        assert_eq!(ts.next_hns(0), 1);
+        assert_eq!(ts.next_hns(416_667), 416_667);
+        assert_eq!(ts.next_hns(200_000), 416_668);
+
+        assert_eq!(audio_frames_duration_hns(480, 48_000), 100_000);
+        assert_eq!(audio_frames_duration_hns(0, 48_000), 0);
+
+        // Stereo 16 kHz (0.5f32 + 0.5f32 -> 0.5 avg) resampled to mono 48 kHz (3x frames)
+        let stereo_16k = vec![0.5f32; 160 * 2];
+        let resampled = downmix_and_resample_to_mono_i16(&stereo_16k, 2, 16_000, 48_000);
+        assert_eq!(resampled.len(), 480);
+        assert!(resampled.iter().all(|&s| (s - 16_384).abs() <= 2));
     }
 }

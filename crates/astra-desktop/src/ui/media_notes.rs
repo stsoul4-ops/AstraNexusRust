@@ -3,16 +3,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    App, Context, FontWeight, ImageSource, ObjectFit, RenderImage, SharedString, div, img,
-    prelude::*, px, rgba,
+    App, Context, FontWeight, ImageSource, ObjectFit, PathBuilder, RenderImage, SharedString, div,
+    img, point, prelude::*, px, rgba,
 };
 
 use astra_core::models::{E2eeAttachmentMetaItem, NexusAttachment};
 
 use crate::rtc::voice_notes::{
-    MediaAudioPcm, MediaNotePlaybackEngine, PlaybackSnapshot, VOICE_NOTE_MAX_SECS,
-    VOICE_WAVEFORM_BAR_COUNT, VoiceNoteRecorder, deterministic_waveform_bars, format_mm_ss,
-    parse_duration_hint_secs,
+    MediaAudioPcm, MediaNotePlaybackEngine, PlaybackSnapshot, VIDEO_NOTE_MAX_SECS,
+    VOICE_NOTE_MAX_SECS, VOICE_WAVEFORM_BAR_COUNT, VideoNoteRecorder, VoiceNoteRecorder,
+    deterministic_waveform_bars, format_mm_ss, parse_duration_hint_secs,
+    video_note_progress_fraction,
 };
 use crate::ui::theme::AstraTheme;
 use crate::ui::workspace::AstraWorkspaceView;
@@ -61,6 +62,13 @@ pub struct MediaNotesUiState {
     pub video_note_modal_open: bool,
     pub video_note_picking: bool,
     pub video_note_sending: bool,
+    pub video_recorder: Option<VideoNoteRecorder>,
+    pub video_record_tick_stop: Option<tokio::sync::oneshot::Sender<()>>,
+    pub video_note_preview_frame: Option<Arc<RenderImage>>,
+    pub video_note_initializing: bool,
+    pub video_note_error: Option<String>,
+    pub video_note_session_gen: u64,
+    pub last_video_rec_secs: f32,
     pub playback: MediaNotePlaybackEngine,
     pub playback_tick_stop: Option<tokio::sync::oneshot::Sender<()>>,
     pub playback_rates: HashMap<String, f32>,
@@ -132,6 +140,14 @@ impl MediaNotesUiState {
         }
     }
 
+    pub fn set_video_note_preview_frame(&mut self, frame: Option<Arc<RenderImage>>, cx: &mut App) {
+        let prev = self.video_note_preview_frame.take();
+        self.video_note_preview_frame = frame;
+        if let Some(old) = prev {
+            cx.drop_image(old, None);
+        }
+    }
+
     pub fn is_any_playing(&self) -> bool {
         self.playback.snapshot().is_some_and(|s| s.is_playing)
             || self
@@ -147,6 +163,15 @@ impl MediaNotesUiState {
         if let Some(tx) = self.voice_record_tick_stop.take() {
             let _ = tx.send(());
         }
+        if let Some(tx) = self.video_record_tick_stop.take() {
+            let _ = tx.send(());
+        }
+        if let Some(rec) = self.video_recorder.take() {
+            rec.cancel();
+        }
+        self.video_note_initializing = false;
+        self.video_note_error = None;
+        self.set_video_note_preview_frame(None, cx);
         if let Some(tx) = self.playback_tick_stop.take() {
             let _ = tx.send(());
         }
@@ -218,6 +243,19 @@ impl MediaNotesUiState {
                 })
             });
 
+        let video_note_recording = self
+            .video_recorder
+            .as_ref()
+            .is_some_and(VideoNoteRecorder::is_recording);
+        let video_note_has_camera = self.video_recorder.is_some();
+        let video_note_elapsed_secs = if let Some(ref rec) = self.video_recorder {
+            rec.elapsed_secs()
+        } else if self.video_note_sending {
+            self.last_video_rec_secs
+        } else {
+            0.0
+        };
+
         MediaNotesRenderSnapshot {
             playback,
             silent_video,
@@ -232,6 +270,12 @@ impl MediaNotesUiState {
             video_note_modal_open: self.video_note_modal_open,
             video_note_picking: self.video_note_picking,
             video_note_sending: self.video_note_sending,
+            video_note_initializing: self.video_note_initializing,
+            video_note_recording,
+            video_note_has_camera,
+            video_note_elapsed_secs,
+            video_note_preview_frame: self.video_note_preview_frame.clone(),
+            video_note_error: self.video_note_error.clone(),
         }
     }
 }
@@ -275,6 +319,12 @@ pub struct MediaNotesRenderSnapshot {
     pub video_note_modal_open: bool,
     pub video_note_picking: bool,
     pub video_note_sending: bool,
+    pub video_note_initializing: bool,
+    pub video_note_recording: bool,
+    pub video_note_has_camera: bool,
+    pub video_note_elapsed_secs: f32,
+    pub video_note_preview_frame: Option<Arc<RenderImage>>,
+    pub video_note_error: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -927,11 +977,453 @@ pub fn render_voice_recording_bar(
         )
 }
 
+fn render_circular_progress_ring(progress: f32, is_recording: bool) -> gpui::Canvas<()> {
+    let clamped = progress.clamp(0.0, 1.0);
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let side = f32::from(bounds.size.width).min(f32::from(bounds.size.height));
+            let radius = (side * 0.5 - 3.0).max(16.0);
+            let cx = bounds.left() + bounds.size.width * 0.5;
+            let cy = bounds.top() + bounds.size.height * 0.5;
+
+            let mut track = PathBuilder::stroke(px(4.0));
+            const TRACK_STEPS: usize = 72;
+            for i in 0..=TRACK_STEPS {
+                let theta = (i as f32 / TRACK_STEPS as f32) * std::f32::consts::TAU;
+                let p = point(cx + px(radius * theta.cos()), cy + px(radius * theta.sin()));
+                if i == 0 {
+                    track.move_to(p);
+                } else {
+                    track.line_to(p);
+                }
+            }
+            if let Ok(path) = track.build() {
+                window.paint_path(path, rgba(0xffffff24));
+            }
+
+            if clamped > 0.002 {
+                let arc_steps = ((clamped * 72.0).ceil() as usize).max(2);
+                let start = -std::f32::consts::FRAC_PI_2;
+                let sweep = std::f32::consts::TAU * clamped;
+                let mut arc = PathBuilder::stroke(px(4.0));
+                for i in 0..=arc_steps {
+                    let theta = start + sweep * (i as f32 / arc_steps as f32);
+                    let p = point(cx + px(radius * theta.cos()), cy + px(radius * theta.sin()));
+                    if i == 0 {
+                        arc.move_to(p);
+                    } else {
+                        arc.line_to(p);
+                    }
+                }
+                if let Ok(path) = arc.build() {
+                    let color = if is_recording {
+                        rgba(0xef4444ff)
+                    } else {
+                        rgba(0xa855f7ff)
+                    };
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .size_full()
+}
+
 pub fn render_video_note_modal(
     snap: &MediaNotesRenderSnapshot,
     cx: &mut Context<AstraWorkspaceView>,
 ) -> gpui::AnyElement {
     let busy = snap.video_note_picking || snap.video_note_sending;
+    let is_recording = snap.video_note_recording;
+    let elapsed_secs = snap.video_note_elapsed_secs;
+    let progress = if is_recording {
+        video_note_progress_fraction(elapsed_secs)
+    } else if snap.video_note_sending {
+        1.0
+    } else {
+        0.0
+    };
+    let timer_label = if snap.video_note_sending {
+        format!(
+            "Кодирование • {} / {}",
+            format_mm_ss(elapsed_secs),
+            format_mm_ss(VIDEO_NOTE_MAX_SECS as f32)
+        )
+    } else if is_recording {
+        format!(
+            "● {} / {}",
+            format_mm_ss(elapsed_secs),
+            format_mm_ss(VIDEO_NOTE_MAX_SECS as f32)
+        )
+    } else {
+        format!(
+            "{} / {}",
+            format_mm_ss(elapsed_secs),
+            format_mm_ss(VIDEO_NOTE_MAX_SECS as f32)
+        )
+    };
+
+    let mut preview_circle = div()
+        .relative()
+        .size(px(248.0))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(rgba(0x090714e8))
+        .border_1()
+        .border_color(if is_recording {
+            rgba(0xef444499)
+        } else {
+            AstraTheme::glass_contour()
+        })
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2();
+
+    if let Some(frame) = snap.video_note_preview_frame.clone() {
+        preview_circle = preview_circle.child(
+            img(ImageSource::Render(frame))
+                .size(px(248.0))
+                .object_fit(ObjectFit::Cover)
+                .rounded_full(),
+        );
+        if is_recording {
+            preview_circle = preview_circle.child(
+                div()
+                    .absolute()
+                    .top(px(12.0))
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(rgba(0xdc2626dd))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(AstraTheme::text_primary())
+                    .child("● REC"),
+            );
+        }
+    } else if snap.video_note_sending {
+        preview_circle = preview_circle
+            .px_6()
+            .text_center()
+            .child(div().text_size(px(30.0)).child("⏳"))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(AstraTheme::text_primary())
+                    .child("Кодирование и отправка MP4..."),
+            );
+    } else if snap.video_note_initializing {
+        preview_circle = preview_circle
+            .px_6()
+            .text_center()
+            .child(div().text_size(px(30.0)).child("📷"))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(AstraTheme::text_primary())
+                    .child("Подключение веб-камеры..."),
+            );
+    } else if snap.video_note_error.is_some() {
+        preview_circle = preview_circle
+            .px_6()
+            .text_center()
+            .child(div().text_size(px(30.0)).child("📷"))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(AstraTheme::text_secondary())
+                    .child("Камера недоступна"),
+            );
+    } else {
+        preview_circle = preview_circle
+            .px_6()
+            .text_center()
+            .child(div().text_size(px(30.0)).child("🎥"))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(AstraTheme::text_secondary())
+                    .child("Ожидание кадра с камеры..."),
+            );
+    }
+
+    let mut card = div()
+        .id("video-note-modal-card")
+        .relative()
+        .occlude()
+        .overflow_hidden()
+        .on_mouse_move(cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)))
+        .w(px(420.0))
+        .p_5()
+        .rounded(px(24.0))
+        .shadow(AstraTheme::center_island_shadows())
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_4()
+        .child(AstraTheme::glass_backdrop_layer(
+            gpui::Corners::all(px(24.0)),
+            AstraTheme::modal_glass_params(),
+        ))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .child("Видеокружок"),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(if is_recording {
+                                    rgba(0xdc262638)
+                                } else {
+                                    AstraTheme::pill_idle()
+                                })
+                                .border_1()
+                                .border_color(if is_recording {
+                                    rgba(0xef444499)
+                                } else {
+                                    AstraTheme::divider()
+                                })
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if is_recording {
+                                    rgba(0xfca5a5ff)
+                                } else {
+                                    AstraTheme::text_secondary()
+                                })
+                                .child(timer_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("btn-close-video-note-modal")
+                        .size(px(28.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(AstraTheme::pill_idle())
+                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(AstraTheme::text_primary())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_video_note_modal(cx);
+                        }))
+                        .child("✕"),
+                ),
+        )
+        .child(
+            div()
+                .relative()
+                .size(px(260.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(render_circular_progress_ring(progress, is_recording)),
+                )
+                .child(preview_circle),
+        );
+
+    if let Some(ref err_msg) = snap.video_note_error {
+        card = card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .p_3()
+                .rounded(px(14.0))
+                .bg(AstraTheme::warn_soft_bg())
+                .border_1()
+                .border_color(AstraTheme::accent_tspu_warn())
+                .text_xs()
+                .text_color(AstraTheme::warn_text())
+                .child(err_msg.clone()),
+        );
+    }
+
+    let primary_btn = if snap.video_note_sending {
+        div()
+            .id("btn-video-note-primary")
+            .flex_1()
+            .min_w_0()
+            .h(px(38.0))
+            .px_3()
+            .rounded(px(12.0))
+            .bg(AstraTheme::pill_idle())
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .text_color(AstraTheme::text_secondary())
+            .child("Отправка кружка...")
+    } else if is_recording {
+        div()
+            .id("btn-video-note-primary")
+            .flex_1()
+            .min_w_0()
+            .h(px(38.0))
+            .px_3()
+            .rounded(px(12.0))
+            .cursor_pointer()
+            .bg(rgba(0xdc2626ff))
+            .hover(|s| s.bg(rgba(0xef4444ff)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .text_color(AstraTheme::text_primary())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.finish_and_send_video_note(cx);
+            }))
+            .child("⏹ Остановить и отправить")
+    } else if snap.video_note_has_camera {
+        div()
+            .id("btn-video-note-primary")
+            .flex_1()
+            .min_w_0()
+            .h(px(38.0))
+            .px_3()
+            .rounded(px(12.0))
+            .cursor_pointer()
+            .bg(AstraTheme::accent_primary())
+            .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .text_color(AstraTheme::text_primary())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.begin_video_note_recording(cx);
+            }))
+            .child("● Начать запись")
+    } else {
+        let mut retry = div()
+            .id("btn-video-note-primary")
+            .flex_1()
+            .min_w_0()
+            .h(px(38.0))
+            .px_3()
+            .rounded(px(12.0))
+            .bg(if snap.video_note_initializing {
+                AstraTheme::pill_idle()
+            } else {
+                AstraTheme::accent_primary()
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .text_color(if snap.video_note_initializing {
+                AstraTheme::text_secondary()
+            } else {
+                AstraTheme::text_primary()
+            });
+        if !snap.video_note_initializing {
+            retry = retry
+                .cursor_pointer()
+                .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.retry_video_note_camera(cx);
+                }));
+        }
+        retry.child(if snap.video_note_initializing {
+            "Подключение камеры..."
+        } else {
+            "🔄 Повторить камеру"
+        })
+    };
+
+    card = card
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(primary_btn)
+                .child(
+                    div()
+                        .id("btn-cancel-video-note-modal")
+                        .flex_shrink_0()
+                        .h(px(38.0))
+                        .px_4()
+                        .rounded(px(12.0))
+                        .cursor_pointer()
+                        .bg(AstraTheme::pill_idle())
+                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(AstraTheme::text_secondary())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_video_note_modal(cx);
+                        }))
+                        .child("Отмена"),
+                ),
+        )
+        .child(
+            div()
+                .id("btn-pick-video-note-file")
+                .w_full()
+                .h(px(32.0))
+                .px_3()
+                .rounded(px(10.0))
+                .when(!busy, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                })
+                .bg(AstraTheme::input_recessed())
+                .border_1()
+                .border_color(AstraTheme::divider())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .text_color(AstraTheme::text_secondary())
+                .when(!busy, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        this.pick_and_send_video_note_file(cx);
+                    }))
+                })
+                .child(if snap.video_note_picking {
+                    "Открытие выбора файла..."
+                } else {
+                    "📁 Выбрать готовый .mp4 / .mov с диска"
+                }),
+        );
+
     div()
         .id("video-note-modal-root")
         .absolute()
@@ -952,166 +1444,6 @@ pub fn render_video_note_modal(
                     this.close_video_note_modal(cx);
                 })),
         )
-        .child(
-            div()
-                .id("video-note-modal-card")
-                .relative()
-                .occlude()
-                .on_mouse_move(
-                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
-                )
-                .w(px(420.0))
-                .p_5()
-                .rounded(px(24.0))
-                .bg(AstraTheme::glass_modal_bg())
-                .border_1()
-                .border_color(AstraTheme::glass_contour())
-                .shadow(AstraTheme::center_island_shadows())
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_4()
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(AstraTheme::text_primary())
-                                        .child("Видеокружок"),
-                                )
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .bg(AstraTheme::pill_idle())
-                                        .text_size(px(11.0))
-                                        .text_color(AstraTheme::text_secondary())
-                                        .child("0:00 / 1:00"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("btn-close-video-note-modal")
-                                .size(px(28.0))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(AstraTheme::pill_idle())
-                                .hover(|s| s.bg(AstraTheme::pill_hover()))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(AstraTheme::text_primary())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_video_note_modal(cx);
-                                }))
-                                .child("✕"),
-                        ),
-                )
-                .child(
-                    div()
-                        .size(px(248.0))
-                        .rounded_full()
-                        .bg(rgba(0x090714e8))
-                        .border_2()
-                        .border_color(AstraTheme::accent_primary_hover())
-                        .shadow(AstraTheme::active_tab_glow())
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .px_6()
-                        .text_center()
-                        .child(div().text_size(px(34.0)).child("🎥"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(AstraTheme::text_primary())
-                                .child("Предпросмотр кружка 248×248"),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .p_3()
-                        .rounded(px(14.0))
-                        .bg(AstraTheme::warn_soft_bg())
-                        .border_1()
-                        .border_color(AstraTheme::accent_tspu_warn())
-                        .text_xs()
-                        .text_color(AstraTheme::warn_text())
-                        .child(
-                            "Прямой захват веб-камеры и кодирование H.264/MP4 через MediaFoundation SinkWriter пока не реализованы. \
-                             Круглый плеер в ленте уже работает — сейчас можно выбрать готовый .mp4 или .mov и отправить его как видеокружок.",
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("btn-pick-video-note-file")
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(36.0))
-                                .px_3()
-                                .rounded(px(12.0))
-                                .cursor_pointer()
-                                .bg(AstraTheme::accent_primary())
-                                .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(AstraTheme::text_primary())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pick_and_send_video_note_file(cx);
-                                }))
-                                .child(if busy {
-                                    "Загрузка кружка..."
-                                } else {
-                                    "Выбрать .mp4 / .mov и отправить"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("btn-cancel-video-note-modal")
-                                .flex_shrink_0()
-                                .h(px(36.0))
-                                .px_4()
-                                .rounded(px(12.0))
-                                .cursor_pointer()
-                                .bg(AstraTheme::pill_idle())
-                                .hover(|s| s.bg(AstraTheme::pill_hover()))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(AstraTheme::text_secondary())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_video_note_modal(cx);
-                                }))
-                                .child("Отмена"),
-                        ),
-                ),
-        )
+        .child(card)
         .into_any_element()
 }

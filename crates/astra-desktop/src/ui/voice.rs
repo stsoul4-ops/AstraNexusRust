@@ -5,6 +5,7 @@ use gpui::{App, RenderImage};
 
 use crate::platform::ScreenCaptureSource;
 use crate::rtc::audio::AudioDevicesSnapshot;
+use crate::rtc::voice_notes::CameraDeviceEntry;
 use crate::rtc::{VideoTrackKind, VoiceConnectionState, VoiceParticipantView};
 
 /// UI state for the active LiveKit voice channel, video/screen streams, PTT mode, and pickers.
@@ -24,6 +25,9 @@ pub struct VoiceUiState {
     pub selected_capture_source_id: Option<String>,
     pub capture_process_audio: bool,
     pub audio_devices: AudioDevicesSnapshot,
+    pub camera_devices: Vec<CameraDeviceEntry>,
+    pub camera_devices_loaded: bool,
+    pub camera_devices_error: Option<String>,
     pub video_frames: HashMap<(String, VideoTrackKind), Arc<RenderImage>>,
 }
 
@@ -45,6 +49,9 @@ impl Default for VoiceUiState {
             selected_capture_source_id: None,
             capture_process_audio: true,
             audio_devices: AudioDevicesSnapshot::default(),
+            camera_devices: Vec::new(),
+            camera_devices_loaded: false,
+            camera_devices_error: None,
             video_frames: HashMap::new(),
         }
     }

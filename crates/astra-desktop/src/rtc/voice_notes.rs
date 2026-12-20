@@ -15,6 +15,8 @@ use astra_core::models::{E2eeAttachmentMetaItem, NexusAttachment};
 pub const VOICE_NOTE_EXPORT_RATE: u32 = 24_000;
 pub const VOICE_NOTE_MAX_SECS: u32 = 300;
 pub const VOICE_WAVEFORM_BAR_COUNT: usize = 28;
+pub const VIDEO_NOTE_MAX_SECS: u32 = 60;
+pub const VIDEO_NOTE_PREVIEW_DIM: u32 = 248;
 const CURSOR_FP_SCALE: f64 = 1024.0;
 
 #[derive(Debug, Clone)]
@@ -947,6 +949,186 @@ impl MediaNotePlaybackEngine {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraDeviceEntry {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoNotePreviewFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+/// Enumerates video capture cameras via Windows MediaFoundation (empty list on non-Windows).
+pub fn list_camera_devices() -> Result<Vec<CameraDeviceEntry>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        astra_win32::list_camera_devices_mf().map(|devs| {
+            devs.into_iter()
+                .map(|d| CameraDeviceEntry {
+                    id: d.id,
+                    name: d.name,
+                })
+                .collect()
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+pub fn video_note_progress_fraction(elapsed_secs: f32) -> f32 {
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+        0.0
+    } else {
+        (elapsed_secs / (VIDEO_NOTE_MAX_SECS as f32)).clamp(0.0, 1.0)
+    }
+}
+
+/// Native Windows webcam + microphone circular MP4 (`H.264 + AAC`) recorder wrapper.
+pub struct VideoNoteRecorder {
+    #[cfg(target_os = "windows")]
+    session: Option<astra_win32::VideoNoteCaptureSession>,
+    #[cfg(not(target_os = "windows"))]
+    _phantom: (),
+}
+
+impl VideoNoteRecorder {
+    pub fn start_preview(
+        selected_camera_id: Option<&str>,
+        selected_input_id: Option<&str>,
+    ) -> Result<Self, String> {
+        #[cfg(target_os = "windows")]
+        {
+            let clean_opt = |opt: Option<&str>| {
+                opt.map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            };
+            let cfg = astra_win32::VideoNoteCaptureConfig {
+                selected_camera_id: clean_opt(selected_camera_id),
+                selected_input_id: clean_opt(selected_input_id),
+                preview_dim: VIDEO_NOTE_PREVIEW_DIM,
+                max_duration_secs: VIDEO_NOTE_MAX_SECS,
+                ..Default::default()
+            };
+            let session = astra_win32::VideoNoteCaptureSession::start_preview(cfg)?;
+            Ok(Self {
+                session: Some(session),
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (selected_camera_id, selected_input_id);
+            Err("Запись видеокружков поддерживается только на Windows MediaFoundation".into())
+        }
+    }
+
+    pub fn begin_recording(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(ref s) = self.session {
+            s.begin_recording();
+        }
+    }
+
+    pub fn is_recording(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.session
+                .as_ref()
+                .is_some_and(astra_win32::VideoNoteCaptureSession::is_recording)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    pub fn take_latest_preview_frame(&self) -> Option<VideoNotePreviewFrame> {
+        #[cfg(target_os = "windows")]
+        {
+            let f = self.session.as_ref()?.take_latest_preview_frame()?;
+            Some(VideoNotePreviewFrame {
+                width: f.width,
+                height: f.height,
+                bgra: f.bgra,
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
+    pub fn elapsed_secs(&self) -> f32 {
+        #[cfg(target_os = "windows")]
+        {
+            self.session
+                .as_ref()
+                .map_or(0.0, astra_win32::VideoNoteCaptureSession::elapsed_secs)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0.0
+        }
+    }
+
+    pub fn reached_limit(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.session
+                .as_ref()
+                .is_some_and(astra_win32::VideoNoteCaptureSession::reached_limit)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    pub fn stop_and_encode(mut self) -> Result<(Vec<u8>, u32), String> {
+        #[cfg(target_os = "windows")]
+        {
+            let session = self
+                .session
+                .take()
+                .ok_or_else(|| "Сессия записи кружка уже завершена".to_string())?;
+            let encoded = session.stop_and_encode_detailed()?;
+            Ok((
+                encoded.mp4_bytes,
+                encoded.duration_secs.clamp(1, VIDEO_NOTE_MAX_SECS),
+            ))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = &mut self;
+            Err("Запись видеокружков поддерживается только на Windows MediaFoundation".into())
+        }
+    }
+
+    pub fn cancel(mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(session) = self.session.take() {
+            session.cancel();
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = &mut self;
+    }
+}
+
+impl Drop for VideoNoteRecorder {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(session) = self.session.take() {
+            session.cancel();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1034,5 +1216,18 @@ mod tests {
         assert_ne!(a, c);
         assert_eq!(a.len(), VOICE_WAVEFORM_BAR_COUNT);
         assert!(a.iter().all(|&v| (0.20..=0.98).contains(&v)));
+    }
+
+    #[test]
+    fn video_note_recorder_handles_disabled_camera_and_clamps_progress() {
+        let err = VideoNoteRecorder::start_preview(Some("none"), None)
+            .err()
+            .expect("disabled camera must return error");
+        assert!(err.contains("отключена"), "unexpected err={err}");
+
+        assert_eq!(video_note_progress_fraction(-1.0), 0.0);
+        assert_eq!(video_note_progress_fraction(f32::NAN), 0.0);
+        assert!((video_note_progress_fraction(30.0) - 0.5).abs() < 0.001);
+        assert_eq!(video_note_progress_fraction(120.0), 1.0);
     }
 }

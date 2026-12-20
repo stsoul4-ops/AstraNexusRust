@@ -1221,84 +1221,159 @@ fn render_voice_tab(
                     "TODO(rtc): параметры 3-полосного EQ сохраняются локально, biquad DSP в cpal capture ещё не подключён.",
                 )),
         )
-        .child(
-            render_section_card("📹 Видеокамера")
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .children(
-                            [
-                                ("", "По умолчанию (Windows)"),
-                                ("cam_0", "Встроенная / USB камера"),
-                                ("none", "Отключена"),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (cam_id, label))| {
-                                let is_sel = dsp.selected_camera_id.as_deref().unwrap_or("")
-                                    == cam_id;
-                                let val_str = cam_id.to_string();
-                                div()
-                                    .id(SharedString::from(format!("cam-opt-{i}")))
-                                    .px_3()
-                                    .py(px(6.0))
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .bg(if is_sel {
-                                        AstraTheme::active_channel_bg()
-                                    } else {
-                                        AstraTheme::input_recessed()
-                                    })
-                                    .border_1()
-                                    .border_color(if is_sel {
-                                        AstraTheme::accent_primary()
-                                    } else {
-                                        AstraTheme::divider()
-                                    })
-                                    .text_xs()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                                            w.voice_dsp.selected_camera_id = if val_str.is_empty() {
-                                                None
-                                            } else {
-                                                Some(val_str.clone())
-                                            };
-                                            let _ = DesktopPrefsStore::save_json(
-                                                &this.store,
-                                                KEY_VOICE_DSP,
-                                                &w.voice_dsp,
-                                            );
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(label)
-                            }),
-                        ),
+        .child({
+            let mut camera_options: Vec<(String, String)> =
+                vec![(String::new(), "По умолчанию (авто)".to_string())];
+            for cam in &ws.voice_ui.camera_devices {
+                camera_options.push((cam.id.clone(), cam.name.clone()));
+            }
+            if let Some(saved_id) = dsp.selected_camera_id.as_deref().map(str::trim)
+                && !saved_id.is_empty()
+                && !saved_id.eq_ignore_ascii_case("none")
+                && !ws.voice_ui.camera_devices.iter().any(|c| c.id == saved_id)
+            {
+                let short_saved: String = saved_id.chars().take(24).collect();
+                camera_options.push((
+                    saved_id.to_string(),
+                    format!("Выбрана (не подключена: {short_saved})"),
+                ));
+            }
+            camera_options.push(("none".to_string(), "Отключить камеру".to_string()));
+
+            let status_text = if ws.voice_ui.camera_devices_error.is_some() {
+                "Ошибка опроса камер Windows MediaFoundation".to_string()
+            } else if !ws.voice_ui.camera_devices_loaded {
+                "Поиск камер Windows MediaFoundation...".to_string()
+            } else {
+                format!(
+                    "Найдено камер (MediaFoundation): {}",
+                    ws.voice_ui.camera_devices.len()
                 )
-                .child(render_toggle_pill(
-                    "set-cam-state",
-                    "Камера в текущем голосовом канале",
-                    cam_live_on,
-                    move |this, _, _, cx| {
-                        let voice = this.voice.clone();
-                        let next = !cam_live_on;
-                        if let AppScreen::Workspace(ref w) = this.screen {
-                            let engine = w.engine.clone();
-                            cx.global::<TokioBridge>().spawn(async move {
-                                if voice.set_camera_enabled(next).await.is_ok() {
-                                    engine.emit_voice_video_state("camera", next, false).await;
-                                }
-                            });
-                        }
-                    },
-                    cx,
-                ))
-                .child(render_todo_badge(
-                    "TODO(rtc): перечисление камер Windows MediaFoundation и захват видеопотока веб-камеры пока не реализованы в rtc/livekit_engine.rs.",
-                )),
-        )
+            };
+
+            let mut card = render_section_card("📹 Видеокамера").child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(AstraTheme::text_secondary())
+                            .child(status_text),
+                    )
+                    .child(
+                        div()
+                            .id("btn-settings-refresh-cameras")
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_1()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(AstraTheme::pill_idle())
+                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                            .text_size(px(11.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_camera_devices(cx);
+                            }))
+                            .child("🔄 Обновить"),
+                    ),
+            );
+
+            card = card.child(
+                div().flex().flex_wrap().gap_2().children(
+                    camera_options
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (cam_id, label))| {
+                            let is_sel = dsp.selected_camera_id.as_deref().unwrap_or("") == cam_id;
+                            let val_str = cam_id;
+                            div()
+                                .id(SharedString::from(format!("cam-opt-{i}")))
+                                .px_3()
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .bg(if is_sel {
+                                    AstraTheme::active_channel_bg()
+                                } else {
+                                    AstraTheme::input_recessed()
+                                })
+                                .border_1()
+                                .border_color(if is_sel {
+                                    AstraTheme::accent_primary()
+                                } else {
+                                    AstraTheme::divider()
+                                })
+                                .text_xs()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.voice_dsp.selected_camera_id = if val_str.is_empty() {
+                                            None
+                                        } else {
+                                            Some(val_str.clone())
+                                        };
+                                        let _ = DesktopPrefsStore::save_json(
+                                            &this.store,
+                                            KEY_VOICE_DSP,
+                                            &w.voice_dsp,
+                                        );
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(label)
+                        }),
+                ),
+            );
+
+            if let Some(ref cam_err) = ws.voice_ui.camera_devices_error {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .p_2()
+                        .rounded(px(10.0))
+                        .bg(AstraTheme::warn_soft_bg())
+                        .border_1()
+                        .border_color(AstraTheme::accent_tspu_warn())
+                        .text_size(px(11.0))
+                        .text_color(AstraTheme::warn_text())
+                        .child(cam_err.clone()),
+                );
+            } else if ws.voice_ui.camera_devices_loaded && ws.voice_ui.camera_devices.is_empty() {
+                card = card.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(AstraTheme::text_muted())
+                        .child("Веб-камеры не найдены. Подключите камеру и нажмите «Обновить»."),
+                );
+            }
+
+            card.child(render_toggle_pill(
+                "set-cam-state",
+                "Камера в текущем голосовом канале",
+                cam_live_on,
+                move |this, _, _, cx| {
+                    let voice = this.voice.clone();
+                    let next = !cam_live_on;
+                    if let AppScreen::Workspace(ref w) = this.screen {
+                        let engine = w.engine.clone();
+                        cx.global::<TokioBridge>().spawn(async move {
+                            if voice.set_camera_enabled(next).await.is_ok() {
+                                engine.emit_voice_video_state("camera", next, false).await;
+                            }
+                        });
+                    }
+                },
+                cx,
+            ))
+            .child(render_todo_badge(
+                "Перечисление камер MediaFoundation и запись видеокружков активны; публикация видеопотока веб-камеры в LiveKit (`livekit_engine.rs`) пока не подключена.",
+            ))
+        })
 }
 
 fn update_glow_prefs<F>(

@@ -20,7 +20,7 @@ use astra_core::updater::{UpdateCheckOutcome, UpdateDownloadProgress, VerifiedUp
 
 use crate::platform::PlatformEvent;
 use crate::rtc::audio::AudioDevicesSnapshot;
-use crate::rtc::voice_notes::MediaAudioPcm;
+use crate::rtc::voice_notes::{CameraDeviceEntry, MediaAudioPcm, VideoNoteRecorder};
 use crate::rtc::{VideoTrackKind, VoiceConnectionState, VoiceParticipantView};
 use crate::ui::prefs::LocalFeedbackTicket;
 
@@ -99,6 +99,13 @@ pub enum DesktopCoreEvent {
     // --- Stage 5 Voice Messages & Video Notes ---
     VoiceRecordTick,
     MediaNotePlaybackTick,
+    CameraDevicesLoaded(Result<Vec<CameraDeviceEntry>, String>),
+    VideoNoteCameraReady {
+        generation: u64,
+        res: Result<VideoNoteRecorder, String>,
+    },
+    VideoNoteRecordTick,
+    VideoNoteSendFinished(Result<(), String>),
     VoiceNoteLoaded {
         cache_key: String,
         audio: Arc<MediaAudioPcm>,

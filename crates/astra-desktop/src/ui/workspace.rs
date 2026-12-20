@@ -38,8 +38,9 @@ use crate::platform::{
     create_platform_hooks,
 };
 use crate::rtc::voice_notes::{
-    VoiceNoteRecorder, decode_audio_attachment_bytes, decode_video_note_attachment_bytes,
-    is_video_note_attachment, is_voice_note_attachment, probe_video_duration_secs,
+    VIDEO_NOTE_MAX_SECS, VideoNoteRecorder, VoiceNoteRecorder, decode_audio_attachment_bytes,
+    decode_video_note_attachment_bytes, is_video_note_attachment, is_voice_note_attachment,
+    list_camera_devices, probe_video_duration_secs,
 };
 use crate::rtc::{
     ScreenShareTarget, VideoTrackKind, VoiceConnectionState, VoiceEngine, VoiceEngineEvent,
@@ -1527,6 +1528,114 @@ impl AstraWorkspaceView {
                     return;
                 }
             }
+            DesktopCoreEvent::CameraDevicesLoaded(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.voice_ui.camera_devices_loaded = true;
+                    match res {
+                        Ok(list) => {
+                            ws.voice_ui.camera_devices = list;
+                            ws.voice_ui.camera_devices_error = None;
+                        }
+                        Err(err) => {
+                            ws.voice_ui.camera_devices_error = Some(err);
+                        }
+                    }
+                }
+            }
+            DesktopCoreEvent::VideoNoteCameraReady { generation, res } => {
+                let mut cancel_stale = None;
+                if let AppScreen::Workspace(ref mut ws) = self.screen
+                    && ws.media_notes.video_note_modal_open
+                    && ws.media_notes.video_note_session_gen == generation
+                {
+                    ws.media_notes.video_note_initializing = false;
+                    match res {
+                        Ok(rec) => {
+                            cancel_stale = ws.media_notes.video_recorder.replace(rec);
+                            ws.media_notes.video_note_error = None;
+                            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+                            if let Some(old_tx) =
+                                ws.media_notes.video_record_tick_stop.replace(stop_tx)
+                            {
+                                let _ = old_tx.send(());
+                            }
+                            let tx = cx.global::<TokioBridge>().sender();
+                            cx.global::<TokioBridge>().spawn(async move {
+                                let mut ticker = tokio::time::interval(Duration::from_millis(33));
+                                loop {
+                                    tokio::select! {
+                                        _ = &mut stop_rx => break,
+                                        _ = ticker.tick() => {
+                                            if tx.send(DesktopCoreEvent::VideoNoteRecordTick).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        Err(err) => {
+                            ws.media_notes.video_note_error = Some(err.clone());
+                            self.status_banner = format!("Камера: {err}").into();
+                        }
+                    }
+                } else if let Ok(rec) = res {
+                    cancel_stale = Some(rec);
+                }
+                if let Some(stale) = cancel_stale {
+                    cx.global::<TokioBridge>().spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || stale.cancel()).await;
+                    });
+                }
+            }
+            DesktopCoreEvent::VideoNoteRecordTick => {
+                let mut should_auto_stop = false;
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    if !ws.media_notes.video_note_modal_open {
+                        if let Some(stop_tx) = ws.media_notes.video_record_tick_stop.take() {
+                            let _ = stop_tx.send(());
+                        }
+                        return;
+                    }
+                    let next_frame = ws
+                        .media_notes
+                        .video_recorder
+                        .as_ref()
+                        .and_then(VideoNoteRecorder::take_latest_preview_frame);
+                    if let Some(frame) = next_frame
+                        && let Some(img) =
+                            bgra_to_render_image(frame.width, frame.height, frame.bgra)
+                    {
+                        ws.media_notes.set_video_note_preview_frame(Some(img), cx);
+                    }
+                    if let Some(ref rec) = ws.media_notes.video_recorder {
+                        should_auto_stop = rec.is_recording()
+                            && (rec.reached_limit()
+                                || rec.elapsed_secs() >= VIDEO_NOTE_MAX_SECS as f32);
+                    }
+                }
+                if should_auto_stop {
+                    self.finish_and_send_video_note(cx);
+                    return;
+                }
+            }
+            DesktopCoreEvent::VideoNoteSendFinished(res) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.media_notes.video_note_sending = false;
+                    match res {
+                        Ok(()) => {
+                            ws.media_notes.video_note_modal_open = false;
+                            ws.media_notes.video_note_error = None;
+                            self.status_banner = "Видеокружок отправлен".into();
+                        }
+                        Err(err) => {
+                            ws.media_notes.video_note_error = Some(err.clone());
+                            self.status_banner =
+                                format!("Ошибка отправки видеокружка: {err}").into();
+                        }
+                    }
+                }
+            }
             DesktopCoreEvent::MediaNotePlaybackTick => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     if let Some(ref mut sv) = ws.media_notes.active_video_silent
@@ -1662,6 +1771,19 @@ impl AstraWorkspaceView {
                     if let Some((file, dur_opt)) = maybe_picked
                         && let Some(channel_id) = ws.snapshot.active_channel_id.clone()
                     {
+                        ws.media_notes.video_note_session_gen =
+                            ws.media_notes.video_note_session_gen.wrapping_add(1);
+                        if let Some(stop_tx) = ws.media_notes.video_record_tick_stop.take() {
+                            let _ = stop_tx.send(());
+                        }
+                        ws.media_notes.video_note_initializing = false;
+                        ws.media_notes.video_note_error = None;
+                        ws.media_notes.set_video_note_preview_frame(None, cx);
+                        if let Some(rec) = ws.media_notes.video_recorder.take() {
+                            cx.global::<TokioBridge>().spawn(async move {
+                                let _ = tokio::task::spawn_blocking(move || rec.cancel()).await;
+                            });
+                        }
                         let dur = dur_opt.unwrap_or(5).clamp(1, 60);
                         let file_name = format!("videonote_{dur}s_{}.mp4", unix_now_ms());
                         ws.media_notes.video_note_sending = true;
@@ -4337,16 +4459,187 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
+    pub(crate) fn refresh_camera_devices(&mut self, cx: &mut Context<Self>) {
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = tokio::task::spawn_blocking(list_camera_devices)
+                .await
+                .map_err(|e| format!("Ошибка потока опроса камер: {e}"))
+                .and_then(|inner| inner);
+            let _ = tx.send(DesktopCoreEvent::CameraDevicesLoaded(res)).await;
+        });
+    }
+
+    fn start_video_note_camera_preview(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if let Some(stop_tx) = ws.media_notes.video_record_tick_stop.take() {
+            let _ = stop_tx.send(());
+        }
+        if let Some(old_rec) = ws.media_notes.video_recorder.take() {
+            cx.global::<TokioBridge>().spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || old_rec.cancel()).await;
+            });
+        }
+        ws.media_notes.set_video_note_preview_frame(None, cx);
+        ws.media_notes.video_note_session_gen =
+            ws.media_notes.video_note_session_gen.wrapping_add(1);
+        let generation = ws.media_notes.video_note_session_gen;
+        ws.media_notes.video_note_initializing = true;
+        ws.media_notes.video_note_error = None;
+        ws.media_notes.last_video_rec_secs = 0.0;
+
+        let selected_cam = ws.voice_dsp.selected_camera_id.clone();
+        let selected_mic = ws.voice_dsp.selected_input_id.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                VideoNoteRecorder::start_preview(selected_cam.as_deref(), selected_mic.as_deref())
+            })
+            .await
+            .map_err(|e| format!("Ошибка потока инициализации камеры: {e}"))
+            .and_then(|inner| inner);
+            let _ = tx
+                .send(DesktopCoreEvent::VideoNoteCameraReady { generation, res })
+                .await;
+        });
+    }
+
     pub(crate) fn open_video_note_modal(&mut self, cx: &mut Context<Self>) {
-        if let AppScreen::Workspace(ref mut ws) = self.screen {
+        {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            if ws.media_notes.voice_recorder.is_some()
+                || ws.media_notes.voice_sending
+                || ws.media_notes.video_note_sending
+            {
+                self.status_banner =
+                    "Дождитесь завершения текущей записи или отправки медиа".into();
+                cx.notify();
+                return;
+            }
+            if ws.media_notes.video_note_modal_open {
+                return;
+            }
+            ws.media_notes.playback.stop();
+            ws.media_notes.active_video_silent = None;
+            if let Some(stop_tx) = ws.media_notes.playback_tick_stop.take() {
+                let _ = stop_tx.send(());
+            }
             ws.media_notes.video_note_modal_open = true;
+        }
+        self.start_video_note_camera_preview(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn retry_video_note_camera(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref ws) = self.screen
+            && ws.media_notes.video_note_modal_open
+            && !ws.media_notes.video_note_initializing
+            && !ws.media_notes.video_note_sending
+        {
+            self.start_video_note_camera_preview(cx);
             cx.notify();
         }
     }
 
+    pub(crate) fn begin_video_note_recording(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen
+            && let Some(ref rec) = ws.media_notes.video_recorder
+        {
+            rec.begin_recording();
+            ws.media_notes.video_note_error = None;
+            self.status_banner = "Идёт запись видеокружка...".into();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn finish_and_send_video_note(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if let Some(stop_tx) = ws.media_notes.video_record_tick_stop.take() {
+            let _ = stop_tx.send(());
+        }
+        ws.media_notes.video_note_session_gen =
+            ws.media_notes.video_note_session_gen.wrapping_add(1);
+        ws.media_notes.set_video_note_preview_frame(None, cx);
+
+        let Some(rec) = ws.media_notes.video_recorder.take() else {
+            return;
+        };
+        if !rec.is_recording() {
+            cx.global::<TokioBridge>().spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || rec.cancel()).await;
+            });
+            cx.notify();
+            return;
+        }
+        let Some(channel_id) = ws.snapshot.active_channel_id.clone() else {
+            ws.media_notes.video_note_error =
+                Some("Выберите канал или чат перед отправкой кружка".into());
+            cx.global::<TokioBridge>().spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || rec.cancel()).await;
+            });
+            cx.notify();
+            return;
+        };
+
+        ws.media_notes.last_video_rec_secs = rec.elapsed_secs();
+        ws.media_notes.video_note_sending = true;
+        ws.media_notes.video_note_error = None;
+        ws.stick_to_bottom = true;
+        ws.timeline_scroll.scroll_to_bottom();
+        let reply_to = ws.replying_to.take();
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        self.status_banner = "Кодирование и отправка видеокружка...".into();
+        cx.global::<TokioBridge>().spawn(async move {
+            let encoded = tokio::task::spawn_blocking(move || rec.stop_and_encode())
+                .await
+                .map_err(|e| format!("Ошибка потока кодирования кружка: {e}"))
+                .and_then(|inner| inner);
+            let res = match encoded {
+                Ok((mp4_bytes, dur)) => {
+                    let file_name = format!("videonote_{dur}s_{}.mp4", unix_now_ms());
+                    engine
+                        .send_attachment_message_with_reply(
+                            &channel_id,
+                            String::new(),
+                            file_name,
+                            "video/mp4".to_string(),
+                            mp4_bytes,
+                            reply_to,
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(DesktopCoreEvent::VideoNoteSendFinished(res)).await;
+        });
+        cx.notify();
+    }
+
     pub(crate) fn close_video_note_modal(&mut self, cx: &mut Context<Self>) {
         if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.media_notes.video_note_session_gen =
+                ws.media_notes.video_note_session_gen.wrapping_add(1);
+            if let Some(stop_tx) = ws.media_notes.video_record_tick_stop.take() {
+                let _ = stop_tx.send(());
+            }
+            ws.media_notes.video_note_initializing = false;
+            ws.media_notes.video_note_error = None;
             ws.media_notes.video_note_modal_open = false;
+            ws.media_notes.set_video_note_preview_frame(None, cx);
+            if let Some(rec) = ws.media_notes.video_recorder.take() {
+                cx.global::<TokioBridge>().spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || rec.cancel()).await;
+                });
+            }
             cx.notify();
         }
     }
@@ -4450,8 +4743,7 @@ impl AstraWorkspaceView {
                 }
                 if ws.media_notes.video_note_modal_open {
                     if event.keystroke.key == "escape" {
-                        ws.media_notes.video_note_modal_open = false;
-                        cx.notify();
+                        self.close_video_note_modal(cx);
                     }
                     return;
                 }
@@ -7831,6 +8123,7 @@ impl AstraWorkspaceView {
                                                 ))
                                                 .await;
                                         });
+                                        this.refresh_camera_devices(cx);
                                         cx.notify();
                                     }))
                                     .child("⚙️"),
