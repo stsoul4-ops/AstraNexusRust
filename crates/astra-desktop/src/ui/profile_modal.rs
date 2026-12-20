@@ -81,6 +81,9 @@ pub fn render_profile_modal(
                 .absolute()
                 .inset_0()
                 .bg(AstraTheme::modal_backdrop())
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let AppScreen::Workspace(ref mut w) = this.screen {
                         w.profile_modal = None;
@@ -93,6 +96,9 @@ pub fn render_profile_modal(
                 .id("profile-modal-card")
                 .relative()
                 .occlude()
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
                 .w(px(424.0))
                 .rounded(px(24.0))
                 .shadow(AstraTheme::center_island_shadows())

@@ -4195,6 +4195,17 @@ impl AstraWorkspaceView {
                 }
                 if ws.settings_modal.open {
                     if ws.settings_modal.handle_key_down(event, cx) {
+                        if ws
+                            .settings_modal
+                            .apply_pending_glow_hex(&mut ws.appearance)
+                        {
+                            AstraTheme::apply_appearance(&ws.appearance);
+                            let _ = DesktopPrefsStore::save_json(
+                                &self.store,
+                                KEY_APPEARANCE,
+                                &ws.appearance,
+                            );
+                        }
                         cx.notify();
                     }
                     return;
@@ -4858,6 +4869,28 @@ impl AstraWorkspaceView {
             )
     }
 
+    pub(crate) fn handle_glass_cursor_move(
+        &mut self,
+        ev: &gpui::MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if let AppScreen::Workspace(ref mut w) = self.screen {
+            let pos = ev.position;
+            let moved = match w.last_parallax_mouse {
+                None => true,
+                Some(prev) => {
+                    let dx = f32::from(pos.x - prev.x).abs();
+                    let dy = f32::from(pos.y - prev.y).abs();
+                    dx >= 1.5 || dy >= 1.5
+                }
+            };
+            if moved {
+                w.last_parallax_mouse = Some(pos);
+                cx.notify();
+            }
+        }
+    }
+
     fn render_workspace(
         &mut self,
         _window: &mut Window,
@@ -5205,23 +5238,9 @@ impl AstraWorkspaceView {
             .p(px(10.0))
             .gap(px(10.0))
             .text_color(AstraTheme::text_primary())
-            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _window, cx| {
-                if let AppScreen::Workspace(ref mut w) = this.screen {
-                    let pos = ev.position;
-                    let moved = match w.last_parallax_mouse {
-                        None => true,
-                        Some(prev) => {
-                            let dx = f32::from(pos.x - prev.x).abs();
-                            let dy = f32::from(pos.y - prev.y).abs();
-                            dx >= 1.5 || dy >= 1.5
-                        }
-                    };
-                    if moved {
-                        w.last_parallax_mouse = Some(pos);
-                        cx.notify();
-                    }
-                }
-            }))
+            .on_mouse_move(
+                cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+            )
             .child(render_wallpaper_layer(&appearance_snapshot, true))
             // 1. Left Island (Sidebar, r=22px — no Discord server rail!)
             .child(self.render_sidebar_island(
@@ -8021,7 +8040,9 @@ impl AstraWorkspaceView {
                     .overflow_hidden()
                     .rounded(px(22.0))
                     .shadow(AstraTheme::island_shadows())
-                    .on_mouse_move(cx.listener(|_, _, _, cx| cx.notify()))
+                    .on_mouse_move(
+                        cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                    )
                     .px(px(6.0))
                     .py(px(6.0))
                     .child(

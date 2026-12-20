@@ -165,6 +165,93 @@ impl ChatWallpaperId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum GlowColorPreset {
+    #[default]
+    Auto,
+    IceWhite,
+    Violet,
+    Cyan,
+    Pink,
+    Amber,
+    Custom,
+}
+
+impl GlowColorPreset {
+    pub fn cursor_presets() -> &'static [GlowColorPreset] {
+        &[
+            GlowColorPreset::IceWhite,
+            GlowColorPreset::Violet,
+            GlowColorPreset::Cyan,
+            GlowColorPreset::Pink,
+            GlowColorPreset::Amber,
+        ]
+    }
+
+    pub fn ambient_presets() -> &'static [GlowColorPreset] {
+        &[
+            GlowColorPreset::Auto,
+            GlowColorPreset::IceWhite,
+            GlowColorPreset::Violet,
+            GlowColorPreset::Cyan,
+            GlowColorPreset::Pink,
+            GlowColorPreset::Amber,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GlowColorPreset::Auto => "Авто (тема)",
+            GlowColorPreset::IceWhite => "Белый / Лёд",
+            GlowColorPreset::Violet => "Фиолетовый",
+            GlowColorPreset::Cyan => "Бирюзовый",
+            GlowColorPreset::Pink => "Розовый",
+            GlowColorPreset::Amber => "Янтарный",
+            GlowColorPreset::Custom => "Свой HEX",
+        }
+    }
+
+    pub fn hex_u32(self) -> Option<u32> {
+        match self {
+            GlowColorPreset::IceWhite => Some(0xf2f7ff),
+            GlowColorPreset::Violet => Some(0xa855f7),
+            GlowColorPreset::Cyan => Some(0x22d3ee),
+            GlowColorPreset::Pink => Some(0xf472b6),
+            GlowColorPreset::Amber => Some(0xfbbf24),
+            GlowColorPreset::Auto | GlowColorPreset::Custom => None,
+        }
+    }
+}
+
+pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if trimmed.len() == 6 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        u32::from_str_radix(trimmed, 16).ok()
+    } else if trimmed.len() == 3 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut expanded = String::with_capacity(6);
+        for ch in trimmed.chars() {
+            expanded.push(ch);
+            expanded.push(ch);
+        }
+        u32::from_str_radix(&expanded, 16).ok()
+    } else {
+        None
+    }
+}
+
+pub fn format_hex_rgb(rgb: u32) -> String {
+    format!("#{:06X}", rgb & 0x00ff_ffff)
+}
+
+fn default_glow_pct() -> u8 {
+    100
+}
+
+fn default_cursor_glow_preset() -> GlowColorPreset {
+    GlowColorPreset::IceWhite
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppearancePrefs {
@@ -176,6 +263,18 @@ pub struct AppearancePrefs {
     pub blur_pct: u8,
     pub font_scale_pct: u16,
     pub chat_wallpaper: ChatWallpaperId,
+    #[serde(default = "default_glow_pct")]
+    pub cursor_glow_pct: u8,
+    #[serde(default = "default_glow_pct")]
+    pub ambient_glow_pct: u8,
+    #[serde(default = "default_cursor_glow_preset")]
+    pub cursor_glow_color: GlowColorPreset,
+    #[serde(default)]
+    pub ambient_glow_color: GlowColorPreset,
+    #[serde(default)]
+    pub cursor_glow_custom_hex: Option<String>,
+    #[serde(default)]
+    pub ambient_glow_custom_hex: Option<String>,
 }
 
 impl Default for AppearancePrefs {
@@ -189,6 +288,12 @@ impl Default for AppearancePrefs {
             blur_pct: 65,
             font_scale_pct: 100,
             chat_wallpaper: ChatWallpaperId::None,
+            cursor_glow_pct: 100,
+            ambient_glow_pct: 100,
+            cursor_glow_color: GlowColorPreset::IceWhite,
+            ambient_glow_color: GlowColorPreset::Auto,
+            cursor_glow_custom_hex: None,
+            ambient_glow_custom_hex: None,
         }
     }
 }
@@ -218,6 +323,47 @@ impl AppearancePrefs {
                 self.blur_pct = 80;
             }
         }
+    }
+
+    pub fn cursor_glow_intensity(&self) -> f32 {
+        f32::from(self.cursor_glow_pct.min(200)) / 100.0
+    }
+
+    pub fn ambient_glow_intensity(&self) -> f32 {
+        f32::from(self.ambient_glow_pct.min(200)) / 100.0
+    }
+
+    pub fn resolved_cursor_glow_rgb(&self, fallback_rim_hex: u32) -> u32 {
+        match self.cursor_glow_color {
+            GlowColorPreset::Auto => fallback_rim_hex,
+            GlowColorPreset::Custom => self
+                .cursor_glow_custom_hex
+                .as_deref()
+                .and_then(parse_hex_rgb)
+                .unwrap_or(0xf2f7ff),
+            preset => preset.hex_u32().unwrap_or(0xf2f7ff),
+        }
+    }
+
+    pub fn resolved_ambient_glow_rgb(&self, fallback_rim_hex: u32) -> u32 {
+        match self.ambient_glow_color {
+            GlowColorPreset::Auto => fallback_rim_hex,
+            GlowColorPreset::Custom => self
+                .ambient_glow_custom_hex
+                .as_deref()
+                .and_then(parse_hex_rgb)
+                .unwrap_or(fallback_rim_hex),
+            preset => preset.hex_u32().unwrap_or(fallback_rim_hex),
+        }
+    }
+
+    pub fn reset_glow_defaults(&mut self) {
+        self.cursor_glow_pct = 100;
+        self.ambient_glow_pct = 100;
+        self.cursor_glow_color = GlowColorPreset::IceWhite;
+        self.ambient_glow_color = GlowColorPreset::Auto;
+        self.cursor_glow_custom_hex = None;
+        self.ambient_glow_custom_hex = None;
     }
 }
 
@@ -785,6 +931,12 @@ mod tests {
             font_scale_pct: 112,
             glass_preset: GlassPresetId::VelvetMatte,
             chat_wallpaper: ChatWallpaperId::Aurora,
+            cursor_glow_pct: 140,
+            ambient_glow_pct: 120,
+            cursor_glow_color: GlowColorPreset::Cyan,
+            ambient_glow_color: GlowColorPreset::Custom,
+            cursor_glow_custom_hex: None,
+            ambient_glow_custom_hex: Some("#F472B6".into()),
         };
         DesktopPrefsStore::save_json(&store, KEY_APPEARANCE, &app).expect("save appearance");
         let loaded_app: AppearancePrefs =
@@ -807,6 +959,53 @@ mod tests {
             (2, 1, 3)
         );
         assert_eq!(loaded_voice.voice_gate_pct, 24);
+    }
+
+    #[test]
+    fn glow_prefs_backwards_compat_hex_and_color_resolution() {
+        assert_eq!(parse_hex_rgb("#22d3ee"), Some(0x22d3ee));
+        assert_eq!(parse_hex_rgb("22D3EE"), Some(0x22d3ee));
+        assert_eq!(parse_hex_rgb("#f0a"), Some(0xff00aa));
+        assert_eq!(parse_hex_rgb("xyz"), None);
+        assert_eq!(parse_hex_rgb("#12345"), None);
+        assert_eq!(format_hex_rgb(0x22d3ee), "#22D3EE");
+
+        let legacy_json = r#"{
+            "accent": "violet",
+            "amoledBlack": false,
+            "glassPreset": "astraSignature",
+            "matteMode": false,
+            "clarityPct": 68,
+            "blurPct": 65,
+            "fontScalePct": 100,
+            "chatWallpaper": "cyberGrid"
+        }"#;
+        let mut parsed: AppearancePrefs =
+            serde_json::from_str(legacy_json).expect("legacy appearance JSON must deserialize");
+        assert_eq!(parsed.cursor_glow_pct, 100);
+        assert_eq!(parsed.ambient_glow_pct, 100);
+        assert_eq!(parsed.cursor_glow_color, GlowColorPreset::IceWhite);
+        assert_eq!(parsed.ambient_glow_color, GlowColorPreset::Auto);
+        assert_eq!(parsed.resolved_cursor_glow_rgb(0xabcdef), 0xf2f7ff);
+        assert_eq!(parsed.resolved_ambient_glow_rgb(0xabcdef), 0xabcdef);
+
+        parsed.cursor_glow_color = GlowColorPreset::Amber;
+        parsed.ambient_glow_color = GlowColorPreset::Custom;
+        parsed.ambient_glow_custom_hex = Some("#38bdf8".into());
+        parsed.cursor_glow_pct = 160;
+        parsed.ambient_glow_pct = 50;
+        assert_eq!(parsed.resolved_cursor_glow_rgb(0xabcdef), 0xfbbf24);
+        assert_eq!(parsed.resolved_ambient_glow_rgb(0xabcdef), 0x38bdf8);
+        assert!((parsed.cursor_glow_intensity() - 1.6).abs() < 0.001);
+        assert!((parsed.ambient_glow_intensity() - 0.5).abs() < 0.001);
+
+        parsed.reset_glow_defaults();
+        assert_eq!(parsed.cursor_glow_pct, 100);
+        assert_eq!(parsed.ambient_glow_pct, 100);
+        assert_eq!(parsed.cursor_glow_color, GlowColorPreset::IceWhite);
+        assert_eq!(parsed.ambient_glow_color, GlowColorPreset::Auto);
+        assert_eq!(parsed.cursor_glow_custom_hex, None);
+        assert_eq!(parsed.ambient_glow_custom_hex, None);
     }
 
     #[test]

@@ -11,8 +11,9 @@ use crate::ui::avatar::{
 };
 use crate::ui::login::{QrMatrixRender, copy_text_to_clipboard, render_qr_matrix_element};
 use crate::ui::prefs::{
-    AccentColorId, ChatWallpaperId, DesktopPrefsStore, EqPresetId, GlassPresetId, KEY_APPEARANCE,
-    KEY_VOICE_DSP, PROFILE_BANNERS, banner_gradient, edit_text_on_key_down, format_last_seen_label,
+    AccentColorId, AppearancePrefs, ChatWallpaperId, DesktopPrefsStore, EqPresetId, GlassPresetId,
+    GlowColorPreset, KEY_APPEARANCE, KEY_VOICE_DSP, PROFILE_BANNERS, banner_gradient,
+    edit_text_on_key_down, format_hex_rgb, format_last_seen_label, parse_hex_rgb,
 };
 use crate::ui::theme::AstraTheme;
 use crate::ui::workspace::{
@@ -52,6 +53,8 @@ pub enum SettingsInputField {
     ProfileStatusEmoji,
     ProfileStatusText,
     ProfileCustomTitle,
+    AppearanceCursorGlowHex,
+    AppearanceAmbientGlowHex,
     SecurityCurPass,
     SecurityNewPass,
     SecurityConfirmPass,
@@ -60,6 +63,12 @@ pub enum SettingsInputField {
     TwoFaEnableCode,
     TwoFaDisablePassword,
     TwoFaDisableCode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColorTarget {
+    CursorGlow,
+    AmbientGlow,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +99,9 @@ pub struct SettingsModalState {
     pub qr_code_input: String,
     pub qr_approving: bool,
     pub qr_notice: Option<(bool, String)>,
+    // Appearance custom HEX drafts
+    pub cursor_glow_hex_draft: String,
+    pub ambient_glow_hex_draft: String,
     // Active sessions & 2FA state
     pub sessions: Vec<ActiveSessionRecord>,
     pub sessions_loading: bool,
@@ -134,6 +146,8 @@ impl Default for SettingsModalState {
             qr_code_input: String::new(),
             qr_approving: false,
             qr_notice: None,
+            cursor_glow_hex_draft: String::new(),
+            ambient_glow_hex_draft: String::new(),
             sessions: Vec::new(),
             sessions_loading: false,
             revoking_session_id: None,
@@ -213,12 +227,39 @@ impl SettingsModalState {
         self.active_input = None;
     }
 
+    pub fn apply_pending_glow_hex(&self, appearance: &mut AppearancePrefs) -> bool {
+        match self.active_input {
+            Some(SettingsInputField::AppearanceCursorGlowHex) => {
+                if let Some(rgb_val) = parse_hex_rgb(&self.cursor_glow_hex_draft) {
+                    appearance.cursor_glow_color = GlowColorPreset::Custom;
+                    appearance.cursor_glow_custom_hex = Some(format_hex_rgb(rgb_val));
+                    return true;
+                }
+            }
+            Some(SettingsInputField::AppearanceAmbientGlowHex) => {
+                if let Some(rgb_val) = parse_hex_rgb(&self.ambient_glow_hex_draft) {
+                    appearance.ambient_glow_color = GlowColorPreset::Custom;
+                    appearance.ambient_glow_custom_hex = Some(format_hex_rgb(rgb_val));
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
     fn active_buffer_mut(&mut self) -> Option<(&mut String, usize)> {
         match self.active_input? {
             SettingsInputField::ProfileDisplayName => Some((&mut self.display_name, 40)),
             SettingsInputField::ProfileStatusEmoji => Some((&mut self.status_emoji, 8)),
             SettingsInputField::ProfileStatusText => Some((&mut self.status_text, 64)),
             SettingsInputField::ProfileCustomTitle => Some((&mut self.custom_title, 28)),
+            SettingsInputField::AppearanceCursorGlowHex => {
+                Some((&mut self.cursor_glow_hex_draft, 7))
+            }
+            SettingsInputField::AppearanceAmbientGlowHex => {
+                Some((&mut self.ambient_glow_hex_draft, 7))
+            }
             SettingsInputField::SecurityCurPass => Some((&mut self.cur_pass, 128)),
             SettingsInputField::SecurityNewPass => Some((&mut self.new_pass, 128)),
             SettingsInputField::SecurityConfirmPass => Some((&mut self.confirm_pass, 128)),
@@ -247,6 +288,12 @@ impl SettingsModalState {
         }
         if key == "tab" {
             self.active_input = match self.active_tab {
+                SettingsTab::Appearance => Some(match self.active_input {
+                    Some(SettingsInputField::AppearanceCursorGlowHex) => {
+                        SettingsInputField::AppearanceAmbientGlowHex
+                    }
+                    _ => SettingsInputField::AppearanceCursorGlowHex,
+                }),
                 SettingsTab::Profile => Some(match self.active_input {
                     Some(SettingsInputField::ProfileDisplayName) => {
                         SettingsInputField::ProfileStatusEmoji
@@ -546,6 +593,9 @@ pub fn render_settings_modal(
                 .absolute()
                 .inset_0()
                 .bg(AstraTheme::modal_backdrop())
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let AppScreen::Workspace(ref mut w) = this.screen {
                         w.settings_modal.close();
@@ -558,6 +608,9 @@ pub fn render_settings_modal(
                 .id("settings-modal-card")
                 .relative()
                 .occlude()
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
                 .w(px(780.0))
                 .h(px(620.0))
                 .rounded(px(24.0))
@@ -1248,11 +1301,222 @@ fn render_voice_tab(
         )
 }
 
+fn update_glow_prefs<F>(
+    this: &mut AstraWorkspaceView,
+    cx: &mut Context<AstraWorkspaceView>,
+    mutate: F,
+) where
+    F: FnOnce(&mut AppearancePrefs, &mut SettingsModalState),
+{
+    if let AppScreen::Workspace(ref mut w) = this.screen {
+        mutate(&mut w.appearance, &mut w.settings_modal);
+        AstraTheme::apply_appearance(&w.appearance);
+        let _ = DesktopPrefsStore::save_json(&this.store, KEY_APPEARANCE, &w.appearance);
+        cx.notify();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_color_preset_row(
+    row_label: &str,
+    id_prefix: &str,
+    presets: &[GlowColorPreset],
+    active_preset: GlowColorPreset,
+    auto_fallback_rgb: u32,
+    custom_hex_saved: Option<&str>,
+    hex_draft: &str,
+    hex_focused: bool,
+    target: ColorTarget,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::Div {
+    let custom_active = active_preset == GlowColorPreset::Custom;
+    let hex_dot_rgb = parse_hex_rgb(hex_draft)
+        .or_else(|| custom_hex_saved.and_then(parse_hex_rgb))
+        .unwrap_or(auto_fallback_rgb);
+    let hex_label = if hex_focused {
+        if hex_draft.is_empty() {
+            "▎".to_string()
+        } else {
+            format!("{hex_draft}▎")
+        }
+    } else if custom_active {
+        custom_hex_saved
+            .and_then(parse_hex_rgb)
+            .map(format_hex_rgb)
+            .unwrap_or_else(|| "#RRGGBB".to_string())
+    } else {
+        "#RRGGBB".to_string()
+    };
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(AstraTheme::text_secondary())
+                .child(row_label.to_string()),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .children(presets.iter().enumerate().map(|(i, pr)| {
+                    let preset = *pr;
+                    let is_sel = active_preset == preset;
+                    let dot_hex = preset.hex_u32().unwrap_or(auto_fallback_rgb);
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-preset-{i}")))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if is_sel {
+                            AstraTheme::active_channel_bg()
+                        } else {
+                            AstraTheme::input_recessed()
+                        })
+                        .border_1()
+                        .border_color(if is_sel {
+                            rgb(dot_hex)
+                        } else {
+                            AstraTheme::divider()
+                        })
+                        .hover(|s| s.bg(AstraTheme::hover_row()))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            update_glow_prefs(this, cx, |app, st| {
+                                match target {
+                                    ColorTarget::CursorGlow => app.cursor_glow_color = preset,
+                                    ColorTarget::AmbientGlow => app.ambient_glow_color = preset,
+                                }
+                                st.active_input = None;
+                            });
+                        }))
+                        .child(
+                            div()
+                                .size(px(10.0))
+                                .rounded_full()
+                                .bg(rgb(dot_hex))
+                                .border_1()
+                                .border_color(rgba(0xffffff40)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if is_sel {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(AstraTheme::text_primary())
+                                .child(preset.label()),
+                        )
+                }))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-hex")))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded_full()
+                        .cursor_text()
+                        .bg(if custom_active || hex_focused {
+                            AstraTheme::active_channel_bg()
+                        } else {
+                            AstraTheme::input_recessed()
+                        })
+                        .border_1()
+                        .border_color(if hex_focused {
+                            AstraTheme::accent_primary_hover()
+                        } else if custom_active {
+                            rgb(hex_dot_rgb)
+                        } else {
+                            AstraTheme::divider()
+                        })
+                        .hover(|s| s.bg(AstraTheme::hover_row()))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            update_glow_prefs(this, cx, |app, st| match target {
+                                ColorTarget::CursorGlow => {
+                                    st.active_input =
+                                        Some(SettingsInputField::AppearanceCursorGlowHex);
+                                    if st.cursor_glow_hex_draft.is_empty() {
+                                        st.cursor_glow_hex_draft = app
+                                            .cursor_glow_custom_hex
+                                            .clone()
+                                            .unwrap_or_else(|| format_hex_rgb(auto_fallback_rgb));
+                                    }
+                                    if let Some(rgb_val) = parse_hex_rgb(&st.cursor_glow_hex_draft)
+                                    {
+                                        app.cursor_glow_color = GlowColorPreset::Custom;
+                                        app.cursor_glow_custom_hex = Some(format_hex_rgb(rgb_val));
+                                    }
+                                }
+                                ColorTarget::AmbientGlow => {
+                                    st.active_input =
+                                        Some(SettingsInputField::AppearanceAmbientGlowHex);
+                                    if st.ambient_glow_hex_draft.is_empty() {
+                                        st.ambient_glow_hex_draft = app
+                                            .ambient_glow_custom_hex
+                                            .clone()
+                                            .unwrap_or_else(|| format_hex_rgb(auto_fallback_rgb));
+                                    }
+                                    if let Some(rgb_val) = parse_hex_rgb(&st.ambient_glow_hex_draft)
+                                    {
+                                        app.ambient_glow_color = GlowColorPreset::Custom;
+                                        app.ambient_glow_custom_hex = Some(format_hex_rgb(rgb_val));
+                                    }
+                                }
+                            });
+                        }))
+                        .child(
+                            div()
+                                .size(px(10.0))
+                                .rounded_full()
+                                .bg(rgb(hex_dot_rgb))
+                                .border_1()
+                                .border_color(rgba(0xffffff40)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if custom_active || hex_focused {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if custom_active || hex_focused {
+                                    AstraTheme::text_primary()
+                                } else {
+                                    AstraTheme::text_secondary()
+                                })
+                                .child(hex_label),
+                        ),
+                ),
+        )
+}
+
 fn render_appearance_tab(
     ws: &LiveWorkspaceState,
     cx: &mut Context<AstraWorkspaceView>,
 ) -> gpui::Div {
     let app = &ws.appearance;
+    let st = &ws.settings_modal;
+    let auto_ambient_rgb = app.accent.light_u32();
+    let default_cursor_rgb = 0xf2f7ff;
 
     div()
         .w_full()
@@ -1446,6 +1710,121 @@ fn render_appearance_tab(
                             cx.notify();
                         }
                     },
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .p_4()
+                .rounded(px(16.0))
+                .bg(AstraTheme::glass_side_bg())
+                .border_1()
+                .border_color(AstraTheme::glass_contour())
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_xs()
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .child("✨ Подсветка стекла и «фонарик»"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-glow-reset")
+                                .flex_shrink_0()
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .border_1()
+                                .border_color(AstraTheme::divider())
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_light())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    update_glow_prefs(this, cx, |app, st| {
+                                        app.reset_glow_defaults();
+                                        st.cursor_glow_hex_draft.clear();
+                                        st.ambient_glow_hex_draft.clear();
+                                        st.active_input = None;
+                                    });
+                                }))
+                                .child("↺ Сбросить"),
+                        ),
+                )
+                .child(render_stepper_row(
+                    "Яркость «фонарика» (курсор)",
+                    format!("{}%", app.cursor_glow_pct),
+                    "btn-cursor-glow-dec",
+                    "btn-cursor-glow-inc",
+                    |this, _, _, cx| {
+                        update_glow_prefs(this, cx, |app, _| {
+                            app.cursor_glow_pct = app.cursor_glow_pct.saturating_sub(10);
+                        });
+                    },
+                    |this, _, _, cx| {
+                        update_glow_prefs(this, cx, |app, _| {
+                            app.cursor_glow_pct = (app.cursor_glow_pct + 10).min(200);
+                        });
+                    },
+                    cx,
+                ))
+                .child(render_color_preset_row(
+                    "Цвет «фонарика» (курсор)",
+                    "glow-cursor",
+                    GlowColorPreset::cursor_presets(),
+                    app.cursor_glow_color,
+                    default_cursor_rgb,
+                    app.cursor_glow_custom_hex.as_deref(),
+                    &st.cursor_glow_hex_draft,
+                    st.active_input == Some(SettingsInputField::AppearanceCursorGlowHex),
+                    ColorTarget::CursorGlow,
+                    cx,
+                ))
+                .child(render_stepper_row(
+                    "Яркость общего свечения (кромки и glow)",
+                    format!("{}%", app.ambient_glow_pct),
+                    "btn-ambient-glow-dec",
+                    "btn-ambient-glow-inc",
+                    |this, _, _, cx| {
+                        update_glow_prefs(this, cx, |app, _| {
+                            app.ambient_glow_pct = app.ambient_glow_pct.saturating_sub(10);
+                        });
+                    },
+                    |this, _, _, cx| {
+                        update_glow_prefs(this, cx, |app, _| {
+                            app.ambient_glow_pct = (app.ambient_glow_pct + 10).min(200);
+                        });
+                    },
+                    cx,
+                ))
+                .child(render_color_preset_row(
+                    "Цвет общего свечения (кромки и glow)",
+                    "glow-ambient",
+                    GlowColorPreset::ambient_presets(),
+                    app.ambient_glow_color,
+                    auto_ambient_rgb,
+                    app.ambient_glow_custom_hex.as_deref(),
+                    &st.ambient_glow_hex_draft,
+                    st.active_input == Some(SettingsInputField::AppearanceAmbientGlowHex),
+                    ColorTarget::AmbientGlow,
                     cx,
                 )),
         )

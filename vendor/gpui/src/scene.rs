@@ -1039,6 +1039,14 @@ pub struct LiquidGlassParams {
     pub dispersion: f32,
     /// Fresnel/specular rim highlight intensity (modulated by cursor proximity).
     pub rim_strength: f32,
+    /// RGB `[0.0, 1.0]` color of the cursor flashlight spot and directional rolling rim highlight.
+    pub cursor_glow_color: [f32; 3],
+    /// Intensity multiplier for the cursor flashlight spot and directional rim highlight (`0.0..=2.0`).
+    pub cursor_glow_intensity: f32,
+    /// RGB `[0.0, 1.0]` color of the static ambient rim and glass catchlight glow.
+    pub ambient_glow_color: [f32; 3],
+    /// Intensity multiplier for the static ambient rim and glass catchlight glow (`0.0..=2.0`).
+    pub ambient_glow_intensity: f32,
     /// Embedded or adjacent point lights that tint the glass body and rim bleed.
     pub lights: [LiquidGlassLight; MAX_LIQUID_GLASS_LIGHTS],
     /// Number of active entries in `lights` (`0..=MAX_LIQUID_GLASS_LIGHTS`).
@@ -1066,6 +1074,10 @@ impl Default for LiquidGlassParams {
             refraction: 1.0,
             dispersion: 0.35,
             rim_strength: 0.65,
+            cursor_glow_color: [0.95, 0.97, 1.0],
+            cursor_glow_intensity: 1.0,
+            ambient_glow_color: [0.77, 0.71, 0.99],
+            ambient_glow_intensity: 1.0,
             lights: [LiquidGlassLight::default(); MAX_LIQUID_GLASS_LIGHTS],
             light_count: 0,
         }
@@ -1093,10 +1105,13 @@ pub struct LiquidGlassQuad {
     pub cursor_pos: [f32; 2],
     pub light_count: u32,
     pub scale_factor: f32,
+    pub cursor_glow: [f32; 4],
+    pub ambient_glow: [f32; 4],
     pub lights: [LiquidGlassLight; MAX_LIQUID_GLASS_LIGHTS],
 }
 
-const _: () = assert!(std::mem::size_of::<LiquidGlassQuad>() == 320);
+const _: () = assert!(std::mem::size_of::<LiquidGlassQuad>() == 352);
+const _: () = assert!(std::mem::size_of::<LiquidGlassQuad>() % 16 == 0);
 
 impl From<LiquidGlassQuad> for Primitive {
     fn from(glass: LiquidGlassQuad) -> Self {

@@ -945,6 +945,9 @@ pub fn render_video_note_modal(
                 .absolute()
                 .inset_0()
                 .bg(AstraTheme::modal_backdrop())
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.close_video_note_modal(cx);
                 })),
@@ -954,6 +957,9 @@ pub fn render_video_note_modal(
                 .id("video-note-modal-card")
                 .relative()
                 .occlude()
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
                 .w(px(420.0))
                 .p_5()
                 .rounded(px(24.0))

@@ -393,6 +393,9 @@ pub fn render_admin_modal(
                 .absolute()
                 .inset_0()
                 .bg(AstraTheme::modal_backdrop())
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let AppScreen::Workspace(ref mut w) = this.screen {
                         w.admin_modal.close();
@@ -405,6 +408,9 @@ pub fn render_admin_modal(
                 .id("admin-modal-card")
                 .relative()
                 .occlude()
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
                 .w(px(860.0))
                 .h(px(660.0))
                 .rounded(px(24.0))

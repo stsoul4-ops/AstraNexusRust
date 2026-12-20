@@ -6086,6 +6086,18 @@ impl Window {
                     cursor_pos: [cursor.x.0 * scale, cursor.y.0 * scale],
                     light_count,
                     scale_factor: scale,
+                    cursor_glow: [
+                        params.cursor_glow_color[0].clamp(0.0, 1.0),
+                        params.cursor_glow_color[1].clamp(0.0, 1.0),
+                        params.cursor_glow_color[2].clamp(0.0, 1.0),
+                        (params.cursor_glow_intensity * opacity).clamp(0.0, 2.5),
+                    ],
+                    ambient_glow: [
+                        params.ambient_glow_color[0].clamp(0.0, 1.0),
+                        params.ambient_glow_color[1].clamp(0.0, 1.0),
+                        params.ambient_glow_color[2].clamp(0.0, 1.0),
+                        (params.ambient_glow_intensity * opacity).clamp(0.0, 2.5),
+                    ],
                     lights,
                 });
         }

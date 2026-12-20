@@ -1498,6 +1498,8 @@ struct LiquidGlassQuad {
     float2 cursor_pos;
     uint light_count;
     float scale_factor;
+    float4 cursor_glow;
+    float4 ambient_glow;
     LiquidGlassLight lights[6];
 };
 
@@ -1626,21 +1628,27 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
         comp_alpha *= input.tint.a;
     }
 
+    float3 ambient_rgb = glass.ambient_glow.rgb;
+    float ambient_intensity = max(glass.ambient_glow.w, 0.0);
+    float3 cursor_rgb = glass.cursor_glow.rgb;
+    float cursor_intensity = max(glass.cursor_glow.w, 0.0);
+
     // Subtle static upper catchlight and interior body depth.
     float v_frac = saturate((pos.y - glass.bounds.origin.y) / max(glass.bounds.size.y, 1.0));
     float top_sheen_scale = use_backdrop ? 0.045 : 0.015;
-    float top_sheen = (1.0 - smoothstep(0.0, 0.36, v_frac)) * top_sheen_scale * glass.rim_strength;
-    base_rgb += top_sheen * input.rim_color.rgb;
+    float top_sheen = (1.0 - smoothstep(0.0, 0.36, v_frac)) * top_sheen_scale * glass.rim_strength * ambient_intensity;
+    base_rgb += top_sheen * ambient_rgb;
 
     // Cursor acts as a 3D point light above the glass:
     // 1) soft radial specular glow on the glass surface under the cursor (keeps text crisp);
     // 2) rolling directional Fresnel highlight along the nearest rim / bevel facing the cursor.
     float2 to_cursor = glass.cursor_pos - pos;
     float cursor_dist = length(to_cursor);
-    float3 cursor_light_rgb = lerp(float3(1.0, 1.0, 1.0), input.rim_color.rgb, 0.22);
+    float3 cursor_light_rgb = cursor_rgb;
+    float cursor_scale = saturate(glass.rim_strength) * cursor_intensity;
 
-    float spot_r_core = 54.0 * dpi_scale;
-    float spot_r_halo = 118.0 * dpi_scale;
+    float spot_r_core = 60.0 * dpi_scale;
+    float spot_r_halo = 132.0 * dpi_scale;
     float spot_core = exp(-(cursor_dist * cursor_dist) / max(spot_r_core * spot_r_core, 1.0));
     float spot_halo = exp(-(cursor_dist * cursor_dist) / max(spot_r_halo * spot_r_halo, 1.0));
 
@@ -1649,10 +1657,10 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
     float3 H3 = normalize(L3 + float3(0.0, 0.0, 1.0));
     float spec_lobe = pow(saturate(dot(N_surf, H3)), 18.0);
 
-    float surface_glow_scale = use_backdrop ? 1.0 : 0.40;
-    float surface_spot = (0.105 * spot_core + 0.045 * spot_halo + 0.050 * spec_lobe * spot_halo)
+    float surface_glow_scale = use_backdrop ? 1.0 : 0.65;
+    float surface_spot = (0.115 * spot_core + 0.052 * spot_halo + 0.055 * spec_lobe * spot_halo)
         * surface_glow_scale
-        * saturate(glass.rim_strength);
+        * cursor_scale;
     base_rgb += cursor_light_rgb * surface_spot;
 
     float edge_band_raw = 1.0 - smoothstep(0.0, max(glass.border_width * 3.0, 3.6 * dpi_scale), edge_dist);
@@ -1662,6 +1670,7 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
     // Embedded point light glow (internal glass scatter + colored rim bleed).
     float3 light_body = float3(0.0, 0.0, 0.0);
     float3 light_rim = float3(0.0, 0.0, 0.0);
+    float amb_light_gain = min(ambient_intensity, 1.8);
     if (use_backdrop && glass.light_count > 0u) {
         [unroll]
         for (uint li = 0u; li < 6u; li++) {
@@ -1680,8 +1689,8 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
                 }
             }
         }
-        base_rgb += light_body * (0.16 + (1.0 - glass.clarity) * 0.14);
-        base_rgb += light_rim * (edge_band * 0.42 + inner_edge * 0.16);
+        base_rgb += light_body * (0.16 + (1.0 - glass.clarity) * 0.14) * amb_light_gain;
+        base_rgb += light_rim * (edge_band * 0.42 + inner_edge * 0.16) * amb_light_gain;
     }
 
     float2 p_cur = glass.cursor_pos - center;
@@ -1694,31 +1703,36 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
     float inside_facing = saturate(0.68 + 0.45 * dot(normal_2d, norm_p_cur));
     float rim_dir_weight = lerp(inside_facing, facing_out, outside_t);
 
-    float rim_r_tight = 52.0 * dpi_scale;
-    float rim_r_wide = 115.0 * dpi_scale;
+    float rim_r_tight = 56.0 * dpi_scale;
+    float rim_r_wide = 124.0 * dpi_scale;
     float rim_tight = exp(-(cursor_dist * cursor_dist) / max(rim_r_tight * rim_r_tight, 1.0));
     float rim_wide = exp(-(cursor_dist * cursor_dist) / max(rim_r_wide * rim_r_wide, 1.0));
     float cursor_rim = (0.95 * rim_tight + 0.38 * rim_wide) * rim_dir_weight;
 
     float2 amb_dir = float2(-0.4472136, -0.8944272);
     float amb_fresnel = saturate(dot(normal_2d, amb_dir) * 0.5 + 0.5);
-    float amb_rim = (0.15 + 0.20 * amb_fresnel) * glass.rim_strength;
+    float amb_rim = (0.16 + 0.22 * amb_fresnel) * glass.rim_strength * ambient_intensity;
 
     float border_mask = (glass.border_width > 0.01)
         ? (1.0 - smoothstep(0.0, glass.border_width + 0.75, edge_dist))
         : 0.0;
 
-    base_rgb += input.rim_color.rgb * (inner_edge * 0.022 * glass.rim_strength + edge_band * input.rim_color.a * amb_rim * 0.48);
-    base_rgb += cursor_light_rgb * (edge_band * 0.62 + inner_edge * 0.20) * cursor_rim * saturate(glass.rim_strength);
+    base_rgb += ambient_rgb * (
+        inner_edge * 0.032 * glass.rim_strength * ambient_intensity
+        + edge_band * input.rim_color.a * amb_rim * 0.58
+    );
+    base_rgb += cursor_light_rgb * (edge_band * 0.65 + inner_edge * 0.22) * cursor_rim * cursor_scale;
 
+    float amb_border_w = saturate(input.rim_color.a * (0.38 + 0.20 * amb_fresnel) * ambient_intensity);
+    float cursor_border_w = saturate(cursor_rim * 0.85 * cursor_scale);
+    float3 amb_border_rgb = ambient_rgb * 0.85;
+    float3 cur_border_rgb = saturate(lerp(cursor_light_rgb, float3(1.0, 1.0, 1.0), 0.25));
+    float blend_to_cursor = cursor_border_w / max(amb_border_w + cursor_border_w, 0.001);
     float3 spec_border_rgb = saturate(
-        lerp(input.rim_color.rgb * 0.72, float3(1.0, 1.0, 1.0), saturate(cursor_rim * 0.90))
-        + light_rim * 0.45
+        lerp(amb_border_rgb, cur_border_rgb, blend_to_cursor)
+        + light_rim * 0.45 * saturate(ambient_intensity)
     );
-    float border_alpha = border_mask * saturate(
-        input.rim_color.a * (0.36 + 0.18 * amb_fresnel)
-        + cursor_rim * 0.82 * saturate(glass.rim_strength)
-    );
+    float border_alpha = border_mask * saturate(amb_border_w + cursor_border_w);
     base_rgb = lerp(base_rgb, spec_border_rgb, border_alpha);
 
     // Anti-banding Bayer 4x4 micro-dither.

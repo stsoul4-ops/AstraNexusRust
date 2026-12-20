@@ -33,6 +33,14 @@ fn lerp_u32(a: u32, b: u32, t: f32) -> u32 {
     (mix(16) << 16) | (mix(8) << 8) | mix(0)
 }
 
+fn rgb_u32_to_f32(hex: u32) -> [f32; 3] {
+    [
+        ((hex >> 16) & 0xff) as f32 / 255.0,
+        ((hex >> 8) & 0xff) as f32 / 255.0,
+        (hex & 0xff) as f32 / 255.0,
+    ]
+}
+
 pub(crate) fn compute_glass_alpha(prefs: &AppearancePrefs) -> f32 {
     let blur_f = f32::from(prefs.blur_pct.clamp(0, 100)) / 100.0;
     if prefs.matte_mode || prefs.glass_preset == GlassPresetId::VelvetMatte {
@@ -235,26 +243,40 @@ impl AstraTheme {
     pub fn glass_contour() -> Rgba {
         let prefs = appearance_lock().read();
         let (_, _, rim_hex, rim_alpha, _) = surface_palette(&prefs);
-        rgba_u32_alpha(rim_hex, rim_alpha)
+        let amb_col = prefs.resolved_ambient_glow_rgb(rim_hex);
+        let amb_k = prefs.ambient_glow_intensity();
+        rgba_u32_alpha(amb_col, (rim_alpha * amb_k).clamp(0.0, 0.92))
     }
 
     pub fn glass_center_contour() -> Rgba {
         let prefs = appearance_lock().read();
         let (_, _, rim_hex, rim_alpha, _) = surface_palette(&prefs);
-        rgba_u32_alpha(rim_hex, (rim_alpha * 0.72).clamp(0.10, 0.45))
+        let amb_col = prefs.resolved_ambient_glow_rgb(rim_hex);
+        let amb_k = prefs.ambient_glow_intensity();
+        rgba_u32_alpha(
+            amb_col,
+            ((rim_alpha * 0.72).clamp(0.10, 0.45) * amb_k).clamp(0.0, 0.85),
+        )
     }
 
     pub fn glass_bar_contour() -> Rgba {
         let prefs = appearance_lock().read();
         let (_, _, rim_hex, rim_alpha, _) = surface_palette(&prefs);
-        rgba_u32_alpha(rim_hex, (rim_alpha + 0.04).clamp(0.14, 0.56))
+        let amb_col = prefs.resolved_ambient_glow_rgb(rim_hex);
+        let amb_k = prefs.ambient_glow_intensity();
+        rgba_u32_alpha(
+            amb_col,
+            ((rim_alpha + 0.04).clamp(0.14, 0.56) * amb_k).clamp(0.0, 0.92),
+        )
     }
 
     pub fn glass_catchlight() -> Rgba {
         let prefs = appearance_lock().read();
         let (_, _, _, _, catch_hex) = surface_palette(&prefs);
+        let catch_col = prefs.resolved_ambient_glow_rgb(catch_hex);
+        let amb_k = prefs.ambient_glow_intensity();
         let blur_f = f32::from(prefs.blur_pct.clamp(0, 100)) / 100.0;
-        rgba_u32_alpha(catch_hex, 0.20 + blur_f * 0.22)
+        rgba_u32_alpha(catch_col, ((0.20 + blur_f * 0.22) * amb_k).clamp(0.0, 0.85))
     }
 
     pub fn modal_backdrop() -> Rgba {
@@ -277,6 +299,8 @@ impl AstraTheme {
             ];
         }
         let (_, _, _, _, catch_hex) = surface_palette(&prefs);
+        let catch_col = prefs.resolved_ambient_glow_rgb(catch_hex);
+        let amb_k = prefs.ambient_glow_intensity();
         let catch_alpha = match prefs.glass_preset {
             GlassPresetId::CrystalClear => 0.28 + blur_f * 0.20,
             GlassPresetId::ArcticIce => 0.24 + blur_f * 0.20,
@@ -286,7 +310,7 @@ impl AstraTheme {
             BoxShadow::new(
                 px(0.0),
                 px(1.5),
-                rgba_u32_alpha(catch_hex, catch_alpha).into(),
+                rgba_u32_alpha(catch_col, (catch_alpha * amb_k).clamp(0.0, 0.85)).into(),
             )
             .blur_radius(px(2.0 + blur_f * 4.0))
             .inset(),
@@ -308,38 +332,32 @@ impl AstraTheme {
 
     pub fn active_tab_glow() -> Vec<BoxShadow> {
         let prefs = appearance_lock().read();
+        let glow_col = prefs.resolved_ambient_glow_rgb(prefs.accent.hover_u32());
+        let alpha = (0.65 * prefs.ambient_glow_intensity()).clamp(0.0, 0.95);
         vec![
-            BoxShadow::new(
-                px(0.0),
-                px(0.0),
-                rgba_u32_alpha(prefs.accent.hover_u32(), 0.65).into(),
-            )
-            .blur_radius(px(16.0)),
+            BoxShadow::new(px(0.0), px(0.0), rgba_u32_alpha(glow_col, alpha).into())
+                .blur_radius(px(16.0)),
         ]
     }
 
     pub fn top_nav_tab_glow() -> Vec<BoxShadow> {
         let prefs = appearance_lock().read();
+        let glow_col = prefs.resolved_ambient_glow_rgb(prefs.accent.hover_u32());
+        let alpha = (0.42 * prefs.ambient_glow_intensity()).clamp(0.0, 0.85);
         vec![
-            BoxShadow::new(
-                px(0.0),
-                px(0.0),
-                rgba_u32_alpha(prefs.accent.hover_u32(), 0.42).into(),
-            )
-            .blur_radius(px(8.0))
-            .spread_radius(px(-1.0)),
+            BoxShadow::new(px(0.0), px(0.0), rgba_u32_alpha(glow_col, alpha).into())
+                .blur_radius(px(8.0))
+                .spread_radius(px(-1.0)),
         ]
     }
 
     pub fn active_channel_glow() -> Vec<BoxShadow> {
         let prefs = appearance_lock().read();
+        let glow_col = prefs.resolved_ambient_glow_rgb(prefs.accent.hover_u32());
+        let alpha = (0.28 * prefs.ambient_glow_intensity()).clamp(0.0, 0.72);
         vec![
-            BoxShadow::new(
-                px(0.0),
-                px(0.0),
-                rgba_u32_alpha(prefs.accent.hover_u32(), 0.28).into(),
-            )
-            .blur_radius(px(16.0)),
+            BoxShadow::new(px(0.0), px(0.0), rgba_u32_alpha(glow_col, alpha).into())
+                .blur_radius(px(16.0)),
         ]
     }
 
@@ -770,7 +788,12 @@ fn glass_params_for_zone(
     };
 
     let (refraction, dispersion, rim_strength) = if is_matte || zero_blur {
-        (0.0, 0.0, 0.25)
+        let matte_rim = if zone == GlassZoneProfile::Modal {
+            0.38
+        } else {
+            0.25
+        };
+        (0.0, 0.0, matte_rim)
     } else {
         match zone {
             GlassZoneProfile::TopNav => {
@@ -839,9 +862,9 @@ fn glass_params_for_zone(
             }
             GlassZoneProfile::Modal => {
                 let rim_s = match prefs.glass_preset {
-                    GlassPresetId::CrystalClear => 0.85,
-                    GlassPresetId::ArcticIce => 0.76,
-                    _ => 0.68,
+                    GlassPresetId::CrystalClear => 1.15,
+                    GlassPresetId::ArcticIce => 1.02,
+                    _ => 0.95,
                 };
                 (
                     (0.28 + raw_clarity * 0.12).clamp(0.28, 0.40),
@@ -852,15 +875,22 @@ fn glass_params_for_zone(
         }
     };
 
+    let ambient_hex = prefs.resolved_ambient_glow_rgb(rim_hex);
+    let cursor_hex = prefs.resolved_cursor_glow_rgb(lerp_u32(0xffffff, rim_hex, 0.22));
+
     gpui::LiquidGlassParams {
         tint: rgba_u32_alpha(tint_hex, tint_alpha).into(),
-        rim_color: rgba_u32_alpha(rim_hex, rim_alpha).into(),
+        rim_color: rgba_u32_alpha(ambient_hex, rim_alpha).into(),
         border_width,
         clarity,
         blur_strength,
         refraction,
         dispersion,
         rim_strength,
+        cursor_glow_color: rgb_u32_to_f32(cursor_hex),
+        cursor_glow_intensity: prefs.cursor_glow_intensity(),
+        ambient_glow_color: rgb_u32_to_f32(ambient_hex),
+        ambient_glow_intensity: prefs.ambient_glow_intensity(),
         lights: [gpui::LiquidGlassLight::default(); gpui::MAX_LIQUID_GLASS_LIGHTS],
         light_count: 0,
     }
@@ -923,6 +953,9 @@ mod tests {
         assert_eq!(p_hdr.border_width, 0.0);
         assert!(p_hdr.blur_strength >= 0.72);
         assert!(p_mod.blur_strength >= 0.70);
+        assert!(p_mod.rim_strength >= 0.90);
+        assert!((p_mod.cursor_glow_intensity - 1.0).abs() < 0.001);
+        assert!((p_mod.ambient_glow_intensity - 1.0).abs() < 0.001);
 
         AstraTheme::apply_appearance(&velvet);
         for p_velvet in [
