@@ -140,7 +140,11 @@ pub fn is_trusted_backend_host(host: &str, dynamic_tunnel_host: Option<&str>) ->
 
 pub fn is_loopback_host(host: &str) -> bool {
     let clean = strip_host_brackets(host);
-    clean == "localhost" || clean == "127.0.0.1" || clean == "::1"
+    clean == "localhost"
+        || clean.ends_with(".localhost")
+        || clean
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 pub fn is_cloudflare_proxied_url(raw_url: &str) -> bool {
@@ -207,5 +211,10 @@ mod tests {
         assert!(is_port_443_or_cloudflare_url("https://31.57.13.130"));
         assert!(!is_port_443_or_cloudflare_url("http://127.0.0.1:3000"));
         assert!(!is_port_443_or_cloudflare_url("https://localhost:443"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.0.42"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("app.localhost"));
+        assert!(!is_loopback_host("arlekin.com.ru"));
     }
 }

@@ -394,7 +394,11 @@ mod tests {
         });
 
         let endpoint = format!("http://{addr}/dns-query");
-        let client = reqwest::Client::builder().http1_only().build().unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .http1_only()
+            .build()
+            .unwrap();
 
         // Dual-stack host where AAAA arrives 40ms before A: must still include IPv4 and place it first!
         let ips = resolve_host_doh_with_endpoints(

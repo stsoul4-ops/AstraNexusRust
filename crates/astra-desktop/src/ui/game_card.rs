@@ -1,10 +1,135 @@
-use gpui::{Context, FontWeight, SharedString, div, prelude::*, px, rgba};
+use std::ops::Range;
+
+use gpui::{
+    Context, FontWeight, HighlightStyle, SharedString, StyledText, div, prelude::*, px, rgba,
+};
 
 use astra_core::models::TicTacToeGame;
 
 use crate::runtime::{DesktopCoreEvent, TokioBridge};
 use crate::ui::theme::AstraTheme;
 use crate::ui::workspace::{AppScreen, AstraWorkspaceView};
+
+/// Parses paired `**...**` markdown spans into plain output text and UTF-8 byte ranges for bold rendering.
+/// Preserves single `*`, empty `****`/`*****`, unclosed `**`, emojis, and URLs verbatim.
+pub fn parse_markdown_bold(input: &str) -> (String, Vec<Range<usize>>) {
+    if !input.contains("**") {
+        return (input.to_string(), Vec::new());
+    }
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut bold_ranges = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let rest = &input[i..];
+        let starts_with_url = rest
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            || rest
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+        if starts_with_url {
+            let mut end = i;
+            while end < bytes.len() {
+                let ch = input[end..].chars().next().unwrap();
+                if ch.is_whitespace() || matches!(ch, '<' | '>') {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+
+        if bytes[i] == b'*' {
+            let mut run_end = i;
+            while run_end < bytes.len() && bytes[run_end] == b'*' {
+                run_end += 1;
+            }
+            let star_count = run_end - i;
+            if star_count != 2 {
+                out.push_str(&input[i..run_end]);
+                i = run_end;
+                continue;
+            }
+
+            let content_start = i + 2;
+            let starts_valid = input[content_start..]
+                .chars()
+                .next()
+                .is_some_and(|ch| !ch.is_whitespace() && ch != '\n' && ch != '\r');
+
+            if starts_valid {
+                let mut j = content_start;
+                let mut matched = false;
+                while j < bytes.len() {
+                    if matches!(bytes[j], b'\n' | b'\r') {
+                        break;
+                    }
+                    if bytes[j] == b'*' {
+                        let mut close_end = j;
+                        while close_end < bytes.len() && bytes[close_end] == b'*' {
+                            close_end += 1;
+                        }
+                        let close_stars = close_end - j;
+                        if close_stars == 1 {
+                            j = close_end;
+                            continue;
+                        }
+                        if close_stars == 2
+                            && !input[content_start..j].ends_with(char::is_whitespace)
+                        {
+                            let start = out.len();
+                            out.push_str(&input[content_start..j]);
+                            let end = out.len();
+                            bold_ranges.push(start..end);
+                            i = close_end;
+                            matched = true;
+                            break;
+                        }
+                        // Ambiguous `***`/`****` or whitespace before `**` aborts this candidate
+                        // so subsequent valid `**...**` on the same line still parses.
+                        break;
+                    }
+                    let ch = input[j..].chars().next().unwrap();
+                    j += ch.len_utf8();
+                }
+                if matched {
+                    continue;
+                }
+            }
+
+            out.push_str("**");
+            i += 2;
+            continue;
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (out, bold_ranges)
+}
+
+/// Renders a chat text string with inline bold weights for paired `**...**` spans,
+/// inheriting the parent element's font size and text color.
+pub fn render_markdown_bold_text(input: &str) -> StyledText {
+    let (clean, ranges) = parse_markdown_bold(input);
+    if ranges.is_empty() {
+        StyledText::new(SharedString::from(clean))
+    } else {
+        let bold_style = HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        };
+        StyledText::new(SharedString::from(clean))
+            .with_highlights(ranges.into_iter().map(|r| (r, bold_style)))
+    }
+}
 
 pub fn normalized_ttt_cell(game: &TicTacToeGame, idx: usize) -> Option<&str> {
     game.board
@@ -279,5 +404,74 @@ mod tests {
 
         let finished = sample_game(Some("usr_o"), "O", Some("X"));
         assert!(!can_click_ttt_cell(&finished, "usr_o", 1));
+    }
+
+    #[test]
+    fn parse_markdown_bold_handles_plain_single_and_asterisk_edge_cases() {
+        assert_eq!(
+            parse_markdown_bold("Обычный текст 2 * 3 = 6 и *курсив*"),
+            ("Обычный текст 2 * 3 = 6 и *курсив*".to_string(), Vec::new())
+        );
+        assert_eq!(
+            parse_markdown_bold("Пустые **** и ***** остаются без изменений"),
+            (
+                "Пустые **** и ***** остаются без изменений".to_string(),
+                Vec::new()
+            )
+        );
+    }
+
+    #[test]
+    fn parse_markdown_bold_parses_single_and_multiple_spans() {
+        let (clean_ball, ranges_ball) =
+            parse_markdown_bold("🔮 Магический шар: **Весьма сомнительно**");
+        assert_eq!(clean_ball, "🔮 Магический шар: Весьма сомнительно");
+        assert_eq!(ranges_ball.len(), 1);
+        assert_eq!(&clean_ball[ranges_ball[0].clone()], "Весьма сомнительно");
+
+        let (clean_coin, ranges_coin) = parse_markdown_bold("🪙 Бросок монетки: **Решка**");
+        assert_eq!(clean_coin, "🪙 Бросок монетки: Решка");
+        assert_eq!(ranges_coin.len(), 1);
+        assert_eq!(&clean_coin[ranges_coin[0].clone()], "Решка");
+
+        let (clean_multi, ranges_multi) =
+            parse_markdown_bold("**Arlekin** vs **Durov**: счёт **3:1**");
+        assert_eq!(clean_multi, "Arlekin vs Durov: счёт 3:1");
+        let extracted: Vec<&str> = ranges_multi
+            .iter()
+            .map(|r| {
+                assert!(clean_multi.is_char_boundary(r.start));
+                assert!(clean_multi.is_char_boundary(r.end));
+                &clean_multi[r.clone()]
+            })
+            .collect();
+        assert_eq!(extracted, vec!["Arlekin", "Durov", "3:1"]);
+    }
+
+    #[test]
+    fn parse_markdown_bold_preserves_unclosed_urls_and_emojis() {
+        assert_eq!(
+            parse_markdown_bold("Незакрытый **текст без пары"),
+            ("Незакрытый **текст без пары".to_string(), Vec::new())
+        );
+
+        let (clean_rec, ranges_rec) = parse_markdown_bold("Незакрытый **первый и **второй**");
+        assert_eq!(clean_rec, "Незакрытый **первый и второй");
+        assert_eq!(ranges_rec.len(), 1);
+        assert_eq!(&clean_rec[ranges_rec[0].clone()], "второй");
+
+        let (clean_url, ranges_url) =
+            parse_markdown_bold("Ссылка https://example.com/a**b**c и **жирный 🎉** *здесь*");
+        assert_eq!(
+            clean_url,
+            "Ссылка https://example.com/a**b**c и жирный 🎉 *здесь*"
+        );
+        assert_eq!(ranges_url.len(), 1);
+        assert_eq!(&clean_url[ranges_url[0].clone()], "жирный 🎉");
+
+        let (clean_mul, ranges_mul) = parse_markdown_bold("2 ** 8 = **2 * 3 = 6**");
+        assert_eq!(clean_mul, "2 ** 8 = 2 * 3 = 6");
+        assert_eq!(ranges_mul.len(), 1);
+        assert_eq!(&clean_mul[ranges_mul[0].clone()], "2 * 3 = 6");
     }
 }

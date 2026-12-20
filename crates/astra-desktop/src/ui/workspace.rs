@@ -50,7 +50,7 @@ use crate::ui::avatar::{
 };
 use crate::ui::composer::{ComposerBuffer, ComposerKeyOutcome};
 use crate::ui::feedback_view::{FeedbackMode, FeedbackUiState, render_feedback_hub};
-use crate::ui::game_card::render_tic_tac_toe_card;
+use crate::ui::game_card::{render_markdown_bold_text, render_tic_tac_toe_card};
 use crate::ui::login::{
     LoginField, LoginKeyOutcome, LoginScreenState, LoginTab, QrMatrixRender,
     copy_text_to_clipboard, field_border_color, masked_password_display, render_qr_matrix_element,
@@ -5646,7 +5646,7 @@ impl AstraWorkspaceView {
                                                     .truncate()
                                                     .text_size(AstraTheme::scaled_px(12.0))
                                                     .text_color(AstraTheme::text_secondary())
-                                                    .child(r.snippet),
+                                                    .child(render_markdown_bold_text(&r.snippet)),
                                             ),
                                     )
                                 });
@@ -5857,7 +5857,7 @@ impl AstraWorkspaceView {
                                     div()
                                         .text_size(AstraTheme::scaled_px(14.5))
                                         .text_color(AstraTheme::text_light())
-                                        .child(body_text),
+                                        .child(render_markdown_bold_text(&body_text)),
                                 );
                             }
 
@@ -6433,10 +6433,10 @@ impl AstraWorkspaceView {
                                                     .truncate()
                                                     .text_xs()
                                                     .text_color(AstraTheme::text_secondary())
-                                                    .child(format!(
+                                                    .child(render_markdown_bold_text(&format!(
                                                         "↩ Ответ для {}: {}",
                                                         r.author_name, r.snippet
-                                                    )),
+                                                    ))),
                                             ),
                                     )
                                     .child(
@@ -8832,7 +8832,10 @@ impl AstraWorkspaceView {
                                         cx.notify();
                                     }
                                 }))
-                                .child(format!("[{}] {}: {preview}", hit.channel_id, author))
+                                .child(render_markdown_bold_text(&format!(
+                                    "[{}] {}: {preview}",
+                                    hit.channel_id, author
+                                )))
                         })),
                 )
             })
@@ -8887,7 +8890,7 @@ impl AstraWorkspaceView {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(AstraTheme::warn_text())
-                            .child(summary),
+                            .child(render_markdown_bold_text(&summary)),
                     )
                     .child(
                         div()
@@ -8937,7 +8940,10 @@ impl AstraWorkspaceView {
                                                 cx.notify();
                                             }
                                         }))
-                                        .child(format!("{}: {}", p.author_name, p.preview_text)),
+                                        .child(render_markdown_bold_text(&format!(
+                                            "{}: {}",
+                                            p.author_name, p.preview_text
+                                        ))),
                                 )
                                 .child(
                                     div()

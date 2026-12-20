@@ -58,6 +58,105 @@ struct TransportState {
     mirror_discovered: bool,
 }
 
+const LOOPBACK_NO_PROXY_LIST: &str = "127.0.0.1,127.0.0.0/8,::1,localhost";
+
+fn is_loopback_origin_url(raw_url: &str) -> bool {
+    url::Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false)
+}
+
+fn merge_loopback_no_proxy(existing: Option<&str>) -> String {
+    match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(list) if list.split(',').any(|entry| entry.trim() == "*") => "*".to_string(),
+        Some(list) => format!("{list},{LOOPBACK_NO_PROXY_LIST}"),
+        None => LOOPBACK_NO_PROXY_LIST.to_string(),
+    }
+}
+
+fn normalize_env_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("http://{trimmed}"))
+    }
+}
+
+fn first_env_var(names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Ok(val) = std::env::var(name) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn apply_proxy_env_values(
+    builder: reqwest::ClientBuilder,
+    force_no_proxy: bool,
+    is_cgi: bool,
+    all_proxy: Option<&str>,
+    http_proxy: Option<&str>,
+    https_proxy: Option<&str>,
+    no_proxy: Option<&str>,
+) -> reqwest::ClientBuilder {
+    // Always clear reqwest's un-filtered auto_sys_proxy first so loopback targets
+    // (e.g. local test mock servers) never get routed through 127.0.0.1:2080 when NO_PROXY is unset.
+    let mut builder = builder.no_proxy();
+    if force_no_proxy || is_cgi {
+        return builder;
+    }
+
+    let eff_http = http_proxy
+        .and_then(normalize_env_proxy_url)
+        .or_else(|| all_proxy.and_then(normalize_env_proxy_url));
+    let eff_https = https_proxy
+        .and_then(normalize_env_proxy_url)
+        .or_else(|| all_proxy.and_then(normalize_env_proxy_url));
+    let no_proxy_rule = reqwest::NoProxy::from_string(&merge_loopback_no_proxy(no_proxy));
+
+    if let Some(u) = eff_http
+        && let Ok(p) = reqwest::Proxy::http(&u)
+    {
+        builder = builder.proxy(p.no_proxy(no_proxy_rule.clone()));
+    }
+    if let Some(u) = eff_https
+        && let Ok(p) = reqwest::Proxy::https(&u)
+    {
+        builder = builder.proxy(p.no_proxy(no_proxy_rule));
+    }
+
+    builder
+}
+
+fn configure_reqwest_proxies(
+    builder: reqwest::ClientBuilder,
+    force_no_proxy: bool,
+) -> reqwest::ClientBuilder {
+    if force_no_proxy {
+        return builder.no_proxy();
+    }
+    let is_cgi = std::env::var_os("REQUEST_METHOD").is_some();
+    let all_proxy = first_env_var(&["ALL_PROXY", "all_proxy"]);
+    let http_proxy = first_env_var(&["HTTP_PROXY", "http_proxy"]);
+    let https_proxy = first_env_var(&["HTTPS_PROXY", "https_proxy"]);
+    let no_proxy = first_env_var(&["NO_PROXY", "no_proxy"]);
+    apply_proxy_env_values(
+        builder,
+        false,
+        is_cgi,
+        all_proxy.as_deref(),
+        http_proxy.as_deref(),
+        https_proxy.as_deref(),
+        no_proxy.as_deref(),
+    )
+}
+
 /// Core Anti-TSPU HTTP client maintaining dual `reqwest` pools:
 /// - `pooled`: keep-alive HTTP/1.1+HTTP/2 client for fast alt-TLS ports (`:8443/:2053/:9443`),
 ///   wrapped in `RwLock` so `on_network_changed()` can evict dead sockets on Wi-Fi <-> Cellular / VPN switches.
@@ -70,49 +169,64 @@ pub struct AstraHttpClient {
     dns_resolver: Arc<AstraDnsResolver>,
     state: Arc<RwLock<TransportState>>,
     timeout: Duration,
+    force_no_proxy: bool,
 }
 
 impl AstraHttpClient {
-    fn build_pooled_client(dns_resolver: Arc<AstraDnsResolver>) -> CoreResult<reqwest::Client> {
+    fn build_pooled_client(
+        dns_resolver: Arc<AstraDnsResolver>,
+        force_no_proxy: bool,
+    ) -> CoreResult<reqwest::Client> {
         let tls_cfg = build_astra_tls_config(true)?;
-        Ok(reqwest::Client::builder()
-            .user_agent(DEFAULT_USER_AGENT)
-            .use_preconfigured_tls(tls_cfg)
-            .dns_resolver(dns_resolver)
-            .tcp_keepalive(Duration::from_secs(30))
-            .http2_keep_alive_interval(Duration::from_secs(20))
-            .http2_keep_alive_timeout(Duration::from_secs(10))
-            .http2_keep_alive_while_idle(true)
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .build()?)
+        Ok(configure_reqwest_proxies(
+            reqwest::Client::builder()
+                .user_agent(DEFAULT_USER_AGENT)
+                .use_preconfigured_tls(tls_cfg)
+                .dns_resolver(dns_resolver)
+                .tcp_keepalive(Duration::from_secs(30))
+                .http2_keep_alive_interval(Duration::from_secs(20))
+                .http2_keep_alive_timeout(Duration::from_secs(10))
+                .http2_keep_alive_while_idle(true)
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(20)),
+            force_no_proxy,
+        )
+        .build()?)
     }
 
     pub fn new(initial_origin: impl Into<String>) -> CoreResult<Self> {
+        let origin = initial_origin.into().trim_end_matches('/').to_string();
+        let force_no_proxy = is_loopback_origin_url(&origin);
+
         let doh_tls_cfg = build_astra_tls_config(false)?;
-        let doh_client = reqwest::Client::builder()
-            .user_agent(DEFAULT_USER_AGENT)
-            .use_preconfigured_tls(doh_tls_cfg)
-            .pool_max_idle_per_host(0)
-            .http1_only()
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(5))
-            .build()?;
+        let doh_client = configure_reqwest_proxies(
+            reqwest::Client::builder()
+                .user_agent(DEFAULT_USER_AGENT)
+                .use_preconfigured_tls(doh_tls_cfg)
+                .pool_max_idle_per_host(0)
+                .http1_only()
+                .connect_timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(5)),
+            force_no_proxy,
+        )
+        .build()?;
         let dns_resolver = AstraDnsResolver::new(doh_client);
-        let pooled = Self::build_pooled_client(dns_resolver.clone())?;
+        let pooled = Self::build_pooled_client(dns_resolver.clone(), force_no_proxy)?;
 
         let tls_cfg = build_astra_tls_config(true)?;
-        let ephemeral = reqwest::Client::builder()
-            .user_agent(DEFAULT_USER_AGENT)
-            .use_preconfigured_tls(tls_cfg)
-            .dns_resolver(dns_resolver.clone())
-            .pool_max_idle_per_host(0)
-            .http1_only()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(18))
-            .build()?;
+        let ephemeral = configure_reqwest_proxies(
+            reqwest::Client::builder()
+                .user_agent(DEFAULT_USER_AGENT)
+                .use_preconfigured_tls(tls_cfg)
+                .dns_resolver(dns_resolver.clone())
+                .pool_max_idle_per_host(0)
+                .http1_only()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(18)),
+            force_no_proxy,
+        )
+        .build()?;
 
-        let origin = initial_origin.into().trim_end_matches('/').to_string();
         let capped = is_port_443_or_cloudflare_url(&origin);
         Ok(Self {
             pooled: Arc::new(RwLock::new(pooled)),
@@ -126,6 +240,7 @@ impl AstraHttpClient {
                 mirror_discovered: false,
             })),
             timeout: Duration::from_secs(18),
+            force_no_proxy,
         })
     }
 
@@ -134,7 +249,9 @@ impl AstraHttpClient {
     pub fn on_network_changed(&self, vpn_active: bool) -> CoreResult<()> {
         self.dns_resolver.set_vpn_active(vpn_active);
         self.dns_resolver.clear_cache();
-        let fresh_pooled = Self::build_pooled_client(self.dns_resolver.clone())?;
+        let loopback_now =
+            self.force_no_proxy || is_loopback_origin_url(&self.state.read().active_origin);
+        let fresh_pooled = Self::build_pooled_client(self.dns_resolver.clone(), loopback_now)?;
         *self.pooled.write() = fresh_pooled;
         let mut st = self.state.write();
         if let Ok(parsed) = url::Url::parse(&st.active_origin)
@@ -2789,5 +2906,51 @@ mod tests {
         assert!(s1.enabled);
         let s2 = client.disable_2fa("pw", "123456").await.unwrap();
         assert!(!s2.enabled);
+    }
+
+    #[tokio::test]
+    async fn loopback_bypasses_configured_proxy_even_without_no_proxy_env() {
+        assert_eq!(merge_loopback_no_proxy(None), LOOPBACK_NO_PROXY_LIST);
+        assert_eq!(
+            merge_loopback_no_proxy(Some("corp.local")),
+            format!("corp.local,{LOOPBACK_NO_PROXY_LIST}")
+        );
+        assert_eq!(merge_loopback_no_proxy(Some(" corp.local, * ")), "*");
+
+        // Obtain a deterministically closed TCP port to act as an unreachable proxy.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind closed");
+        let closed_addr = closed_listener.local_addr().expect("closed addr");
+        drop(closed_listener);
+        let dead_proxy = format!("http://{closed_addr}");
+
+        let live_origin = spawn_mock_server(|_method, path, _hdrs, _body| async move {
+            if path == "/ping" {
+                (200, vec![], b"pong".to_vec())
+            } else {
+                (404, vec![], b"nope".to_vec())
+            }
+        })
+        .await;
+
+        let client = apply_proxy_env_values(
+            reqwest::Client::builder(),
+            false,
+            false,
+            None,
+            Some(&dead_proxy),
+            Some(&dead_proxy),
+            None,
+        )
+        .timeout(Duration::from_secs(2))
+        .build()
+        .expect("build loopback-safe client");
+
+        let resp = client
+            .get(format!("{live_origin}/ping"))
+            .send()
+            .await
+            .expect("loopback request must bypass HTTP_PROXY even with NO_PROXY unset");
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.text().await.unwrap(), "pong");
     }
 }
