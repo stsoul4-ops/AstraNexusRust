@@ -67,8 +67,8 @@ use crate::ui::media_notes::{
     render_video_note_player, render_voice_note_player, render_voice_recording_bar,
 };
 use crate::ui::prefs::{
-    AppearancePrefs, ChatCanvasMode, DesktopPrefsStore, FeedbackStatus, KEY_APPEARANCE,
-    KEY_FEEDBACK_LOCAL, KEY_PROFILE_DRAFT, KEY_VOICE_DSP, LocalFeedbackTicket,
+    AppearancePrefs, CUSTOM_BANNER_HINT, ChatCanvasMode, DesktopPrefsStore, FeedbackStatus,
+    KEY_APPEARANCE, KEY_FEEDBACK_LOCAL, KEY_PROFILE_DRAFT, KEY_VOICE_DSP, LocalFeedbackTicket,
     LocalProfileOverrides, MAX_CUSTOM_BANNER_BYTES, VoiceDspPrefs, decode_banner_render_image,
     load_local_banner_bytes, load_local_banner_map, normalize_ptt_hotkey_label,
     remove_local_banner_file, save_local_banner_file, save_local_banner_map, unix_ms_to_utc_ymdhms,
@@ -88,6 +88,7 @@ use crate::ui::wallpaper::render_wallpaper_layer;
 
 const TOAST_HOLD_MS: u64 = 3_650;
 const TOAST_FADE_MS: u64 = 350;
+const MAX_CACHED_BANNER_IMAGES: usize = 12;
 const TOAST_TOTAL_MS: u64 = TOAST_HOLD_MS + TOAST_FADE_MS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +243,8 @@ pub(crate) struct LiveWorkspaceState {
     pub(crate) profile_modal: Option<ProfileModalState>,
     pub(crate) local_banner_files: HashMap<String, String>,
     pub(crate) banner_cache: HashMap<String, Arc<RenderImage>>,
+    pub(crate) banner_cache_order: VecDeque<String>,
+    pub(crate) banner_surface_was_visible: bool,
     pub(crate) banners_loading: HashSet<String>,
     pub(crate) banners_failed: HashSet<String>,
     pub(crate) feedback: FeedbackUiState,
@@ -362,6 +365,8 @@ impl LiveWorkspaceState {
             profile_modal: None,
             local_banner_files: HashMap::new(),
             banner_cache: HashMap::new(),
+            banner_cache_order: VecDeque::new(),
+            banner_surface_was_visible: false,
             banners_loading: HashSet::new(),
             banners_failed: HashSet::new(),
             feedback: FeedbackUiState::default(),
@@ -405,12 +410,29 @@ impl LiveWorkspaceState {
         image: Option<Arc<RenderImage>>,
         cx: &mut App,
     ) {
+        self.banner_cache_order.retain(|existing| existing != &key);
         let prev = match image {
-            Some(img) => self.banner_cache.insert(key, img),
+            Some(img) => {
+                self.banner_cache_order.push_back(key.clone());
+                self.banner_cache.insert(key, img)
+            }
             None => self.banner_cache.remove(&key),
         };
         if let Some(old) = prev {
             cx.drop_image(old, None);
+        }
+        while self.banner_cache.len() > MAX_CACHED_BANNER_IMAGES {
+            let evict_idx = self
+                .banner_cache_order
+                .iter()
+                .position(|k| !k.starts_with("local:"))
+                .unwrap_or(0);
+            let Some(evict_key) = self.banner_cache_order.remove(evict_idx) else {
+                break;
+            };
+            if let Some(evicted) = self.banner_cache.remove(&evict_key) {
+                cx.drop_image(evicted, None);
+            }
         }
     }
 
@@ -418,8 +440,18 @@ impl LiveWorkspaceState {
         for (_, img) in self.banner_cache.drain() {
             cx.drop_image(img, None);
         }
+        self.banner_cache_order.clear();
+        self.banner_surface_was_visible = false;
         self.banners_loading.clear();
         self.banners_failed.clear();
+    }
+
+    pub(crate) fn drop_animated_banner_gpu_tiles(&self, window: &mut Window, cx: &mut App) {
+        for img in self.banner_cache.values() {
+            if img.frame_count() > 1 {
+                cx.drop_image(img.clone(), Some(&mut *window));
+            }
+        }
     }
 
     pub(crate) fn resolve_user_banner_image(&self, user: &NexusUser) -> Option<Arc<RenderImage>> {
@@ -1532,12 +1564,18 @@ impl AstraWorkspaceView {
                             let cache_key = format!("local:{}", picked.user_id);
                             ws.banners_loading.remove(&cache_key);
                             ws.banners_failed.remove(&cache_key);
+                            let is_animated = picked.image.frame_count() > 1;
                             ws.set_banner_render_image(cache_key, Some(picked.image), cx);
                             match save_local_banner_map(&self.store, &ws.local_banner_files) {
                                 Ok(()) => {
                                     ws.settings_modal.banner_notice = Some((
                                         true,
-                                        "Баннер профиля сохранён локально.".to_string(),
+                                        if is_animated {
+                                            "Анимированный баннер профиля сохранён локально."
+                                                .to_string()
+                                        } else {
+                                            "Баннер профиля сохранён локально.".to_string()
+                                        },
                                     ));
                                 }
                                 Err(err) => {
@@ -1560,8 +1598,15 @@ impl AstraWorkspaceView {
                     ws.banners_loading.remove(&cache_key);
                     match res {
                         Ok(img) => {
-                            ws.banners_failed.remove(&cache_key);
-                            ws.set_banner_render_image(cache_key, Some(img), cx);
+                            if cache_key
+                                .strip_prefix("local:")
+                                .is_some_and(|uid| !ws.local_banner_files.contains_key(uid))
+                            {
+                                // Ignore a stale local load that completed after reset.
+                            } else {
+                                ws.banners_failed.remove(&cache_key);
+                                ws.set_banner_render_image(cache_key, Some(img), cx);
+                            }
                         }
                         Err(_) => {
                             if ws.banners_failed.len() >= 120 {
@@ -3491,8 +3536,11 @@ impl AstraWorkspaceView {
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
             let file_handle = rfd::AsyncFileDialog::new()
-                .set_title("Выберите баннер профиля (PNG, JPG, WebP)")
-                .add_filter("Изображения (PNG, JPG, WebP)", &["png", "jpg", "jpeg", "webp"])
+                .set_title("Выберите баннер профиля (PNG, JPG, WebP, GIF)")
+                .add_filter(
+                    "Изображения и анимации (PNG, JPG, WebP, GIF)",
+                    &["png", "jpg", "jpeg", "webp", "gif"],
+                )
                 .pick_file()
                 .await;
             let payload = match file_handle {
@@ -3510,17 +3558,15 @@ impl AstraWorkspaceView {
                             return Err("Выбранный файл пустой.".to_string());
                         }
                         if meta.len() > MAX_CUSTOM_BANNER_BYTES as u64 {
-                            return Err(
-                                "Файл слишком большой (максимум 5 МБ). Рекомендуем 1200×360 px (3.3:1), PNG/JPG/WebP."
-                                    .to_string(),
-                            );
+                            return Err(format!(
+                                "Файл слишком большой (максимум 5 МБ). {CUSTOM_BANNER_HINT}."
+                            ));
                         }
                         let bytes = std::fs::read(&path)
                             .map_err(|e| format!("Не удалось прочитать файл баннера: {e}"))?;
                         let fmt = validate_custom_banner_bytes(&file_name, &bytes)?;
                         let image = decode_banner_render_image(&bytes, fmt)?;
-                        let saved_name =
-                            save_local_banner_file(&banners_dir, &me_id, fmt, &bytes)?;
+                        let saved_name = save_local_banner_file(&banners_dir, &me_id, fmt, &bytes)?;
                         Ok(PickedProfileBanner {
                             user_id: me_id,
                             file_name: saved_name,
@@ -6984,6 +7030,12 @@ impl AstraWorkspaceView {
 
         let has_profile_modal = ws.profile_modal.is_some();
         let has_settings_modal = ws.settings_modal.open;
+        let banner_surface_visible = has_profile_modal
+            || (has_settings_modal && ws.settings_modal.active_tab == SettingsTab::Profile);
+        if ws.banner_surface_was_visible && !banner_surface_visible {
+            ws.drop_animated_banner_gpu_tiles(window, cx);
+        }
+        ws.banner_surface_was_visible = banner_surface_visible;
         let has_admin_modal = ws.admin_modal.open;
         let appearance_snapshot = ws.appearance.clone();
         let has_reply_chip = replying_to.is_some();

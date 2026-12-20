@@ -7,7 +7,9 @@ use std::sync::Arc;
 use gpui::{
     Background, Context, KeyDownEvent, RenderImage, linear_color_stop, linear_gradient, rgb, rgba,
 };
-use image::{DynamicImage, ImageDecoder};
+use image::codecs::gif::GifDecoder;
+use image::codecs::webp::WebPDecoder;
+use image::{AnimationDecoder, Delay, DynamicImage, Frame, ImageDecoder, Rgba};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +24,17 @@ pub const KEY_PROFILE_DRAFT: &str = "desktop.profile_draft.v1";
 pub const KEY_FEEDBACK_LOCAL: &str = "desktop.feedback_local.v1";
 pub const KEY_LOCAL_BANNERS: &str = "desktop.custom_banners.v1";
 pub const MAX_CUSTOM_BANNER_BYTES: usize = 5 * 1024 * 1024;
-pub const CUSTOM_BANNER_HINT: &str = "Рекомендуем 1200×360 px (3.3:1), PNG/JPG/WebP, до 5 МБ";
+pub const CUSTOM_BANNER_HINT: &str = "Рекомендуем 1200×360 px (3.3:1), PNG/JPG/WebP/GIF, до 5 МБ";
+pub const MAX_STATIC_BANNER_DIM: u32 = 1600;
+pub const MAX_ANIMATED_BANNER_DIM: u32 = 960;
+pub const MAX_ANIMATED_BANNER_SOURCE_DIM: u32 = 4096;
+pub const MAX_ANIMATED_BANNER_PIXELS: u64 = 960 * 360;
+pub const MAX_ANIMATED_BANNER_FRAMES: usize = 96;
+pub const MAX_ANIMATED_BANNER_SOURCE_FRAMES: usize = 384;
+pub const MAX_ANIMATED_BANNER_DECODED_BYTES: usize = 32 * 1024 * 1024;
+pub const MIN_ANIMATED_BANNER_DELAY_MS: u32 = 16;
+pub const DEFAULT_ANIMATED_BANNER_DELAY_MS: u32 = 100;
+pub const MAX_ANIMATED_BANNER_DELAY_MS: u32 = 10_000;
 pub const DEFAULT_PTT_HOTKEY: &str = "V";
 pub const PTT_QUICK_PRESETS: &[&str] = &["V", "CapsLock", "Alt", "Ctrl", "Shift", "`", "F4", "F8"];
 
@@ -1014,6 +1026,7 @@ pub enum BannerImageFormat {
     Png,
     Jpeg,
     Webp,
+    Gif,
 }
 
 impl BannerImageFormat {
@@ -1022,6 +1035,7 @@ impl BannerImageFormat {
             BannerImageFormat::Png => "png",
             BannerImageFormat::Jpeg => "jpg",
             BannerImageFormat::Webp => "webp",
+            BannerImageFormat::Gif => "gif",
         }
     }
 
@@ -1030,11 +1044,12 @@ impl BannerImageFormat {
             BannerImageFormat::Png => image::ImageFormat::Png,
             BannerImageFormat::Jpeg => image::ImageFormat::Jpeg,
             BannerImageFormat::Webp => image::ImageFormat::WebP,
+            BannerImageFormat::Gif => image::ImageFormat::Gif,
         }
     }
 }
 
-/// Validates custom banner file size (<= 5 MB) and image magic bytes (PNG / JPEG / WebP only).
+/// Validates custom banner file size (<= 5 MB) and image magic bytes (PNG / JPEG / WebP / GIF).
 pub fn validate_custom_banner_bytes(
     file_name: &str,
     bytes: &[u8],
@@ -1043,10 +1058,9 @@ pub fn validate_custom_banner_bytes(
         return Err("Выбранный файл пустой.".to_string());
     }
     if bytes.len() > MAX_CUSTOM_BANNER_BYTES {
-        return Err(
-            "Файл слишком большой (максимум 5 МБ). Рекомендуем 1200×360 px (3.3:1), PNG/JPG/WebP."
-                .to_string(),
-        );
+        return Err(format!(
+            "Файл слишком большой (максимум 5 МБ). {CUSTOM_BANNER_HINT}."
+        ));
     }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Ok(BannerImageFormat::Png);
@@ -1057,24 +1071,79 @@ pub fn validate_custom_banner_bytes(
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Ok(BannerImageFormat::Webp);
     }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Ok(BannerImageFormat::Gif);
+    }
     let display_name = if file_name.trim().is_empty() {
         "файл"
     } else {
         file_name.trim()
     };
     Err(format!(
-        "Неподдерживаемый формат файла ({display_name}). Поддерживаются только PNG, JPG и WebP."
+        "Неподдерживаемый формат файла ({display_name}). Поддерживаются только PNG, JPG, WebP и GIF."
     ))
 }
 
-/// Decodes PNG/JPG/WebP banner bytes with EXIF orientation, caps size to 1600 px, and builds a GPUI BGRA `RenderImage`.
-pub fn decode_banner_render_image(
-    bytes: &[u8],
-    fmt: BannerImageFormat,
+pub fn normalize_banner_frame_delay_ms(delay: Delay) -> u32 {
+    let (num, den) = delay.numer_denom_ms();
+    if num == 0 || den == 0 {
+        return DEFAULT_ANIMATED_BANNER_DELAY_MS;
+    }
+    let ms = (u64::from(num) + u64::from(den) / 2) / u64::from(den);
+    if ms < 10 {
+        return DEFAULT_ANIMATED_BANNER_DELAY_MS;
+    }
+    (ms as u32).clamp(MIN_ANIMATED_BANNER_DELAY_MS, MAX_ANIMATED_BANNER_DELAY_MS)
+}
+
+pub fn compute_animated_banner_target_dims(src_w: u32, src_h: u32) -> Result<(u32, u32), String> {
+    if src_w == 0 || src_h == 0 {
+        return Err("Изображение баннера имеет нулевой размер.".to_string());
+    }
+    if src_w > MAX_ANIMATED_BANNER_SOURCE_DIM || src_h > MAX_ANIMATED_BANNER_SOURCE_DIM {
+        return Err(
+            "Слишком большое разрешение анимированного баннера (максимум 4096 px по стороне)."
+                .to_string(),
+        );
+    }
+    let mut scale = 1.0_f64;
+    if src_w > MAX_ANIMATED_BANNER_DIM || src_h > MAX_ANIMATED_BANNER_DIM {
+        scale = scale.min(MAX_ANIMATED_BANNER_DIM as f64 / src_w.max(src_h) as f64);
+    }
+    let scaled_pixels = (src_w as f64 * scale) * (src_h as f64 * scale);
+    if scaled_pixels > MAX_ANIMATED_BANNER_PIXELS as f64 {
+        scale =
+            scale.min((MAX_ANIMATED_BANNER_PIXELS as f64 / (src_w as f64 * src_h as f64)).sqrt());
+    }
+    let dst_w = ((src_w as f64 * scale).round() as u32).clamp(1, MAX_ANIMATED_BANNER_DIM);
+    let dst_h = ((src_h as f64 * scale).round() as u32).clamp(1, MAX_ANIMATED_BANNER_DIM);
+    Ok((dst_w, dst_h))
+}
+
+fn add_frame_delay_ms(frame: &mut Frame, extra_ms: u32) {
+    let cur_ms = normalize_banner_frame_delay_ms(frame.delay());
+    let next_ms = cur_ms
+        .saturating_add(extra_ms)
+        .min(MAX_ANIMATED_BANNER_DELAY_MS);
+    let buf = std::mem::replace(frame.buffer_mut(), image::RgbaImage::new(0, 0));
+    *frame = Frame::from_parts(buf, 0, 0, Delay::from_numer_denom_ms(next_ms, 1));
+}
+
+fn compact_animated_frames(frames: &mut smallvec::SmallVec<[Frame; 1]>) {
+    let old = std::mem::take(frames);
+    let mut iter = old.into_iter();
+    while let Some(mut keep) = iter.next() {
+        if let Some(skip) = iter.next() {
+            let skip_ms = normalize_banner_frame_delay_ms(skip.delay());
+            add_frame_delay_ms(&mut keep, skip_ms);
+        }
+        frames.push(keep);
+    }
+}
+
+fn decode_static_banner_from_decoder(
+    mut decoder: impl ImageDecoder,
 ) -> Result<Arc<RenderImage>, String> {
-    let mut decoder = image::ImageReader::with_format(Cursor::new(bytes), fmt.to_image_format())
-        .into_decoder()
-        .map_err(|e| format!("Не удалось декодировать изображение баннера: {e}"))?;
     let orientation = decoder
         .orientation()
         .map_err(|e| format!("Не удалось прочитать ориентацию баннера: {e}"))?;
@@ -1084,16 +1153,126 @@ pub fn decode_banner_render_image(
     if dyn_img.width() == 0 || dyn_img.height() == 0 {
         return Err("Изображение баннера имеет нулевой размер.".to_string());
     }
-    if dyn_img.width() > 1600 || dyn_img.height() > 1600 {
-        dyn_img = dyn_img.resize(1600, 1600, image::imageops::FilterType::Triangle);
+    if dyn_img.width() > MAX_STATIC_BANNER_DIM || dyn_img.height() > MAX_STATIC_BANNER_DIM {
+        dyn_img = dyn_img.resize(
+            MAX_STATIC_BANNER_DIM,
+            MAX_STATIC_BANNER_DIM,
+            image::imageops::FilterType::Triangle,
+        );
     }
     let mut bgra = dyn_img.into_rgba8();
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    Ok(Arc::new(RenderImage::new(smallvec::smallvec![
-        image::Frame::new(bgra)
-    ])))
+    Ok(Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(
+        bgra
+    )])))
+}
+
+fn decode_animated_banner_frames<'a>(
+    decoder: impl AnimationDecoder<'a>,
+    src_w: u32,
+    src_h: u32,
+    format_name: &str,
+) -> Result<Arc<RenderImage>, String> {
+    let (dst_w, dst_h) = compute_animated_banner_target_dims(src_w, src_h)?;
+    let per_frame_bytes = (dst_w as usize)
+        .saturating_mul(dst_h as usize)
+        .saturating_mul(4)
+        .max(1);
+    let max_frames =
+        (MAX_ANIMATED_BANNER_DECODED_BYTES / per_frame_bytes).clamp(1, MAX_ANIMATED_BANNER_FRAMES);
+
+    let mut frames: smallvec::SmallVec<[Frame; 1]> = smallvec::SmallVec::new();
+    let mut source_idx: usize = 0;
+    let mut stride: usize = 1;
+
+    for frame_res in decoder.into_frames() {
+        if source_idx >= MAX_ANIMATED_BANNER_SOURCE_FRAMES {
+            break;
+        }
+        let Ok(frame) = frame_res else {
+            continue;
+        };
+        let delay_ms = normalize_banner_frame_delay_ms(frame.delay());
+        let cur_idx = source_idx;
+        source_idx += 1;
+
+        if !cur_idx.is_multiple_of(stride) {
+            if let Some(last) = frames.last_mut() {
+                add_frame_delay_ms(last, delay_ms);
+            }
+            continue;
+        }
+        if frames.len() >= max_frames {
+            if max_frames < 2 {
+                break;
+            }
+            compact_animated_frames(&mut frames);
+            stride = stride.saturating_mul(2);
+            if !cur_idx.is_multiple_of(stride) {
+                if let Some(last) = frames.last_mut() {
+                    add_frame_delay_ms(last, delay_ms);
+                }
+                continue;
+            }
+        }
+
+        let mut rgba = frame.into_buffer();
+        if rgba.dimensions() != (dst_w, dst_h) {
+            rgba =
+                image::imageops::resize(&rgba, dst_w, dst_h, image::imageops::FilterType::Triangle);
+        }
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        frames.push(Frame::from_parts(
+            rgba,
+            0,
+            0,
+            Delay::from_numer_denom_ms(delay_ms, 1),
+        ));
+    }
+
+    if frames.is_empty() {
+        return Err(format!(
+            "Не удалось декодировать кадры {format_name}-баннера."
+        ));
+    }
+    Ok(Arc::new(RenderImage::new(frames)))
+}
+
+/// Decodes static (PNG/JPG/static WebP) or animated (GIF/animated WebP) banner bytes into a GPUI BGRA `RenderImage`.
+pub fn decode_banner_render_image(
+    bytes: &[u8],
+    fmt: BannerImageFormat,
+) -> Result<Arc<RenderImage>, String> {
+    match fmt {
+        BannerImageFormat::Png | BannerImageFormat::Jpeg => {
+            let decoder =
+                image::ImageReader::with_format(Cursor::new(bytes), fmt.to_image_format())
+                    .into_decoder()
+                    .map_err(|e| format!("Не удалось декодировать изображение баннера: {e}"))?;
+            decode_static_banner_from_decoder(decoder)
+        }
+        BannerImageFormat::Gif => {
+            let decoder = GifDecoder::new(Cursor::new(bytes))
+                .map_err(|e| format!("Не удалось декодировать GIF-баннер: {e}"))?;
+            let (w, h) = decoder.dimensions();
+            decode_animated_banner_frames(decoder, w, h, "GIF")
+        }
+        BannerImageFormat::Webp => {
+            let mut decoder = WebPDecoder::new(Cursor::new(bytes))
+                .map_err(|e| format!("Не удалось декодировать WebP-баннер: {e}"))?;
+            if decoder.has_animation() {
+                let (w, h) = decoder.dimensions();
+                let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
+                decode_animated_banner_frames(decoder, w, h, "WebP")
+            } else {
+                decode_static_banner_from_decoder(decoder)
+            }
+        }
+    }
 }
 
 fn sanitize_account_id(user_id: &str) -> String {
@@ -1332,6 +1511,7 @@ pub fn edit_text_on_key_down<V: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn sqlite_prefs_roundtrip_persists_appearance_and_voice_dsp() {
@@ -1618,8 +1798,231 @@ mod tests {
         oversized[..4].copy_from_slice(&too_big);
         assert!(validate_custom_banner_bytes("huge.jpg", &oversized).is_err());
 
-        assert!(validate_custom_banner_bytes("anim.gif", b"GIF89a......").is_err());
+        assert_eq!(
+            validate_custom_banner_bytes("anim.gif", b"GIF89a......"),
+            Ok(BannerImageFormat::Gif)
+        );
+        assert_eq!(
+            validate_custom_banner_bytes("legacy.gif", b"GIF87a......"),
+            Ok(BannerImageFormat::Gif)
+        );
+        assert!(validate_custom_banner_bytes("bad.gif", b"GIF88a......").is_err());
         assert!(validate_custom_banner_bytes("fake.png", b"not-actually-png").is_err());
+    }
+
+    #[test]
+    fn custom_banner_decode_animated_gif_preserves_frames_delays_and_bgra() {
+        use image::codecs::gif::GifEncoder;
+
+        let mut gif_bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut gif_bytes);
+            encoder
+                .set_repeat(image::codecs::gif::Repeat::Infinite)
+                .expect("repeat");
+            let colors_and_delays = [
+                ([0xE0, 0x30, 0x20, 0xFF], Delay::from_numer_denom_ms(50, 1)),
+                ([0x10, 0x40, 0xD0, 0xFF], Delay::from_numer_denom_ms(100, 1)),
+                ([0x20, 0xC0, 0x40, 0xFF], Delay::from_numer_denom_ms(0, 1)),
+            ];
+            for (rgba, delay) in colors_and_delays {
+                let buf = image::RgbaImage::from_pixel(24, 12, image::Rgba(rgba));
+                encoder
+                    .encode_frame(Frame::from_parts(buf, 0, 0, delay))
+                    .expect("encode GIF frame");
+            }
+        }
+
+        let fmt = validate_custom_banner_bytes("banner.gif", &gif_bytes).expect("valid GIF");
+        assert_eq!(fmt, BannerImageFormat::Gif);
+
+        let rendered = decode_banner_render_image(&gif_bytes, fmt).expect("decode animated GIF");
+        assert_eq!(rendered.frame_count(), 3);
+        let sz = rendered.size(0);
+        assert_eq!((u32::from(sz.width), u32::from(sz.height)), (24, 12));
+        assert_eq!(Duration::from(rendered.delay(0)), Duration::from_millis(50));
+        assert_eq!(
+            Duration::from(rendered.delay(1)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            Duration::from(rendered.delay(2)),
+            Duration::from_millis(100)
+        );
+
+        // GPUI RenderImage stores pixels in BGRA order (B and R swapped from RGBA input).
+        let f0 = rendered.as_bytes(0).expect("frame 0 bytes");
+        assert_eq!(&f0[0..4], &[0x20, 0x30, 0xE0, 0xFF]);
+        let f1 = rendered.as_bytes(1).expect("frame 1 bytes");
+        assert_eq!(&f1[0..4], &[0xD0, 0x40, 0x10, 0xFF]);
+    }
+
+    fn extract_webp_bitstream_chunk(webp_bytes: &[u8]) -> Vec<u8> {
+        assert!(webp_bytes.len() >= 12);
+        let mut pos = 12usize;
+        while pos + 8 <= webp_bytes.len() {
+            let fourcc = &webp_bytes[pos..pos + 4];
+            let payload_len =
+                u32::from_le_bytes(webp_bytes[pos + 4..pos + 8].try_into().expect("chunk size"))
+                    as usize;
+            let padded_len = payload_len + (payload_len % 2);
+            let chunk_end = pos + 8 + padded_len;
+            if fourcc == b"VP8L" || fourcc == b"VP8 " {
+                return webp_bytes[pos..chunk_end].to_vec();
+            }
+            pos = chunk_end;
+        }
+        panic!("missing VP8L/VP8 chunk in static WebP");
+    }
+
+    fn push_u24_le(out: &mut Vec<u8>, value: u32) {
+        let b = value.to_le_bytes();
+        out.extend_from_slice(&b[0..3]);
+    }
+
+    fn push_riff_chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if !payload.len().is_multiple_of(2) {
+            out.push(0);
+        }
+    }
+
+    fn build_synthetic_animated_webp(w: u32, h: u32, frames: &[([u8; 4], u32)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        // VP8X (Animation bit 0x02 | Alpha bit 0x10)
+        let mut vp8x = Vec::with_capacity(10);
+        vp8x.push(0x12);
+        vp8x.extend_from_slice(&[0, 0, 0]);
+        push_u24_le(&mut vp8x, w - 1);
+        push_u24_le(&mut vp8x, h - 1);
+        push_riff_chunk(&mut body, b"VP8X", &vp8x);
+
+        // ANIM (transparent background + infinite loop)
+        push_riff_chunk(&mut body, b"ANIM", &[0, 0, 0, 0, 0, 0]);
+
+        for (rgba, duration_ms) in frames {
+            let mut static_webp = Vec::new();
+            let img = image::RgbaImage::from_pixel(w, h, image::Rgba(*rgba));
+            DynamicImage::ImageRgba8(img)
+                .write_to(&mut Cursor::new(&mut static_webp), image::ImageFormat::WebP)
+                .expect("encode static WebP frame");
+            let bitstream_chunk = extract_webp_bitstream_chunk(&static_webp);
+
+            let mut anmf = Vec::with_capacity(16 + bitstream_chunk.len());
+            push_u24_le(&mut anmf, 0);
+            push_u24_le(&mut anmf, 0);
+            push_u24_le(&mut anmf, w - 1);
+            push_u24_le(&mut anmf, h - 1);
+            push_u24_le(&mut anmf, *duration_ms);
+            anmf.push(0x02); // do not alpha-blend + dispose to background
+            anmf.extend_from_slice(&bitstream_chunk);
+            push_riff_chunk(&mut body, b"ANMF", &anmf);
+        }
+
+        let mut riff = Vec::with_capacity(12 + body.len());
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+        riff.extend_from_slice(b"WEBP");
+        riff.extend_from_slice(&body);
+        riff
+    }
+
+    #[test]
+    fn custom_banner_decode_static_and_animated_webp() {
+        let static_img = image::RgbaImage::from_pixel(16, 8, image::Rgba([0x33, 0x77, 0xBB, 0xFF]));
+        let mut static_webp = Vec::new();
+        DynamicImage::ImageRgba8(static_img)
+            .write_to(&mut Cursor::new(&mut static_webp), image::ImageFormat::WebP)
+            .expect("encode static WebP");
+
+        let fmt_static =
+            validate_custom_banner_bytes("static.webp", &static_webp).expect("valid static WebP");
+        assert_eq!(fmt_static, BannerImageFormat::Webp);
+        let decoded_static =
+            decode_banner_render_image(&static_webp, fmt_static).expect("decode static WebP");
+        assert_eq!(decoded_static.frame_count(), 1);
+        let sz_s = decoded_static.size(0);
+        assert_eq!((u32::from(sz_s.width), u32::from(sz_s.height)), (16, 8));
+
+        let anim_webp = build_synthetic_animated_webp(
+            16,
+            8,
+            &[
+                ([0xD8, 0x20, 0x30, 0xFF], 60),
+                ([0x10, 0xB0, 0xE8, 0xFF], 120),
+            ],
+        );
+        let fmt_anim =
+            validate_custom_banner_bytes("anim.webp", &anim_webp).expect("valid animated WebP");
+        assert_eq!(fmt_anim, BannerImageFormat::Webp);
+
+        let decoded_anim =
+            decode_banner_render_image(&anim_webp, fmt_anim).expect("decode animated WebP");
+        assert_eq!(decoded_anim.frame_count(), 2);
+        let sz_a = decoded_anim.size(0);
+        assert_eq!((u32::from(sz_a.width), u32::from(sz_a.height)), (16, 8));
+        assert_eq!(
+            Duration::from(decoded_anim.delay(0)),
+            Duration::from_millis(60)
+        );
+        assert_eq!(
+            Duration::from(decoded_anim.delay(1)),
+            Duration::from_millis(120)
+        );
+        assert_ne!(
+            decoded_anim.as_bytes(0).expect("anim frame 0"),
+            decoded_anim.as_bytes(1).expect("anim frame 1")
+        );
+    }
+
+    #[test]
+    fn animated_banner_limits_cap_resolution_frames_and_vram_budget() {
+        use image::codecs::gif::GifEncoder;
+
+        assert_eq!(
+            compute_animated_banner_target_dims(1200, 360),
+            Ok((960, 288))
+        );
+        let (sq_w, sq_h) = compute_animated_banner_target_dims(1000, 1000).expect("1000x1000 dims");
+        assert!(sq_w <= MAX_ANIMATED_BANNER_DIM && sq_h <= MAX_ANIMATED_BANNER_DIM);
+        assert!(u64::from(sq_w) * u64::from(sq_h) <= MAX_ANIMATED_BANNER_PIXELS + 1024);
+        assert!(compute_animated_banner_target_dims(0, 100).is_err());
+        assert!(
+            compute_animated_banner_target_dims(MAX_ANIMATED_BANNER_SOURCE_DIM + 1, 100).is_err()
+        );
+
+        let mut gif_bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut gif_bytes);
+            for i in 0..110u8 {
+                let buf = image::RgbaImage::from_pixel(16, 8, image::Rgba([i, 0x40, 0x90, 0xFF]));
+                encoder
+                    .encode_frame(Frame::from_parts(
+                        buf,
+                        0,
+                        0,
+                        Delay::from_numer_denom_ms(50, 1),
+                    ))
+                    .expect("encode GIF frame");
+            }
+        }
+
+        let decoded = decode_banner_render_image(&gif_bytes, BannerImageFormat::Gif)
+            .expect("decode long GIF");
+        let count = decoded.frame_count();
+        assert!(count > 1 && count <= MAX_ANIMATED_BANNER_FRAMES);
+
+        let total_bgra_bytes: usize = (0..count)
+            .map(|idx| decoded.as_bytes(idx).map_or(0, <[u8]>::len))
+            .sum();
+        assert!(total_bgra_bytes <= MAX_ANIMATED_BANNER_DECODED_BYTES);
+
+        let total_duration: Duration = (0..count)
+            .map(|idx| Duration::from(decoded.delay(idx)))
+            .sum();
+        assert_eq!(total_duration, Duration::from_millis(5500));
     }
 
     #[test]

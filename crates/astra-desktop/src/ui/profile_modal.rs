@@ -37,6 +37,7 @@ impl ProfileModalState {
 /// Renders an inlaid "under glass" profile banner container (gradient fallback or `ObjectFit::Cover` photo)
 /// with protective top-right/bottom depth veils, uniform border, and diagonal crystal facet sheen.
 pub fn render_inlaid_banner_surface(
+    slot_id: &'static str,
     height_px: f32,
     outer_radius: f32,
     preset_id: Option<&str>,
@@ -67,13 +68,15 @@ pub fn render_inlaid_banner_surface(
         }]);
 
     if let Some(render_img) = custom_image {
+        let img_id = SharedString::from(format!("{slot_id}-img-{}", render_img.id.0));
         banner = banner.child(
             img(ImageSource::Render(render_img))
                 .absolute()
                 .inset_0()
                 .size_full()
                 .rounded(px(inner_r))
-                .object_fit(ObjectFit::Cover),
+                .object_fit(ObjectFit::Cover)
+                .id(img_id),
         );
     }
 
@@ -236,6 +239,7 @@ pub fn render_profile_modal(
                 .child(
                     div().w_full().pt(px(11.0)).px(px(11.0)).child(
                         render_inlaid_banner_surface(
+                            "profile-modal-banner",
                             108.0,
                             13.0,
                             user.banner_preset_id.as_deref(),

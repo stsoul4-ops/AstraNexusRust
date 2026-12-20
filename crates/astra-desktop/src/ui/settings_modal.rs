@@ -2774,6 +2774,9 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
     let preview_banner_img = me.and_then(|u| ws.resolve_user_banner_image(u));
     let has_custom_banner = me
         .is_some_and(|u| ws.local_banner_files.contains_key(&u.id) || preview_banner_img.is_some());
+    let is_animated_banner = preview_banner_img
+        .as_ref()
+        .is_some_and(|img| img.frame_count() > 1);
 
     div()
         .w_full()
@@ -2796,6 +2799,7 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
                         .pt(px(8.0))
                         .px(px(8.0))
                         .child(render_inlaid_banner_surface(
+                            "settings-profile-live-banner",
                             86.0,
                             12.0,
                             Some(&st.banner_preset_id),
@@ -3026,6 +3030,7 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
             render_section_card("🖼️ Баннер профиля")
                 .child(
                     render_inlaid_banner_surface(
+                        "settings-profile-section-banner",
                         84.0,
                         13.0,
                         Some(&st.banner_preset_id),
@@ -3046,7 +3051,9 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(AstraTheme::text_secondary())
-                            .child(if has_custom_banner {
+                            .child(if is_animated_banner {
+                                "Анимация • локально"
+                            } else if has_custom_banner {
                                 "Своё фото • локально"
                             } else {
                                 "Градиент по умолчанию"
