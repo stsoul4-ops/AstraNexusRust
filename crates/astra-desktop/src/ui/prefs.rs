@@ -23,6 +23,8 @@ pub const KEY_FEEDBACK_LOCAL: &str = "desktop.feedback_local.v1";
 pub const KEY_LOCAL_BANNERS: &str = "desktop.custom_banners.v1";
 pub const MAX_CUSTOM_BANNER_BYTES: usize = 5 * 1024 * 1024;
 pub const CUSTOM_BANNER_HINT: &str = "Рекомендуем 1200×360 px (3.3:1), PNG/JPG/WebP, до 5 МБ";
+pub const DEFAULT_PTT_HOTKEY: &str = "V";
+pub const PTT_QUICK_PRESETS: &[&str] = &["V", "CapsLock", "Alt", "Ctrl", "Shift", "`", "F4", "F8"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -521,6 +523,80 @@ impl EqPresetId {
     }
 }
 
+fn default_ptt_hotkey() -> String {
+    DEFAULT_PTT_HOTKEY.to_string()
+}
+
+/// Maps a raw key name or Cyrillic ЙЦУКЕН character onto a canonical label accepted by
+/// [`astra_win32::parse_virtual_key_label`], rejecting dialog/navigation keys such as `Escape` or `Enter`.
+pub fn normalize_ptt_hotkey_label(raw: &str) -> Option<String> {
+    if raw == " " {
+        return Some("Space".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let canonical = match lower.as_str() {
+        "capslock" | "caps" => "CapsLock".to_string(),
+        "space" => "Space".to_string(),
+        "tab" => "Tab".to_string(),
+        "`" | "~" | "tilde" | "ё" => "`".to_string(),
+        "lctrl" | "ctrl" | "control" => "Ctrl".to_string(),
+        "rctrl" => "RCtrl".to_string(),
+        "lalt" | "alt" => "Alt".to_string(),
+        "ralt" => "RAlt".to_string(),
+        "lshift" | "shift" => "Shift".to_string(),
+        "rshift" => "RShift".to_string(),
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
+            lower.to_ascii_uppercase()
+        }
+        _ => {
+            let mut chars = lower.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_uppercase().to_string()
+            } else {
+                let mapped = match ch {
+                    'ф' => 'A',
+                    'и' => 'B',
+                    'с' => 'C',
+                    'в' => 'D',
+                    'у' => 'E',
+                    'а' => 'F',
+                    'п' => 'G',
+                    'р' => 'H',
+                    'ш' => 'I',
+                    'о' => 'J',
+                    'л' => 'K',
+                    'д' => 'L',
+                    'ь' => 'M',
+                    'т' => 'N',
+                    'щ' => 'O',
+                    'з' => 'P',
+                    'й' => 'Q',
+                    'к' => 'R',
+                    'ы' => 'S',
+                    'е' => 'T',
+                    'г' => 'U',
+                    'м' => 'V',
+                    'ц' => 'W',
+                    'ч' => 'X',
+                    'н' => 'Y',
+                    'я' => 'Z',
+                    _ => return None,
+                };
+                mapped.to_string()
+            }
+        }
+    };
+    astra_win32::parse_virtual_key_label(&canonical).map(|_| canonical)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceDspPrefs {
@@ -536,6 +612,8 @@ pub struct VoiceDspPrefs {
     pub eq_low_db: i8,
     pub eq_mid_db: i8,
     pub eq_high_db: i8,
+    #[serde(default = "default_ptt_hotkey")]
+    pub ptt_hotkey: String,
 }
 
 impl Default for VoiceDspPrefs {
@@ -553,11 +631,17 @@ impl Default for VoiceDspPrefs {
             eq_low_db: 0,
             eq_mid_db: 0,
             eq_high_db: 0,
+            ptt_hotkey: default_ptt_hotkey(),
         }
     }
 }
 
 impl VoiceDspPrefs {
+    pub fn normalized_ptt_hotkey(&self) -> String {
+        normalize_ptt_hotkey_label(&self.ptt_hotkey)
+            .unwrap_or_else(|| DEFAULT_PTT_HOTKEY.to_string())
+    }
+
     pub fn apply_eq_preset(&mut self, preset: EqPresetId) {
         let (low, mid, high) = preset.bands();
         self.eq_preset = preset;
@@ -1571,5 +1655,56 @@ mod tests {
         remove_local_banner_file(&temp_root, &saved_png);
         assert!(!temp_root.join(&saved_png).exists());
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn voice_dsp_ptt_hotkey_backwards_compat_and_normalization() {
+        let legacy_json = r#"{
+            "selectedInputId": null,
+            "selectedOutputId": null,
+            "selectedCameraId": null,
+            "noiseSuppression": true,
+            "nsStrengthPct": 65,
+            "voiceGatePct": 10,
+            "echoCancellation": true,
+            "autoGainControl": true,
+            "eqPreset": "flat",
+            "eqLowDb": 0,
+            "eqMidDb": 0,
+            "eqHighDb": 0
+        }"#;
+        let parsed: VoiceDspPrefs =
+            serde_json::from_str(legacy_json).expect("legacy VoiceDspPrefs deserialize");
+        assert_eq!(parsed.ptt_hotkey, "V");
+        assert_eq!(parsed.normalized_ptt_hotkey(), "V");
+
+        assert_eq!(normalize_ptt_hotkey_label("v").as_deref(), Some("V"));
+        assert_eq!(normalize_ptt_hotkey_label("м").as_deref(), Some("V"));
+        assert_eq!(normalize_ptt_hotkey_label("ё").as_deref(), Some("`"));
+        assert_eq!(normalize_ptt_hotkey_label("~").as_deref(), Some("`"));
+        assert_eq!(
+            normalize_ptt_hotkey_label("control").as_deref(),
+            Some("Ctrl")
+        );
+        assert_eq!(
+            normalize_ptt_hotkey_label("capslock").as_deref(),
+            Some("CapsLock")
+        );
+        assert_eq!(normalize_ptt_hotkey_label(" ").as_deref(), Some("Space"));
+        assert_eq!(
+            normalize_ptt_hotkey_label("space").as_deref(),
+            Some("Space")
+        );
+        assert_eq!(normalize_ptt_hotkey_label("f8").as_deref(), Some("F8"));
+        assert!(normalize_ptt_hotkey_label("escape").is_none());
+        assert!(normalize_ptt_hotkey_label("enter").is_none());
+        assert!(normalize_ptt_hotkey_label("").is_none());
+
+        for preset in PTT_QUICK_PRESETS {
+            assert!(
+                astra_win32::parse_virtual_key_label(preset).is_some(),
+                "preset {preset} must parse cleanly in astra_win32"
+            );
+        }
     }
 }

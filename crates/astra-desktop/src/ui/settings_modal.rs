@@ -19,9 +19,9 @@ use crate::ui::avatar::{
 use crate::ui::login::{QrMatrixRender, copy_text_to_clipboard, render_qr_matrix_element};
 use crate::ui::prefs::{
     AccentColorId, AppearancePrefs, CUSTOM_BANNER_HINT, ChatCanvasMode, ChatWallpaperId,
-    DesktopPrefsStore, EqPresetId, GlassPresetId, GlowColorPreset, KEY_APPEARANCE, KEY_VOICE_DSP,
-    PROFILE_BANNERS, banner_gradient, edit_text_on_key_down, format_hex_rgb,
-    format_last_seen_label, parse_hex_rgb,
+    DEFAULT_PTT_HOTKEY, DesktopPrefsStore, EqPresetId, GlassPresetId, GlowColorPreset,
+    KEY_APPEARANCE, KEY_VOICE_DSP, PROFILE_BANNERS, PTT_QUICK_PRESETS, banner_gradient,
+    edit_text_on_key_down, format_hex_rgb, format_last_seen_label, parse_hex_rgb,
 };
 use crate::ui::profile_modal::render_inlaid_banner_surface;
 use crate::ui::theme::AstraTheme;
@@ -156,6 +156,10 @@ pub struct SettingsModalState {
     pub two_fa_disable_password: String,
     pub two_fa_disable_code: String,
     pub two_fa_notice: Option<(bool, String)>,
+    // Push-to-Talk keybind capture
+    pub capturing_ptt_hotkey: bool,
+    pub ptt_capture_initial_capslock: Option<bool>,
+    pub ptt_capture_notice: Option<(bool, String)>,
 }
 
 impl Default for SettingsModalState {
@@ -207,6 +211,9 @@ impl Default for SettingsModalState {
             two_fa_disable_password: String::new(),
             two_fa_disable_code: String::new(),
             two_fa_notice: None,
+            capturing_ptt_hotkey: false,
+            ptt_capture_initial_capslock: None,
+            ptt_capture_notice: None,
         }
     }
 }
@@ -228,6 +235,9 @@ impl SettingsModalState {
         self.qr_notice = None;
         self.sessions_notice = None;
         self.two_fa_notice = None;
+        self.capturing_ptt_hotkey = false;
+        self.ptt_capture_initial_capslock = None;
+        self.ptt_capture_notice = None;
         self.two_fa_setup = None;
         self.two_fa_qr = None;
         self.cur_pass.clear();
@@ -276,6 +286,8 @@ impl SettingsModalState {
         self.active_input = None;
         self.active_slider = None;
         self.suppress_next_backdrop_close = false;
+        self.capturing_ptt_hotkey = false;
+        self.ptt_capture_initial_capslock = None;
     }
 
     fn active_buffer_mut(&mut self) -> Option<(&mut String, usize)> {
@@ -1050,6 +1062,8 @@ pub fn render_settings_modal(
                                                         w.settings_modal.active_tab = tab;
                                                         w.settings_modal.active_input = None;
                                                         w.settings_modal.active_slider = None;
+                                                        w.settings_modal.capturing_ptt_hotkey = false;
+                                                        w.settings_modal.ptt_capture_initial_capslock = None;
                                                     }
                                                     if tab == SettingsTab::VoiceVideo {
                                                         let voice = this.voice.clone();
@@ -1114,7 +1128,11 @@ fn render_voice_tab(
     cx: &mut Context<AstraWorkspaceView>,
 ) -> gpui::Div {
     let dsp = &ws.voice_dsp;
+    let modal_state = &ws.settings_modal;
     let devices = &ws.voice_ui.audio_devices;
+    let current_ptt = dsp.normalized_ptt_hotkey();
+    let ptt_mode_on = ws.voice_ui.ptt_mode;
+    let capturing_ptt = modal_state.capturing_ptt_hotkey;
     let rnnoise_live = view.voice.is_noise_suppression_enabled();
     let cam_live_on = matches!(
         ws.voice_ui.connection,
@@ -1124,12 +1142,193 @@ fn render_voice_tab(
         }
     );
 
+    let mut ptt_card = render_section_card("⌨️ Push-to-Talk (Рация)")
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(AstraTheme::text_primary())
+                                .child(format!(
+                                    "Активная клавиша: {current_ptt} • {}",
+                                    if ptt_mode_on {
+                                        "Режим PTT включён в голосовом канале"
+                                    } else {
+                                        "Сейчас активен VAD (переключается в панели голоса)"
+                                    }
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(AstraTheme::text_muted())
+                                .child(
+                                    "Глобальный перехват работает даже поверх полноэкранных игр (F9/F10 зарезервированы под Mute/Deafen).",
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("btn-ptt-rebind")
+                                .px_3()
+                                .py(px(6.0))
+                                .rounded(px(10.0))
+                                .cursor_pointer()
+                                .bg(if capturing_ptt {
+                                    AstraTheme::active_channel_bg()
+                                } else {
+                                    AstraTheme::input_recessed()
+                                })
+                                .when(capturing_ptt, |el| el.shadow(AstraTheme::active_tab_glow()))
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .border_1()
+                                .border_color(if capturing_ptt {
+                                    AstraTheme::accent_primary()
+                                } else {
+                                    AstraTheme::divider()
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.settings_modal.active_input = None;
+                                        if w.settings_modal.capturing_ptt_hotkey {
+                                            w.settings_modal.capturing_ptt_hotkey = false;
+                                            w.settings_modal.ptt_capture_initial_capslock = None;
+                                        } else {
+                                            w.settings_modal.capturing_ptt_hotkey = true;
+                                            w.settings_modal.ptt_capture_notice = None;
+                                            w.settings_modal.ptt_capture_initial_capslock =
+                                                Some(window.capslock().on);
+                                        }
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(if capturing_ptt {
+                                    "Нажмите клавишу… (Esc — отмена)".to_string()
+                                } else {
+                                    format!("Клавиша: {current_ptt} • Изменить")
+                                }),
+                        )
+                        .when(current_ptt != DEFAULT_PTT_HOTKEY, |el| {
+                            el.child(
+                                div()
+                                    .id("btn-ptt-reset")
+                                    .px_3()
+                                    .py(px(6.0))
+                                    .rounded(px(10.0))
+                                    .cursor_pointer()
+                                    .bg(AstraTheme::pill_idle())
+                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                    .border_1()
+                                    .border_color(AstraTheme::divider())
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(AstraTheme::text_secondary())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apply_ptt_hotkey(DEFAULT_PTT_HOTKEY.to_string(), cx);
+                                    }))
+                                    .child("Сброс (V)"),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .children(PTT_QUICK_PRESETS.iter().enumerate().map(|(i, preset)| {
+                    let preset_str = (*preset).to_string();
+                    let active = current_ptt.eq_ignore_ascii_case(preset);
+                    div()
+                        .id(SharedString::from(format!("ptt-preset-{i}")))
+                        .px_3()
+                        .py(px(5.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if active {
+                            AstraTheme::accent_primary()
+                        } else {
+                            AstraTheme::pill_idle()
+                        })
+                        .when(active, |el| el.shadow(AstraTheme::active_tab_glow()))
+                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                        .border_1()
+                        .border_color(if active {
+                            AstraTheme::accent_primary_light()
+                        } else {
+                            AstraTheme::divider()
+                        })
+                        .text_xs()
+                        .font_weight(if active {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(AstraTheme::text_primary())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_ptt_hotkey(preset_str.clone(), cx);
+                        }))
+                        .child(*preset)
+                })),
+        );
+
+    if let Some((is_ok, ref note)) = modal_state.ptt_capture_notice {
+        ptt_card = ptt_card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .bg(if is_ok {
+                    AstraTheme::emerald_soft_bg()
+                } else {
+                    AstraTheme::warn_soft_bg()
+                })
+                .border_1()
+                .border_color(if is_ok {
+                    AstraTheme::accent_e2ee()
+                } else {
+                    AstraTheme::accent_tspu_warn()
+                })
+                .text_size(px(11.0))
+                .text_color(if is_ok {
+                    AstraTheme::emerald_text()
+                } else {
+                    AstraTheme::warn_text()
+                })
+                .child(note.clone()),
+        );
+    }
+
     div()
         .w_full()
         .min_w_0()
         .flex()
         .flex_col()
         .gap_3()
+        .child(ptt_card)
         .child(
             render_section_card("🎙️ Аудиоустройства (cpal)")
                 .child(

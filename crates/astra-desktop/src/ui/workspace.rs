@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     App, Bounds, BoxShadow, Context, FocusHandle, Focusable, FontWeight, Image, ImageFormat,
-    ImageSource, KeyDownEvent, MouseButton, ObjectFit, Pixels, RenderImage, ScrollHandle,
-    SharedString, Window, div, img, prelude::*, px, rgba,
+    ImageSource, KeyDownEvent, ModifiersChangedEvent, MouseButton, ObjectFit, Pixels, RenderImage,
+    ScrollHandle, SharedString, Window, div, img, prelude::*, px, rgba,
 };
 use parking_lot::Mutex;
 
@@ -71,8 +71,8 @@ use crate::ui::prefs::{
     AppearancePrefs, ChatCanvasMode, DesktopPrefsStore, FeedbackStatus, KEY_APPEARANCE,
     KEY_FEEDBACK_LOCAL, KEY_PROFILE_DRAFT, KEY_VOICE_DSP, LocalFeedbackTicket,
     LocalProfileOverrides, MAX_CUSTOM_BANNER_BYTES, VoiceDspPrefs, decode_banner_render_image,
-    load_local_banner_bytes, load_local_banner_map, remove_local_banner_file,
-    save_local_banner_file, save_local_banner_map, unix_ms_to_utc_ymdhms,
+    load_local_banner_bytes, load_local_banner_map, normalize_ptt_hotkey_label,
+    remove_local_banner_file, save_local_banner_file, save_local_banner_map, unix_ms_to_utc_ymdhms,
     validate_custom_banner_bytes,
 };
 use crate::ui::profile_modal::{ProfileModalState, render_profile_modal};
@@ -83,6 +83,87 @@ use crate::ui::settings_modal::{
 use crate::ui::theme::AstraTheme;
 use crate::ui::voice::VoiceUiState;
 use crate::ui::wallpaper::render_wallpaper_layer;
+
+const TOAST_HOLD_MS: u64 = 3_650;
+const TOAST_FADE_MS: u64 = 350;
+const TOAST_TOTAL_MS: u64 = TOAST_HOLD_MS + TOAST_FADE_MS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToastLevel {
+    Error,
+    Warning,
+    Success,
+    Info,
+}
+
+pub(crate) fn classify_toast_level(msg: &str) -> ToastLevel {
+    let lower = msg.to_lowercase();
+    if lower.contains('❌')
+        || lower.contains("ошибка")
+        || lower.contains("не удалось")
+        || lower.contains("отключены от голосового")
+        || lower.contains("отклон")
+        || lower.contains("заблокирован")
+        || lower.contains("запрещ")
+        || lower.starts_with("проба зеркал:")
+        || lower.starts_with("обновления:")
+        || lower.starts_with("камера:")
+    {
+        ToastLevel::Error
+    } else if lower.contains('⚠')
+        || lower.contains("офлайн")
+        || lower.contains("недоступн")
+        || lower.contains("сначала выберите")
+        || lower.contains("выберите канал")
+        || lower.contains("отменен")
+        || lower.contains("предупреж")
+        || lower.contains("дождитесь")
+        || lower.contains("нет ответа")
+    {
+        ToastLevel::Warning
+    } else if lower.contains("выключ") || lower.contains("подключение") {
+        ToastLevel::Info
+    } else if lower.contains('✅')
+        || lower.contains('✓')
+        || lower.contains("сохранено")
+        || lower.contains("отправлен")
+        || lower.contains("опубликован")
+        || lower.contains("создана")
+        || lower.contains("подключён")
+        || lower.contains("подключено")
+        || lower.contains("активен")
+        || lower.contains("загружено")
+        || lower.contains("синхронизация завершена")
+        || lower.contains("актуальная версия")
+        || lower.contains("доступно обновление")
+        || lower.contains("проверено")
+        || lower.contains("успешно")
+        || lower.contains("подтвержд")
+        || lower.contains("включён")
+        || lower.contains("включено")
+        || lower.contains("обновлена")
+        || lower.contains("запущено обновление")
+        || lower.contains("прикреплён")
+        || lower.starts_with("зеркало:")
+        || lower.starts_with("клавиша push-to-talk:")
+    {
+        ToastLevel::Success
+    } else {
+        ToastLevel::Info
+    }
+}
+
+pub(crate) fn toast_opacity_at(elapsed_ms: u64) -> f32 {
+    if elapsed_ms < TOAST_HOLD_MS {
+        1.0
+    } else if elapsed_ms >= TOAST_TOTAL_MS {
+        0.0
+    } else {
+        let t = (elapsed_ms - TOAST_HOLD_MS) as f32 / TOAST_FADE_MS as f32;
+        let smooth = t * t * (3.0 - 2.0 * t);
+        (1.0 - smooth).clamp(0.0, 1.0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NavSection {
@@ -361,6 +442,10 @@ pub struct AstraWorkspaceView {
     pub(crate) route_16k_capped: bool,
     transport_badge: SharedString,
     pub(crate) status_banner: SharedString,
+    status_toast_level: ToastLevel,
+    status_toast_visible: bool,
+    status_toast_gen: u64,
+    status_toast_shown_at: Option<Instant>,
     pub(crate) updater_state: UpdaterUiState,
 }
 
@@ -543,8 +628,84 @@ impl AstraWorkspaceView {
             route_16k_capped: false,
             transport_badge: "Поиск зеркала (?probe=18k)...".into(),
             status_banner,
+            status_toast_level: ToastLevel::Info,
+            status_toast_visible: false,
+            status_toast_gen: 0,
+            status_toast_shown_at: None,
             updater_state: UpdaterUiState::Idle,
         }
+    }
+
+    pub(crate) fn set_status_banner(
+        &mut self,
+        msg: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let text = msg.into();
+        let level = classify_toast_level(&text);
+        self.set_status_banner_with_level(text, level, cx);
+    }
+
+    pub(crate) fn set_status_banner_with_level(
+        &mut self,
+        msg: impl Into<SharedString>,
+        level: ToastLevel,
+        cx: &mut Context<Self>,
+    ) {
+        let text = msg.into();
+        self.status_banner = text;
+        self.status_toast_level = level;
+        self.status_toast_gen = self.status_toast_gen.wrapping_add(1);
+
+        if self.status_banner.trim().is_empty() || !matches!(self.screen, AppScreen::Workspace(_)) {
+            self.status_toast_visible = false;
+            self.status_toast_shown_at = None;
+            return;
+        }
+
+        self.status_toast_visible = true;
+        self.status_toast_shown_at = Some(Instant::now());
+        let expected_gen = self.status_toast_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(TOAST_HOLD_MS))
+                .await;
+            loop {
+                let keep_fading = this
+                    .update(cx, |view, cx| {
+                        if !view.status_toast_visible || view.status_toast_gen != expected_gen {
+                            return false;
+                        }
+                        let elapsed_ms = view
+                            .status_toast_shown_at
+                            .map_or(TOAST_TOTAL_MS, |t| t.elapsed().as_millis() as u64);
+                        if elapsed_ms >= TOAST_TOTAL_MS {
+                            view.status_toast_visible = false;
+                            view.status_toast_shown_at = None;
+                            cx.notify();
+                            false
+                        } else {
+                            cx.notify();
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_fading {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(24))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn dismiss_status_toast(&mut self, cx: &mut Context<Self>) {
+        self.status_toast_gen = self.status_toast_gen.wrapping_add(1);
+        self.status_toast_visible = false;
+        self.status_toast_shown_at = None;
+        cx.notify();
     }
 
     fn enter_workspace(&mut self, bundle: BootstrapBundle, cx: &mut Context<Self>) {
@@ -622,15 +783,6 @@ impl AstraWorkspaceView {
             });
         }
 
-        self.status_banner = if offline_cached {
-            "Офлайн-режим (кэш SQLite WAL) • ожидание связи...".into()
-        } else {
-            format!(
-                "В сети • E2EE P-256 активен • {}",
-                self.platform.platform_name()
-            )
-            .into()
-        };
         let appearance =
             DesktopPrefsStore::load_json::<AppearancePrefs>(&self.store, KEY_APPEARANCE)
                 .unwrap_or_default();
@@ -675,6 +827,22 @@ impl AstraWorkspaceView {
         }
         let current_user_banner_seed = ws.snapshot.current_user.clone();
         self.screen = AppScreen::Workspace(Box::new(ws));
+        if offline_cached {
+            self.set_status_banner_with_level(
+                "Офлайн-режим (кэш SQLite WAL) • ожидание связи...",
+                ToastLevel::Warning,
+                cx,
+            );
+        } else {
+            self.set_status_banner_with_level(
+                format!(
+                    "В сети • E2EE P-256 активен • {}",
+                    self.platform.platform_name()
+                ),
+                ToastLevel::Success,
+                cx,
+            );
+        }
         self.trigger_load_feedback(cx);
         self.schedule_image_previews(cx);
         self.schedule_avatar_loads(cx);
@@ -700,13 +868,20 @@ impl AstraWorkspaceView {
                     "Direct Alt-TLS"
                 };
                 self.transport_badge = format!("{mode} • {} ms", res.latency_ms).into();
-                self.status_banner =
-                    format!("Зеркало: {} ({} ms)", res.origin, res.latency_ms).into();
+                self.set_status_banner_with_level(
+                    format!("Зеркало: {} ({} ms)", res.origin, res.latency_ms),
+                    ToastLevel::Success,
+                    cx,
+                );
             }
             DesktopCoreEvent::MirrorProbeFinished(Err(err)) => {
                 self.probe_in_flight = false;
                 self.transport_badge = "Нет ответа от зеркал".into();
-                self.status_banner = format!("Проба зеркал: {err}").into();
+                self.set_status_banner_with_level(
+                    format!("Проба зеркал: {err}"),
+                    ToastLevel::Error,
+                    cx,
+                );
             }
             DesktopCoreEvent::SessionRestoreFinished(res) => match res {
                 Ok(SessionRestoreOutcome::Restored(bundle)) => {
@@ -715,7 +890,11 @@ impl AstraWorkspaceView {
                 }
                 Ok(SessionRestoreOutcome::NeedsLogin) => {
                     self.screen = AppScreen::Login(Box::default());
-                    self.status_banner = "Войдите в аккаунт Astra Nexus".into();
+                    self.set_status_banner_with_level(
+                        "Войдите в аккаунт Astra Nexus",
+                        ToastLevel::Info,
+                        cx,
+                    );
                 }
                 Ok(SessionRestoreOutcome::Banned(reason)) => {
                     let login = LoginScreenState {
@@ -873,16 +1052,20 @@ impl AstraWorkspaceView {
                 }));
             }
             DesktopCoreEvent::AttachmentPicked(maybe_file) => {
-                if let AppScreen::Workspace(ref mut ws) = self.screen
-                    && let Some(file) = maybe_file
-                {
-                    self.status_banner = format!(
+                let attached_msg = maybe_file.as_ref().map(|file| {
+                    format!(
                         "Прикреплён файл: {} ({})",
                         file.file_name,
                         format_bytes(file.bytes.len() as u64)
                     )
-                    .into();
+                });
+                if let AppScreen::Workspace(ref mut ws) = self.screen
+                    && let Some(file) = maybe_file
+                {
                     ws.pending_attachment = Some(file);
+                }
+                if let Some(msg) = attached_msg {
+                    self.set_status_banner_with_level(msg, ToastLevel::Success, cx);
                 }
             }
             DesktopCoreEvent::AttachmentUploadFinished(res) => {
@@ -890,14 +1073,21 @@ impl AstraWorkspaceView {
                     ws.uploading_attachment = false;
                     ws.media_notes.voice_sending = false;
                     ws.media_notes.video_note_sending = false;
-                    match res {
-                        Ok(()) => {
-                            self.status_banner =
-                                "Вложение загружено через anti-TSPU чанки и отправлено".into();
-                        }
-                        Err(err) => {
-                            self.status_banner = format!("Ошибка отправки файла: {err}").into();
-                        }
+                }
+                match res {
+                    Ok(()) => {
+                        self.set_status_banner_with_level(
+                            "Вложение загружено через anti-TSPU чанки и отправлено",
+                            ToastLevel::Success,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        self.set_status_banner_with_level(
+                            format!("Ошибка отправки файла: {err}"),
+                            ToastLevel::Error,
+                            cx,
+                        );
                     }
                 }
             }
@@ -962,20 +1152,31 @@ impl AstraWorkspaceView {
             }
             DesktopCoreEvent::AttachmentDownloadFinished(res) => match res {
                 Ok(saved_path) => {
-                    self.status_banner = format!("Сохранено: {saved_path}").into();
+                    self.set_status_banner_with_level(
+                        format!("Сохранено: {saved_path}"),
+                        ToastLevel::Success,
+                        cx,
+                    );
                 }
                 Err(err) => {
-                    self.status_banner = format!("Ошибка скачивания: {err}").into();
+                    self.set_status_banner_with_level(
+                        format!("Ошибка скачивания: {err}"),
+                        ToastLevel::Error,
+                        cx,
+                    );
                 }
             },
             DesktopCoreEvent::VoiceStateChanged(state) => {
+                let mut voice_notice: Option<(String, ToastLevel)> = None;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     match &state {
                         VoiceConnectionState::Connected { room_id, .. } => {
-                            self.status_banner = format!("Голос подключён • {room_id}").into();
+                            voice_notice =
+                                Some((format!("Голос подключён • {room_id}"), ToastLevel::Success));
                         }
                         VoiceConnectionState::Failed(err) => {
-                            self.status_banner = format!("Ошибка голоса: {err}").into();
+                            voice_notice =
+                                Some((format!("Ошибка голоса: {err}"), ToastLevel::Error));
                         }
                         VoiceConnectionState::Disconnected => {
                             ws.voice_ui.clear_all_video_frames(cx);
@@ -993,11 +1194,16 @@ impl AstraWorkspaceView {
                             }
                         }
                         VoiceConnectionState::Connecting { room_id } => {
-                            self.status_banner =
-                                format!("Подключение к голосовому каналу {room_id}...").into();
+                            voice_notice = Some((
+                                format!("Подключение к голосовому каналу {room_id}..."),
+                                ToastLevel::Info,
+                            ));
                         }
                     }
                     ws.voice_ui.connection = state;
+                }
+                if let Some((msg, lvl)) = voice_notice {
+                    self.set_status_banner_with_level(msg, lvl, cx);
                 }
             }
             DesktopCoreEvent::VoiceParticipantsChanged(participants) => {
@@ -1051,7 +1257,11 @@ impl AstraWorkspaceView {
                     "Astra Nexus — Входящий звонок",
                     &format!("{kind_label} от {}", banner.caller_name),
                 );
-                self.status_banner = format!("📞 {kind_label} от {}", banner.caller_name).into();
+                self.set_status_banner_with_level(
+                    format!("📞 {kind_label} от {}", banner.caller_name),
+                    ToastLevel::Info,
+                    cx,
+                );
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.snapshot = ws.engine.snapshot_state();
                 }
@@ -1073,15 +1283,22 @@ impl AstraWorkspaceView {
                 } else {
                     false
                 };
-                self.status_banner = format!("📞 Звонок завершён: {reason}").into();
+                self.set_status_banner_with_level(
+                    format!("📞 Звонок завершён: {reason}"),
+                    ToastLevel::Info,
+                    cx,
+                );
                 if should_leave {
                     self.leave_voice_channel(cx);
                     return;
                 }
             }
             DesktopCoreEvent::VoiceKicked(channel_id) => {
-                self.status_banner =
-                    format!("Вы были отключены от голосового канала {channel_id}").into();
+                self.set_status_banner_with_level(
+                    format!("Вы были отключены от голосового канала {channel_id}"),
+                    ToastLevel::Warning,
+                    cx,
+                );
                 self.leave_voice_channel(cx);
                 return;
             }
@@ -1119,55 +1336,69 @@ impl AstraWorkspaceView {
             DesktopCoreEvent::UpdateCheckFinished(res) => match res {
                 Ok(UpdateCheckOutcome::UpToDate { current_version }) => {
                     self.updater_state = UpdaterUiState::UpToDate;
-                    self.status_banner =
-                        format!("Актуальная версия v{current_version} (обновлений нет)").into();
+                    self.set_status_banner_with_level(
+                        format!("Актуальная версия v{current_version} (обновлений нет)"),
+                        ToastLevel::Success,
+                        cx,
+                    );
                 }
                 Ok(UpdateCheckOutcome::Available(info)) => {
-                    self.status_banner =
-                        format!("⬆️ Доступно обновление v{} (SHA-256)", info.version).into();
+                    let msg = format!("⬆️ Доступно обновление v{} (SHA-256)", info.version);
                     self.updater_state = UpdaterUiState::Available(info);
+                    self.set_status_banner_with_level(msg, ToastLevel::Success, cx);
                 }
                 Err(err) => {
                     self.updater_state = UpdaterUiState::Error;
-                    self.status_banner = format!("Обновления: {err}").into();
+                    self.set_status_banner_with_level(
+                        format!("Обновления: {err}"),
+                        ToastLevel::Error,
+                        cx,
+                    );
                 }
             },
             DesktopCoreEvent::UpdateDownloadProgress(progress) => {
                 if let UpdaterUiState::Downloading { ref info, .. } = self.updater_state {
                     let info_clone = info.clone();
-                    self.status_banner =
-                        format!("{} ({}%)", progress.stage_label, progress.percent).into();
+                    let msg = format!("{} ({}%)", progress.stage_label, progress.percent);
                     self.updater_state = UpdaterUiState::Downloading {
                         info: info_clone,
                         progress,
                     };
+                    self.set_status_banner_with_level(msg, ToastLevel::Info, cx);
                 }
             }
             DesktopCoreEvent::UpdateDownloadFinished(res) => match res {
                 Ok(verified) => {
-                    self.status_banner =
-                        format!("✅ Обновление v{} проверено (SHA-256 OK)", verified.version)
-                            .into();
+                    let msg = format!("✅ Обновление v{} проверено (SHA-256 OK)", verified.version);
                     self.updater_state = UpdaterUiState::Ready(verified);
+                    self.set_status_banner_with_level(msg, ToastLevel::Success, cx);
                 }
                 Err(err) => {
-                    self.status_banner = format!("Ошибка загрузки обновления: {err}").into();
                     self.updater_state = UpdaterUiState::Error;
+                    self.set_status_banner_with_level(
+                        format!("Ошибка загрузки обновления: {err}"),
+                        ToastLevel::Error,
+                        cx,
+                    );
                 }
             },
             DesktopCoreEvent::QrApproveFinished(res) => {
+                let mut ok_toast: Option<String> = None;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.settings_modal.qr_approving = false;
                     match res {
                         Ok(msg) => {
                             ws.settings_modal.qr_code_input.clear();
                             ws.settings_modal.qr_notice = Some((true, msg.clone()));
-                            self.status_banner = msg.into();
+                            ok_toast = Some(msg);
                         }
                         Err(err) => {
                             ws.settings_modal.qr_notice = Some((false, err));
                         }
                     }
+                }
+                if let Some(msg) = ok_toast {
+                    self.set_status_banner_with_level(msg, ToastLevel::Success, cx);
                 }
             }
             DesktopCoreEvent::ProfileAvatarPicked(maybe_file) => {
@@ -1337,6 +1568,7 @@ impl AstraWorkspaceView {
                 }
             }
             DesktopCoreEvent::AdminRefreshFinished(res) => {
+                let mut notice: Option<String> = None;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.admin_modal.refreshing = false;
                     match res {
@@ -1347,14 +1579,16 @@ impl AstraWorkspaceView {
                                     "🔄 Снапшот участников обновлён (delta событий: {events})."
                                 ),
                             ));
-                            self.status_banner =
-                                format!("🔄 Админ-обновление: delta событий {events}").into();
+                            notice = Some(format!("🔄 Админ-обновление: delta событий {events}"));
                         }
                         Err(err) => {
                             ws.admin_modal.action_notice =
                                 Some((true, format!("Ошибка обновления: {err}")));
                         }
                     }
+                }
+                if let Some(msg) = notice {
+                    self.set_status_banner_with_level(msg, ToastLevel::Success, cx);
                 }
             }
             DesktopCoreEvent::AdminUsersLoaded(res) => {
@@ -1707,7 +1941,11 @@ impl AstraWorkspaceView {
                         }
                         Err(err) => {
                             ws.media_notes.video_note_error = Some(err.clone());
-                            self.status_banner = format!("Камера: {err}").into();
+                            self.set_status_banner_with_level(
+                                format!("Камера: {err}"),
+                                ToastLevel::Error,
+                                cx,
+                            );
                         }
                     }
                 } else if let Ok(rec) = res {
@@ -1751,20 +1989,26 @@ impl AstraWorkspaceView {
                 }
             }
             DesktopCoreEvent::VideoNoteSendFinished(res) => {
+                let mut notice: Option<(String, ToastLevel)> = None;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.media_notes.video_note_sending = false;
                     match res {
                         Ok(()) => {
                             ws.media_notes.video_note_modal_open = false;
                             ws.media_notes.video_note_error = None;
-                            self.status_banner = "Видеокружок отправлен".into();
+                            notice = Some(("Видеокружок отправлен".into(), ToastLevel::Success));
                         }
                         Err(err) => {
                             ws.media_notes.video_note_error = Some(err.clone());
-                            self.status_banner =
-                                format!("Ошибка отправки видеокружка: {err}").into();
+                            notice = Some((
+                                format!("Ошибка отправки видеокружка: {err}"),
+                                ToastLevel::Error,
+                            ));
                         }
                     }
+                }
+                if let Some((msg, lvl)) = notice {
+                    self.set_status_banner_with_level(msg, lvl, cx);
                 }
             }
             DesktopCoreEvent::MediaNotePlaybackTick => {
@@ -1807,8 +2051,11 @@ impl AstraWorkspaceView {
                         ) {
                             Ok(()) => should_start_tick = true,
                             Err(err) => {
-                                self.status_banner =
-                                    format!("Ошибка воспроизведения ГС: {err}").into();
+                                self.set_status_banner_with_level(
+                                    format!("Ошибка воспроизведения ГС: {err}"),
+                                    ToastLevel::Error,
+                                    cx,
+                                );
                             }
                         }
                     }
@@ -1861,8 +2108,11 @@ impl AstraWorkspaceView {
                             ) {
                                 Ok(()) => should_start_tick = true,
                                 Err(err) => {
-                                    self.status_banner =
-                                        format!("Ошибка звука кружка: {err}").into();
+                                    self.set_status_banner_with_level(
+                                        format!("Ошибка звука кружка: {err}"),
+                                        ToastLevel::Error,
+                                        cx,
+                                    );
                                 }
                             }
                         } else {
@@ -1924,7 +2174,11 @@ impl AstraWorkspaceView {
                         let reply_to = ws.replying_to.take();
                         let engine = ws.engine.clone();
                         let tx = cx.global::<TokioBridge>().sender();
-                        self.status_banner = format!("Отправка видеокружка {file_name}...").into();
+                        self.set_status_banner_with_level(
+                            format!("Отправка видеокружка {file_name}..."),
+                            ToastLevel::Info,
+                            cx,
+                        );
                         cx.global::<TokioBridge>().spawn(async move {
                             let res = engine
                                 .send_attachment_message_with_reply(
@@ -1946,22 +2200,27 @@ impl AstraWorkspaceView {
                 }
             }
             DesktopCoreEvent::PollCreateFinished(res) => {
+                let mut notice: Option<(String, ToastLevel)> = None;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     match res {
                         Ok(()) => {
                             ws.poll_modal = None;
                             ws.stick_to_bottom = true;
                             ws.timeline_scroll.scroll_to_bottom();
-                            self.status_banner = "Опрос опубликован".into();
+                            notice = Some(("Опрос опубликован".into(), ToastLevel::Success));
                         }
                         Err(err) => {
                             if let Some(ref mut modal) = ws.poll_modal {
                                 modal.submitting = false;
                                 modal.error = Some(err.clone());
                             }
-                            self.status_banner = format!("Ошибка создания опроса: {err}").into();
+                            notice =
+                                Some((format!("Ошибка создания опроса: {err}"), ToastLevel::Error));
                         }
                     }
+                }
+                if let Some((msg, lvl)) = notice {
+                    self.set_status_banner_with_level(msg, lvl, cx);
                 }
             }
             DesktopCoreEvent::TicTacToeCreateFinished(res) => match res {
@@ -1970,10 +2229,18 @@ impl AstraWorkspaceView {
                         ws.stick_to_bottom = true;
                         ws.timeline_scroll.scroll_to_bottom();
                     }
-                    self.status_banner = "Игра «Крестики-нолики» создана".into();
+                    self.set_status_banner_with_level(
+                        "Игра «Крестики-нолики» создана",
+                        ToastLevel::Success,
+                        cx,
+                    );
                 }
                 Err(err) => {
-                    self.status_banner = format!("Ошибка запуска игры: {err}").into();
+                    self.set_status_banner_with_level(
+                        format!("Ошибка запуска игры: {err}"),
+                        ToastLevel::Error,
+                        cx,
+                    );
                 }
             },
             DesktopCoreEvent::LoggedOut => {
@@ -1982,10 +2249,10 @@ impl AstraWorkspaceView {
                     info_message: Some("Вы вышли из аккаунта".into()),
                     ..Default::default()
                 }));
-                self.status_banner = "Сессия завершена".into();
+                self.set_status_banner_with_level("Сессия завершена", ToastLevel::Info, cx);
             }
             DesktopCoreEvent::StatusNotice(msg) => {
-                self.status_banner = msg.into();
+                self.set_status_banner(msg, cx);
             }
         }
         cx.notify();
@@ -2407,11 +2674,19 @@ impl AstraWorkspaceView {
     pub(crate) fn toggle_noise_suppression(&mut self, cx: &mut Context<Self>) {
         let next = !self.voice.is_noise_suppression_enabled();
         self.voice.set_noise_suppression_enabled(next);
-        self.status_banner = if next {
-            "✨ Шумоподавление RNNoise включено".into()
+        if next {
+            self.set_status_banner_with_level(
+                "✨ Шумоподавление RNNoise включено",
+                ToastLevel::Success,
+                cx,
+            );
         } else {
-            "Шумоподавление RNNoise выключено".into()
-        };
+            self.set_status_banner_with_level(
+                "Шумоподавление RNNoise выключено",
+                ToastLevel::Info,
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -2535,17 +2810,71 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
+    pub(crate) fn apply_ptt_hotkey(&mut self, key_label: String, cx: &mut Context<Self>) {
+        let Some(normalized) = normalize_ptt_hotkey_label(&key_label) else {
+            if let AppScreen::Workspace(ref mut ws) = self.screen {
+                ws.settings_modal.ptt_capture_notice = Some((
+                    false,
+                    format!("Клавиша «{key_label}» не поддерживается для Push-to-Talk"),
+                ));
+            }
+            self.set_status_banner_with_level(
+                format!("Неподдерживаемая клавиша Push-to-Talk: {key_label}"),
+                ToastLevel::Warning,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+
+        let mut ptt_mode_active = false;
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.voice_dsp.ptt_hotkey = normalized.clone();
+            let _ = DesktopPrefsStore::save_json(&self.store, KEY_VOICE_DSP, &ws.voice_dsp);
+            ws.settings_modal.capturing_ptt_hotkey = false;
+            ws.settings_modal.ptt_capture_initial_capslock = None;
+            ws.settings_modal.ptt_capture_notice = Some((
+                true,
+                format!("Клавиша Push-to-Talk сохранена: {normalized}"),
+            ));
+            ptt_mode_active = ws.voice_ui.ptt_mode;
+        }
+
+        if ptt_mode_active
+            && let Err(err) = self.platform.set_push_to_talk_hotkey(Some(&normalized))
+        {
+            self.set_status_banner_with_level(err, ToastLevel::Error, cx);
+            cx.notify();
+            return;
+        }
+        self.set_status_banner_with_level(
+            format!("⌨️ Клавиша Push-to-Talk: {normalized}"),
+            ToastLevel::Success,
+            cx,
+        );
+        cx.notify();
+    }
+
     fn toggle_ptt_mode(&mut self, cx: &mut Context<Self>) {
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
-        ws.voice_ui.ptt_mode = !ws.voice_ui.ptt_mode;
+        let next_enabled = !ws.voice_ui.ptt_mode;
+        let ptt_key = ws.voice_dsp.normalized_ptt_hotkey();
+        if let Err(err) = self.platform.set_push_to_talk_hotkey(if next_enabled {
+            Some(ptt_key.as_str())
+        } else {
+            None
+        }) {
+            ws.voice_ui.ptt_mode = false;
+            ws.voice_ui.ptt_active = false;
+            self.set_status_banner_with_level(err, ToastLevel::Error, cx);
+            cx.notify();
+            return;
+        }
+        ws.voice_ui.ptt_mode = next_enabled;
         ws.voice_ui.ptt_active = false;
-        let enabled = ws.voice_ui.ptt_mode;
-        let _ = self
-            .platform
-            .set_push_to_talk_hotkey(if enabled { Some("V") } else { None });
-        if enabled {
+        if next_enabled {
             let voice = self.voice.clone();
             let engine = ws.engine.clone();
             cx.global::<TokioBridge>().spawn(async move {
@@ -2553,9 +2882,17 @@ impl AstraWorkspaceView {
                     engine.emit_voice_mute_state(true).await;
                 }
             });
-            self.status_banner = "⌨️ Режим Push-to-Talk включён (удерживайте V поверх игр)".into();
+            self.set_status_banner_with_level(
+                format!("⌨️ Режим Push-to-Talk включён (удерживайте {ptt_key} поверх игр)"),
+                ToastLevel::Success,
+                cx,
+            );
         } else {
-            self.status_banner = "🎙️ Режим активации голосом (VAD)".into();
+            self.set_status_banner_with_level(
+                "🎙️ Режим активации голосом (VAD)",
+                ToastLevel::Info,
+                cx,
+            );
         }
         cx.notify();
     }
@@ -2586,7 +2923,11 @@ impl AstraWorkspaceView {
             return;
         }
         self.updater_state = UpdaterUiState::Checking;
-        self.status_banner = "Этап 1/3: Проверка обновлений со статических хостов Astra...".into();
+        self.set_status_banner_with_level(
+            "Этап 1/3: Проверка обновлений со статических хостов Astra...",
+            ToastLevel::Info,
+            cx,
+        );
         let updater = AntiTspuUpdater::new(self.http.clone(), true);
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
@@ -2633,15 +2974,22 @@ impl AstraWorkspaceView {
     ) {
         match self.platform.launch_verified_update(&verified.path) {
             Ok(()) => {
-                self.status_banner = format!(
-                    "🚀 Запущено обновление v{} ({})",
-                    verified.version,
-                    verified.path.display()
-                )
-                .into();
+                self.set_status_banner_with_level(
+                    format!(
+                        "🚀 Запущено обновление v{} ({})",
+                        verified.version,
+                        verified.path.display()
+                    ),
+                    ToastLevel::Success,
+                    cx,
+                );
             }
             Err(err) => {
-                self.status_banner = format!("Ошибка запуска обновления: {err}").into();
+                self.set_status_banner_with_level(
+                    format!("Ошибка запуска обновления: {err}"),
+                    ToastLevel::Error,
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -2693,15 +3041,20 @@ impl AstraWorkspaceView {
         };
         match ws.engine.verify_dm_peer_key(&ch_id) {
             Ok(updated) => {
-                self.status_banner = format!(
-                    "✓ E2EE-ключ {} подтверждён в локальном хранилище",
-                    updated.peer_display_name
-                )
-                .into();
+                let peer_name = updated.peer_display_name.clone();
                 ws.safety_modal = Some(updated);
+                self.set_status_banner_with_level(
+                    format!("✓ E2EE-ключ {peer_name} подтверждён в локальном хранилище"),
+                    ToastLevel::Success,
+                    cx,
+                );
             }
             Err(err) => {
-                self.status_banner = format!("Ошибка верификации ключа: {err}").into();
+                self.set_status_banner_with_level(
+                    format!("Ошибка верификации ключа: {err}"),
+                    ToastLevel::Error,
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -2791,11 +3144,15 @@ impl AstraWorkspaceView {
         };
         let engine = ws.engine.clone();
         let tx = cx.global::<TokioBridge>().sender();
-        self.status_banner = if with_video {
-            "📹 Исходящий видеозвонок...".into()
-        } else {
-            "📞 Исходящий аудиозвонок (камера выключена)...".into()
-        };
+        self.set_status_banner_with_level(
+            if with_video {
+                "📹 Исходящий видеозвонок..."
+            } else {
+                "📞 Исходящий аудиозвонок (камера выключена)..."
+            },
+            ToastLevel::Info,
+            cx,
+        );
         cx.global::<TokioBridge>().spawn(async move {
             if let Err(err) = engine
                 .start_dm_call(&channel_id, &peer_id, with_video)
@@ -3896,12 +4253,8 @@ impl AstraWorkspaceView {
 
         if let Some(file) = pending_file {
             ws.uploading_attachment = true;
-            self.status_banner = format!(
-                "Загрузка {} через /api/chat/upload/* (anti-TSPU)...",
-                file.file_name
-            )
-            .into();
             let engine = ws.engine.clone();
+            let file_name = file.file_name.clone();
             let tx = cx.global::<TokioBridge>().sender();
             cx.global::<TokioBridge>().spawn(async move {
                 let res = engine
@@ -3920,6 +4273,11 @@ impl AstraWorkspaceView {
                     .send(DesktopCoreEvent::AttachmentUploadFinished(res))
                     .await;
             });
+            self.set_status_banner_with_level(
+                format!("Загрузка {file_name} через /api/chat/upload/* (anti-TSPU)..."),
+                ToastLevel::Info,
+                cx,
+            );
             cx.notify();
             return;
         }
@@ -3997,7 +4355,7 @@ impl AstraWorkspaceView {
             return;
         };
         let Some(channel_id) = ws.snapshot.active_channel_id.clone() else {
-            self.status_banner = "Сначала выберите канал".into();
+            self.set_status_banner_with_level("Сначала выберите канал", ToastLevel::Warning, cx);
             cx.notify();
             return;
         };
@@ -4008,13 +4366,21 @@ impl AstraWorkspaceView {
                 .and_then(|u| u.e2ee_public_key.as_deref())
                 .is_some_and(|k| !k.trim().is_empty());
         if is_e2ee_dm {
-            self.status_banner = "Мини-игры недоступны в секретных E2EE-чатах".into();
+            self.set_status_banner_with_level(
+                "Мини-игры недоступны в секретных E2EE-чатах",
+                ToastLevel::Warning,
+                cx,
+            );
             cx.notify();
             return;
         }
         let eng = ws.engine.clone();
         let tx = cx.global::<TokioBridge>().sender();
-        self.status_banner = "Создание игры «Крестики-нолики»...".into();
+        self.set_status_banner_with_level(
+            "Создание игры «Крестики-нолики»...",
+            ToastLevel::Info,
+            cx,
+        );
         cx.global::<TokioBridge>().spawn(async move {
             let res = eng
                 .create_tic_tac_toe(&channel_id)
@@ -4037,7 +4403,7 @@ impl AstraWorkspaceView {
             return;
         };
         let Some(channel_id) = ws.snapshot.active_channel_id.clone() else {
-            self.status_banner = "Сначала выберите канал".into();
+            self.set_status_banner_with_level("Сначала выберите канал", ToastLevel::Warning, cx);
             cx.notify();
             return;
         };
@@ -4117,7 +4483,11 @@ impl AstraWorkspaceView {
         let engine = ws.engine.clone();
         let platform = self.platform.clone();
         let tx = cx.global::<TokioBridge>().sender();
-        self.status_banner = "Скачивание вложения через /api/media/chunk...".into();
+        self.set_status_banner_with_level(
+            "Скачивание вложения через /api/media/chunk...",
+            ToastLevel::Info,
+            cx,
+        );
 
         cx.global::<TokioBridge>().spawn(async move {
             match engine
@@ -4496,10 +4866,18 @@ impl AstraWorkspaceView {
                         }
                     }
                 });
-                self.status_banner = "Запись голосового сообщения...".into();
+                self.set_status_banner_with_level(
+                    "Запись голосового сообщения...",
+                    ToastLevel::Info,
+                    cx,
+                );
             }
             Err(err) => {
-                self.status_banner = format!("Ошибка записи ГС: {err}").into();
+                self.set_status_banner_with_level(
+                    format!("Ошибка записи ГС: {err}"),
+                    ToastLevel::Error,
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -4522,25 +4900,43 @@ impl AstraWorkspaceView {
             if let Some(rec) = ws.media_notes.voice_recorder.take() {
                 rec.cancel();
             }
-            self.status_banner = "Запись голосового отменена".into();
+            self.set_status_banner_with_level(
+                "Запись голосового отменена",
+                ToastLevel::Warning,
+                cx,
+            );
             cx.notify();
         }
     }
 
     pub(crate) fn finish_and_send_voice_note(&mut self, cx: &mut Context<Self>) {
-        let AppScreen::Workspace(ref mut ws) = self.screen else {
-            return;
-        };
-        if let Some(stop_tx) = ws.media_notes.voice_record_tick_stop.take() {
-            let _ = stop_tx.send(());
-        }
-        let Some(rec) = ws.media_notes.voice_recorder.take() else {
-            return;
-        };
-        let Some(channel_id) = ws.snapshot.active_channel_id.clone() else {
-            rec.cancel();
-            self.status_banner = "Выберите канал или чат перед отправкой ГС".into();
+        let Some(channel_id) = (match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if let Some(stop_tx) = ws.media_notes.voice_record_tick_stop.take() {
+                    let _ = stop_tx.send(());
+                }
+                let Some(rec) = ws.media_notes.voice_recorder.take() else {
+                    return;
+                };
+                if let Some(channel_id) = ws.snapshot.active_channel_id.clone() {
+                    Some((channel_id, rec))
+                } else {
+                    rec.cancel();
+                    None
+                }
+            }
+            _ => return,
+        }) else {
+            self.set_status_banner_with_level(
+                "Выберите канал или чат перед отправкой ГС",
+                ToastLevel::Warning,
+                cx,
+            );
             cx.notify();
+            return;
+        };
+        let (channel_id, rec) = channel_id;
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
         ws.media_notes.last_voice_rec_secs = rec.elapsed_secs();
@@ -4550,7 +4946,6 @@ impl AstraWorkspaceView {
         let reply_to = ws.replying_to.take();
         let engine = ws.engine.clone();
         let tx = cx.global::<TokioBridge>().sender();
-        self.status_banner = "Кодирование и отправка голосового сообщения...".into();
         cx.global::<TokioBridge>().spawn(async move {
             let encoded = tokio::task::spawn_blocking(move || rec.stop_and_encode())
                 .await
@@ -4578,6 +4973,11 @@ impl AstraWorkspaceView {
                 .send(DesktopCoreEvent::AttachmentUploadFinished(res))
                 .await;
         });
+        self.set_status_banner_with_level(
+            "Кодирование и отправка голосового сообщения...",
+            ToastLevel::Info,
+            cx,
+        );
         cx.notify();
     }
 
@@ -4615,7 +5015,11 @@ impl AstraWorkspaceView {
                 {
                     Ok(()) => should_start_tick = true,
                     Err(err) => {
-                        self.status_banner = format!("Ошибка воспроизведения ГС: {err}").into();
+                        self.set_status_banner_with_level(
+                            format!("Ошибка воспроизведения ГС: {err}"),
+                            ToastLevel::Error,
+                            cx,
+                        );
                     }
                 }
             } else if !ws.media_notes.voice_loading.contains(&cache_key) && !att.url.is_empty() {
@@ -4740,8 +5144,11 @@ impl AstraWorkspaceView {
                     {
                         Ok(()) => should_start_tick = true,
                         Err(err) => {
-                            self.status_banner =
-                                format!("Ошибка воспроизведения кружка: {err}").into();
+                            self.set_status_banner_with_level(
+                                format!("Ошибка воспроизведения кружка: {err}"),
+                                ToastLevel::Error,
+                                cx,
+                            );
                         }
                     }
                 } else {
@@ -4831,8 +5238,11 @@ impl AstraWorkspaceView {
                 || ws.media_notes.voice_sending
                 || ws.media_notes.video_note_sending
             {
-                self.status_banner =
-                    "Дождитесь завершения текущей записи или отправки медиа".into();
+                self.set_status_banner_with_level(
+                    "Дождитесь завершения текущей записи или отправки медиа",
+                    ToastLevel::Warning,
+                    cx,
+                );
                 cx.notify();
                 return;
             }
@@ -4867,7 +5277,7 @@ impl AstraWorkspaceView {
         {
             rec.begin_recording();
             ws.media_notes.video_note_error = None;
-            self.status_banner = "Идёт запись видеокружка...".into();
+            self.set_status_banner_with_level("Идёт запись видеокружка...", ToastLevel::Info, cx);
             cx.notify();
         }
     }
@@ -4911,7 +5321,11 @@ impl AstraWorkspaceView {
         let reply_to = ws.replying_to.take();
         let engine = ws.engine.clone();
         let tx = cx.global::<TokioBridge>().sender();
-        self.status_banner = "Кодирование и отправка видеокружка...".into();
+        self.set_status_banner_with_level(
+            "Кодирование и отправка видеокружка...",
+            ToastLevel::Info,
+            cx,
+        );
         cx.global::<TokioBridge>().spawn(async move {
             let encoded = tokio::task::spawn_blocking(move || rec.stop_and_encode())
                 .await
@@ -5027,6 +5441,36 @@ impl AstraWorkspaceView {
                     return;
                 }
                 if ws.settings_modal.open {
+                    if ws.settings_modal.capturing_ptt_hotkey {
+                        if event.keystroke.key == "escape" {
+                            ws.settings_modal.capturing_ptt_hotkey = false;
+                            ws.settings_modal.ptt_capture_initial_capslock = None;
+                            ws.settings_modal.ptt_capture_notice = None;
+                            cx.notify();
+                            return;
+                        }
+                        let captured =
+                            normalize_ptt_hotkey_label(&event.keystroke.key).or_else(|| {
+                                event
+                                    .keystroke
+                                    .key_char
+                                    .as_deref()
+                                    .and_then(normalize_ptt_hotkey_label)
+                            });
+                        if let Some(label) = captured {
+                            self.apply_ptt_hotkey(label, cx);
+                        } else {
+                            ws.settings_modal.ptt_capture_notice = Some((
+                                false,
+                                format!(
+                                    "Клавиша «{}» не поддерживается для PTT",
+                                    event.keystroke.key
+                                ),
+                            ));
+                            cx.notify();
+                        }
+                        return;
+                    }
                     if ws.settings_modal.handle_key_down(event, cx) {
                         if ws.settings_modal.apply_pending_glow_hex(&mut ws.appearance) {
                             AstraTheme::apply_appearance(&ws.appearance);
@@ -5961,6 +6405,7 @@ impl AstraWorkspaceView {
         let show_screen_picker = ws.voice_ui.show_screen_picker && voice_active;
         let ptt_mode = ws.voice_ui.ptt_mode;
         let ptt_active = ws.voice_ui.ptt_active;
+        let ptt_hotkey = ws.voice_dsp.normalized_ptt_hotkey();
         let capture_sources = ws.voice_ui.capture_sources.clone();
         let selected_capture_source_id = ws.voice_ui.selected_capture_source_id.clone();
         let capture_process_audio = ws.voice_ui.capture_process_audio;
@@ -6131,6 +6576,29 @@ impl AstraWorkspaceView {
         let has_settings_modal = ws.settings_modal.open;
         let has_admin_modal = ws.admin_modal.open;
         let appearance_snapshot = ws.appearance.clone();
+        let has_reply_chip = replying_to.is_some();
+        let has_pending_att = pending_att_info.is_some();
+        let any_modal_open = has_profile_modal
+            || has_settings_modal
+            || has_admin_modal
+            || media_notes_snap.video_note_modal_open
+            || has_poll_modal;
+        let status_toast_el = self.render_status_toast(cx);
+        let (center_toast_el, modal_toast_el) = if any_modal_open {
+            (None, status_toast_el)
+        } else {
+            (status_toast_el, None)
+        };
+        let toast_bottom_px = if show_voice_stage || is_feedback_section {
+            18.0 + if voice_active { 58.0 } else { 0.0 }
+        } else {
+            76.0 + if voice_active { 58.0 } else { 0.0 }
+                + if has_reply_chip || has_pending_att {
+                    44.0
+                } else {
+                    0.0
+                }
+        };
 
         div()
             .id("workspace-parallax-root")
@@ -7716,6 +8184,7 @@ impl AstraWorkspaceView {
                             voice_can_retry,
                             ptt_mode,
                             ptt_active,
+                            &ptt_hotkey,
                             show_audio_picker,
                             show_screen_picker,
                             &capture_sources,
@@ -7926,7 +8395,20 @@ impl AstraWorkspaceView {
                                         ),
                                 )
                             }),
-                    ),
+                    )
+                    // Floating Liquid Glass status toast above composer (when no modal covers the canvas)
+                    .when_some(center_toast_el, |el, toast| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_4()
+                                .right_4()
+                                .bottom(px(toast_bottom_px))
+                                .flex()
+                                .justify_center()
+                                .child(toast),
+                        )
+                    }),
             )
             // 3. Right Island (MembersList, r=22px — always shown across all tabs matching App.tsx)
             .child(self.render_members_island(
@@ -7974,6 +8456,164 @@ impl AstraWorkspaceView {
                     res
                 },
             )
+            // Floating Liquid Glass status toast above active modals
+            .when_some(modal_toast_el, |el, toast| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_4()
+                        .right_4()
+                        .bottom(px(20.0))
+                        .flex()
+                        .justify_center()
+                        .child(toast),
+                )
+            })
+    }
+
+    fn render_status_toast(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.status_toast_visible || self.status_banner.trim().is_empty() {
+            return None;
+        }
+        let elapsed_ms = self
+            .status_toast_shown_at
+            .map_or(0, |t| t.elapsed().as_millis() as u64);
+        let alpha = toast_opacity_at(elapsed_ms);
+        if alpha <= 0.005 {
+            return None;
+        }
+        let (accent_hex, border_col, badge_bg, badge_fg, glyph) = match self.status_toast_level {
+            ToastLevel::Error => (
+                0xef4444u32,
+                rgba(0xef444499),
+                rgba(0xef44443d),
+                AstraTheme::danger_text(),
+                "!",
+            ),
+            ToastLevel::Warning => (
+                0xf59e0bu32,
+                rgba(0xf59e0b99),
+                rgba(0xf59e0b3d),
+                AstraTheme::warn_text(),
+                "⚠",
+            ),
+            ToastLevel::Success => (
+                0x10b981u32,
+                rgba(0x10b98199),
+                rgba(0x10b9813d),
+                AstraTheme::emerald_text(),
+                "✓",
+            ),
+            ToastLevel::Info => (
+                0x38bdf8u32,
+                rgba(0x38bdf88c),
+                rgba(0x38bdf838),
+                AstraTheme::accent_info(),
+                "i",
+            ),
+        };
+
+        Some(
+            div()
+                .id("workspace-status-toast")
+                .relative()
+                .occlude()
+                .overflow_hidden()
+                .max_w(px(520.0))
+                .px_3()
+                .py(px(8.0))
+                .rounded(px(16.0))
+                .border_1()
+                .border_color(border_col)
+                .shadow(AstraTheme::island_shadows())
+                .opacity(alpha)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(AstraTheme::glass_backdrop_layer(
+                    gpui::Corners::all(px(16.0)),
+                    AstraTheme::toast_glass_params(accent_hex, alpha),
+                ))
+                .child(
+                    div()
+                        .size(px(22.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(badge_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_color(badge_fg)
+                        .child(glyph),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(AstraTheme::text_primary())
+                        .child(self.status_banner.clone()),
+                )
+                .child(
+                    div()
+                        .id("btn-dismiss-status-toast")
+                        .size(px(22.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(AstraTheme::pill_idle())
+                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .text_color(AstraTheme::text_light())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dismiss_status_toast(cx);
+                        }))
+                        .child("✕"),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let captured = if let AppScreen::Workspace(ref mut ws) = self.screen
+            && ws.settings_modal.open
+            && ws.settings_modal.capturing_ptt_hotkey
+        {
+            if event.modifiers.control {
+                Some("Ctrl".to_string())
+            } else if event.modifiers.alt {
+                Some("Alt".to_string())
+            } else if event.modifiers.shift {
+                Some("Shift".to_string())
+            } else if ws
+                .settings_modal
+                .ptt_capture_initial_capslock
+                .is_some_and(|prev| prev != event.capslock.on)
+            {
+                Some("CapsLock".to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(label) = captured {
+            self.apply_ptt_hotkey(label, cx);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10919,6 +11559,7 @@ impl AstraWorkspaceView {
         can_retry: bool,
         ptt_mode: bool,
         ptt_active: bool,
+        ptt_hotkey: &str,
         show_audio_picker: bool,
         show_screen_picker: bool,
         capture_sources: &[ScreenCaptureSource],
@@ -11404,11 +12045,11 @@ impl AstraWorkspaceView {
                                             this.toggle_ptt_mode(cx);
                                         }))
                                         .child(if ptt_active {
-                                            "⌨️ PTT (ГОВОРЮ)"
+                                            "⌨️ PTT (ГОВОРЮ)".to_string()
                                         } else if ptt_mode {
-                                            "⌨️ PTT (V)"
+                                            format!("⌨️ PTT ({ptt_hotkey})")
                                         } else {
-                                            "🎙️ VAD"
+                                            "🎙️ VAD".to_string()
                                         }),
                                 )
                                 .child(
@@ -11549,6 +12190,7 @@ impl Render for AstraWorkspaceView {
             .id("astra-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .size_full()
             .child(body)
     }
@@ -12619,5 +13261,52 @@ mod tests {
                 true
             )
         );
+    }
+
+    #[test]
+    fn toast_classification_and_fade_curve_behave_cleanly() {
+        assert_eq!(
+            classify_toast_level("Ошибка отправки файла: timeout"),
+            ToastLevel::Error
+        );
+        assert_eq!(
+            classify_toast_level("Камера: нет доступа (E_ACCESSDENIED)"),
+            ToastLevel::Error
+        );
+        assert_eq!(
+            classify_toast_level("Опросы недоступны в секретных E2EE-чатах"),
+            ToastLevel::Warning
+        );
+        assert_eq!(
+            classify_toast_level("Запись голосового отменена"),
+            ToastLevel::Warning
+        );
+        assert_eq!(
+            classify_toast_level("Офлайн-режим (кэш SQLite WAL) • ожидание связи..."),
+            ToastLevel::Warning
+        );
+        assert_eq!(
+            classify_toast_level("✨ Шумоподавление RNNoise включено"),
+            ToastLevel::Success
+        );
+        assert_eq!(
+            classify_toast_level("Шумоподавление RNNoise выключено"),
+            ToastLevel::Info
+        );
+        assert_eq!(
+            classify_toast_level("Клавиша Push-to-Talk: CapsLock"),
+            ToastLevel::Success
+        );
+        assert_eq!(
+            classify_toast_level("Подключение к голосовому каналу..."),
+            ToastLevel::Info
+        );
+
+        assert_eq!(toast_opacity_at(0), 1.0);
+        assert_eq!(toast_opacity_at(TOAST_HOLD_MS - 1), 1.0);
+        let mid = toast_opacity_at(TOAST_HOLD_MS + TOAST_FADE_MS / 2);
+        assert!(mid > 0.45 && mid < 0.55, "mid fade opacity={mid}");
+        assert_eq!(toast_opacity_at(TOAST_TOTAL_MS), 0.0);
+        assert_eq!(toast_opacity_at(TOAST_TOTAL_MS + 500), 0.0);
     }
 }

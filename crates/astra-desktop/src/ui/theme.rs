@@ -636,6 +636,61 @@ impl AstraTheme {
         let prefs = appearance_lock().read();
         glass_params_for_zone(&prefs, GlassZoneProfile::Canvas)
     }
+
+    /// High-contrast floating Liquid Glass toast optics reactive to fade-out `opacity`.
+    pub fn toast_glass_params(accent_hex: u32, opacity: f32) -> gpui::LiquidGlassParams {
+        let prefs = appearance_lock().read();
+        let is_matte = prefs.matte_mode || prefs.glass_preset == GlassPresetId::VelvetMatte;
+        let op = opacity.clamp(0.0, 1.0);
+        let clarity_t = f32::from(prefs.clarity_pct.min(100)) / 100.0;
+        let blur_t = if is_matte {
+            0.0
+        } else {
+            f32::from(prefs.blur_pct.min(100)) / 100.0
+        };
+        let base_dark = if prefs.amoled_black {
+            0x050409
+        } else if is_matte {
+            0x100d1b
+        } else {
+            0x0b0916
+        };
+        let tint_hex = lerp_u32(base_dark, accent_hex, 0.14);
+        let base_alpha = if is_matte {
+            0.94
+        } else if prefs.amoled_black {
+            (0.86 + (1.0 - clarity_t) * 0.09).clamp(0.84, 0.95)
+        } else {
+            (0.82 + (1.0 - clarity_t) * 0.11).clamp(0.82, 0.94)
+        };
+        let rim_hex = lerp_u32(accent_hex, 0xffffff, 0.25);
+        let cursor_hex = prefs.resolved_cursor_glow_rgb(lerp_u32(0xffffff, rim_hex, 0.22));
+        let (blur_strength, refraction, dispersion) = if is_matte || blur_t <= 0.001 {
+            (0.0, 0.0, 0.0)
+        } else {
+            (
+                blur_t * 0.85 * op,
+                (0.35 + 0.95 * blur_t) * op,
+                0.35 * blur_t * op,
+            )
+        };
+        gpui::LiquidGlassParams {
+            tint: rgba_u32_alpha(tint_hex, base_alpha * op).into(),
+            rim_color: rgba_u32_alpha(rim_hex, 0.56 * op).into(),
+            border_width: 1.10,
+            clarity: (0.14 + clarity_t * 0.56).clamp(0.14, 0.70),
+            blur_strength,
+            refraction,
+            dispersion,
+            rim_strength: 0.95 * op,
+            cursor_glow_color: rgb_u32_to_f32(cursor_hex),
+            cursor_glow_intensity: prefs.cursor_glow_intensity() * op,
+            ambient_glow_color: rgb_u32_to_f32(rim_hex),
+            ambient_glow_intensity: prefs.ambient_glow_intensity() * op,
+            lights: [gpui::LiquidGlassLight::default(); gpui::MAX_LIQUID_GLASS_LIGHTS],
+            light_count: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1063,6 +1118,21 @@ mod tests {
         }
 
         AstraTheme::apply_appearance(&AppearancePrefs::default());
+
+        let toast_full = AstraTheme::toast_glass_params(0xef4444, 1.0);
+        assert!(toast_full.tint.a >= 0.78);
+        assert!(toast_full.rim_color.a > 0.4);
+        assert!(toast_full.rim_strength > 0.5);
+
+        let toast_faded = AstraTheme::toast_glass_params(0xef4444, 0.0);
+        assert_eq!(toast_faded.tint.a, 0.0);
+        assert_eq!(toast_faded.rim_color.a, 0.0);
+        assert_eq!(toast_faded.blur_strength, 0.0);
+        assert_eq!(toast_faded.refraction, 0.0);
+        assert_eq!(toast_faded.dispersion, 0.0);
+        assert_eq!(toast_faded.rim_strength, 0.0);
+        assert_eq!(toast_faded.cursor_glow_intensity, 0.0);
+        assert_eq!(toast_faded.ambient_glow_intensity, 0.0);
     }
 
     #[test]

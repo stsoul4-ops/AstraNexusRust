@@ -84,6 +84,7 @@ pub fn parse_virtual_key_label(label: &str) -> Option<u32> {
         "LALT" | "ALT" => Some(0xA4),
         "RALT" => Some(0xA5),
         "LSHIFT" | "SHIFT" => Some(0xA0),
+        "RSHIFT" => Some(0xA1),
         "F1" => Some(0x70),
         "F2" => Some(0x71),
         "F3" => Some(0x72),
@@ -685,6 +686,8 @@ mod tests {
     fn parses_vk_labels_and_escapes_toast_xml() {
         assert_eq!(parse_virtual_key_label("v"), Some(0x56));
         assert_eq!(parse_virtual_key_label("CapsLock"), Some(0x14));
+        assert_eq!(parse_virtual_key_label("RShift"), Some(0xA1));
+        assert_eq!(parse_virtual_key_label("`"), Some(0xC0));
         assert_eq!(parse_virtual_key_label("F9"), Some(0x78));
         assert_eq!(parse_virtual_key_label(""), None);
         assert_eq!(

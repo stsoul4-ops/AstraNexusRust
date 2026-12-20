@@ -1,4 +1,6 @@
-use gpui::{Context, FontWeight, KeyDownEvent, SharedString, div, prelude::*, px, rgb, rgba};
+use gpui::{
+    Context, CursorStyle, FontWeight, KeyDownEvent, SharedString, div, prelude::*, px, rgb, rgba,
+};
 
 use astra_core::models::{AdminUserRecord, AdminUserSessionRecord, NexusUser, ServerHealthReport};
 
@@ -18,6 +20,29 @@ use crate::ui::workspace::{
 const ADMIN_TITLE_SWATCHES: &[&str] = &[
     "#A855F7", "#38BDF8", "#10B981", "#F59E0B", "#EF4444", "#EC4899",
 ];
+
+pub const ADMIN_DELETE_DISABLED_TOOLTIP: &str =
+    "Удаление аккаунтов пока не поддерживается сервером — используйте «Бан»";
+
+struct AdminTooltipView {
+    text: SharedString,
+}
+
+impl gpui::Render for AdminTooltipView {
+    fn render(&mut self, _window: &mut gpui::Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(rgba(0x0c0a18f5))
+            .border_1()
+            .border_color(AstraTheme::card_border())
+            .shadow(AstraTheme::island_shadows())
+            .text_size(px(11.0))
+            .text_color(AstraTheme::text_primary())
+            .child(self.text.clone())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AdminTab {
@@ -45,7 +70,6 @@ pub struct AdminModalState {
     pub title_draft: String,
     pub title_color_draft: String,
     pub hide_role_badge_draft: bool,
-    pub delete_confirm_user_id: Option<String>,
     pub action_notice: Option<(bool, String)>,
     pub admin_users: Vec<AdminUserRecord>,
     pub admin_users_loading: bool,
@@ -59,14 +83,12 @@ impl AdminModalState {
         self.active_tab = tab;
         self.active_input = None;
         self.action_notice = None;
-        self.delete_confirm_user_id = None;
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.active_input = None;
         self.title_editing_user_id = None;
-        self.delete_confirm_user_id = None;
     }
 
     pub fn toggle_ips_drawer(&mut self, user_id: &str) {
@@ -96,16 +118,6 @@ impl AdminModalState {
     pub fn seed_title_meta(&mut self, color: Option<&str>, hide_role_badge: Option<bool>) {
         self.title_color_draft = color.unwrap_or("").trim().to_string();
         self.hide_role_badge_draft = hide_role_badge.unwrap_or(false);
-    }
-
-    pub fn toggle_or_confirm_delete(&mut self, user_id: &str) -> bool {
-        if self.delete_confirm_user_id.as_deref() == Some(user_id) {
-            self.delete_confirm_user_id = None;
-            true
-        } else {
-            self.delete_confirm_user_id = Some(user_id.to_string());
-            false
-        }
     }
 
     pub fn filtered_members<'a>(
@@ -605,6 +617,15 @@ fn render_members_tab(
         );
     }
 
+    root = root.child(
+        div()
+            .text_size(px(10.5))
+            .text_color(AstraTheme::text_muted())
+            .child(
+                "Удаление аккаунтов (DELETE /api/admin/users/:id) пока не поддерживается сервером — используйте блокировку («Бан»).",
+            ),
+    );
+
     let mut list = div()
         .id("admin-members-scroll")
         .flex_1()
@@ -660,12 +681,9 @@ fn render_members_tab(
         let is_dev_target = user.role.eq_ignore_ascii_case("developer");
         let uid_ban = user.id.clone();
         let was_banned = user.is_banned;
-        let uid_del = user.id.clone();
-        let uname_del = user.username.clone();
 
         let ips_open = st.expanded_ips_user_id.as_deref() == Some(user.id.as_str());
         let title_open = st.title_editing_user_id.as_deref() == Some(user.id.as_str());
-        let delete_confirm = st.delete_confirm_user_id.as_deref() == Some(user.id.as_str());
 
         let mut header_left = div()
             .id(SharedString::from(format!("adm-user-prof-{idx}")))
@@ -873,35 +891,22 @@ fn render_members_tab(
                         .px_2()
                         .py(px(4.0))
                         .rounded_full()
-                        .cursor_pointer()
-                        .bg(if delete_confirm {
-                            rgba(0xef444440)
-                        } else {
-                            rgba(0xef444420)
-                        })
+                        .cursor(CursorStyle::OperationNotAllowed)
+                        .opacity(0.45)
+                        .bg(rgba(0xef444414))
                         .border_1()
-                        .border_color(rgba(0xef444488))
+                        .border_color(rgba(0xffffff1a))
                         .text_size(px(11.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(AstraTheme::danger_text())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let AppScreen::Workspace(ref mut w) = this.screen {
-                                if w.admin_modal.toggle_or_confirm_delete(&uid_del) {
-                                    w.admin_modal.action_notice = Some((
-                                        true,
-                                        format!(
-                                            "Сервер не предоставляет эндпоинт удаления аккаунта @{uname_del} (DELETE /api/admin/users/:id отсутствует на бэкенде); используйте блокировку («Бан»)."
-                                        ),
-                                    ));
-                                }
-                                cx.notify();
-                            }
-                        }))
-                        .child(if delete_confirm {
-                            "Удалить?"
-                        } else {
-                            "🗑️ Удалить"
-                        }),
+                        .text_color(AstraTheme::text_muted())
+                        .tooltip_show_delay(std::time::Duration::from_millis(180))
+                        .tooltip(|_window, cx| {
+                            cx.new(|_| AdminTooltipView {
+                                text: ADMIN_DELETE_DISABLED_TOOLTIP.into(),
+                            })
+                            .into()
+                        })
+                        .child("🗑️ Удалить"),
                 );
         }
 
@@ -1650,7 +1655,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn admin_modal_toggles_ips_and_requires_two_step_delete() {
+    fn admin_modal_toggles_ips_and_marks_delete_unsupported() {
         let mut adm = AdminModalState::default();
         adm.open_tab(AdminTab::Members);
         assert!(adm.open);
@@ -1661,10 +1666,7 @@ mod tests {
         adm.toggle_ips_drawer("usr_42");
         assert!(adm.expanded_ips_user_id.is_none());
 
-        assert!(!adm.toggle_or_confirm_delete("usr_77"));
-        assert_eq!(adm.delete_confirm_user_id.as_deref(), Some("usr_77"));
-        assert!(adm.toggle_or_confirm_delete("usr_77"));
-        assert!(adm.delete_confirm_user_id.is_none());
+        assert!(ADMIN_DELETE_DISABLED_TOOLTIP.contains("не поддерживается сервером"));
 
         adm.close();
         assert!(!adm.open);

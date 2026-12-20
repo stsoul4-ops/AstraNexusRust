@@ -1005,7 +1005,7 @@ pub fn render_composer_plus_menu(
                         w.composer_games_submenu_open = false;
                         w.composer.blur();
                         if is_e2ee_dm {
-                            this.status_banner = "Опросы недоступны в секретных E2EE-чатах".into();
+                            this.set_status_banner("Опросы недоступны в секретных E2EE-чатах", cx);
                         } else {
                             w.poll_modal = Some(PollCreateModalState::default());
                         }

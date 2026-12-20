@@ -91,7 +91,10 @@ impl WindowsPlatformHooks {
         };
 
         let mut hotkey_bridge = None;
-        let hotkey_hook = match WindowsGlobalHotkeyHook::start(HotkeyBindings::default()) {
+        let hotkey_hook = match WindowsGlobalHotkeyHook::start(HotkeyBindings {
+            ptt_vk: None,
+            ..HotkeyBindings::default()
+        }) {
             Ok((hook, rx)) => {
                 let tx = events_tx.clone();
                 hotkey_bridge = std::thread::Builder::new()
@@ -272,7 +275,13 @@ impl DesktopPlatformHooks for WindowsPlatformHooks {
     }
 
     fn set_push_to_talk_hotkey(&self, key_label: Option<&str>) -> Result<(), String> {
-        let ptt_vk = key_label.and_then(parse_virtual_key_label);
+        let ptt_vk = match key_label {
+            Some(raw) => Some(
+                parse_virtual_key_label(raw)
+                    .ok_or_else(|| format!("Неподдерживаемая клавиша Push-to-Talk: {raw}"))?,
+            ),
+            None => None,
+        };
         if let Some(ref hook) = *self.hotkey_hook.lock() {
             hook.update_bindings(HotkeyBindings {
                 ptt_vk,
