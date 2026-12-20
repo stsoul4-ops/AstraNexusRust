@@ -74,7 +74,11 @@ impl CoreError {
                 if let Some(msg) = extract_json_error_text(body) {
                     msg
                 } else if !body.trim().is_empty() && !body.trim_start().starts_with('<') {
-                    format!("HTTP {status}: {}", body.trim())
+                    if *status < 500 {
+                        body.trim().to_string()
+                    } else {
+                        format!("Ошибка сервера (HTTP {status}): {}", body.trim())
+                    }
                 } else {
                     format!("Ошибка сервера (HTTP {status})")
                 }
@@ -93,6 +97,7 @@ impl CoreError {
             }
             CoreError::Unauthorized => "Сессия истекла или не авторизована".to_string(),
             CoreError::Banned(reason) => reason.clone(),
+            CoreError::InvalidArgument(msg) | CoreError::Protocol(msg) => msg.clone(),
             other => other.to_string(),
         }
     }

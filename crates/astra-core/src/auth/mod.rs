@@ -93,8 +93,14 @@ pub struct BootstrapBundle {
 #[derive(Debug, Clone)]
 pub enum PasswordLoginOutcome {
     Authenticated(Box<BootstrapBundle>),
-    Requires2FA { message: String },
-    Invalid2FA { message: String },
+    Requires2FA {
+        message: String,
+        temp_token: Option<String>,
+    },
+    Invalid2FA {
+        message: String,
+        temp_token: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +162,7 @@ pub struct AuthManager {
     http: AstraHttpClient,
     store: LocalStore,
     secrets: Arc<dyn SecretStore>,
+    pending_2fa_temp_token: Arc<Mutex<Option<(String, String)>>>,
 }
 
 impl AuthManager {
@@ -164,6 +171,7 @@ impl AuthManager {
             http,
             store,
             secrets,
+            pending_2fa_temp_token: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -339,12 +347,15 @@ impl AuthManager {
         }
     }
 
-    /// Password + optional 2FA/backup code login flow against `POST /api/auth/login`.
+    /// Password + optional 2FA/backup code login flow against `/api/auth/login`
+    /// and `/api/auth/2fa/verify-login` (preserving `temp_token` across steps).
     pub async fn login_password(
         &self,
         username: &str,
         password: &str,
         totp_code: Option<&str>,
+        backup_code: Option<&str>,
+        temp_token: Option<&str>,
     ) -> CoreResult<PasswordLoginOutcome> {
         let clean_user = username.trim().to_ascii_lowercase();
         if clean_user.is_empty() || password.is_empty() {
@@ -352,33 +363,90 @@ impl AuthManager {
                 "Введите логин и пароль".to_string(),
             ));
         }
-        let clean_totp = totp_code
+
+        let explicit_temp = temp_token
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let cached_temp = {
+            let mut guard = self.pending_2fa_temp_token.lock();
+            match guard.as_ref() {
+                Some((u, t)) if u == &clean_user && !t.trim().is_empty() => Some(t.clone()),
+                Some(_) => {
+                    *guard = None;
+                    None
+                }
+                None => None,
+            }
+        };
+        let effective_temp_token = explicit_temp.or(cached_temp);
+
+        let (eff_totp, eff_backup) = split_2fa_code(totp_code, backup_code);
+        let has_2fa_code = eff_totp.is_some() || eff_backup.is_some();
 
         let req = AuthLoginRequest {
-            username: clean_user,
+            username: clean_user.clone(),
             password: password.to_string(),
-            totp_code: clean_totp.clone(),
-            totp: clean_totp.clone(),
-            code: clean_totp.clone(),
-            backup_code: None,
-            temp_token: None,
+            totp_code: eff_totp.clone(),
+            totp: eff_totp.clone(),
+            code: eff_totp.clone().or_else(|| eff_backup.clone()),
+            backup_code: eff_backup,
+            temp_token: effective_temp_token.clone(),
             device_info: Some("Astra Nexus Desktop (Rust GPUI)".to_string()),
         };
 
         let prev_bearer = self.http.bearer_token();
-        let resp = self.http.login(&req).await?;
+        let resp = match self.http.login(&req).await {
+            Ok(r) => r,
+            Err(
+                err @ CoreError::HttpStatus {
+                    status: 400 | 401, ..
+                },
+            ) if has_2fa_code => {
+                let msg = err.api_error_message();
+                let lower = msg.to_lowercase();
+                if lower.contains("истек")
+                    || lower.contains("истёк")
+                    || lower.contains("expired")
+                    || lower.contains("temp")
+                {
+                    *self.pending_2fa_temp_token.lock() = None;
+                    return Err(err);
+                }
+                if let Some(ref t) = effective_temp_token {
+                    *self.pending_2fa_temp_token.lock() = Some((clean_user, t.clone()));
+                }
+                return Ok(PasswordLoginOutcome::Invalid2FA {
+                    message: msg,
+                    temp_token: effective_temp_token,
+                });
+            }
+            Err(err) => return Err(err),
+        };
+
         if resp.requires_2fa.unwrap_or(false) {
             let msg = resp
                 .error
                 .or(resp.message)
                 .unwrap_or_else(|| "Введите 6-значный код двухфакторной защиты (2FA)".to_string());
-            if clean_totp.is_some() {
-                return Ok(PasswordLoginOutcome::Invalid2FA { message: msg });
+            let next_temp = resp
+                .temp_token
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .or(effective_temp_token);
+            if let Some(ref t) = next_temp {
+                *self.pending_2fa_temp_token.lock() = Some((clean_user, t.clone()));
             }
-            return Ok(PasswordLoginOutcome::Requires2FA { message: msg });
+            if has_2fa_code {
+                return Ok(PasswordLoginOutcome::Invalid2FA {
+                    message: msg,
+                    temp_token: next_temp,
+                });
+            }
+            return Ok(PasswordLoginOutcome::Requires2FA {
+                message: msg,
+                temp_token: next_temp,
+            });
         }
 
         let Some(token) = resp.token.filter(|t| !t.trim().is_empty()) else {
@@ -399,7 +467,73 @@ impl AuthManager {
                 return Err(err);
             }
         };
+        *self.pending_2fa_temp_token.lock() = None;
         Ok(PasswordLoginOutcome::Authenticated(Box::new(bundle)))
+    }
+
+    /// Registers a new user via `POST /api/auth/register` and completes SQLite + E2EE bootstrap.
+    pub async fn register_account(
+        &self,
+        display_name: &str,
+        username: &str,
+        password: &str,
+        avatar: &str,
+    ) -> CoreResult<BootstrapBundle> {
+        let clean_user = username.trim().to_ascii_lowercase();
+        if clean_user.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Введите имя пользователя".to_string(),
+            ));
+        }
+        if password.chars().count() < 4 {
+            return Err(CoreError::InvalidArgument(
+                "Пароль должен содержать минимум 4 символа".to_string(),
+            ));
+        }
+        let effective_display = if display_name.trim().is_empty() {
+            clean_user.as_str()
+        } else {
+            display_name.trim()
+        };
+        let effective_avatar = if avatar.trim().is_empty() {
+            "🦊"
+        } else {
+            avatar.trim()
+        };
+
+        let prev_bearer = self.http.bearer_token();
+        let resp = match self
+            .http
+            .register(effective_display, &clean_user, password, effective_avatar)
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                self.http.set_bearer_token(prev_bearer);
+                return Err(err);
+            }
+        };
+
+        let Some(token) = resp.token.filter(|t| !t.trim().is_empty()) else {
+            self.http.set_bearer_token(prev_bearer);
+            return Err(CoreError::Protocol("Сервер не вернул токен сессии".into()));
+        };
+        let Some(user) = resp.user else {
+            self.http.set_bearer_token(prev_bearer);
+            return Err(CoreError::Protocol(
+                "Сервер не вернул профиль пользователя".into(),
+            ));
+        };
+
+        let bundle = match self.complete_login_bootstrap(token, user).await {
+            Ok(b) => b,
+            Err(err) => {
+                self.http.set_bearer_token(prev_bearer);
+                return Err(err);
+            }
+        };
+        *self.pending_2fa_temp_token.lock() = None;
+        Ok(bundle)
     }
 
     /// Starts a live QR login session:
@@ -588,6 +722,7 @@ impl AuthManager {
     }
 
     pub fn wipe_local_session_keep_e2ee_key(&self) {
+        *self.pending_2fa_temp_token.lock() = None;
         self.http.set_bearer_token(None);
         let _ = self.secrets.delete_secret(SECRET_KEY_AUTH_TOKEN);
         let _ = self.store.wipe_sensitive_session_data();
@@ -749,6 +884,30 @@ impl AuthManager {
     }
 }
 
+fn split_2fa_code(
+    totp_code: Option<&str>,
+    backup_code: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let explicit_backup = backup_code
+        .map(|s| s.trim().replace(' ', ""))
+        .filter(|s| !s.is_empty());
+    if let Some(bk) = explicit_backup {
+        let clean_totp = totp_code
+            .map(|s| s.trim().replace([' ', '-'], ""))
+            .filter(|s| !s.is_empty());
+        return (clean_totp, Some(bk));
+    }
+    let Some(raw) = totp_code.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    let compact = raw.replace([' ', '-'], "");
+    if compact.len() == 6 && compact.chars().all(|c| c.is_ascii_digit()) {
+        (Some(compact), None)
+    } else {
+        (None, Some(raw.replace(' ', "")))
+    }
+}
+
 fn is_trusted_astra_cluster_origin(raw_origin: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw_origin.trim()) else {
         return false;
@@ -895,19 +1054,22 @@ mod tests {
         let auth = AuthManager::new(http, store.clone(), secrets.clone());
 
         // 1. Without TOTP -> Requires2FA
-        let step1 = auth.login_password("Alice", "pw", None).await.unwrap();
+        let step1 = auth
+            .login_password("Alice", "pw", None, None, None)
+            .await
+            .unwrap();
         assert!(matches!(step1, PasswordLoginOutcome::Requires2FA { .. }));
 
         // 2. Wrong TOTP -> Invalid2FA (HTTP 401 with requires2FA: true preserved!)
         let step2 = auth
-            .login_password("Alice", "pw", Some("000000"))
+            .login_password("Alice", "pw", Some("000000"), None, None)
             .await
             .unwrap();
         assert!(matches!(step2, PasswordLoginOutcome::Invalid2FA { .. }));
 
         // 3. Valid TOTP -> Authenticated + E2EE key generated & uploaded + SQLite bootstrapped
         let step3 = auth
-            .login_password("Alice", "pw", Some("123456"))
+            .login_password("Alice", "pw", Some("123456"), None, None)
             .await
             .unwrap();
         let pub_key_first = match step3 {
@@ -1183,7 +1345,10 @@ mod tests {
         let secrets = Arc::new(MemorySecretStore::default());
         let auth = AuthManager::new(http, store, secrets);
 
-        let outcome = auth.login_password("arlekin", "pw", None).await.unwrap();
+        let outcome = auth
+            .login_password("arlekin", "pw", None, None, None)
+            .await
+            .unwrap();
         let bundle = match outcome {
             PasswordLoginOutcome::Authenticated(b) => b,
             other => panic!("expected Authenticated, got {other:?}"),
@@ -1397,7 +1562,7 @@ mod tests {
 
         // User B login fails during /api/initial-data
         let err = auth
-            .login_password("bob", "pw", None)
+            .login_password("bob", "pw", None, None, None)
             .await
             .expect_err("login_password must fail when /api/initial-data returns 503");
         assert!(matches!(err, CoreError::HttpStatus { status: 503, .. }));
@@ -1563,5 +1728,225 @@ mod tests {
             }
             other => panic!("expected online Restored after retries, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn login_password_2fa_preserves_temp_token_and_verifies_totp_and_backup_code() {
+        let seen_verify_bodies: Arc<Mutex<Vec<serde_json::Value>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_c = seen_verify_bodies.clone();
+
+        let origin = spawn_auth_mock(move |_method, path, body| {
+            let sc = seen_c.clone();
+            async move {
+                if path == "/api/auth/login" {
+                    return (
+                        200,
+                        r#"{"success":false,"requires2FA":true,"tempToken":"tmp_2fa_99","message":"Введите код 2FA"}"#
+                            .as_bytes()
+                            .to_vec(),
+                    );
+                }
+                if path == "/api/auth/2fa/verify-login" {
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    sc.lock().push(v.clone());
+                    let temp = v.get("tempToken").and_then(|s| s.as_str()).unwrap_or("");
+                    assert_eq!(temp, "tmp_2fa_99");
+                    if let Some(totp) = v.get("totpCode").and_then(|s| s.as_str()) {
+                        if totp == "000000" {
+                            return (
+                                401,
+                                r#"{"error":"Неверный код 2FA"}"#.as_bytes().to_vec(),
+                            );
+                        }
+                        if totp == "654321" {
+                            return (
+                                200,
+                                br#"{"success":true,"token":"tok_totp_ok","user":{"id":"u1","username":"alice","displayName":"Alice","avatar":"U","role":"user"}}"#
+                                    .to_vec(),
+                            );
+                        }
+                    }
+                    if let Some(bk) = v.get("backupCode").and_then(|s| s.as_str())
+                        && bk == "ABCD-1234"
+                    {
+                        return (
+                            200,
+                            br#"{"success":true,"token":"tok_backup_ok","user":{"id":"u1","username":"alice","displayName":"Alice","avatar":"U","role":"user"}}"#
+                                .to_vec(),
+                        );
+                    }
+                    return (401, r#"{"error":"Неверный код"}"#.as_bytes().to_vec());
+                }
+                if path == "/api/user/e2ee-key" {
+                    return (200, br#"{"ok":true}"#.to_vec());
+                }
+                if path == "/api/initial-data" {
+                    return (
+                        200,
+                        br#"{"serverName":"Astra","channels":[],"messages":[],"onlineUsers":[]}"#
+                            .to_vec(),
+                    );
+                }
+                if path == "/api/contacts" {
+                    return (200, br#"{"contacts":[]}"#.to_vec());
+                }
+                (404, br#"{"error":"not found"}"#.to_vec())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        let secrets = Arc::new(MemorySecretStore::default());
+        let auth = AuthManager::new(http, store, secrets);
+
+        // Step 1: initial password request receives tempToken
+        let step1 = auth
+            .login_password("Alice", "pw", None, None, None)
+            .await
+            .unwrap();
+        let temp_tok = match step1 {
+            PasswordLoginOutcome::Requires2FA { temp_token, .. } => {
+                assert_eq!(temp_token.as_deref(), Some("tmp_2fa_99"));
+                temp_token
+            }
+            other => panic!("expected Requires2FA, got {other:?}"),
+        };
+
+        // Step 2: wrong code returns HTTP 401 -> mapped to Invalid2FA while STILL preserving temp_token
+        let step2 = auth
+            .login_password("Alice", "pw", Some("000000"), None, temp_tok.as_deref())
+            .await
+            .unwrap();
+        let temp_after_err = match step2 {
+            PasswordLoginOutcome::Invalid2FA {
+                message,
+                temp_token,
+            } => {
+                assert_eq!(message, "Неверный код 2FA");
+                assert_eq!(temp_token.as_deref(), Some("tmp_2fa_99"));
+                temp_token
+            }
+            other => panic!("expected Invalid2FA, got {other:?}"),
+        };
+
+        // Step 3: valid 6-digit TOTP succeeds via /api/auth/2fa/verify-login
+        let step3 = auth
+            .login_password(
+                "Alice",
+                "pw",
+                Some("654 321"),
+                None,
+                temp_after_err.as_deref(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(step3, PasswordLoginOutcome::Authenticated(_)));
+
+        // Step 4: backup code (auto-classified from single input & passed explicitly) hits verify-login with backupCode
+        let step4_req = auth
+            .login_password("Alice", "pw", None, None, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            step4_req,
+            PasswordLoginOutcome::Requires2FA { .. }
+        ));
+        // Omit explicit temp_token -> cached pending_2fa_temp_token must still be reused!
+        let step4_ok = auth
+            .login_password("Alice", "pw", Some("ABCD-1234"), None, None)
+            .await
+            .unwrap();
+        match step4_ok {
+            PasswordLoginOutcome::Authenticated(bundle) => {
+                assert_eq!(bundle.token, "tok_backup_ok");
+            }
+            other => panic!("expected Authenticated via backup code, got {other:?}"),
+        }
+
+        let sent = seen_verify_bodies.lock();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1]["totpCode"], "654321");
+        assert_eq!(sent[2]["backupCode"], "ABCD-1234");
+        assert_eq!(sent[2]["code"], "ABCD-1234");
+        assert!(sent[2].get("totpCode").is_none());
+    }
+
+    #[tokio::test]
+    async fn register_account_validates_registers_and_bootstraps_session() {
+        let origin = spawn_auth_mock(move |_method, path, body| async move {
+            if path == "/api/auth/register" {
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let user = v.get("username").and_then(|s| s.as_str()).unwrap_or("");
+                if user == "taken" {
+                    return (
+                        400,
+                        r#"{"error":"Пользователь с таким логином уже существует"}"#
+                            .as_bytes()
+                            .to_vec(),
+                    );
+                }
+                assert_eq!(v["displayName"], "Ольга");
+                assert_eq!(v["username"], "olga77");
+                assert_eq!(v["avatar"], "🚀");
+                return (
+                    200,
+                    r#"{"success":true,"token":"tok_reg_ok","user":{"id":"usr_new","username":"olga77","displayName":"Ольга","avatar":"🚀","role":"user"}}"#
+                        .as_bytes()
+                        .to_vec(),
+                );
+            }
+            if path == "/api/user/e2ee-key" {
+                return (200, br#"{"ok":true}"#.to_vec());
+            }
+            if path == "/api/initial-data" {
+                return (
+                    200,
+                    r#"{"serverName":"Astra","channels":[{"id":"general","name":"Общий","type":"text"}],"users":[]}"#
+                        .as_bytes()
+                        .to_vec(),
+                );
+            }
+            if path == "/api/contacts" {
+                return (200, br#"{"contacts":[]}"#.to_vec());
+            }
+            (404, br#"{"error":"not found"}"#.to_vec())
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        let secrets = Arc::new(MemorySecretStore::default());
+        let auth = AuthManager::new(http, store, secrets.clone());
+
+        let short_pw_err = auth
+            .register_account("Ольга", "olga77", "123", "🚀")
+            .await
+            .expect_err("short password must fail");
+        assert_eq!(
+            short_pw_err.api_error_message(),
+            "Пароль должен содержать минимум 4 символа"
+        );
+
+        let dup_err = auth
+            .register_account("Taken", "taken", "pass1234", "🦊")
+            .await
+            .expect_err("duplicate registration should return 400 error");
+        assert_eq!(
+            dup_err.api_error_message(),
+            "Пользователь с таким логином уже существует"
+        );
+
+        let bundle = auth
+            .register_account(" Ольга ", " Olga77 ", "pass1234", "🚀")
+            .await
+            .unwrap();
+        assert_eq!(bundle.token, "tok_reg_ok");
+        assert_eq!(bundle.user.id, "usr_new");
+        assert_eq!(
+            secrets.get_secret(SECRET_KEY_AUTH_TOKEN).as_deref(),
+            Some(b"tok_reg_ok".as_slice())
+        );
     }
 }

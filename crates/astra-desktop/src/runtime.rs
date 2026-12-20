@@ -54,6 +54,7 @@ pub enum DesktopCoreEvent {
     MirrorProbeFinished(Result<MirrorDiscoveryResult, String>),
     SessionRestoreFinished(Result<SessionRestoreOutcome, String>),
     PasswordLoginFinished(Result<PasswordLoginOutcome, String>),
+    RegisterFinished(Result<Box<BootstrapBundle>, String>),
     QrSessionStarted(Result<(QrInitResponse, SharedQrCancelGuard), String>),
     QrApprovalUpdate(QrApprovalOutcome),
     QrBootstrapFinished(Result<Box<BootstrapBundle>, String>),

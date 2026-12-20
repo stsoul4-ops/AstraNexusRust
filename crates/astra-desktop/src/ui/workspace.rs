@@ -63,7 +63,8 @@ use crate::ui::feedback_view::{FeedbackMode, FeedbackUiState, render_feedback_hu
 use crate::ui::game_card::{render_markdown_bold_text, render_tic_tac_toe_card};
 use crate::ui::login::{
     LoginField, LoginKeyOutcome, LoginScreenState, LoginTab, QrMatrixRender,
-    copy_text_to_clipboard, field_border_color, masked_password_display, render_qr_matrix_element,
+    REGISTER_AVATAR_CHOICES, copy_text_to_clipboard, field_border_color, masked_password_display,
+    render_qr_matrix_element,
 };
 use crate::ui::media_cache::DiskMediaCache;
 use crate::ui::media_notes::{
@@ -1269,7 +1270,7 @@ impl AstraWorkspaceView {
             let restore_res = auth_clone
                 .restore_session()
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|e| e.api_error_message());
             let _ = tx
                 .send(DesktopCoreEvent::SessionRestoreFinished(restore_res))
                 .await;
@@ -1629,23 +1630,47 @@ impl AstraWorkspaceView {
                     self.enter_workspace(*bundle, cx);
                     return;
                 }
-                Ok(PasswordLoginOutcome::Requires2FA { message }) => {
+                Ok(PasswordLoginOutcome::Requires2FA {
+                    message,
+                    temp_token,
+                }) => {
                     if let AppScreen::Login(ref mut login) = self.screen {
                         login.submitting = false;
                         login.requires_2fa = true;
+                        if temp_token.is_some() {
+                            login.temp_token = temp_token;
+                        }
                         login.active_field = LoginField::Totp;
                         login.error_message = None;
                         login.info_message = Some(message);
                     }
                 }
-                Ok(PasswordLoginOutcome::Invalid2FA { message }) => {
+                Ok(PasswordLoginOutcome::Invalid2FA {
+                    message,
+                    temp_token,
+                }) => {
                     if let AppScreen::Login(ref mut login) = self.screen {
                         login.submitting = false;
                         login.requires_2fa = true;
+                        if temp_token.is_some() {
+                            login.temp_token = temp_token;
+                        }
                         login.active_field = LoginField::Totp;
                         login.totp_code.clear();
                         login.error_message = Some(message);
                     }
+                }
+                Err(err) => {
+                    if let AppScreen::Login(ref mut login) = self.screen {
+                        login.submitting = false;
+                        login.error_message = Some(err);
+                    }
+                }
+            },
+            DesktopCoreEvent::RegisterFinished(res) => match res {
+                Ok(bundle) => {
+                    self.enter_workspace(*bundle, cx);
+                    return;
                 }
                 Err(err) => {
                     if let AppScreen::Login(ref mut login) = self.screen {
@@ -1688,7 +1713,7 @@ impl AstraWorkspaceView {
                             .complete_login_bootstrap(token, *user)
                             .await
                             .map(Box::new)
-                            .map_err(|e| e.to_string());
+                            .map_err(|e| e.api_error_message());
                         let _ = tx.send(DesktopCoreEvent::QrBootstrapFinished(res)).await;
                     });
                 }
@@ -3443,13 +3468,25 @@ impl AstraWorkspaceView {
         }
         let username = login.username.trim().to_string();
         let password = login.password.clone();
-        let totp = if login.requires_2fa {
+        let requires_2fa = login.requires_2fa;
+        let totp = if requires_2fa {
             Some(login.totp_code.trim().to_string())
+        } else {
+            None
+        };
+        let temp_token = if requires_2fa {
+            login.temp_token.clone()
         } else {
             None
         };
         if username.is_empty() || password.is_empty() {
             login.error_message = Some("Введите логин и пароль".into());
+            cx.notify();
+            return;
+        }
+        if requires_2fa && totp.as_deref().is_none_or(str::is_empty) {
+            login.error_message = Some("Введите 6-значный код или резервный код 2FA".into());
+            login.active_field = LoginField::Totp;
             cx.notify();
             return;
         }
@@ -3460,10 +3497,56 @@ impl AstraWorkspaceView {
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
             let res = auth
-                .login_password(&username, &password, totp.as_deref())
+                .login_password(
+                    &username,
+                    &password,
+                    totp.as_deref(),
+                    None,
+                    temp_token.as_deref(),
+                )
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|e| e.api_error_message());
             let _ = tx.send(DesktopCoreEvent::PasswordLoginFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    fn submit_register_account(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Login(ref mut login) = self.screen else {
+            return;
+        };
+        if login.submitting {
+            return;
+        }
+        let display_name = login.display_name.trim().to_string();
+        let username = login.username.trim().to_string();
+        let password = login.password.clone();
+        let avatar = login.register_avatar.clone();
+        if username.is_empty() {
+            login.error_message = Some("Введите имя пользователя (логин)".into());
+            login.active_field = LoginField::Username;
+            cx.notify();
+            return;
+        }
+        if password.chars().count() < 4 {
+            login.error_message = Some("Пароль должен содержать минимум 4 символа".into());
+            login.active_field = LoginField::Password;
+            cx.notify();
+            return;
+        }
+        login.submitting = true;
+        login.error_message = None;
+        login.info_message = None;
+
+        let auth = self.auth.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = auth
+                .register_account(&display_name, &username, &password, &avatar)
+                .await
+                .map(Box::new)
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::RegisterFinished(res)).await;
         });
         cx.notify();
     }
@@ -3496,7 +3579,9 @@ impl AstraWorkspaceView {
                 }
                 Err(err) => {
                     let _ = tx
-                        .send(DesktopCoreEvent::QrSessionStarted(Err(err.to_string())))
+                        .send(DesktopCoreEvent::QrSessionStarted(Err(
+                            err.api_error_message()
+                        )))
                         .await;
                 }
             }
@@ -7928,6 +8013,7 @@ impl AstraWorkspaceView {
                 LoginKeyOutcome::Ignored => {}
                 LoginKeyOutcome::Changed => cx.notify(),
                 LoginKeyOutcome::SubmitPassword => self.submit_password_login(cx),
+                LoginKeyOutcome::SubmitRegister => self.submit_register_account(cx),
             },
             AppScreen::Workspace(ws) => {
                 if let Some(ref mut pm) = ws.profile_modal {
@@ -8202,6 +8288,18 @@ impl AstraWorkspaceView {
             AstraTheme::accent_e2ee()
         };
 
+        let display_name_display = if login.display_name.is_empty() {
+            if login.active_field == LoginField::DisplayName {
+                "▌".to_string()
+            } else {
+                "Как вас будут видеть друзья".to_string()
+            }
+        } else if login.active_field == LoginField::DisplayName {
+            format!("{}▌", login.display_name)
+        } else {
+            login.display_name.clone()
+        };
+
         let user_display = if login.username.is_empty() {
             if login.active_field == LoginField::Username {
                 "▌".to_string()
@@ -8348,7 +8446,7 @@ impl AstraWorkspaceView {
                                     .child(origin_compact),
                             ),
                     )
-                    // Tabs: Password+2FA | QR Code
+                    // Tabs: Login | Register | QR Code
                     .child(
                         div()
                             .p_1()
@@ -8378,7 +8476,7 @@ impl AstraWorkspaceView {
                                     })
                                     .flex()
                                     .justify_center()
-                                    .text_sm()
+                                    .text_xs()
                                     .font_weight(if login.tab == LoginTab::Password {
                                         FontWeight::BOLD
                                     } else {
@@ -8393,10 +8491,63 @@ impl AstraWorkspaceView {
                                         if let AppScreen::Login(ref mut l) = this.screen {
                                             l.cancel_qr();
                                             l.tab = LoginTab::Password;
+                                            l.error_message = None;
+                                            l.info_message = None;
+                                            if l.active_field == LoginField::DisplayName {
+                                                l.active_field = LoginField::Username;
+                                            }
                                             cx.notify();
                                         }
                                     }))
-                                    .child("🔑 Пароль и 2FA"),
+                                    .child("🔑 Вход"),
+                            )
+                            .child(
+                                div()
+                                    .id("tab-login-register")
+                                    .flex_1()
+                                    .py(px(7.0))
+                                    .rounded(px(9.0))
+                                    .cursor_pointer()
+                                    .bg(if login.tab == LoginTab::Register {
+                                        AstraTheme::accent_primary()
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .when(login.tab == LoginTab::Register, |el| {
+                                        el.shadow(AstraTheme::active_tab_glow())
+                                    })
+                                    .when(login.tab != LoginTab::Register, |el| {
+                                        el.hover(|s| s.bg(AstraTheme::hover_row()))
+                                    })
+                                    .flex()
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(if login.tab == LoginTab::Register {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if login.tab == LoginTab::Register {
+                                        AstraTheme::text_primary()
+                                    } else {
+                                        AstraTheme::text_secondary()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let AppScreen::Login(ref mut l) = this.screen {
+                                            l.cancel_qr();
+                                            l.tab = LoginTab::Register;
+                                            l.reset_2fa();
+                                            l.error_message = None;
+                                            l.info_message = None;
+                                            l.active_field = if l.display_name.is_empty() {
+                                                LoginField::DisplayName
+                                            } else {
+                                                LoginField::Username
+                                            };
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("✨ Регистрация"),
                             )
                             .child(
                                 div()
@@ -8418,7 +8569,7 @@ impl AstraWorkspaceView {
                                     })
                                     .flex()
                                     .justify_center()
-                                    .text_sm()
+                                    .text_xs()
                                     .font_weight(if login.tab == LoginTab::QrCode {
                                         FontWeight::BOLD
                                     } else {
@@ -8432,10 +8583,12 @@ impl AstraWorkspaceView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let AppScreen::Login(ref mut l) = this.screen {
                                             l.tab = LoginTab::QrCode;
+                                            l.error_message = None;
+                                            l.info_message = None;
                                         }
                                         this.start_qr_login(cx);
                                     }))
-                                    .child("📱 Вход по QR"),
+                                    .child("📱 QR-код"),
                             ),
                     )
                     // Error / Info notices
@@ -8559,10 +8712,41 @@ impl AstraWorkspaceView {
                                         .gap_1()
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(AstraTheme::emerald_text())
-                                                .child("Код двухфакторной защиты (2FA / backup)"),
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(AstraTheme::emerald_text())
+                                                        .child("Код двухфакторной защиты (2FA / backup)"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("btn-reset-2fa")
+                                                        .px_2()
+                                                        .py(px(2.0))
+                                                        .rounded(px(6.0))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(AstraTheme::hover_row()))
+                                                        .text_size(px(11.0))
+                                                        .text_color(AstraTheme::text_secondary())
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            if let AppScreen::Login(ref mut l) =
+                                                                this.screen
+                                                            {
+                                                                l.reset_2fa();
+                                                                l.error_message = None;
+                                                                l.info_message = None;
+                                                                l.active_field =
+                                                                    LoginField::Password;
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                        .child("Сбросить"),
+                                                ),
                                         )
                                         .child(
                                             div()
@@ -8620,7 +8804,222 @@ impl AstraWorkspaceView {
                                 div()
                                     .text_xs()
                                     .text_color(AstraTheme::text_muted())
-                                    .child("Tab — переключить поле • Enter — войти • Cmd/Ctrl+V — вставить"),
+                                    .child("Tab — переключить поле • Enter — войти • Ctrl+V — вставить"),
+                            ),
+                        LoginTab::Register => div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::text_secondary())
+                                            .child("Выберите аватар"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .children(
+                                                REGISTER_AVATAR_CHOICES.iter().enumerate().map(
+                                                    |(idx, &em)| {
+                                                        let selected =
+                                                            login.register_avatar == em;
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "reg-avatar-{idx}"
+                                                            )))
+                                                            .size(px(36.0))
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .bg(if selected {
+                                                                AstraTheme::accent_primary()
+                                                            } else {
+                                                                AstraTheme::input_recessed()
+                                                            })
+                                                            .when(selected, |el| {
+                                                                el.shadow(
+                                                                    AstraTheme::active_tab_glow(),
+                                                                )
+                                                            })
+                                                            .when(!selected, |el| {
+                                                                el.hover(|s| {
+                                                                    s.bg(AstraTheme::pill_hover())
+                                                                })
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_lg()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let AppScreen::Login(
+                                                                        ref mut l,
+                                                                    ) = this.screen
+                                                                    {
+                                                                        l.register_avatar =
+                                                                            em.to_string();
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(em)
+                                                    },
+                                                ),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::text_secondary())
+                                            .child("Отображаемое имя"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("field-display-name")
+                                            .px_3()
+                                            .py(px(9.0))
+                                            .rounded(px(10.0))
+                                            .cursor_text()
+                                            .bg(AstraTheme::input_recessed())
+                                            .border_1()
+                                            .border_color(field_border_color(
+                                                login.active_field == LoginField::DisplayName,
+                                            ))
+                                            .text_sm()
+                                            .text_color(if login.display_name.is_empty() {
+                                                AstraTheme::text_muted()
+                                            } else {
+                                                AstraTheme::text_primary()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Login(ref mut l) = this.screen {
+                                                    l.active_field = LoginField::DisplayName;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(display_name_display),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::text_secondary())
+                                            .child("Имя пользователя (логин)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("field-reg-username")
+                                            .px_3()
+                                            .py(px(9.0))
+                                            .rounded(px(10.0))
+                                            .cursor_text()
+                                            .bg(AstraTheme::input_recessed())
+                                            .border_1()
+                                            .border_color(field_border_color(
+                                                login.active_field == LoginField::Username,
+                                            ))
+                                            .text_sm()
+                                            .text_color(if login.username.is_empty() {
+                                                AstraTheme::text_muted()
+                                            } else {
+                                                AstraTheme::text_primary()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Login(ref mut l) = this.screen {
+                                                    l.active_field = LoginField::Username;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(user_display),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::text_secondary())
+                                            .child("Пароль"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("field-reg-password")
+                                            .px_3()
+                                            .py(px(9.0))
+                                            .rounded(px(10.0))
+                                            .cursor_text()
+                                            .bg(AstraTheme::input_recessed())
+                                            .border_1()
+                                            .border_color(field_border_color(
+                                                login.active_field == LoginField::Password,
+                                            ))
+                                            .text_sm()
+                                            .text_color(if login.password.is_empty() {
+                                                AstraTheme::text_muted()
+                                            } else {
+                                                AstraTheme::text_primary()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Login(ref mut l) = this.screen {
+                                                    l.active_field = LoginField::Password;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(pass_display),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-register-submit")
+                                    .py(px(10.0))
+                                    .rounded(px(12.0))
+                                    .cursor_pointer()
+                                    .bg(AstraTheme::accent_primary())
+                                    .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                                    .shadow(AstraTheme::active_tab_glow())
+                                    .flex()
+                                    .justify_center()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_register_account(cx);
+                                    }))
+                                    .child(if login.submitting {
+                                        "⏳ Создание аккаунта..."
+                                    } else {
+                                        "Создать аккаунт"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(AstraTheme::text_muted())
+                                    .child("Tab — переключить поле • Enter — создать аккаунт • Ctrl+V — вставить"),
                             ),
                         LoginTab::QrCode => div()
                             .flex()

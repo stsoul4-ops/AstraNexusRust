@@ -947,26 +947,39 @@ impl AstraHttpClient {
             self.pooled_client()
         };
 
-        // Fast-path `/api/auth/2fa/verify-login` when `temp_token` + `totp_code` are both supplied
+        // Fast-path `/api/auth/2fa/verify-login` when `temp_token` + TOTP or backup code are supplied
         // (matching Android `AstraApiClient.loginWith2faSupport`), falling back to `/api/auth/login` on 404.
-        if let (Some(temp_tok), Some(code)) = (
+        let clean_totp = req
+            .totp_code
+            .as_deref()
+            .or(req.totp.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let clean_backup = req
+            .backup_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let fallback_code = req.code.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(temp_tok), Some(primary_code)) = (
             req.temp_token
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty()),
-            req.totp_code
-                .as_deref()
-                .or(req.code.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
+            clean_totp.or(clean_backup).or(fallback_code),
         ) {
             let verify_url = format!("{origin}/api/auth/2fa/verify-login");
-            let verify_body = json!({
+            let mut verify_body = json!({
                 "tempToken": temp_tok,
-                "code": code,
-                "totp": code,
-                "totpCode": code,
+                "code": primary_code,
             });
+            if let Some(totp) = clean_totp {
+                verify_body["totp"] = Value::String(totp.to_string());
+                verify_body["totpCode"] = Value::String(totp.to_string());
+            }
+            if let Some(bk) = clean_backup {
+                verify_body["backupCode"] = Value::String(bk.to_string());
+            }
             let mut vb = client
                 .post(&verify_url)
                 .json(&verify_body)
