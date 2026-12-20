@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    App, BoxShadow, Bounds, Context, FocusHandle, Focusable, FontWeight, Image, ImageFormat,
+    App, Bounds, BoxShadow, Context, FocusHandle, Focusable, FontWeight, Image, ImageFormat,
     ImageSource, KeyDownEvent, MouseButton, ObjectFit, Pixels, RenderImage, ScrollHandle,
     SharedString, Window, div, img, prelude::*, px, rgba,
 };
@@ -68,14 +68,18 @@ use crate::ui::media_notes::{
     render_video_note_player, render_voice_note_player, render_voice_recording_bar,
 };
 use crate::ui::prefs::{
-    AppearancePrefs, DesktopPrefsStore, FeedbackStatus, KEY_APPEARANCE, KEY_FEEDBACK_LOCAL,
-    KEY_PROFILE_DRAFT, KEY_VOICE_DSP, LocalFeedbackTicket, LocalProfileOverrides,
-    MAX_CUSTOM_BANNER_BYTES, VoiceDspPrefs, decode_banner_render_image, load_local_banner_bytes,
-    load_local_banner_map, remove_local_banner_file, save_local_banner_file, save_local_banner_map,
-    unix_ms_to_utc_ymdhms, validate_custom_banner_bytes,
+    AppearancePrefs, ChatCanvasMode, DesktopPrefsStore, FeedbackStatus, KEY_APPEARANCE,
+    KEY_FEEDBACK_LOCAL, KEY_PROFILE_DRAFT, KEY_VOICE_DSP, LocalFeedbackTicket,
+    LocalProfileOverrides, MAX_CUSTOM_BANNER_BYTES, VoiceDspPrefs, decode_banner_render_image,
+    load_local_banner_bytes, load_local_banner_map, remove_local_banner_file,
+    save_local_banner_file, save_local_banner_map, unix_ms_to_utc_ymdhms,
+    validate_custom_banner_bytes,
 };
 use crate::ui::profile_modal::{ProfileModalState, render_profile_modal};
-use crate::ui::settings_modal::{SettingsModalState, SettingsTab, render_settings_modal};
+use crate::ui::settings_modal::{
+    SettingsModalState, SettingsTab, finish_active_slider_drag, render_settings_modal,
+    update_active_slider_from_x,
+};
 use crate::ui::theme::AstraTheme;
 use crate::ui::voice::VoiceUiState;
 use crate::ui::wallpaper::render_wallpaper_layer;
@@ -185,6 +189,9 @@ pub(crate) struct LiveWorkspaceState {
     pub(crate) composer_games_submenu_open: bool,
     pub(crate) plus_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) poll_modal: Option<PollCreateModalState>,
+    // --- Stage 8 Native VSync Procedural D3D11 Wallpapers ---
+    pub(crate) wallpaper_anim_phase_secs: f64,
+    pub(crate) wallpaper_anim_last_tick: Instant,
 }
 
 impl Drop for LiveWorkspaceState {
@@ -267,7 +274,15 @@ impl LiveWorkspaceState {
             composer_games_submenu_open: false,
             plus_btn_bounds: Rc::new(RefCell::new(None)),
             poll_modal: None,
+            wallpaper_anim_phase_secs: 0.0,
+            wallpaper_anim_last_tick: Instant::now(),
         }
+    }
+
+    pub(crate) fn should_animate_wallpaper(&self) -> bool {
+        self.appearance.wallpaper_animated
+            && self.appearance.wallpaper_speed_pct > 0
+            && self.appearance.chat_wallpaper.is_animated_capable()
     }
 
     pub(crate) fn set_banner_render_image(
@@ -5013,10 +5028,7 @@ impl AstraWorkspaceView {
                 }
                 if ws.settings_modal.open {
                     if ws.settings_modal.handle_key_down(event, cx) {
-                        if ws
-                            .settings_modal
-                            .apply_pending_glow_hex(&mut ws.appearance)
-                        {
+                        if ws.settings_modal.apply_pending_glow_hex(&mut ws.appearance) {
                             AstraTheme::apply_appearance(&ws.appearance);
                             let _ = DesktopPrefsStore::save_json(
                                 &self.store,
@@ -5716,8 +5728,16 @@ impl AstraWorkspaceView {
         ev: &gpui::MouseMoveEvent,
         cx: &mut Context<Self>,
     ) {
+        let mut slider_released_outside = false;
         let mut drag_changed = false;
         if let AppScreen::Workspace(ref mut w) = self.screen {
+            if w.settings_modal.open && w.settings_modal.active_slider.is_some() {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    drag_changed |= update_active_slider_from_x(w, f32::from(ev.position.x));
+                } else {
+                    slider_released_outside = true;
+                }
+            }
             if w.composer.dragging {
                 if ev.pressed_button == Some(MouseButton::Left) {
                     w.composer.set_cursor_from_window_x(ev.position.x, true);
@@ -5742,6 +5762,9 @@ impl AstraWorkspaceView {
             if moved || drag_changed {
                 cx.notify();
             }
+        }
+        if slider_released_outside {
+            finish_active_slider_drag(self, false, cx);
         }
     }
 
@@ -6090,6 +6113,20 @@ impl AstraWorkspaceView {
             AstraTheme::accent_e2ee()
         };
 
+        let now_instant = Instant::now();
+        let dt_secs = now_instant
+            .saturating_duration_since(ws.wallpaper_anim_last_tick)
+            .as_secs_f64()
+            .min(0.1);
+        ws.wallpaper_anim_last_tick = now_instant;
+        if ws.should_animate_wallpaper() {
+            let speed_mul = f64::from(ws.appearance.wallpaper_speed_pct.min(200)) / 100.0;
+            ws.wallpaper_anim_phase_secs =
+                (ws.wallpaper_anim_phase_secs + dt_secs * speed_mul) % 36_000.0;
+            window.request_animation_frame();
+        }
+        let wallpaper_phase_secs = ws.wallpaper_anim_phase_secs as f32;
+
         let has_profile_modal = ws.profile_modal.is_some();
         let has_settings_modal = ws.settings_modal.open;
         let has_admin_modal = ws.admin_modal.open;
@@ -6121,6 +6158,7 @@ impl AstraWorkspaceView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    finish_active_slider_drag(this, false, cx);
                     if let AppScreen::Workspace(ref mut w) = this.screen
                         && w.composer.dragging
                     {
@@ -6129,7 +6167,11 @@ impl AstraWorkspaceView {
                     }
                 }),
             )
-            .child(render_wallpaper_layer(&appearance_snapshot, true))
+            .child(render_wallpaper_layer(
+                &appearance_snapshot,
+                true,
+                wallpaper_phase_secs,
+            ))
             // 1. Left Island (Sidebar, r=22px — no Discord server rail!)
             .child(self.render_sidebar_island(
                 nav_section,
@@ -6165,12 +6207,29 @@ impl AstraWorkspaceView {
                     .min_w(px(400.0))
                     .h_full()
                     .rounded(px(22.0))
-                    .bg(AstraTheme::glass_center_bg())
-                    .border_1()
-                    .border_color(AstraTheme::glass_center_contour())
                     .shadow(AstraTheme::center_island_shadows())
                     .overflow_hidden()
-                    .child(render_wallpaper_layer(&appearance_snapshot, false))
+                    .when(
+                        appearance_snapshot.chat_canvas_mode == ChatCanvasMode::Glass,
+                        |d| {
+                            d.child(AstraTheme::glass_backdrop_layer(
+                                gpui::Corners::all(px(22.0)),
+                                AstraTheme::chat_canvas_glass_params(),
+                            ))
+                        },
+                    )
+                    .when(
+                        appearance_snapshot.chat_canvas_mode == ChatCanvasMode::Backdrop,
+                        |d| {
+                            d.border_1()
+                                .border_color(AstraTheme::backdrop_canvas_border())
+                                .child(render_wallpaper_layer(
+                                    &appearance_snapshot,
+                                    false,
+                                    wallpaper_phase_secs,
+                                ))
+                        },
+                    )
                     // Feedback / Suggestions / Fixes full-center workspace view
                     .when(is_feedback_section, |el| {
                         let fb_mode = if nav_section == NavSection::Fixes && me_is_staff {

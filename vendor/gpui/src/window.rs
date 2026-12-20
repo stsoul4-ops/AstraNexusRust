@@ -6120,6 +6120,71 @@ impl Window {
         }
     }
 
+    /// Paint a GPU procedural obsidian/smoke/aurora/caustic wallpaper quad into the current layer.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_wallpaper(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        params: crate::WallpaperParams,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let opacity = self.element_opacity();
+        if opacity <= 0.001 {
+            return;
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let scale = self.scale_factor();
+            let snapped_bounds = self.snap_bounds(bounds);
+            let clamped_radii = corner_radii.clamp_radii_for_quad_size(bounds.size).scale(scale);
+            let flags = (u32::from(params.amoled_black)) | (u32::from(params.open_stage) << 1);
+            let animated_flag = if params.animated { 1.0 } else { 0.0 };
+            self.next_frame
+                .scene
+                .insert_primitive(crate::WallpaperQuad {
+                    order: 0,
+                    preset_id: params.preset_id,
+                    flags,
+                    scale_factor: scale,
+                    bounds: snapped_bounds,
+                    content_mask: self.snapped_content_mask(),
+                    corner_radii: clamped_radii,
+                    accent_brightness: [
+                        params.accent_rgb[0].clamp(0.0, 1.0),
+                        params.accent_rgb[1].clamp(0.0, 1.0),
+                        params.accent_rgb[2].clamp(0.0, 1.0),
+                        (params.brightness * opacity).clamp(0.0, 2.0),
+                    ],
+                    time_speed_pad: [
+                        params.time_secs.max(0.0),
+                        params.speed.clamp(0.0, 2.0),
+                        params.blur_soften.clamp(0.5, 1.25),
+                        animated_flag,
+                    ],
+                });
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let bg = if params.amoled_black {
+                crate::rgb(0x020204)
+            } else {
+                crate::rgb(0x06060b)
+            };
+            self.paint_quad(crate::quad(
+                bounds,
+                corner_radii.clamp_radii_for_quad_size(bounds.size),
+                bg,
+                crate::Edges::default(),
+                crate::transparent_black(),
+                crate::BorderStyle::Solid,
+            ));
+        }
+    }
+
     /// Paint a surface into the scene for the next frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.

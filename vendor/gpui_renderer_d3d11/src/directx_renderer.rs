@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use gpui::{
     AtlasTextureId, D3D11PrimitiveBatch, DevicePixels, GpuSpecs, LiquidGlassQuad,
     MonochromeSprite, PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas,
-    PolychromeSprite, Quad, Scene, Shadow, Size, SubpixelSprite, Underline,
+    PolychromeSprite, Quad, Scene, Shadow, Size, SubpixelSprite, Underline, WallpaperQuad,
     WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
@@ -141,6 +141,7 @@ struct DirectXRenderPipelines {
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
     opaque_quad_pipeline: OpaqueQuadPipeline,
+    wallpaper_pipeline: PipelineState<WallpaperQuad>,
     liquid_glass_pipeline: PipelineState<LiquidGlassQuad>,
     kawase_down_vs: ID3D11VertexShader,
     kawase_down_ps: ID3D11PixelShader,
@@ -522,6 +523,9 @@ impl D3D11Renderer {
                     quad_cursor += range.len() as u32;
                     self.draw_quads(range.start, range.len())
                 }
+                D3D11PrimitiveBatch::Wallpapers(range) => {
+                    self.draw_wallpapers(range.start, range.len())
+                }
                 D3D11PrimitiveBatch::LiquidGlass(range) => {
                     let depth = quad_depth(quad_cursor, depth_scale);
                     self.draw_liquid_glass(scene, range.start, range.len(), depth)?;
@@ -768,6 +772,14 @@ impl D3D11Renderer {
             )?;
         }
 
+        if !scene.wallpaper_quads.is_empty() {
+            self.pipelines.wallpaper_pipeline.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &scene.wallpaper_quads,
+            )?;
+        }
+
         if !scene.paths.is_empty() {
             let mut paints = Vec::with_capacity(scene.paths.len());
             let mut curves = Vec::new();
@@ -866,6 +878,22 @@ impl D3D11Renderer {
         }
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.quad_pipeline.draw_range(
+            &devices.device_context,
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            start as u32,
+            len as u32,
+        )
+    }
+
+    fn draw_wallpapers(&mut self, start: usize, len: usize) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        self.pipelines.wallpaper_pipeline.draw_range(
             &devices.device_context,
             self.globals
                 .batch_params_buffer
@@ -1053,8 +1081,12 @@ impl D3D11Renderer {
                     .context("kawase params buffer missing")?;
 
                 let blur_t = max_blur.clamp(0.0, 1.0);
-                let offset = 0.45 + blur_t * 1.95;
-                let use_deep_pyramid = blur_t >= 0.25;
+                let use_deep_pyramid = blur_t >= 0.38;
+                let offset = if use_deep_pyramid {
+                    0.85 + ((blur_t - 0.38) / 0.62) * 2.55
+                } else {
+                    0.20 + (blur_t / 0.38) * 1.20
+                };
 
                 unsafe {
                     let unbound_ps: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
@@ -1372,6 +1404,13 @@ impl DirectXRenderPipelines {
             create_blend_state(device)?,
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
+        let wallpaper_pipeline = PipelineState::new(
+            device,
+            "wallpaper_pipeline",
+            ShaderModule::Wallpaper,
+            8,
+            create_blend_state(device)?,
+        )?;
         let liquid_glass_pipeline = PipelineState::new(
             device,
             "liquid_glass_pipeline",
@@ -1402,6 +1441,7 @@ impl DirectXRenderPipelines {
             shadow_pipeline,
             quad_pipeline,
             opaque_quad_pipeline,
+            wallpaper_pipeline,
             liquid_glass_pipeline,
             kawase_down_vs,
             kawase_down_ps,
@@ -2253,6 +2293,7 @@ pub(crate) mod shader_resources {
         KawaseDown,
         KawaseUp,
         LiquidGlass,
+        Wallpaper,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -2307,6 +2348,8 @@ pub(crate) mod shader_resources {
             (ShaderModule::LiquidGlass, ShaderStage::Fragment) => {
                 compiled_shader!("liquid_glass_ps")
             }
+            (ShaderModule::Wallpaper, ShaderStage::Vertex) => compiled_shader!("wallpaper_vs"),
+            (ShaderModule::Wallpaper, ShaderStage::Fragment) => compiled_shader!("wallpaper_ps"),
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
         anyhow::ensure!(

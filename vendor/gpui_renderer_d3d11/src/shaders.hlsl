@@ -1613,16 +1613,14 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
                 t_backdrop_blur.SampleLevel(s_sprite, uv_g, 0).g,
                 t_backdrop_blur.SampleLevel(s_sprite, uv_b, 0).b
             );
-            float blur_base = pow(saturate(glass.blur_strength), 0.50);
-            float frosted = 1.0 - glass.clarity;
-            float blur_mix = saturate(blur_base * (0.84 + frosted * 0.16));
-            float rim_clear = 0.18 * glass.clarity * saturate(glass.refraction * 0.6);
-            blur_mix *= (1.0 - rim_clear * pow(bezel_t, 1.6));
+            float blur_mix = saturate(glass.blur_strength);
+            float rim_clear = 0.14 * glass.clarity * saturate(glass.refraction * 0.55);
+            blur_mix *= (1.0 - rim_clear * pow(max(bezel_t, 0.0001), 1.6));
             bg_col = lerp(sharp_col, blur_col, blur_mix);
         }
 
-        // Slight vibrancy boost keeps rich neon/aurora backgrounds alive under dark glass.
-        bg_col = boost_glass_vibrancy(bg_col, 1.12);
+        // Subtle vibrancy & depth separation keeps underlying smoke/aurora alive without muddying text.
+        bg_col = boost_glass_vibrancy(bg_col, 1.06 + 0.10 * (1.0 - glass.clarity));
         base_rgb = lerp(bg_col, input.tint.rgb, input.tint.a);
     } else {
         comp_alpha *= input.tint.a;
@@ -1735,7 +1733,353 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
     float border_alpha = border_mask * saturate(amb_border_w + cursor_border_w);
     base_rgb = lerp(base_rgb, spec_border_rgb, border_alpha);
 
+    if (!use_backdrop) {
+        // When blur == 0 and refraction == 0 (clear unblurred glass or matte mode),
+        // preserve full rim highlight & subtle cursor spot alpha even at low tint_a.
+        float rim_vis_alpha = saturate(max(border_alpha, edge_band * 0.65 * cursor_rim * cursor_scale));
+        float spot_vis_alpha = saturate(surface_spot * 0.85);
+        float extra_a = max(rim_vis_alpha, spot_vis_alpha);
+        if (spot_vis_alpha > input.tint.a && border_alpha < 0.25) {
+            base_rgb = lerp(base_rgb, cursor_light_rgb, saturate((spot_vis_alpha - input.tint.a) / max(spot_vis_alpha, 0.001)) * 0.55);
+        }
+        comp_alpha = outer_aa * saturate(max(input.tint.a, extra_a));
+    }
+
     // Anti-banding Bayer 4x4 micro-dither.
     base_rgb += dither_offset(pos) * (1.25 / 255.0);
     return float4(saturate(base_rgb), comp_alpha);
+}
+
+/*
+**
+**              Procedural Wallpapers (D3D11)
+**
+*/
+
+struct WallpaperQuad {
+    uint order;
+    uint preset_id;
+    uint flags;
+    float scale_factor;
+    Bounds bounds;
+    Bounds content_mask;
+    Corners corner_radii;
+    float4 accent_brightness;
+    float4 time_speed_pad;
+};
+
+struct WallpaperFragmentInput {
+    nointerpolation uint wallpaper_id: TEXCOORD0;
+    float4 position: SV_Position;
+};
+
+StructuredBuffer<WallpaperQuad> wallpapers: register(t1);
+
+WallpaperFragmentInput wallpaper_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    uint wallpaper_id = batch_start_index + instance_id;
+    WallpaperQuad wp = wallpapers[wallpaper_id];
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    ClippedVertex vertex = clip_to_mask(unit_vertex, wp.bounds, wp.content_mask);
+
+    WallpaperFragmentInput output;
+    output.position = to_device_position_impl(vertex.position);
+    output.wallpaper_id = wallpaper_id;
+    return output;
+}
+
+float2 wp_hash22(float2 p) {
+    float3 p3 = frac(float3(p.x, p.y, p.x) * float3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.xx + p3.yz) * p3.zy) * 2.0 - 1.0;
+}
+
+float wp_hash21(float2 p) {
+    float3 p3 = frac(float3(p.x, p.y, p.x) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+
+float wp_gnoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float a = dot(wp_hash22(i + float2(0.0, 0.0)), f - float2(0.0, 0.0));
+    float b = dot(wp_hash22(i + float2(1.0, 0.0)), f - float2(1.0, 0.0));
+    float c = dot(wp_hash22(i + float2(0.0, 1.0)), f - float2(0.0, 1.0));
+    float d = dot(wp_hash22(i + float2(1.0, 1.0)), f - float2(1.0, 1.0));
+    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y) * 0.72 + 0.5;
+}
+
+float2 wp_rot(float2 p) {
+    return float2(0.80 * p.x - 0.60 * p.y, 0.60 * p.x + 0.80 * p.y);
+}
+
+float wp_stream_fbm(float2 p) {
+    float sum = 0.0;
+    float amp = 0.54;
+    for (int i = 0; i < 3; i++) {
+        sum += amp * wp_gnoise(p);
+        p = wp_rot(p) * 2.02 + float2(9.7, 5.3);
+        amp *= 0.50;
+    }
+    return sum;
+}
+
+float wp_smoke_fbm(float2 p) {
+    float sum = 0.0;
+    float amp = 0.52;
+    for (int i = 0; i < 5; i++) {
+        sum += amp * wp_gnoise(p);
+        p = wp_rot(p) * 1.98 + float2(13.1, 7.3);
+        amp *= 0.50;
+    }
+    return sum;
+}
+
+float2 wp_curl_velocity(float2 p, float t) {
+    float eps = 0.20;
+    float2 drift = float2(t * 0.14, t * 0.28);
+    float n1 = wp_stream_fbm(p + float2(0.0, eps) + drift);
+    float n2 = wp_stream_fbm(p - float2(0.0, eps) + drift);
+    float n3 = wp_stream_fbm(p + float2(eps, 0.0) + drift);
+    float n4 = wp_stream_fbm(p - float2(eps, 0.0) + drift);
+    return float2(n1 - n2, -(n3 - n4)) / (2.0 * eps);
+}
+
+// Interleaved Gradient Noise (Jimenez) for zero-banding TPDF subpixel dithering
+float wp_ign(float2 frag_coord, float phase) {
+    float2 magic = float2(0.06711056, 0.00583715);
+    return frac(52.9829189 * frac(dot(frag_coord + phase, magic)));
+}
+
+float wp_star_layer(float2 coord, float cell_scale, float threshold, float core_sharpness, float t, float animated) {
+    float2 scaled = coord * cell_scale;
+    float2 cell = floor(scaled);
+    float2 local = frac(scaled) - 0.5;
+    float presence = wp_hash21(cell);
+    if (presence < threshold) {
+        return 0.0;
+    }
+    float2 jitter = wp_hash22(cell + float2(19.7, 43.1)) * 0.34;
+    float2 d = local - jitter;
+    float dist2 = dot(d, d);
+    float size_var = 0.72 + 0.58 * wp_hash21(cell + float2(7.3, 11.9));
+    float spot = exp(-dist2 * (core_sharpness / size_var));
+    float freq = 0.55 + 1.45 * wp_hash21(cell + float2(51.2, 17.4));
+    float phase = 6.2831853 * wp_hash21(cell + float2(93.1, 29.5));
+    float twinkle = (animated > 0.5) ? (0.64 + 0.36 * sin(t * freq + phase)) : 0.90;
+    return spot * twinkle;
+}
+
+float4 wallpaper_fragment(WallpaperFragmentInput input): SV_Target {
+    WallpaperQuad wp = wallpapers[input.wallpaper_id];
+    float2 pos = input.position.xy;
+
+    float2 half_size = max(wp.bounds.size * 0.5, float2(1.0, 1.0));
+    float2 center = wp.bounds.origin + half_size;
+    float2 p_rel = pos - center;
+    float cr = min(pick_corner_radius(p_rel, wp.corner_radii), min(half_size.x, half_size.y));
+    float sdf = quad_sdf_impl(abs(p_rel) - half_size + cr, cr);
+    float outer_aa = saturate(0.5 - sdf);
+    if (outer_aa <= 0.001) {
+        discard;
+    }
+
+    bool amoled = (wp.flags & 1u) != 0u;
+    bool open_stage = (wp.flags & 2u) != 0u;
+    float dpi = clamp(wp.scale_factor > 0.01 ? wp.scale_factor : 1.0, 0.75, 3.0);
+
+    float2 uv = saturate((pos - wp.bounds.origin) / max(wp.bounds.size, float2(1.0, 1.0)));
+    float aspect = max(wp.bounds.size.x, 1.0) / max(wp.bounds.size.y, 1.0);
+    float2 p = float2((uv.x - 0.5) * aspect, uv.y);
+    float2 p_center = float2((uv.x - 0.5) * aspect, uv.y - 0.5);
+
+    float3 accent = saturate(wp.accent_brightness.rgb);
+    float brightness = clamp(wp.accent_brightness.a, 0.0, 2.0);
+    float t_sec = wp.time_speed_pad.x;
+    float stage_soften = wp.time_speed_pad.z;
+    float animated_f = wp.time_speed_pad.w;
+
+    // Obsidian base (#040407 -> #08080D) or deeper AMOLED void
+    float3 base_top = amoled ? float3(0.004, 0.004, 0.008) : float3(0.0157, 0.0157, 0.0275);
+    float3 base_bot = amoled ? float3(0.011, 0.011, 0.020) : float3(0.0314, 0.0314, 0.0510);
+    float3 col = lerp(base_top, base_bot, smoothstep(0.0, 1.0, uv.y));
+    float stage_scale = (open_stage ? 1.04 : 0.96) * stage_soften;
+
+    [branch]
+    if (wp.preset_id == 0u) {
+        // 1) Obsidian: pure deep obsidian base with ultra-subtle ambient depth
+        float rad = exp(-dot(p_center, p_center) * 3.2);
+        float3 obs_tint = lerp(float3(0.05, 0.05, 0.09), accent * 0.14, 0.35);
+        col += obs_tint * rad * brightness * 0.28 * (amoled ? 0.45 : 1.0);
+    } else if (wp.preset_id == 1u) {
+        // 2) Smoke (fBM): Electron volumetric curl-advected billowing smoke + Beer-Lambert self-shadowing
+        float t = t_sec * 0.44;
+        float2 base_flow = float2(p.x * 1.48, p.y * 1.68 + t * 0.24);
+        float2 swirl = wp_curl_velocity(base_flow * 0.68, t * 0.42);
+
+        float raw_macro = wp_smoke_fbm(base_flow + swirl * 0.44);
+        float macro_smoke = smoothstep(0.35, 0.84, raw_macro);
+
+        float2 mid_coord = float2(p.x * 2.38 - sin(t * 0.08) * 0.16, p.y * 2.58 + t * 0.39) + swirl * 0.58;
+        float raw_mid = wp_smoke_fbm(mid_coord);
+        float mid_smoke = smoothstep(0.38, 0.85, raw_mid);
+
+        float occ_raw = wp_smoke_fbm(mid_coord + float2(-0.24, -0.30));
+        float occ = smoothstep(0.37, 0.82, occ_raw);
+        float light_scatter = exp(-occ * 1.95);
+
+        float2 fine_coord = float2(p.x * 3.72 + cos(t * 0.10) * 0.13, p.y * 3.95 + t * 0.54) + swirl * 0.68;
+        float raw_fine = wp_smoke_fbm(fine_coord);
+        float fine_vapor = pow(max(smoothstep(0.41, 0.87, raw_fine), 0.0001), 1.35);
+
+        // Full-stage cloud envelope so smoke visibly drifts beneath TopNavBar, ChatHeader, Composer, and modals
+        float envelope =
+            0.46
+            + smoothstep(0.02, 1.0, uv.y) * 0.48
+            + smoothstep(0.10, 0.52, abs(uv.x - 0.5)) * 0.34;
+
+        float bright_curve = pow(max(brightness, 0.0001), 1.06);
+        float density = clamp((macro_smoke * 0.56 + mid_smoke * 0.74 + fine_vapor * 0.42) * envelope * bright_curve, 0.0, 2.25);
+
+        float3 shadow_smoke = lerp(float3(0.032, 0.032, 0.052), accent * 0.28, 0.64);
+        float3 body_smoke = lerp(float3(0.16, 0.17, 0.23), accent * 0.90, 0.74);
+        float3 crest_smoke = lerp(accent * 1.10, float3(0.88, 0.90, 0.98), 0.44);
+
+        float3 smoke_rgb = lerp(shadow_smoke, body_smoke, saturate(light_scatter * 1.18));
+        smoke_rgb = lerp(
+            smoke_rgb,
+            crest_smoke,
+            saturate(pow(max(mid_smoke, 0.0001), 1.55) * light_scatter * 0.90)
+        );
+        // Gentle highlight compression above 100% brightness keeps smoke velvety without flat clipping
+        smoke_rgb *= (0.85 + 0.30 * saturate(brightness - 0.7));
+        smoke_rgb = smoke_rgb / (1.0 + smoke_rgb * 0.22);
+
+        float smoke_alpha = (1.0 - exp(-density * 0.90)) * (amoled ? 0.78 : 0.88) * stage_scale;
+        col = lerp(col, smoke_rgb, saturate(smoke_alpha));
+    } else if (wp.preset_id == 2u) {
+        // 3) Aurora Noir: smooth silk curtains of light flowing lazily across darkness
+        float t = t_sec * 0.22;
+        float fold1 = wp_stream_fbm(float2(p.x * 1.4 + t * 0.18, p.y * 1.2 - t * 0.09));
+        float fold2 = wp_stream_fbm(float2(p.x * 2.1 - t * 0.14, p.y * 1.8 + t * 0.11) + float2(7.1, 3.4));
+
+        float3 col_cool = float3(
+            clamp(accent.r * 0.45 + 0.05, 0.0, 1.0),
+            clamp(accent.g * 0.75 + 0.30, 0.0, 1.0),
+            clamp(accent.b * 0.92 + 0.22, 0.0, 1.0)
+        );
+        float3 col_plum = float3(
+            clamp(accent.r * 0.82 + 0.18, 0.0, 1.0),
+            clamp(accent.g * 0.42 + 0.04, 0.0, 1.0),
+            clamp(accent.b * 0.86 + 0.14, 0.0, 1.0)
+        );
+
+        float c1_y = 0.30 + 0.14 * sin(p.x * 1.9 + t * 0.85) + (fold1 - 0.5) * 0.36;
+        float c2_y = 0.56 + 0.16 * cos(p.x * 1.5 - t * 0.70 + 1.2) + (fold2 - 0.5) * 0.40;
+        float c3_y = 0.78 + 0.12 * sin(p.x * 2.3 + t * 0.60 + 2.5) + (fold1 - 0.5) * 0.30;
+
+        float silk1 = exp(-abs(uv.y - c1_y) * 5.8) * smoothstep(0.22, 0.86, fold1);
+        float silk2 = exp(-abs(uv.y - c2_y) * 4.8) * smoothstep(0.20, 0.88, fold2);
+        float silk3 = exp(-abs(uv.y - c3_y) * 6.2) * (0.45 + 0.55 * sin(p.x * 3.1 - t * 0.9 + fold2 * 4.0) * 0.5 + 0.28);
+
+        float horiz_fade = smoothstep(0.0, 0.18, uv.x) * smoothstep(1.0, 0.82, uv.x);
+        float3 aurora_add =
+            col_cool * silk1 * 0.42
+            + accent * silk2 * 0.52
+            + col_plum * saturate(silk3) * 0.34;
+        aurora_add *= (0.45 + 0.55 * horiz_fade) * brightness * stage_scale;
+        col += aurora_add / (1.0 + aurora_add * 0.30);
+    } else if (wp.preset_id == 3u) {
+        // 4) Liquid Obsidian: slow fluid caustics and specular refraction ridges on dark glass/oil
+        float t = t_sec * 0.26;
+        float2 q = p_center * 2.4;
+        float2 warp = float2(
+            wp_stream_fbm(q + float2(t * 0.19, -t * 0.13)),
+            wp_stream_fbm(q + float2(4.2 - t * 0.15, 1.7 + t * 0.21))
+        ) - 0.5;
+        float2 qw = q + warp * 1.45;
+        float wave_a = sin(qw.x * 3.2 + qw.y * 2.1 + t * 0.9);
+        float wave_b = cos(qw.y * 3.5 - qw.x * 1.9 - t * 0.75);
+        float ridge_a = 1.0 - saturate(abs(wave_a) * 0.95);
+        float ridge_b = 1.0 - saturate(abs(wave_b) * 0.95);
+        float caustic = pow(max(saturate(ridge_a * 0.58 + ridge_b * 0.52), 0.0001), 3.4);
+
+        float swell = smoothstep(0.28, 0.84, wp_stream_fbm(qw * 1.15 - float2(t * 0.08, t * 0.11)));
+        float3 rim_silver = lerp(float3(0.42, 0.48, 0.62), accent, 0.62);
+        float3 liquid_glow =
+            (accent * swell * 0.16 + rim_silver * caustic * 0.46)
+            * brightness
+            * stage_scale;
+        col += liquid_glow / (1.0 + liquid_glow * 0.25);
+    } else if (wp.preset_id == 4u) {
+        // 5) Deep Space: muted multi-layer dark nebula + sub-pixel twinkling micro-stars
+        float t = t_sec * 0.35;
+        float2 neb_uv = p_center * 1.75 + float2(t * 0.04, -t * 0.03);
+        float2 n_warp = wp_curl_velocity(neb_uv * 0.8, t * 0.18) * 0.32;
+        float neb1 = smoothstep(0.32, 0.88, wp_smoke_fbm(neb_uv + n_warp));
+        float neb2 = smoothstep(0.38, 0.90, wp_smoke_fbm(neb_uv * 1.65 - n_warp + float2(6.3, 2.9)));
+
+        float3 indigo_mist = float3(0.08, 0.11, 0.24);
+        float3 neb_col = (indigo_mist * neb1 * 0.34 + accent * neb2 * 0.26) * brightness * stage_scale;
+        col += neb_col;
+
+        // Sharp circular Gaussian micro-stars (scaled to logical pixels so size stays subtle across DPI)
+        float2 star_coord = (pos - center) / max(120.0 * dpi, 1.0);
+        float s_far = wp_star_layer(star_coord + float2(t * 0.008, t * 0.004), 5.6, 0.942, 165.0, t, animated_f);
+        float s_near = wp_star_layer(star_coord * 1.35 + float2(11.3, 5.7) - float2(t * 0.014, 0.0), 3.4, 0.968, 120.0, t * 1.25, animated_f);
+
+        float3 star_tint_a = lerp(float3(0.84, 0.88, 0.98), accent, 0.22);
+        float3 star_tint_b = lerp(float3(0.95, 0.97, 1.00), accent, 0.35);
+        float star_vis = (0.35 + 0.65 * saturate(brightness)) * stage_soften;
+        col += (star_tint_a * s_far * 0.42 + star_tint_b * s_near * 0.62) * star_vis;
+    } else {
+        // 6) Tactical Grid: razor-sharp 1px GPU grid + crosshairs + traveling light wave
+        float pitch = 42.0 * dpi;
+        float2 local_px = pos - wp.bounds.origin;
+        float2 cell_pos = fmod(local_px, pitch);
+        float dist_line = min(min(cell_pos.x, pitch - cell_pos.x), min(cell_pos.y, pitch - cell_pos.y));
+        float hairline = 1.0 - smoothstep(0.0, 1.15 * dpi, dist_line);
+
+        float edge_x = smoothstep(0.0, 0.16, min(uv.x, 1.0 - uv.x));
+        float edge_y = smoothstep(0.0, 0.16, min(uv.y, 1.0 - uv.y));
+        float edge_fade = edge_x * edge_y;
+
+        // Subtle sweeping wave across diagonal
+        float wave_u = (animated_f > 0.5) ? frac(t_sec / 18.0) * 1.36 - 0.18 : 0.42;
+        float diag = 0.55 * uv.x + 0.45 * uv.y;
+        float wave = exp(-pow((diag - wave_u) / 0.105, 2.0));
+
+        // Sparse crosshairs every 4 grid cells
+        float pitch4 = pitch * 4.0;
+        float2 q_pos = fmod(local_px + pitch * 2.0, pitch4) - pitch * 2.0;
+        float cross_h = (1.0 - smoothstep(0.0, 1.1 * dpi, abs(q_pos.y))) * step(abs(q_pos.x), 5.0 * dpi);
+        float cross_v = (1.0 - smoothstep(0.0, 1.1 * dpi, abs(q_pos.x))) * step(abs(q_pos.y), 5.0 * dpi);
+        float cross_mask = max(cross_h, cross_v);
+
+        float grid_bright = clamp(brightness, 0.0, 2.0);
+        float base_alpha = (0.044 + 0.036 * wave) * edge_fade * stage_scale * grid_bright;
+        float3 grid_rgb = lerp(float3(0.86, 0.90, 0.98), accent, 0.30 + 0.55 * wave);
+        col += grid_rgb * hairline * base_alpha;
+        col += lerp(float3(0.92, 0.95, 1.0), accent, 0.35) * cross_mask * edge_fade * (0.11 + 0.10 * wave) * grid_bright;
+
+        // Soft centered glow + traveling wave ambient sheen
+        float rad = exp(-dot(p_center, p_center) * 3.0);
+        col += accent * (0.038 * rad + 0.055 * wave * edge_fade) * grid_bright * stage_scale;
+    }
+
+    // Smooth vignette into rounded island frame
+    float vig_x = smoothstep(0.0, 0.14, min(uv.x, 1.0 - uv.x));
+    float vig_y = smoothstep(0.0, 0.14, min(uv.y, 1.0 - uv.y));
+    float vignette = lerp(open_stage ? 0.84 : 0.72, 1.0, vig_x * vig_y);
+    col *= vignette;
+
+    // Mandatory per-pixel TPDF dithering (no 8-bit near-black banding)
+    float dither_phase = (animated_f > 0.5) ? (frac(t_sec * 0.731) * 128.0) : 0.0;
+    float d1 = wp_ign(pos, dither_phase);
+    float d2 = wp_ign(pos + float2(17.0, 31.0), dither_phase + 0.37);
+    float tpdf = (d1 + d2 - 1.0) * (1.25 / 255.0);
+    col = saturate(col + float3(tpdf, tpdf, tpdf));
+
+    return float4(col, outer_aa);
 }

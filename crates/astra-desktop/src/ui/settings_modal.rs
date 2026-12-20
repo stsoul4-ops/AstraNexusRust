@@ -1,4 +1,11 @@
-use gpui::{Context, FontWeight, KeyDownEvent, SharedString, div, prelude::*, px, rgb, rgba};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use gpui::{
+    BoxShadow, Context, FontWeight, KeyDownEvent, MouseButton, SharedString, div, prelude::*, px,
+    rgb, rgba,
+};
 
 use astra_core::models::{ActiveSessionRecord, NexusUser, TwoFactorSetupPayload, TwoFactorStatus};
 
@@ -11,9 +18,10 @@ use crate::ui::avatar::{
 };
 use crate::ui::login::{QrMatrixRender, copy_text_to_clipboard, render_qr_matrix_element};
 use crate::ui::prefs::{
-    AccentColorId, AppearancePrefs, CUSTOM_BANNER_HINT, ChatWallpaperId, DesktopPrefsStore,
-    EqPresetId, GlassPresetId, GlowColorPreset, KEY_APPEARANCE, KEY_VOICE_DSP, PROFILE_BANNERS,
-    banner_gradient, edit_text_on_key_down, format_hex_rgb, format_last_seen_label, parse_hex_rgb,
+    AccentColorId, AppearancePrefs, CUSTOM_BANNER_HINT, ChatCanvasMode, ChatWallpaperId,
+    DesktopPrefsStore, EqPresetId, GlassPresetId, GlowColorPreset, KEY_APPEARANCE, KEY_VOICE_DSP,
+    PROFILE_BANNERS, banner_gradient, edit_text_on_key_down, format_hex_rgb,
+    format_last_seen_label, parse_hex_rgb,
 };
 use crate::ui::profile_modal::render_inlaid_banner_surface;
 use crate::ui::theme::AstraTheme;
@@ -56,6 +64,7 @@ pub enum SettingsInputField {
     ProfileCustomTitle,
     AppearanceCursorGlowHex,
     AppearanceAmbientGlowHex,
+    AppearanceWallpaperHex,
     SecurityCurPass,
     SecurityNewPass,
     SecurityConfirmPass,
@@ -66,10 +75,33 @@ pub enum SettingsInputField {
     TwoFaDisableCode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsSliderId {
+    GlassClarity,
+    GlassBlur,
+    CursorGlow,
+    AmbientGlow,
+    WallpaperBrightness,
+    WallpaperSpeed,
+    VoiceNsStrength,
+    VoiceGate,
+    VoiceEqLow,
+    VoiceEqMid,
+    VoiceEqHigh,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ActiveSliderDrag {
+    pub id: SettingsSliderId,
+    pub track_left_px: f32,
+    pub track_width_px: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColorTarget {
     CursorGlow,
     AmbientGlow,
+    Wallpaper,
 }
 
 #[derive(Debug, Clone)]
@@ -102,9 +134,13 @@ pub struct SettingsModalState {
     pub qr_code_input: String,
     pub qr_approving: bool,
     pub qr_notice: Option<(bool, String)>,
-    // Appearance custom HEX drafts
+    // Appearance custom HEX drafts + smooth drag-sliders
     pub cursor_glow_hex_draft: String,
     pub ambient_glow_hex_draft: String,
+    pub wallpaper_hex_draft: String,
+    pub active_slider: Option<ActiveSliderDrag>,
+    pub suppress_next_backdrop_close: bool,
+    pub slider_bounds: Rc<RefCell<HashMap<SettingsSliderId, (f32, f32)>>>,
     // Active sessions & 2FA state
     pub sessions: Vec<ActiveSessionRecord>,
     pub sessions_loading: bool,
@@ -153,6 +189,10 @@ impl Default for SettingsModalState {
             qr_notice: None,
             cursor_glow_hex_draft: String::new(),
             ambient_glow_hex_draft: String::new(),
+            wallpaper_hex_draft: String::new(),
+            active_slider: None,
+            suppress_next_backdrop_close: false,
+            slider_bounds: Rc::new(RefCell::new(HashMap::new())),
             sessions: Vec::new(),
             sessions_loading: false,
             revoking_session_id: None,
@@ -176,6 +216,8 @@ impl SettingsModalState {
         self.open = true;
         self.active_tab = tab;
         self.active_input = None;
+        self.active_slider = None;
+        self.suppress_next_backdrop_close = false;
         self.pending_avatar_file = None;
         self.banner_picking = false;
         self.banner_notice = None;
@@ -232,6 +274,34 @@ impl SettingsModalState {
     pub fn close(&mut self) {
         self.open = false;
         self.active_input = None;
+        self.active_slider = None;
+        self.suppress_next_backdrop_close = false;
+    }
+
+    fn active_buffer_mut(&mut self) -> Option<(&mut String, usize)> {
+        match self.active_input? {
+            SettingsInputField::ProfileDisplayName => Some((&mut self.display_name, 40)),
+            SettingsInputField::ProfileStatusEmoji => Some((&mut self.status_emoji, 8)),
+            SettingsInputField::ProfileStatusText => Some((&mut self.status_text, 64)),
+            SettingsInputField::ProfileCustomTitle => Some((&mut self.custom_title, 28)),
+            SettingsInputField::AppearanceCursorGlowHex => {
+                Some((&mut self.cursor_glow_hex_draft, 7))
+            }
+            SettingsInputField::AppearanceAmbientGlowHex => {
+                Some((&mut self.ambient_glow_hex_draft, 7))
+            }
+            SettingsInputField::AppearanceWallpaperHex => Some((&mut self.wallpaper_hex_draft, 7)),
+            SettingsInputField::SecurityCurPass => Some((&mut self.cur_pass, 128)),
+            SettingsInputField::SecurityNewPass => Some((&mut self.new_pass, 128)),
+            SettingsInputField::SecurityConfirmPass => Some((&mut self.confirm_pass, 128)),
+            SettingsInputField::SecurityQrCode => Some((&mut self.qr_code_input, 512)),
+            SettingsInputField::TwoFaSetupPassword => Some((&mut self.two_fa_setup_password, 128)),
+            SettingsInputField::TwoFaEnableCode => Some((&mut self.two_fa_enable_code, 32)),
+            SettingsInputField::TwoFaDisablePassword => {
+                Some((&mut self.two_fa_disable_password, 128))
+            }
+            SettingsInputField::TwoFaDisableCode => Some((&mut self.two_fa_disable_code, 32)),
+        }
     }
 
     pub fn apply_pending_glow_hex(&self, appearance: &mut AppearancePrefs) -> bool {
@@ -250,34 +320,16 @@ impl SettingsModalState {
                     return true;
                 }
             }
+            Some(SettingsInputField::AppearanceWallpaperHex) => {
+                if let Some(rgb_val) = parse_hex_rgb(&self.wallpaper_hex_draft) {
+                    appearance.wallpaper_color = GlowColorPreset::Custom;
+                    appearance.wallpaper_custom_hex = Some(format_hex_rgb(rgb_val));
+                    return true;
+                }
+            }
             _ => {}
         }
         false
-    }
-
-    fn active_buffer_mut(&mut self) -> Option<(&mut String, usize)> {
-        match self.active_input? {
-            SettingsInputField::ProfileDisplayName => Some((&mut self.display_name, 40)),
-            SettingsInputField::ProfileStatusEmoji => Some((&mut self.status_emoji, 8)),
-            SettingsInputField::ProfileStatusText => Some((&mut self.status_text, 64)),
-            SettingsInputField::ProfileCustomTitle => Some((&mut self.custom_title, 28)),
-            SettingsInputField::AppearanceCursorGlowHex => {
-                Some((&mut self.cursor_glow_hex_draft, 7))
-            }
-            SettingsInputField::AppearanceAmbientGlowHex => {
-                Some((&mut self.ambient_glow_hex_draft, 7))
-            }
-            SettingsInputField::SecurityCurPass => Some((&mut self.cur_pass, 128)),
-            SettingsInputField::SecurityNewPass => Some((&mut self.new_pass, 128)),
-            SettingsInputField::SecurityConfirmPass => Some((&mut self.confirm_pass, 128)),
-            SettingsInputField::SecurityQrCode => Some((&mut self.qr_code_input, 512)),
-            SettingsInputField::TwoFaSetupPassword => Some((&mut self.two_fa_setup_password, 128)),
-            SettingsInputField::TwoFaEnableCode => Some((&mut self.two_fa_enable_code, 32)),
-            SettingsInputField::TwoFaDisablePassword => {
-                Some((&mut self.two_fa_disable_password, 128))
-            }
-            SettingsInputField::TwoFaDisableCode => Some((&mut self.two_fa_disable_code, 32)),
-        }
     }
 
     pub fn handle_key_down(
@@ -296,10 +348,13 @@ impl SettingsModalState {
         if key == "tab" {
             self.active_input = match self.active_tab {
                 SettingsTab::Appearance => Some(match self.active_input {
+                    Some(SettingsInputField::AppearanceWallpaperHex) => {
+                        SettingsInputField::AppearanceCursorGlowHex
+                    }
                     Some(SettingsInputField::AppearanceCursorGlowHex) => {
                         SettingsInputField::AppearanceAmbientGlowHex
                     }
-                    _ => SettingsInputField::AppearanceCursorGlowHex,
+                    _ => SettingsInputField::AppearanceWallpaperHex,
                 }),
                 SettingsTab::Profile => Some(match self.active_input {
                     Some(SettingsInputField::ProfileDisplayName) => {
@@ -458,95 +513,329 @@ fn render_toggle_pill(
         )
 }
 
-fn render_stepper_row(
+pub fn slider_ratio_to_i32(ratio: f32, min: i32, max: i32) -> i32 {
+    let clamped = ratio.clamp(0.0, 1.0);
+    let span = (max - min) as f32;
+    (min as f32 + span * clamped)
+        .round()
+        .clamp(min as f32, max as f32) as i32
+}
+
+pub fn i32_to_slider_ratio(value: i32, min: i32, max: i32) -> f32 {
+    if max <= min {
+        return 0.0;
+    }
+    ((value - min) as f32 / (max - min) as f32).clamp(0.0, 1.0)
+}
+
+fn slider_is_appearance(id: SettingsSliderId) -> bool {
+    matches!(
+        id,
+        SettingsSliderId::GlassClarity
+            | SettingsSliderId::GlassBlur
+            | SettingsSliderId::CursorGlow
+            | SettingsSliderId::AmbientGlow
+            | SettingsSliderId::WallpaperBrightness
+            | SettingsSliderId::WallpaperSpeed
+    )
+}
+
+pub fn apply_slider_ratio(ws: &mut LiveWorkspaceState, id: SettingsSliderId, ratio: f32) -> bool {
+    let ratio = ratio.clamp(0.0, 1.0);
+    match id {
+        SettingsSliderId::GlassClarity => {
+            let next = slider_ratio_to_i32(ratio, 0, 100) as u8;
+            if ws.appearance.clarity_pct == next {
+                return false;
+            }
+            ws.appearance.clarity_pct = next;
+            AstraTheme::apply_appearance(&ws.appearance);
+            true
+        }
+        SettingsSliderId::GlassBlur => {
+            let next = slider_ratio_to_i32(ratio, 0, 100) as u8;
+            if ws.appearance.blur_pct == next {
+                return false;
+            }
+            ws.appearance.blur_pct = next;
+            AstraTheme::apply_appearance(&ws.appearance);
+            true
+        }
+        SettingsSliderId::CursorGlow => {
+            let next = slider_ratio_to_i32(ratio, 0, 200) as u8;
+            if ws.appearance.cursor_glow_pct == next {
+                return false;
+            }
+            ws.appearance.cursor_glow_pct = next;
+            AstraTheme::apply_appearance(&ws.appearance);
+            true
+        }
+        SettingsSliderId::AmbientGlow => {
+            let next = slider_ratio_to_i32(ratio, 0, 200) as u8;
+            if ws.appearance.ambient_glow_pct == next {
+                return false;
+            }
+            ws.appearance.ambient_glow_pct = next;
+            AstraTheme::apply_appearance(&ws.appearance);
+            true
+        }
+        SettingsSliderId::WallpaperBrightness => {
+            let next = slider_ratio_to_i32(ratio, 0, 200) as u8;
+            if ws.appearance.wallpaper_brightness_pct == next {
+                return false;
+            }
+            ws.appearance.wallpaper_brightness_pct = next;
+            AstraTheme::apply_appearance(&ws.appearance);
+            true
+        }
+        SettingsSliderId::WallpaperSpeed => {
+            let next = slider_ratio_to_i32(ratio, 0, 200) as u8;
+            if ws.appearance.wallpaper_speed_pct == next {
+                return false;
+            }
+            ws.appearance.wallpaper_speed_pct = next;
+            AstraTheme::apply_appearance(&ws.appearance);
+            true
+        }
+        SettingsSliderId::VoiceNsStrength => {
+            let next = slider_ratio_to_i32(ratio, 0, 100) as u8;
+            if ws.voice_dsp.ns_strength_pct == next {
+                return false;
+            }
+            ws.voice_dsp.ns_strength_pct = next;
+            true
+        }
+        SettingsSliderId::VoiceGate => {
+            let next = slider_ratio_to_i32(ratio, 0, 80) as u8;
+            if ws.voice_dsp.voice_gate_pct == next {
+                return false;
+            }
+            ws.voice_dsp.voice_gate_pct = next;
+            true
+        }
+        SettingsSliderId::VoiceEqLow => {
+            let next = slider_ratio_to_i32(ratio, -12, 12) as i8;
+            if ws.voice_dsp.eq_low_db == next {
+                return false;
+            }
+            ws.voice_dsp.eq_low_db = next;
+            true
+        }
+        SettingsSliderId::VoiceEqMid => {
+            let next = slider_ratio_to_i32(ratio, -12, 12) as i8;
+            if ws.voice_dsp.eq_mid_db == next {
+                return false;
+            }
+            ws.voice_dsp.eq_mid_db = next;
+            true
+        }
+        SettingsSliderId::VoiceEqHigh => {
+            let next = slider_ratio_to_i32(ratio, -12, 12) as i8;
+            if ws.voice_dsp.eq_high_db == next {
+                return false;
+            }
+            ws.voice_dsp.eq_high_db = next;
+            true
+        }
+    }
+}
+
+pub fn update_active_slider_from_x(ws: &mut LiveWorkspaceState, mouse_x_px: f32) -> bool {
+    let Some(drag) = ws.settings_modal.active_slider else {
+        return false;
+    };
+    let ratio = ((mouse_x_px - drag.track_left_px) / drag.track_width_px.max(1.0)).clamp(0.0, 1.0);
+    apply_slider_ratio(ws, drag.id, ratio)
+}
+
+pub fn finish_active_slider_drag(
+    this: &mut AstraWorkspaceView,
+    from_backdrop: bool,
+    cx: &mut Context<AstraWorkspaceView>,
+) {
+    let AppScreen::Workspace(ref mut w) = this.screen else {
+        return;
+    };
+    let Some(drag) = w.settings_modal.active_slider.take() else {
+        return;
+    };
+    if from_backdrop {
+        w.settings_modal.suppress_next_backdrop_close = true;
+    }
+    if slider_is_appearance(drag.id) {
+        let _ = DesktopPrefsStore::save_json(&this.store, KEY_APPEARANCE, &w.appearance);
+    } else {
+        let _ = DesktopPrefsStore::save_json(&this.store, KEY_VOICE_DSP, &w.voice_dsp);
+    }
+    cx.notify();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_slider_row(
+    id: &'static str,
+    slider_id: SettingsSliderId,
     label: &str,
+    subtitle: Option<&str>,
     value_text: String,
-    dec_id: &'static str,
-    inc_id: &'static str,
-    on_dec: impl Fn(
-        &mut AstraWorkspaceView,
-        &gpui::ClickEvent,
-        &mut gpui::Window,
-        &mut Context<AstraWorkspaceView>,
-    ) + 'static,
-    on_inc: impl Fn(
-        &mut AstraWorkspaceView,
-        &gpui::ClickEvent,
-        &mut gpui::Window,
-        &mut Context<AstraWorkspaceView>,
-    ) + 'static,
+    ratio: f32,
+    is_dragging: bool,
+    slider_bounds: Rc<RefCell<HashMap<SettingsSliderId, (f32, f32)>>>,
     cx: &mut Context<AstraWorkspaceView>,
 ) -> gpui::Div {
-    div()
+    let clamped_ratio = ratio.clamp(0.0, 1.0);
+    let capture_bounds = slider_bounds.clone();
+    let read_bounds = slider_bounds;
+
+    let mut card = div()
         .w_full()
         .min_w_0()
         .flex_shrink_0()
         .px_3()
-        .py(px(6.0))
+        .py(px(8.0))
         .rounded(px(10.0))
         .bg(AstraTheme::input_recessed())
         .border_1()
-        .border_color(AstraTheme::divider())
+        .border_color(if is_dragging {
+            AstraTheme::accent_primary()
+        } else {
+            AstraTheme::divider()
+        })
         .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
+        .flex_col()
+        .gap(px(5.0))
         .child(
             div()
+                .w_full()
                 .min_w_0()
-                .flex_1()
-                .text_xs()
-                .text_color(AstraTheme::text_light())
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .justify_between()
+                .gap_2()
                 .child(
                     div()
-                        .id(dec_id)
-                        .size(px(24.0))
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .bg(AstraTheme::pill_idle())
-                        .hover(|s| s.bg(AstraTheme::pill_hover()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                        .min_w_0()
+                        .flex_1()
                         .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .on_click(cx.listener(on_dec))
-                        .child("−"),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(AstraTheme::text_light())
+                        .child(label.to_string()),
                 )
                 .child(
                     div()
-                        .w(px(58.0))
-                        .text_center()
-                        .text_xs()
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(if is_dragging {
+                            AstraTheme::active_channel_bg()
+                        } else {
+                            AstraTheme::pill_idle()
+                        })
+                        .text_size(px(11.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(AstraTheme::accent_primary_light())
                         .child(value_text),
+                ),
+        )
+        .child(
+            div()
+                .id(id)
+                .w_full()
+                .min_w_0()
+                .h(px(22.0))
+                .px(px(7.0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            let (left, width) = read_bounds
+                                .borrow()
+                                .get(&slider_id)
+                                .copied()
+                                .unwrap_or((f32::from(ev.position.x) - 100.0, 200.0));
+                            let safe_w = width.max(1.0);
+                            w.settings_modal.active_slider = Some(ActiveSliderDrag {
+                                id: slider_id,
+                                track_left_px: left,
+                                track_width_px: safe_w,
+                            });
+                            let initial_ratio =
+                                ((f32::from(ev.position.x) - left) / safe_w).clamp(0.0, 1.0);
+                            apply_slider_ratio(w, slider_id, initial_ratio);
+                            cx.notify();
+                        }
+                    }),
                 )
                 .child(
                     div()
-                        .id(inc_id)
-                        .size(px(24.0))
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .bg(AstraTheme::pill_idle())
-                        .hover(|s| s.bg(AstraTheme::pill_hover()))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .on_click(cx.listener(on_inc))
-                        .child("+"),
+                        .relative()
+                        .w_full()
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(rgba(0xffffff22))
+                        .child(
+                            gpui::canvas(
+                                move |bounds, _, _| {
+                                    capture_bounds.borrow_mut().insert(
+                                        slider_id,
+                                        (f32::from(bounds.origin.x), f32::from(bounds.size.width)),
+                                    );
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(gpui::relative(clamped_ratio))
+                                .rounded_full()
+                                .bg(AstraTheme::accent_primary())
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .right(px(-7.0))
+                                        .top(px(-4.5))
+                                        .size(px(15.0))
+                                        .rounded_full()
+                                        .bg(rgb(0xffffff))
+                                        .border_2()
+                                        .border_color(if is_dragging {
+                                            AstraTheme::accent_primary_light()
+                                        } else {
+                                            AstraTheme::accent_primary()
+                                        })
+                                        .shadow(vec![
+                                            BoxShadow::new(
+                                                px(0.0),
+                                                px(1.0),
+                                                rgba(0x00000088).into(),
+                                            )
+                                            .blur_radius(px(5.0)),
+                                        ]),
+                                ),
+                        ),
                 ),
-        )
+        );
+
+    if let Some(sub) = subtitle {
+        card = card.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(10.5))
+                .text_color(AstraTheme::text_muted())
+                .child(sub.to_string()),
+        );
+    }
+
+    card
 }
 
 pub fn render_settings_modal(
@@ -594,6 +883,10 @@ pub fn render_settings_modal(
         .flex()
         .items_center()
         .justify_center()
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| finish_active_slider_drag(this, false, cx)),
+        )
         .child(
             div()
                 .id("settings-backdrop")
@@ -603,8 +896,17 @@ pub fn render_settings_modal(
                 .on_mouse_move(
                     cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
                 )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| finish_active_slider_drag(this, true, cx)),
+                )
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let AppScreen::Workspace(ref mut w) = this.screen {
+                        if w.settings_modal.suppress_next_backdrop_close {
+                            w.settings_modal.suppress_next_backdrop_close = false;
+                            cx.notify();
+                            return;
+                        }
                         w.settings_modal.close();
                         cx.notify();
                     }
@@ -747,6 +1049,7 @@ pub fn render_settings_modal(
                                                     if let AppScreen::Workspace(ref mut w) = this.screen {
                                                         w.settings_modal.active_tab = tab;
                                                         w.settings_modal.active_input = None;
+                                                        w.settings_modal.active_slider = None;
                                                     }
                                                     if tab == SettingsTab::VoiceVideo {
                                                         let voice = this.voice.clone();
@@ -998,65 +1301,28 @@ fn render_voice_tab(
                     },
                     cx,
                 ))
-                .child(render_stepper_row(
+                .child(render_slider_row(
+                    "slider-ns-strength",
+                    SettingsSliderId::VoiceNsStrength,
                     "Интенсивность подавления шума",
+                    None,
                     format!("{}%", dsp.ns_strength_pct),
-                    "btn-ns-dec",
-                    "btn-ns-inc",
-                    |this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.voice_dsp.ns_strength_pct =
-                                w.voice_dsp.ns_strength_pct.saturating_sub(10);
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_VOICE_DSP,
-                                &w.voice_dsp,
-                            );
-                            cx.notify();
-                        }
-                    },
-                    |this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.voice_dsp.ns_strength_pct =
-                                (w.voice_dsp.ns_strength_pct + 10).min(100);
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_VOICE_DSP,
-                                &w.voice_dsp,
-                            );
-                            cx.notify();
-                        }
-                    },
+                    i32_to_slider_ratio(i32::from(dsp.ns_strength_pct), 0, 100),
+                    ws.settings_modal.active_slider.map(|d| d.id)
+                        == Some(SettingsSliderId::VoiceNsStrength),
+                    ws.settings_modal.slider_bounds.clone(),
                     cx,
                 ))
-                .child(render_stepper_row(
+                .child(render_slider_row(
+                    "slider-voice-gate",
+                    SettingsSliderId::VoiceGate,
                     "Шумовой порог микрофона (Voice Gate)",
+                    None,
                     format!("{}%", dsp.voice_gate_pct),
-                    "btn-gate-dec",
-                    "btn-gate-inc",
-                    |this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.voice_dsp.voice_gate_pct =
-                                w.voice_dsp.voice_gate_pct.saturating_sub(5);
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_VOICE_DSP,
-                                &w.voice_dsp,
-                            );
-                            cx.notify();
-                        }
-                    },
-                    |this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.voice_dsp.voice_gate_pct = (w.voice_dsp.voice_gate_pct + 5).min(80);
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_VOICE_DSP,
-                                &w.voice_dsp,
-                            );
-                            cx.notify();
-                        }
-                    },
+                    i32_to_slider_ratio(i32::from(dsp.voice_gate_pct), 0, 80),
+                    ws.settings_modal.active_slider.map(|d| d.id)
+                        == Some(SettingsSliderId::VoiceGate),
+                    ws.settings_modal.slider_bounds.clone(),
                     cx,
                 ))
                 .child(render_toggle_pill(
@@ -1137,91 +1403,40 @@ fn render_voice_tab(
                                 .child(p.label())
                         })),
                 )
-                .child(render_stepper_row(
+                .child(render_slider_row(
+                    "slider-eq-low",
+                    SettingsSliderId::VoiceEqLow,
                     "Низкие частоты (150 Гц)",
+                    None,
                     format!("{:+} дБ", dsp.eq_low_db),
-                    "btn-eq-low-dec",
-                    "btn-eq-low-inc",
-                    |this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.voice_dsp.eq_low_db = (w.voice_dsp.eq_low_db - 1).clamp(-12, 12);
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_VOICE_DSP,
-                                &w.voice_dsp,
-                            );
-                            cx.notify();
-                        }
-                    },
-                    |this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.voice_dsp.eq_low_db = (w.voice_dsp.eq_low_db + 1).clamp(-12, 12);
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_VOICE_DSP,
-                                &w.voice_dsp,
-                            );
-                            cx.notify();
-                        }
-                    },
+                    i32_to_slider_ratio(i32::from(dsp.eq_low_db), -12, 12),
+                    ws.settings_modal.active_slider.map(|d| d.id)
+                        == Some(SettingsSliderId::VoiceEqLow),
+                    ws.settings_modal.slider_bounds.clone(),
                     cx,
                 ))
-                .child(render_stepper_row(
+                .child(render_slider_row(
+                    "slider-eq-mid",
+                    SettingsSliderId::VoiceEqMid,
                     "Средние частоты (1 кГц)",
+                    None,
                     format!("{:+} дБ", dsp.eq_mid_db),
-                    "btn-eq-mid-dec",
-                    "btn-eq-mid-inc",
-                    |this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.voice_dsp.eq_mid_db = (w.voice_dsp.eq_mid_db - 1).clamp(-12, 12);
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_VOICE_DSP,
-                                &w.voice_dsp,
-                            );
-                            cx.notify();
-                        }
-                    },
-                    |this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.voice_dsp.eq_mid_db = (w.voice_dsp.eq_mid_db + 1).clamp(-12, 12);
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_VOICE_DSP,
-                                &w.voice_dsp,
-                            );
-                            cx.notify();
-                        }
-                    },
+                    i32_to_slider_ratio(i32::from(dsp.eq_mid_db), -12, 12),
+                    ws.settings_modal.active_slider.map(|d| d.id)
+                        == Some(SettingsSliderId::VoiceEqMid),
+                    ws.settings_modal.slider_bounds.clone(),
                     cx,
                 ))
-                .child(render_stepper_row(
+                .child(render_slider_row(
+                    "slider-eq-high",
+                    SettingsSliderId::VoiceEqHigh,
                     "Высокие частоты (5.5 кГц)",
+                    None,
                     format!("{:+} дБ", dsp.eq_high_db),
-                    "btn-eq-high-dec",
-                    "btn-eq-high-inc",
-                    |this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.voice_dsp.eq_high_db = (w.voice_dsp.eq_high_db - 1).clamp(-12, 12);
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_VOICE_DSP,
-                                &w.voice_dsp,
-                            );
-                            cx.notify();
-                        }
-                    },
-                    |this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.voice_dsp.eq_high_db = (w.voice_dsp.eq_high_db + 1).clamp(-12, 12);
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_VOICE_DSP,
-                                &w.voice_dsp,
-                            );
-                            cx.notify();
-                        }
-                    },
+                    i32_to_slider_ratio(i32::from(dsp.eq_high_db), -12, 12),
+                    ws.settings_modal.active_slider.map(|d| d.id)
+                        == Some(SettingsSliderId::VoiceEqHigh),
+                    ws.settings_modal.slider_bounds.clone(),
                     cx,
                 ))
                 .child(render_todo_badge(
@@ -1482,6 +1697,7 @@ fn render_color_preset_row(
                                 match target {
                                     ColorTarget::CursorGlow => app.cursor_glow_color = preset,
                                     ColorTarget::AmbientGlow => app.ambient_glow_color = preset,
+                                    ColorTarget::Wallpaper => app.wallpaper_color = preset,
                                 }
                                 st.active_input = None;
                             });
@@ -1562,6 +1778,20 @@ fn render_color_preset_row(
                                         app.ambient_glow_custom_hex = Some(format_hex_rgb(rgb_val));
                                     }
                                 }
+                                ColorTarget::Wallpaper => {
+                                    st.active_input =
+                                        Some(SettingsInputField::AppearanceWallpaperHex);
+                                    if st.wallpaper_hex_draft.is_empty() {
+                                        st.wallpaper_hex_draft = app
+                                            .wallpaper_custom_hex
+                                            .clone()
+                                            .unwrap_or_else(|| format_hex_rgb(auto_fallback_rgb));
+                                    }
+                                    if let Some(rgb_val) = parse_hex_rgb(&st.wallpaper_hex_draft) {
+                                        app.wallpaper_color = GlowColorPreset::Custom;
+                                        app.wallpaper_custom_hex = Some(format_hex_rgb(rgb_val));
+                                    }
+                                }
                             });
                         }))
                         .child(
@@ -1597,8 +1827,16 @@ fn render_appearance_tab(
 ) -> gpui::Div {
     let app = &ws.appearance;
     let st = &ws.settings_modal;
+    let dragging_id = st.active_slider.map(|d| d.id);
+    let bounds_map = st.slider_bounds.clone();
     let auto_ambient_rgb = app.accent.light_u32();
+    let auto_wallpaper_rgb = app.accent.hex_u32();
     let default_cursor_rgb = 0xf2f7ff;
+    let speed_label = if app.wallpaper_speed_pct == 0 {
+        "Пауза (0%)".to_string()
+    } else {
+        format!("{}%", app.wallpaper_speed_pct)
+    };
 
     div()
         .w_full()
@@ -1607,7 +1845,7 @@ fn render_appearance_tab(
         .flex_col()
         .gap_3()
         .child(
-            render_section_card("🎨 Акцентный цвет и фон")
+            render_section_card("🎨 Акцентный цвет и база")
                 .child(div().grid().grid_cols(3).gap_2().children(
                     AccentColorId::all().iter().enumerate().map(|(i, ac)| {
                         let c = *ac;
@@ -1615,8 +1853,8 @@ fn render_appearance_tab(
                         div()
                             .id(SharedString::from(format!("acc-color-{i}")))
                             .px_3()
-                            .py_2()
-                            .rounded(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(10.0))
                             .cursor_pointer()
                             .bg(if active {
                                 AstraTheme::pill_hover()
@@ -1644,7 +1882,7 @@ fn render_appearance_tab(
                                     cx.notify();
                                 }
                             }))
-                            .child(div().size(px(14.0)).rounded_full().bg(rgb(c.hex_u32())))
+                            .child(div().size(px(12.0)).rounded_full().bg(rgb(c.hex_u32())))
                             .child(
                                 div()
                                     .text_xs()
@@ -1731,67 +1969,115 @@ fn render_appearance_tab(
                     },
                     cx,
                 ))
-                .child(render_stepper_row(
-                    "Прозрачность стекла (Clarity)",
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_secondary())
+                                .child("Полотно чата"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .gap_2()
+                                .children(ChatCanvasMode::all().iter().enumerate().map(
+                                    |(i, mode)| {
+                                        let m_id = *mode;
+                                        let active = app.chat_canvas_mode == m_id;
+                                        div()
+                                            .id(SharedString::from(format!("canvas-mode-{i}")))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .p_3()
+                                            .rounded(px(12.0))
+                                            .cursor_pointer()
+                                            .bg(if active {
+                                                AstraTheme::active_channel_bg()
+                                            } else {
+                                                AstraTheme::input_recessed()
+                                            })
+                                            .when(!active, |s| {
+                                                s.hover(|h| h.bg(AstraTheme::pill_hover()))
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                AstraTheme::accent_primary()
+                                            } else {
+                                                AstraTheme::divider()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let AppScreen::Workspace(ref mut w) = this.screen
+                                                {
+                                                    w.appearance.chat_canvas_mode = m_id;
+                                                    AstraTheme::apply_appearance(&w.appearance);
+                                                    let _ = DesktopPrefsStore::save_json(
+                                                        &this.store,
+                                                        KEY_APPEARANCE,
+                                                        &w.appearance,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(div().text_sm().child(m_id.emoji()))
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(AstraTheme::text_primary())
+                                                            .child(m_id.label()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .text_size(px(11.0))
+                                                    .line_height(px(14.5))
+                                                    .text_color(AstraTheme::text_muted())
+                                                    .child(m_id.subtitle()),
+                                            )
+                                    },
+                                )),
+                        ),
+                )
+                .child(render_slider_row(
+                    "slider-glass-clarity",
+                    SettingsSliderId::GlassClarity,
+                    "Прозрачность стекла",
+                    Some("Насколько просвечивают обои и сообщения сквозь острова и модалки (0% — плотное, 100% — кристальное)"),
                     format!("{}%", app.clarity_pct),
-                    "btn-clarity-dec",
-                    "btn-clarity-inc",
-                    |this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.appearance.clarity_pct =
-                                w.appearance.clarity_pct.saturating_sub(5).max(30);
-                            AstraTheme::apply_appearance(&w.appearance);
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_APPEARANCE,
-                                &w.appearance,
-                            );
-                            cx.notify();
-                        }
-                    },
-                    |this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.appearance.clarity_pct = (w.appearance.clarity_pct + 5).min(95);
-                            AstraTheme::apply_appearance(&w.appearance);
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_APPEARANCE,
-                                &w.appearance,
-                            );
-                            cx.notify();
-                        }
-                    },
+                    i32_to_slider_ratio(i32::from(app.clarity_pct), 0, 100),
+                    dragging_id == Some(SettingsSliderId::GlassClarity),
+                    bounds_map.clone(),
                     cx,
                 ))
-                .child(render_stepper_row(
-                    "Насыщенность размытия / глубины (Blur)",
+                .child(render_slider_row(
+                    "slider-glass-blur",
+                    SettingsSliderId::GlassBlur,
+                    "Размытие и преломление",
+                    Some("Матовое размытие фона (Kawase blur) и сила линзы по краям (0% — резкое стекло без мыла)"),
                     format!("{}%", app.blur_pct),
-                    "btn-blur-dec",
-                    "btn-blur-inc",
-                    |this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.appearance.blur_pct = w.appearance.blur_pct.saturating_sub(5);
-                            AstraTheme::apply_appearance(&w.appearance);
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_APPEARANCE,
-                                &w.appearance,
-                            );
-                            cx.notify();
-                        }
-                    },
-                    |this, _, _, cx| {
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.appearance.blur_pct = (w.appearance.blur_pct + 5).min(100);
-                            AstraTheme::apply_appearance(&w.appearance);
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_APPEARANCE,
-                                &w.appearance,
-                            );
-                            cx.notify();
-                        }
-                    },
+                    i32_to_slider_ratio(i32::from(app.blur_pct), 0, 100),
+                    dragging_id == Some(SettingsSliderId::GlassBlur),
+                    bounds_map.clone(),
                     cx,
                 )),
         )
@@ -1851,21 +2137,15 @@ fn render_appearance_tab(
                                 .child("↺ Сбросить"),
                         ),
                 )
-                .child(render_stepper_row(
+                .child(render_slider_row(
+                    "slider-cursor-glow",
+                    SettingsSliderId::CursorGlow,
                     "Яркость «фонарика» (курсор)",
+                    None,
                     format!("{}%", app.cursor_glow_pct),
-                    "btn-cursor-glow-dec",
-                    "btn-cursor-glow-inc",
-                    |this, _, _, cx| {
-                        update_glow_prefs(this, cx, |app, _| {
-                            app.cursor_glow_pct = app.cursor_glow_pct.saturating_sub(10);
-                        });
-                    },
-                    |this, _, _, cx| {
-                        update_glow_prefs(this, cx, |app, _| {
-                            app.cursor_glow_pct = (app.cursor_glow_pct + 10).min(200);
-                        });
-                    },
+                    i32_to_slider_ratio(i32::from(app.cursor_glow_pct), 0, 200),
+                    dragging_id == Some(SettingsSliderId::CursorGlow),
+                    bounds_map.clone(),
                     cx,
                 ))
                 .child(render_color_preset_row(
@@ -1880,21 +2160,15 @@ fn render_appearance_tab(
                     ColorTarget::CursorGlow,
                     cx,
                 ))
-                .child(render_stepper_row(
+                .child(render_slider_row(
+                    "slider-ambient-glow",
+                    SettingsSliderId::AmbientGlow,
                     "Яркость общего свечения (кромки и glow)",
+                    None,
                     format!("{}%", app.ambient_glow_pct),
-                    "btn-ambient-glow-dec",
-                    "btn-ambient-glow-inc",
-                    |this, _, _, cx| {
-                        update_glow_prefs(this, cx, |app, _| {
-                            app.ambient_glow_pct = app.ambient_glow_pct.saturating_sub(10);
-                        });
-                    },
-                    |this, _, _, cx| {
-                        update_glow_prefs(this, cx, |app, _| {
-                            app.ambient_glow_pct = (app.ambient_glow_pct + 10).min(200);
-                        });
-                    },
+                    i32_to_slider_ratio(i32::from(app.ambient_glow_pct), 0, 200),
+                    dragging_id == Some(SettingsSliderId::AmbientGlow),
+                    bounds_map.clone(),
                     cx,
                 ))
                 .child(render_color_preset_row(
@@ -1911,7 +2185,7 @@ fn render_appearance_tab(
                 )),
         )
         .child(
-            render_section_card("🌌 Обои окна и масштаб шрифта")
+            render_section_card("🌌 Процедурные обои (D3D11-шейдер)")
                 .child(div().flex().flex_wrap().gap_2().children(
                     ChatWallpaperId::all().iter().enumerate().map(|(i, wp)| {
                         let w_id = *wp;
@@ -1943,43 +2217,106 @@ fn render_appearance_tab(
                                         KEY_APPEARANCE,
                                         &w.appearance,
                                     );
-                                    cx.notify();
                                 }
+                                cx.notify();
                             }))
                             .child(format!("{} {}", w_id.emoji(), w_id.label()))
                     }),
                 ))
-                .child(div().flex().items_center().gap_2().children(
-                    [90u16, 100, 112, 125].into_iter().map(|scale| {
-                        let active = app.font_scale_pct == scale;
-                        div()
-                            .id(SharedString::from(format!("font-scale-{scale}")))
-                            .px_3()
-                            .py(px(5.0))
-                            .rounded(px(8.0))
-                            .cursor_pointer()
-                            .bg(if active {
-                                AstraTheme::accent_primary()
-                            } else {
-                                AstraTheme::input_recessed()
-                            })
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let AppScreen::Workspace(ref mut w) = this.screen {
-                                    w.appearance.font_scale_pct = scale;
-                                    AstraTheme::apply_appearance(&w.appearance);
-                                    let _ = DesktopPrefsStore::save_json(
-                                        &this.store,
-                                        KEY_APPEARANCE,
-                                        &w.appearance,
-                                    );
-                                    cx.notify();
-                                }
-                            }))
-                            .child(format!("{scale}%"))
-                    }),
+                .child(render_color_preset_row(
+                    "Цвет обоев / дыма",
+                    "wallpaper-color",
+                    GlowColorPreset::ambient_presets(),
+                    app.wallpaper_color,
+                    auto_wallpaper_rgb,
+                    app.wallpaper_custom_hex.as_deref(),
+                    &st.wallpaper_hex_draft,
+                    st.active_input == Some(SettingsInputField::AppearanceWallpaperHex),
+                    ColorTarget::Wallpaper,
+                    cx,
                 ))
+                .child(render_slider_row(
+                    "slider-wp-brightness",
+                    SettingsSliderId::WallpaperBrightness,
+                    "Яркость фона",
+                    Some("Насыщенность дыма, авроры, каустики и звёзд над обсидиановой базой"),
+                    format!("{}%", app.wallpaper_brightness_pct),
+                    i32_to_slider_ratio(i32::from(app.wallpaper_brightness_pct), 0, 200),
+                    dragging_id == Some(SettingsSliderId::WallpaperBrightness),
+                    bounds_map.clone(),
+                    cx,
+                ))
+                .child(render_slider_row(
+                    "slider-wp-speed",
+                    SettingsSliderId::WallpaperSpeed,
+                    "Скорость анимации",
+                    Some("Нативный vsync-цикл без CPU-таймера (0% ставит движение на паузу)"),
+                    speed_label,
+                    i32_to_slider_ratio(i32::from(app.wallpaper_speed_pct), 0, 200),
+                    dragging_id == Some(SettingsSliderId::WallpaperSpeed),
+                    bounds_map,
+                    cx,
+                ))
+                .child(render_toggle_pill(
+                    "toggle-wallpaper-anim",
+                    "Анимация фона (плавный VSync)",
+                    app.wallpaper_animated,
+                    |this, _, _, cx| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.appearance.wallpaper_animated = !w.appearance.wallpaper_animated;
+                            AstraTheme::apply_appearance(&w.appearance);
+                            let _ = DesktopPrefsStore::save_json(
+                                &this.store,
+                                KEY_APPEARANCE,
+                                &w.appearance,
+                            );
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(AstraTheme::text_secondary())
+                                .child("Масштаб шрифта:"),
+                        )
+                        .children([90u16, 100, 112, 125].into_iter().map(|scale| {
+                            let active = app.font_scale_pct == scale;
+                            div()
+                                .id(SharedString::from(format!("font-scale-{scale}")))
+                                .px_3()
+                                .py(px(5.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .bg(if active {
+                                    AstraTheme::accent_primary()
+                                } else {
+                                    AstraTheme::input_recessed()
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.appearance.font_scale_pct = scale;
+                                        AstraTheme::apply_appearance(&w.appearance);
+                                        let _ = DesktopPrefsStore::save_json(
+                                            &this.store,
+                                            KEY_APPEARANCE,
+                                            &w.appearance,
+                                        );
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(format!("{scale}%"))
+                        })),
+                )
                 .child(
                     div()
                         .w_full()
@@ -3777,4 +4114,42 @@ fn render_server_audit_tab(
                 ),
         )
         .child(render_server_health_section("set-srv", ws, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{i32_to_slider_ratio, slider_ratio_to_i32};
+
+    #[test]
+    fn slider_ratio_maps_and_clamps_ranges_cleanly() {
+        // 0..=100% (clarity, blur, noise suppression)
+        assert_eq!(slider_ratio_to_i32(-0.25, 0, 100), 0);
+        assert_eq!(slider_ratio_to_i32(0.0, 0, 100), 0);
+        assert_eq!(slider_ratio_to_i32(0.5, 0, 100), 50);
+        assert_eq!(slider_ratio_to_i32(1.0, 0, 100), 100);
+        assert_eq!(slider_ratio_to_i32(1.5, 0, 100), 100);
+        assert!((i32_to_slider_ratio(50, 0, 100) - 0.5).abs() < 0.001);
+
+        // 0..=200% (glow, wallpaper brightness/speed)
+        assert_eq!(slider_ratio_to_i32(0.0, 0, 200), 0);
+        assert_eq!(slider_ratio_to_i32(0.5, 0, 200), 100);
+        assert_eq!(slider_ratio_to_i32(1.0, 0, 200), 200);
+        assert!((i32_to_slider_ratio(100, 0, 200) - 0.5).abs() < 0.001);
+
+        // 0..=80% (voice gate)
+        assert_eq!(slider_ratio_to_i32(0.0, 0, 80), 0);
+        assert_eq!(slider_ratio_to_i32(0.25, 0, 80), 20);
+        assert_eq!(slider_ratio_to_i32(1.0, 0, 80), 80);
+        assert!((i32_to_slider_ratio(40, 0, 80) - 0.5).abs() < 0.001);
+
+        // Signed -12..=12 dB (3-Band EQ)
+        assert_eq!(slider_ratio_to_i32(-0.1, -12, 12), -12);
+        assert_eq!(slider_ratio_to_i32(0.0, -12, 12), -12);
+        assert_eq!(slider_ratio_to_i32(0.5, -12, 12), 0);
+        assert_eq!(slider_ratio_to_i32(1.0, -12, 12), 12);
+        assert_eq!(slider_ratio_to_i32(1.3, -12, 12), 12);
+        assert!((i32_to_slider_ratio(0, -12, 12) - 0.5).abs() < 0.001);
+        assert!((i32_to_slider_ratio(-12, -12, 12) - 0.0).abs() < 0.001);
+        assert!((i32_to_slider_ratio(12, -12, 12) - 1.0).abs() < 0.001);
+    }
 }

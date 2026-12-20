@@ -5,9 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SHADER_MODULES: [&str; 11] = [
+const SHADER_MODULES: [&str; 12] = [
     "quad",
     "opaque_quad",
+    "wallpaper",
     "shadow",
     "path_tile",
     "underline",

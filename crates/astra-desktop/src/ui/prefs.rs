@@ -106,6 +106,41 @@ impl AccentColorId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub enum ChatCanvasMode {
+    Glass,
+    #[default]
+    Backdrop,
+}
+
+impl ChatCanvasMode {
+    pub fn all() -> &'static [ChatCanvasMode] {
+        &[ChatCanvasMode::Glass, ChatCanvasMode::Backdrop]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatCanvasMode::Glass => "Стеклянная панель",
+            ChatCanvasMode::Backdrop => "Глубокий фон",
+        }
+    }
+
+    pub fn emoji(self) -> &'static str {
+        match self {
+            ChatCanvasMode::Glass => "🪟",
+            ChatCanvasMode::Backdrop => "🌌",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            ChatCanvasMode::Glass => "Полотно r=22px с кромкой и размытием (без фонарика)",
+            ChatCanvasMode::Backdrop => "Чёткий D3D11-фон без мыла и резкие стеклянные острова",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub enum GlassPresetId {
     #[default]
     AstraSignature,
@@ -138,42 +173,67 @@ impl GlassPresetId {
 #[serde(rename_all = "camelCase")]
 pub enum ChatWallpaperId {
     #[default]
-    None,
-    Stars,
-    CyberGrid,
-    Nebula,
-    Aurora,
+    #[serde(alias = "none")]
+    Obsidian,
+    #[serde(alias = "nebula", alias = "smoke")]
+    GraphiteSmoke,
+    #[serde(alias = "aurora")]
+    AuroraNoir,
+    #[serde(alias = "caustics")]
+    LiquidObsidian,
+    #[serde(alias = "stars")]
+    DeepSpace,
+    #[serde(alias = "cyberGrid")]
+    TacticalGrid,
 }
 
 impl ChatWallpaperId {
     pub fn all() -> &'static [ChatWallpaperId] {
         &[
-            ChatWallpaperId::None,
-            ChatWallpaperId::Stars,
-            ChatWallpaperId::CyberGrid,
-            ChatWallpaperId::Nebula,
-            ChatWallpaperId::Aurora,
+            ChatWallpaperId::Obsidian,
+            ChatWallpaperId::GraphiteSmoke,
+            ChatWallpaperId::AuroraNoir,
+            ChatWallpaperId::LiquidObsidian,
+            ChatWallpaperId::DeepSpace,
+            ChatWallpaperId::TacticalGrid,
         ]
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            ChatWallpaperId::None => "Без обоев",
-            ChatWallpaperId::Stars => "Звёзды",
-            ChatWallpaperId::CyberGrid => "Кибер-сетка",
-            ChatWallpaperId::Nebula => "Туманность",
-            ChatWallpaperId::Aurora => "Аврора",
+            ChatWallpaperId::Obsidian => "Обсидиан",
+            ChatWallpaperId::GraphiteSmoke => "Дым (fBM)",
+            ChatWallpaperId::AuroraNoir => "Аврора Нуар",
+            ChatWallpaperId::LiquidObsidian => "Жидкий обсидиан",
+            ChatWallpaperId::DeepSpace => "Глубокий космос",
+            ChatWallpaperId::TacticalGrid => "Тактическая сетка",
         }
     }
 
     pub fn emoji(self) -> &'static str {
         match self {
-            ChatWallpaperId::None => "🌑",
-            ChatWallpaperId::Stars => "✨",
-            ChatWallpaperId::CyberGrid => "🔷",
-            ChatWallpaperId::Nebula => "🌌",
-            ChatWallpaperId::Aurora => "🌠",
+            ChatWallpaperId::Obsidian => "🌑",
+            ChatWallpaperId::GraphiteSmoke => "🌫️",
+            ChatWallpaperId::AuroraNoir => "🌌",
+            ChatWallpaperId::LiquidObsidian => "💧",
+            ChatWallpaperId::DeepSpace => "✦",
+            ChatWallpaperId::TacticalGrid => "❖",
         }
+    }
+
+    pub fn shader_preset_id(self) -> u32 {
+        match self {
+            ChatWallpaperId::Obsidian => 0,
+            ChatWallpaperId::GraphiteSmoke => 1,
+            ChatWallpaperId::AuroraNoir => 2,
+            ChatWallpaperId::LiquidObsidian => 3,
+            ChatWallpaperId::DeepSpace => 4,
+            ChatWallpaperId::TacticalGrid => 5,
+        }
+    }
+
+    pub fn is_animated_capable(self) -> bool {
+        self != ChatWallpaperId::Obsidian
     }
 }
 
@@ -264,6 +324,10 @@ fn default_cursor_glow_preset() -> GlowColorPreset {
     GlowColorPreset::IceWhite
 }
 
+fn default_wallpaper_animated() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppearancePrefs {
@@ -275,6 +339,18 @@ pub struct AppearancePrefs {
     pub blur_pct: u8,
     pub font_scale_pct: u16,
     pub chat_wallpaper: ChatWallpaperId,
+    #[serde(default = "default_wallpaper_animated")]
+    pub wallpaper_animated: bool,
+    #[serde(default)]
+    pub chat_canvas_mode: ChatCanvasMode,
+    #[serde(default = "default_glow_pct")]
+    pub wallpaper_brightness_pct: u8,
+    #[serde(default = "default_glow_pct")]
+    pub wallpaper_speed_pct: u8,
+    #[serde(default)]
+    pub wallpaper_color: GlowColorPreset,
+    #[serde(default)]
+    pub wallpaper_custom_hex: Option<String>,
     #[serde(default = "default_glow_pct")]
     pub cursor_glow_pct: u8,
     #[serde(default = "default_glow_pct")]
@@ -299,7 +375,13 @@ impl Default for AppearancePrefs {
             clarity_pct: 68,
             blur_pct: 65,
             font_scale_pct: 100,
-            chat_wallpaper: ChatWallpaperId::None,
+            chat_wallpaper: ChatWallpaperId::Obsidian,
+            wallpaper_animated: true,
+            chat_canvas_mode: ChatCanvasMode::Backdrop,
+            wallpaper_brightness_pct: 100,
+            wallpaper_speed_pct: 100,
+            wallpaper_color: GlowColorPreset::Auto,
+            wallpaper_custom_hex: None,
             cursor_glow_pct: 100,
             ambient_glow_pct: 100,
             cursor_glow_color: GlowColorPreset::IceWhite,
@@ -316,24 +398,45 @@ impl AppearancePrefs {
         match preset {
             GlassPresetId::AstraSignature => {
                 self.matte_mode = false;
-                self.clarity_pct = 68;
-                self.blur_pct = 65;
+                self.clarity_pct = 64;
+                self.blur_pct = 60;
             }
             GlassPresetId::CrystalClear => {
                 self.matte_mode = false;
                 self.clarity_pct = 88;
-                self.blur_pct = 45;
+                self.blur_pct = 38;
             }
             GlassPresetId::VelvetMatte => {
                 self.matte_mode = true;
-                self.clarity_pct = 42;
-                self.blur_pct = 85;
+                self.clarity_pct = 30;
+                self.blur_pct = 0;
             }
             GlassPresetId::ArcticIce => {
                 self.matte_mode = false;
-                self.clarity_pct = 76;
-                self.blur_pct = 80;
+                self.clarity_pct = 74;
+                self.blur_pct = 82;
             }
+        }
+    }
+
+    pub fn wallpaper_brightness(&self) -> f32 {
+        f32::from(self.wallpaper_brightness_pct.min(200)) / 100.0
+    }
+
+    pub fn wallpaper_speed(&self) -> f32 {
+        f32::from(self.wallpaper_speed_pct.min(200)) / 100.0
+    }
+
+    pub fn resolved_wallpaper_rgb(&self) -> u32 {
+        let auto_hex = self.accent.hex_u32();
+        match self.wallpaper_color {
+            GlowColorPreset::Auto => auto_hex,
+            GlowColorPreset::Custom => self
+                .wallpaper_custom_hex
+                .as_deref()
+                .and_then(parse_hex_rgb)
+                .unwrap_or(auto_hex),
+            preset => preset.hex_u32().unwrap_or(auto_hex),
         }
     }
 
@@ -1140,7 +1243,13 @@ mod tests {
             blur_pct: 80,
             font_scale_pct: 112,
             glass_preset: GlassPresetId::VelvetMatte,
-            chat_wallpaper: ChatWallpaperId::Aurora,
+            chat_wallpaper: ChatWallpaperId::AuroraNoir,
+            wallpaper_animated: false,
+            chat_canvas_mode: ChatCanvasMode::Glass,
+            wallpaper_brightness_pct: 135,
+            wallpaper_speed_pct: 80,
+            wallpaper_color: GlowColorPreset::Cyan,
+            wallpaper_custom_hex: None,
             cursor_glow_pct: 140,
             ambient_glow_pct: 120,
             cursor_glow_color: GlowColorPreset::Cyan,
@@ -1331,6 +1440,59 @@ mod tests {
             banner_gradient_colors(Some("unknown"), "member"),
             (PROFILE_BANNERS[0].from_hex, PROFILE_BANNERS[0].to_hex)
         );
+    }
+
+    #[test]
+    fn wallpaper_enum_deserializes_legacy_aliases_and_animation_default() {
+        let cases = [
+            (r#""none""#, ChatWallpaperId::Obsidian),
+            (r#""obsidian""#, ChatWallpaperId::Obsidian),
+            (r#""cyberGrid""#, ChatWallpaperId::TacticalGrid),
+            (r#""tacticalGrid""#, ChatWallpaperId::TacticalGrid),
+            (r#""nebula""#, ChatWallpaperId::GraphiteSmoke),
+            (r#""smoke""#, ChatWallpaperId::GraphiteSmoke),
+            (r#""graphiteSmoke""#, ChatWallpaperId::GraphiteSmoke),
+            (r#""aurora""#, ChatWallpaperId::AuroraNoir),
+            (r#""auroraNoir""#, ChatWallpaperId::AuroraNoir),
+            (r#""caustics""#, ChatWallpaperId::LiquidObsidian),
+            (r#""liquidObsidian""#, ChatWallpaperId::LiquidObsidian),
+            (r#""stars""#, ChatWallpaperId::DeepSpace),
+            (r#""deepSpace""#, ChatWallpaperId::DeepSpace),
+        ];
+        for (raw, expected) in cases {
+            let decoded: ChatWallpaperId =
+                serde_json::from_str(raw).expect("wallpaper deserialize");
+            assert_eq!(decoded, expected, "raw={raw}");
+        }
+
+        let legacy_json = r#"{
+            "accent":"violet",
+            "amoledBlack":false,
+            "glassPreset":"crystalClear",
+            "matteMode":false,
+            "clarityPct":88,
+            "blurPct":45,
+            "fontScalePct":100,
+            "chatWallpaper":"cyberGrid"
+        }"#;
+        let parsed: AppearancePrefs =
+            serde_json::from_str(legacy_json).expect("legacy AppearancePrefs deserialize");
+        assert_eq!(parsed.chat_wallpaper, ChatWallpaperId::TacticalGrid);
+        assert!(parsed.wallpaper_animated);
+        assert_eq!(parsed.chat_canvas_mode, ChatCanvasMode::Backdrop);
+        assert_eq!(parsed.wallpaper_brightness_pct, 100);
+        assert_eq!(parsed.wallpaper_speed_pct, 100);
+        assert_eq!(parsed.wallpaper_color, GlowColorPreset::Auto);
+        assert_eq!(
+            parsed.resolved_wallpaper_rgb(),
+            AccentColorId::Violet.hex_u32()
+        );
+
+        let glass_mode: ChatCanvasMode = serde_json::from_str(r#""glass""#).expect("glass mode");
+        let backdrop_mode: ChatCanvasMode =
+            serde_json::from_str(r#""backdrop""#).expect("backdrop mode");
+        assert_eq!(glass_mode, ChatCanvasMode::Glass);
+        assert_eq!(backdrop_mode, ChatCanvasMode::Backdrop);
     }
 
     #[test]

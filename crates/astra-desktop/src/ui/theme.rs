@@ -42,18 +42,16 @@ fn rgb_u32_to_f32(hex: u32) -> [f32; 3] {
 }
 
 pub(crate) fn compute_glass_alpha(prefs: &AppearancePrefs) -> f32 {
-    let blur_f = f32::from(prefs.blur_pct.clamp(0, 100)) / 100.0;
     if prefs.matte_mode || prefs.glass_preset == GlassPresetId::VelvetMatte {
-        let clarity_adj = (100.0 - f32::from(prefs.clarity_pct.clamp(25, 95))) * 0.0004;
-        return (0.96 + clarity_adj + blur_f * 0.02).clamp(0.95, 0.99);
+        let clarity_adj = (100.0 - f32::from(prefs.clarity_pct.min(100))) * 0.0003;
+        return (0.96 + clarity_adj).clamp(0.95, 0.99);
     }
-    let c = f32::from(prefs.clarity_pct.clamp(25, 95)) / 100.0;
-    let raw = 0.14 + 0.78 * (1.0 - c).powf(1.25);
-    let blur_frost = blur_f * 0.09;
+    let clarity_t = f32::from(prefs.clarity_pct.min(100)) / 100.0;
+    let raw = 0.86 - clarity_t * 0.68;
     match prefs.glass_preset {
-        GlassPresetId::CrystalClear => (raw * 0.68 + blur_frost).clamp(0.18, 0.88),
-        GlassPresetId::ArcticIce => (raw * 0.78 + blur_frost).clamp(0.24, 0.90),
-        GlassPresetId::AstraSignature => (raw * 0.92 + blur_frost).clamp(0.28, 0.92),
+        GlassPresetId::CrystalClear => (raw - 0.05).clamp(0.14, 0.86),
+        GlassPresetId::ArcticIce => (raw + 0.03).clamp(0.18, 0.90),
+        GlassPresetId::AstraSignature => raw.clamp(0.16, 0.88),
         GlassPresetId::VelvetMatte => 0.97,
     }
 }
@@ -143,11 +141,12 @@ impl AstraTheme {
         let prefs = appearance_lock().read();
         if prefs.amoled_black {
             let bottom = match prefs.chat_wallpaper {
-                ChatWallpaperId::Aurora => 0x041312,
-                ChatWallpaperId::Nebula => 0x090414,
-                ChatWallpaperId::CyberGrid => 0x030c18,
-                ChatWallpaperId::Stars => 0x04030c,
-                ChatWallpaperId::None => 0x020204,
+                ChatWallpaperId::AuroraNoir => 0x05090d,
+                ChatWallpaperId::GraphiteSmoke => 0x08070d,
+                ChatWallpaperId::LiquidObsidian => 0x04070d,
+                ChatWallpaperId::TacticalGrid => 0x04070b,
+                ChatWallpaperId::DeepSpace => 0x05040b,
+                ChatWallpaperId::Obsidian => 0x020204,
             };
             return linear_gradient(
                 180.0,
@@ -156,21 +155,22 @@ impl AstraTheme {
             );
         }
         let (top_hex, bottom_hex) = match prefs.chat_wallpaper {
-            ChatWallpaperId::None => match prefs.glass_preset {
-                GlassPresetId::ArcticIce => (0x040a14, 0x0a1c30),
-                GlassPresetId::CrystalClear => (0x060711, 0x13172b),
-                GlassPresetId::VelvetMatte => (0x040307, 0x080611),
+            ChatWallpaperId::Obsidian => match prefs.glass_preset {
+                GlassPresetId::ArcticIce => (0x05070c, 0x090d16),
+                GlassPresetId::CrystalClear => (0x05060b, 0x0a0b14),
+                GlassPresetId::VelvetMatte => (0x050508, 0x08070d),
                 GlassPresetId::AstraSignature => (
-                    0x040308,
-                    lerp_u32(0x0b0718, prefs.accent.gradient_end_u32(), 0.22),
+                    0x050508,
+                    lerp_u32(0x090811, prefs.accent.gradient_end_u32(), 0.08),
                 ),
             },
-            ChatWallpaperId::Stars => (0x02020a, 0x120a2e),
-            ChatWallpaperId::CyberGrid => {
-                (0x030712, lerp_u32(0x0b1636, prefs.accent.hex_u32(), 0.22))
+            ChatWallpaperId::DeepSpace => (0x040407, 0x090811),
+            ChatWallpaperId::LiquidObsidian => (0x04050a, 0x080b13),
+            ChatWallpaperId::TacticalGrid => {
+                (0x050609, lerp_u32(0x090a10, prefs.accent.hex_u32(), 0.06))
             }
-            ChatWallpaperId::Nebula => (0x090414, 0x220c3f),
-            ChatWallpaperId::Aurora => (0x031317, 0x0f2537),
+            ChatWallpaperId::GraphiteSmoke => (0x050509, 0x0b0a12),
+            ChatWallpaperId::AuroraNoir => (0x05060a, 0x080c12),
         };
         linear_gradient(
             180.0,
@@ -230,9 +230,9 @@ impl AstraTheme {
         let alpha_top = if prefs.matte_mode || prefs.glass_preset == GlassPresetId::VelvetMatte {
             0.96
         } else {
-            (base + 0.14).clamp(0.84, 0.93)
+            (base + 0.08).clamp(0.24, 0.92)
         };
-        let alpha_bot = (alpha_top + 0.04).min(0.97);
+        let alpha_bot = (alpha_top + 0.04).min(0.96);
         linear_gradient(
             180.0,
             linear_color_stop(rgba_u32_alpha(top_hex, alpha_top), 0.0),
@@ -285,6 +285,16 @@ impl AstraTheme {
             rgba(0x0000006e)
         } else {
             rgba(0x0000004d)
+        }
+    }
+
+    /// Crisp subtle hairline frame for the center chat canvas in [`crate::ui::prefs::ChatCanvasMode::Backdrop`].
+    pub fn backdrop_canvas_border() -> Rgba {
+        let prefs = appearance_lock().read();
+        if prefs.amoled_black {
+            rgba(0xffffff10)
+        } else {
+            rgba(0xffffff18)
         }
     }
 
@@ -620,6 +630,12 @@ impl AstraTheme {
         let prefs = appearance_lock().read();
         glass_params_for_zone(&prefs, GlassZoneProfile::Modal)
     }
+
+    /// Full center chat canvas glass optics (with `cursor_glow_intensity = 0.0` so no flashlight spotlight covers the chat).
+    pub fn chat_canvas_glass_params() -> gpui::LiquidGlassParams {
+        let prefs = appearance_lock().read();
+        glass_params_for_zone(&prefs, GlassZoneProfile::Canvas)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,6 +645,7 @@ enum GlassZoneProfile {
     Composer,
     SideIsland,
     Modal,
+    Canvas,
 }
 
 fn glass_params_for_zone(
@@ -636,34 +653,32 @@ fn glass_params_for_zone(
     zone: GlassZoneProfile,
 ) -> gpui::LiquidGlassParams {
     let is_matte = prefs.matte_mode || prefs.glass_preset == GlassPresetId::VelvetMatte;
-    let zero_blur = prefs.blur_pct == 0;
-    let raw_clarity = (f32::from(prefs.clarity_pct.clamp(10, 100)) / 100.0).clamp(0.10, 1.0);
-    let blur_f = (f32::from(prefs.blur_pct.clamp(0, 100)) / 100.0).clamp(0.0, 1.0);
+    let clarity_t = f32::from(prefs.clarity_pct.min(100)) / 100.0;
+    let blur_t = if is_matte {
+        0.0
+    } else {
+        f32::from(prefs.blur_pct.min(100)) / 100.0
+    };
 
-    let blur_strength = if is_matte || zero_blur {
+    let blur_strength = if is_matte || blur_t <= 0.001 {
         0.0
     } else {
         match zone {
-            GlassZoneProfile::TopNav => {
-                if prefs.glass_preset == GlassPresetId::CrystalClear {
-                    (blur_f * 1.15).clamp(0.0, 1.0)
-                } else {
-                    blur_f
-                }
-            }
-            GlassZoneProfile::ChatHeader => (0.72 + blur_f * 0.28).clamp(0.72, 1.0),
-            GlassZoneProfile::Composer => (0.35 + blur_f * 0.65).clamp(0.45, 1.0),
-            GlassZoneProfile::SideIsland => (0.40 + blur_f * 0.60).clamp(0.48, 1.0),
-            GlassZoneProfile::Modal => (0.65 + blur_f * 0.35).clamp(0.70, 1.0),
+            GlassZoneProfile::TopNav => blur_t * 0.92,
+            GlassZoneProfile::Canvas => blur_t * 0.90,
+            GlassZoneProfile::Composer => blur_t * 0.95,
+            GlassZoneProfile::SideIsland => blur_t * 0.96,
+            GlassZoneProfile::ChatHeader | GlassZoneProfile::Modal => blur_t,
         }
     };
 
     let clarity = match zone {
-        GlassZoneProfile::TopNav => raw_clarity,
-        GlassZoneProfile::ChatHeader => (raw_clarity * 0.22).clamp(0.05, 0.22),
-        GlassZoneProfile::Composer => (raw_clarity * 0.72).clamp(0.18, 0.76),
-        GlassZoneProfile::SideIsland => (raw_clarity * 0.55).clamp(0.14, 0.58),
-        GlassZoneProfile::Modal => (raw_clarity * 0.25).clamp(0.08, 0.28),
+        GlassZoneProfile::TopNav => clarity_t,
+        GlassZoneProfile::Canvas => (0.14 + clarity_t * 0.80).clamp(0.14, 0.94),
+        GlassZoneProfile::Composer => (0.15 + clarity_t * 0.80).clamp(0.15, 0.95),
+        GlassZoneProfile::SideIsland => (0.12 + clarity_t * 0.78).clamp(0.12, 0.90),
+        GlassZoneProfile::ChatHeader => (0.08 + clarity_t * 0.76).clamp(0.08, 0.84),
+        GlassZoneProfile::Modal => (0.10 + clarity_t * 0.78).clamp(0.10, 0.88),
     };
 
     let tint_hex = if prefs.amoled_black {
@@ -683,57 +698,34 @@ fn glass_params_for_zone(
         }
     };
 
-    let tint_alpha = if is_matte || zero_blur {
+    let tint_alpha = if is_matte {
         let base_matte = match zone {
-            GlassZoneProfile::ChatHeader => 0.97 + (1.0 - raw_clarity) * 0.025,
-            GlassZoneProfile::Modal => 0.975 + (1.0 - raw_clarity) * 0.02,
-            _ => 0.965 + (1.0 - raw_clarity) * 0.03,
+            GlassZoneProfile::ChatHeader => 0.97 + (1.0 - clarity_t) * 0.025,
+            GlassZoneProfile::Modal => 0.975 + (1.0 - clarity_t) * 0.02,
+            _ => 0.965 + (1.0 - clarity_t) * 0.03,
         };
-        if is_matte {
-            base_matte.clamp(0.96, 0.995)
-        } else {
-            // `blur_pct == 0` disables backdrop copy/refraction cleanly with an opaque eco fallback.
-            (base_matte - 0.04).clamp(0.90, 0.96)
-        }
+        base_matte.clamp(0.96, 0.995)
     } else {
-        let base = match zone {
-            GlassZoneProfile::TopNav => match prefs.glass_preset {
-                GlassPresetId::CrystalClear => 0.06 + (1.0 - raw_clarity) * 0.34,
-                GlassPresetId::ArcticIce => 0.14 + (1.0 - raw_clarity) * 0.44,
-                _ => 0.12 + (1.0 - raw_clarity) * 0.46,
-            },
-            GlassZoneProfile::ChatHeader => match prefs.glass_preset {
-                GlassPresetId::CrystalClear => 0.58 + (1.0 - raw_clarity) * 0.22,
-                GlassPresetId::ArcticIce => 0.62 + (1.0 - raw_clarity) * 0.22,
-                _ => 0.65 + (1.0 - raw_clarity) * 0.23,
-            },
-            GlassZoneProfile::Composer => match prefs.glass_preset {
-                GlassPresetId::CrystalClear => 0.24 + (1.0 - raw_clarity) * 0.38,
-                GlassPresetId::ArcticIce => 0.30 + (1.0 - raw_clarity) * 0.40,
-                _ => 0.34 + (1.0 - raw_clarity) * 0.42,
-            },
-            GlassZoneProfile::SideIsland => match prefs.glass_preset {
-                GlassPresetId::CrystalClear => 0.42 + (1.0 - raw_clarity) * 0.34,
-                GlassPresetId::ArcticIce => 0.48 + (1.0 - raw_clarity) * 0.34,
-                _ => 0.54 + (1.0 - raw_clarity) * 0.32,
-            },
-            GlassZoneProfile::Modal => match prefs.glass_preset {
-                GlassPresetId::CrystalClear => 0.68 + (1.0 - raw_clarity) * 0.22,
-                GlassPresetId::ArcticIce => 0.72 + (1.0 - raw_clarity) * 0.18,
-                _ => 0.76 + (1.0 - raw_clarity) * 0.16,
-            },
+        // `clarity_pct` (`0%..=100%`) directly and linearly controls glass opacity across every zone,
+        // independent of `blur_pct` so `blur_pct == 0%` yields sharp crystal glass rather than opaque matte.
+        let (opaque_a, clear_a, min_a, max_a): (f32, f32, f32, f32) = match zone {
+            GlassZoneProfile::TopNav => (0.76, 0.04, 0.04, 0.78),
+            GlassZoneProfile::Composer => (0.82, 0.10, 0.08, 0.84),
+            GlassZoneProfile::Canvas => (0.84, 0.12, 0.10, 0.86),
+            GlassZoneProfile::SideIsland => (0.86, 0.14, 0.12, 0.88),
+            GlassZoneProfile::ChatHeader => (0.88, 0.18, 0.15, 0.90),
+            GlassZoneProfile::Modal => (0.92, 0.24, 0.20, 0.92),
         };
-        let (min_a, max_a): (f32, f32) = match zone {
-            GlassZoneProfile::TopNav => (0.06, 0.72),
-            GlassZoneProfile::ChatHeader => (0.58, 0.90),
-            GlassZoneProfile::Composer => (0.24, 0.80),
-            GlassZoneProfile::SideIsland => (0.42, 0.86),
-            GlassZoneProfile::Modal => (0.68, 0.92),
+        let preset_offset = match prefs.glass_preset {
+            GlassPresetId::CrystalClear => -0.04,
+            GlassPresetId::ArcticIce => 0.03,
+            _ => 0.0,
         };
+        let linear = opaque_a + (clear_a - opaque_a) * clarity_t + preset_offset;
         if prefs.amoled_black {
-            (base + 0.14).clamp(min_a + 0.10, (max_a + 0.06).min(0.95))
+            (linear + 0.08).clamp(min_a + 0.04, (max_a + 0.04).min(0.95))
         } else {
-            base.clamp(min_a, max_a)
+            linear.clamp(min_a, max_a)
         }
     };
 
@@ -763,8 +755,8 @@ fn glass_params_for_zone(
                 GlassPresetId::ArcticIce => 0.35,
                 _ => 0.38,
             },
-            GlassZoneProfile::Composer => match prefs.glass_preset {
-                GlassPresetId::CrystalClear => 0.52,
+            GlassZoneProfile::Composer | GlassZoneProfile::Canvas => match prefs.glass_preset {
+                GlassPresetId::CrystalClear => 0.50,
                 GlassPresetId::ArcticIce => 0.44,
                 _ => 0.40,
             },
@@ -784,99 +776,65 @@ fn glass_params_for_zone(
     let border_width = match zone {
         GlassZoneProfile::ChatHeader => 0.0,
         GlassZoneProfile::SideIsland => 1.10,
-        GlassZoneProfile::TopNav | GlassZoneProfile::Composer | GlassZoneProfile::Modal => 1.15,
+        GlassZoneProfile::TopNav
+        | GlassZoneProfile::Composer
+        | GlassZoneProfile::Modal
+        | GlassZoneProfile::Canvas => 1.15,
     };
 
-    let (refraction, dispersion, rim_strength) = if is_matte || zero_blur {
+    let (refraction, dispersion, rim_strength) = if is_matte {
         let matte_rim = if zone == GlassZoneProfile::Modal {
             0.38
         } else {
-            0.25
+            0.28
         };
         (0.0, 0.0, matte_rim)
     } else {
-        match zone {
-            GlassZoneProfile::TopNav => {
-                let r_base = match prefs.glass_preset {
-                    GlassPresetId::CrystalClear => 1.75,
-                    GlassPresetId::ArcticIce => 1.25,
-                    _ => 1.45,
-                };
-                let d_base = match prefs.glass_preset {
-                    GlassPresetId::CrystalClear => 1.35,
-                    GlassPresetId::ArcticIce => 0.85,
-                    _ => 1.05,
-                };
-                let rim_s = match prefs.glass_preset {
-                    GlassPresetId::CrystalClear => 1.30,
-                    GlassPresetId::ArcticIce => 1.10,
-                    _ => 1.05,
-                };
-                (r_base * (0.55 + raw_clarity * 0.55), d_base, rim_s)
-            }
-            GlassZoneProfile::ChatHeader => {
-                let rim_s = match prefs.glass_preset {
-                    GlassPresetId::CrystalClear => 0.95,
-                    GlassPresetId::ArcticIce => 0.85,
-                    _ => 0.78,
-                };
-                (
-                    (0.28 + raw_clarity * 0.10).clamp(0.28, 0.38),
-                    0.20 + raw_clarity * 0.10,
-                    rim_s,
-                )
-            }
-            GlassZoneProfile::Composer => {
-                let r_base = match prefs.glass_preset {
-                    GlassPresetId::CrystalClear => 1.10,
-                    GlassPresetId::ArcticIce => 0.82,
-                    _ => 0.95,
-                };
-                let d_base = match prefs.glass_preset {
-                    GlassPresetId::CrystalClear => 0.88,
-                    GlassPresetId::ArcticIce => 0.60,
-                    _ => 0.74,
-                };
-                let rim_s = match prefs.glass_preset {
-                    GlassPresetId::CrystalClear => 1.15,
-                    GlassPresetId::ArcticIce => 1.02,
-                    _ => 0.95,
-                };
-                (
-                    (r_base * (0.80 + raw_clarity * 0.25)).clamp(0.85, 1.15),
-                    d_base,
-                    rim_s,
-                )
-            }
-            GlassZoneProfile::SideIsland => {
-                let rim_s = match prefs.glass_preset {
-                    GlassPresetId::CrystalClear => 0.95,
-                    GlassPresetId::ArcticIce => 0.85,
-                    _ => 0.78,
-                };
-                (
-                    (0.34 + raw_clarity * 0.14).clamp(0.34, 0.48),
-                    0.20 + raw_clarity * 0.14,
-                    rim_s,
-                )
-            }
-            GlassZoneProfile::Modal => {
-                let rim_s = match prefs.glass_preset {
-                    GlassPresetId::CrystalClear => 1.15,
-                    GlassPresetId::ArcticIce => 1.02,
-                    _ => 0.95,
-                };
-                (
-                    (0.28 + raw_clarity * 0.12).clamp(0.28, 0.40),
-                    0.18 + raw_clarity * 0.10,
-                    rim_s,
-                )
+        let rim_s = match zone {
+            GlassZoneProfile::TopNav => match prefs.glass_preset {
+                GlassPresetId::CrystalClear => 1.30,
+                GlassPresetId::ArcticIce => 1.10,
+                _ => 1.05,
+            },
+            GlassZoneProfile::ChatHeader | GlassZoneProfile::SideIsland => match prefs.glass_preset
+            {
+                GlassPresetId::CrystalClear => 0.95,
+                GlassPresetId::ArcticIce => 0.85,
+                _ => 0.78,
+            },
+            GlassZoneProfile::Canvas => match prefs.glass_preset {
+                GlassPresetId::CrystalClear => 1.10,
+                GlassPresetId::ArcticIce => 0.98,
+                _ => 0.92,
+            },
+            GlassZoneProfile::Composer | GlassZoneProfile::Modal => match prefs.glass_preset {
+                GlassPresetId::CrystalClear => 1.15,
+                GlassPresetId::ArcticIce => 1.02,
+                _ => 0.95,
+            },
+        };
+        if blur_t <= 0.001 {
+            (0.0, 0.0, rim_s)
+        } else {
+            let refr_scale = 0.20 + 0.80 * blur_t;
+            match zone {
+                GlassZoneProfile::TopNav => (2.6 * refr_scale, 0.95 * blur_t, rim_s),
+                GlassZoneProfile::Composer => (2.1 * refr_scale, 0.72 * blur_t, rim_s),
+                GlassZoneProfile::Canvas => (1.65 * refr_scale, 0.55 * blur_t, rim_s),
+                GlassZoneProfile::SideIsland => (1.45 * refr_scale, 0.45 * blur_t, rim_s),
+                GlassZoneProfile::ChatHeader => (1.15 * refr_scale, 0.35 * blur_t, rim_s),
+                GlassZoneProfile::Modal => (1.05 * refr_scale, 0.30 * blur_t, rim_s),
             }
         }
     };
 
     let ambient_hex = prefs.resolved_ambient_glow_rgb(rim_hex);
     let cursor_hex = prefs.resolved_cursor_glow_rgb(lerp_u32(0xffffff, rim_hex, 0.22));
+    let cursor_glow_intensity = if zone == GlassZoneProfile::Canvas {
+        0.0
+    } else {
+        prefs.cursor_glow_intensity()
+    };
 
     gpui::LiquidGlassParams {
         tint: rgba_u32_alpha(tint_hex, tint_alpha).into(),
@@ -888,7 +846,7 @@ fn glass_params_for_zone(
         dispersion,
         rim_strength,
         cursor_glow_color: rgb_u32_to_f32(cursor_hex),
-        cursor_glow_intensity: prefs.cursor_glow_intensity(),
+        cursor_glow_intensity,
         ambient_glow_color: rgb_u32_to_f32(ambient_hex),
         ambient_glow_intensity: prefs.ambient_glow_intensity(),
         lights: [gpui::LiquidGlassLight::default(); gpui::MAX_LIQUID_GLASS_LIGHTS],
@@ -934,28 +892,142 @@ mod tests {
         AstraTheme::apply_appearance(&high_clarity);
         assert!((f32::from(AstraTheme::scaled_px(16.0)) - 20.0).abs() < 0.01);
 
-        // Verify Liquid Glass parameter mapping across all 5 zones, CrystalClear hierarchy, VelvetMatte, and zero-blur.
+        // Verify Liquid Glass parameter mapping across all 5 zones, clarity 0/50/100, blur 0/50/100, and VelvetMatte.
         AstraTheme::apply_appearance(&crystal);
         let p_nav = AstraTheme::top_nav_glass_params();
         let p_hdr = AstraTheme::chat_header_glass_params();
         let p_cmp = AstraTheme::composer_glass_params();
         let p_side = AstraTheme::side_island_glass_params();
         let p_mod = AstraTheme::modal_glass_params();
+        let p_canvas = AstraTheme::chat_canvas_glass_params();
 
         assert!(p_nav.blur_strength > 0.3);
         assert!(p_nav.refraction > p_cmp.refraction);
         assert!(p_cmp.refraction > p_side.refraction);
-        assert!(p_side.refraction > p_mod.refraction);
+        assert!(p_side.refraction > p_hdr.refraction);
+        assert!(p_hdr.refraction > p_mod.refraction);
+        assert!(p_canvas.blur_strength > 0.2);
+        assert!(p_canvas.refraction > 0.5);
+        assert_eq!(p_canvas.cursor_glow_intensity, 0.0);
+        assert!(p_canvas.ambient_glow_intensity > 0.0);
+        assert!(p_canvas.rim_strength >= 0.90);
         assert!(p_nav.tint.a < p_cmp.tint.a);
         assert!(p_cmp.tint.a < p_side.tint.a);
         assert!(p_side.tint.a < p_hdr.tint.a);
         assert!(p_hdr.tint.a < p_mod.tint.a);
         assert_eq!(p_hdr.border_width, 0.0);
-        assert!(p_hdr.blur_strength >= 0.72);
-        assert!(p_mod.blur_strength >= 0.70);
         assert!(p_mod.rim_strength >= 0.90);
         assert!((p_mod.cursor_glow_intensity - 1.0).abs() < 0.001);
         assert!((p_mod.ambient_glow_intensity - 1.0).abs() < 0.001);
+
+        let max_cursor_canvas = AppearancePrefs {
+            cursor_glow_pct: 200,
+            clarity_pct: 60,
+            blur_pct: 70,
+            ..Default::default()
+        };
+        AstraTheme::apply_appearance(&max_cursor_canvas);
+        assert_eq!(
+            AstraTheme::chat_canvas_glass_params().cursor_glow_intensity,
+            0.0
+        );
+        assert!((AstraTheme::top_nav_glass_params().cursor_glow_intensity - 2.0).abs() < 0.001);
+        assert!((AstraTheme::composer_glass_params().cursor_glow_intensity - 2.0).abs() < 0.001);
+        assert!((AstraTheme::side_island_glass_params().cursor_glow_intensity - 2.0).abs() < 0.001);
+        assert!((AstraTheme::modal_glass_params().cursor_glow_intensity - 2.0).abs() < 0.001);
+
+        // Clarity 0% -> 50% -> 100% must drive wide, clean opacity deltas across every zone (including Modal).
+        let c0 = AppearancePrefs {
+            clarity_pct: 0,
+            blur_pct: 50,
+            ..Default::default()
+        };
+        let c50 = AppearancePrefs {
+            clarity_pct: 50,
+            blur_pct: 50,
+            ..Default::default()
+        };
+        let c100 = AppearancePrefs {
+            clarity_pct: 100,
+            blur_pct: 50,
+            ..Default::default()
+        };
+        AstraTheme::apply_appearance(&c0);
+        let mod_c0 = AstraTheme::modal_glass_params();
+        let nav_c0 = AstraTheme::top_nav_glass_params();
+        AstraTheme::apply_appearance(&c50);
+        let mod_c50 = AstraTheme::modal_glass_params();
+        let nav_c50 = AstraTheme::top_nav_glass_params();
+        AstraTheme::apply_appearance(&c100);
+        let mod_c100 = AstraTheme::modal_glass_params();
+        let nav_c100 = AstraTheme::top_nav_glass_params();
+        assert!(
+            nav_c0.tint.a > 0.70 && nav_c50.tint.a > nav_c100.tint.a && nav_c100.tint.a <= 0.06
+        );
+        assert!(mod_c0.tint.a >= 0.88 && mod_c50.tint.a < mod_c0.tint.a && mod_c100.tint.a <= 0.26);
+
+        // Blur 0% -> 50% -> 100% must drive proportional blur/refraction WITHOUT turning 0% opaque matte.
+        let b0 = AppearancePrefs {
+            clarity_pct: 90,
+            blur_pct: 0,
+            ..Default::default()
+        };
+        let b50 = AppearancePrefs {
+            clarity_pct: 90,
+            blur_pct: 50,
+            ..Default::default()
+        };
+        let b100 = AppearancePrefs {
+            clarity_pct: 90,
+            blur_pct: 100,
+            ..Default::default()
+        };
+        AstraTheme::apply_appearance(&b0);
+        let mod_b0 = AstraTheme::modal_glass_params();
+        let nav_b0 = AstraTheme::top_nav_glass_params();
+        AstraTheme::apply_appearance(&b50);
+        let mod_b50 = AstraTheme::modal_glass_params();
+        let nav_b50 = AstraTheme::top_nav_glass_params();
+        AstraTheme::apply_appearance(&b100);
+        let mod_b100 = AstraTheme::modal_glass_params();
+        let nav_b100 = AstraTheme::top_nav_glass_params();
+
+        assert_eq!(nav_b0.blur_strength, 0.0);
+        assert_eq!(nav_b0.refraction, 0.0);
+        assert_eq!(mod_b0.blur_strength, 0.0);
+        assert!(nav_b0.tint.a < 0.20 && mod_b0.tint.a < 0.35);
+        assert!(mod_b50.blur_strength > 0.45 && mod_b50.blur_strength < 0.55);
+        assert!(mod_b100.blur_strength >= 0.99);
+        assert!(nav_b100.refraction > nav_b50.refraction && nav_b50.refraction > 0.0);
+
+        let custom_glow = AppearancePrefs {
+            cursor_glow_pct: 170,
+            ambient_glow_pct: 40,
+            cursor_glow_color: crate::ui::prefs::GlowColorPreset::Cyan,
+            ambient_glow_color: crate::ui::prefs::GlowColorPreset::Custom,
+            ambient_glow_custom_hex: Some("#FF8800".into()),
+            ..Default::default()
+        };
+        AstraTheme::apply_appearance(&custom_glow);
+        let p_custom = AstraTheme::modal_glass_params();
+        assert!((p_custom.cursor_glow_intensity - 1.7).abs() < 0.001);
+        assert!((p_custom.ambient_glow_intensity - 0.4).abs() < 0.001);
+        assert!((p_custom.cursor_glow_color[0] - (0x22 as f32 / 255.0)).abs() < 0.01);
+        assert!((p_custom.cursor_glow_color[2] - (0xee as f32 / 255.0)).abs() < 0.01);
+        assert!((p_custom.ambient_glow_color[0] - 1.0).abs() < 0.01);
+        assert!((p_custom.ambient_glow_color[1] - (0x88 as f32 / 255.0)).abs() < 0.01);
+        assert!(p_custom.ambient_glow_color[2] < 0.01);
+
+        let zero_glow = AppearancePrefs {
+            cursor_glow_pct: 0,
+            ambient_glow_pct: 0,
+            ..Default::default()
+        };
+        AstraTheme::apply_appearance(&zero_glow);
+        let p_zero_glow = AstraTheme::top_nav_glass_params();
+        assert_eq!(p_zero_glow.cursor_glow_intensity, 0.0);
+        assert_eq!(p_zero_glow.ambient_glow_intensity, 0.0);
+        assert_eq!(AstraTheme::glass_contour().a, 0.0);
 
         AstraTheme::apply_appearance(&velvet);
         for p_velvet in [
@@ -972,6 +1044,7 @@ mod tests {
         }
 
         let zero_blur = AppearancePrefs {
+            clarity_pct: 90,
             blur_pct: 0,
             ..Default::default()
         };
@@ -986,6 +1059,7 @@ mod tests {
             assert_eq!(p_zb.blur_strength, 0.0);
             assert_eq!(p_zb.refraction, 0.0);
             assert_eq!(p_zb.dispersion, 0.0);
+            assert!(p_zb.tint.a < 0.35);
         }
 
         AstraTheme::apply_appearance(&AppearancePrefs::default());
@@ -1047,6 +1121,7 @@ mod tests {
             .map(|b| match b {
                 D3D11PrimitiveBatch::Shadows(r) => format!("shadows ({})", r.len()),
                 D3D11PrimitiveBatch::Quads(r) => format!("quads ({})", r.len()),
+                D3D11PrimitiveBatch::Wallpapers(r) => format!("wallpapers ({})", r.len()),
                 D3D11PrimitiveBatch::LiquidGlass(r) => format!("liquid glass ({})", r.len()),
                 D3D11PrimitiveBatch::Paths(r) => format!("paths ({})", r.len()),
                 D3D11PrimitiveBatch::Underlines(r) => format!("underlines ({})", r.len()),
@@ -1072,6 +1147,65 @@ mod tests {
                 "liquid glass (1)",
                 "quads (1)",
             ]
+        );
+
+        // Verify procedural D3D11 WallpaperQuad renders strictly before overlapping LiquidGlass islands.
+        let mut wp_scene = Scene::default();
+        let stage_b = make_bounds(0.0, 0.0, 1200.0, 800.0);
+        let center_b = make_bounds(280.0, 10.0, 700.0, 780.0);
+        wp_scene.insert_primitive(make_quad(0.0, 0.0, 1200.0, 800.0));
+        wp_scene.insert_primitive(gpui::WallpaperQuad {
+            order: 0,
+            preset_id: 1,
+            bounds: stage_b,
+            content_mask: ContentMask { bounds: stage_b },
+            ..Default::default()
+        });
+        wp_scene.insert_primitive(make_quad(280.0, 10.0, 700.0, 780.0));
+        wp_scene.insert_primitive(gpui::WallpaperQuad {
+            order: 0,
+            preset_id: 1,
+            bounds: center_b,
+            content_mask: ContentMask { bounds: center_b },
+            ..Default::default()
+        });
+        wp_scene.insert_primitive(make_glass(290.0, 18.0, 680.0, 44.0));
+        wp_scene.finish();
+        let wp_batches: Vec<String> = wp_scene.d3d11_batches().map(|b| b.label()).collect();
+        assert_eq!(
+            wp_batches,
+            [
+                "quads (1)",
+                "wallpapers (1)",
+                "quads (1)",
+                "wallpapers (1)",
+                "liquid glass (1)",
+            ]
+        );
+
+        // Verify outer Glass canvas coalesces with Sidebar/MembersList and segments inner floating glass islands.
+        let mut glass_canvas_scene = Scene::default();
+        let stage_b = make_bounds(0.0, 0.0, 1200.0, 800.0);
+        glass_canvas_scene.insert_primitive(gpui::WallpaperQuad {
+            order: 0,
+            preset_id: 1,
+            bounds: stage_b,
+            content_mask: ContentMask { bounds: stage_b },
+            ..Default::default()
+        });
+        glass_canvas_scene.insert_primitive(make_glass(10.0, 10.0, 260.0, 780.0));
+        glass_canvas_scene.insert_primitive(make_glass(280.0, 10.0, 690.0, 780.0));
+        glass_canvas_scene.insert_primitive(make_glass(980.0, 10.0, 210.0, 780.0));
+        glass_canvas_scene.insert_primitive(make_glass(292.0, 18.0, 666.0, 44.0));
+        glass_canvas_scene.insert_primitive(make_glass(292.0, 720.0, 666.0, 56.0));
+        glass_canvas_scene.finish();
+        let gc_batches: Vec<String> = glass_canvas_scene
+            .d3d11_batches()
+            .map(|b| b.label())
+            .collect();
+        assert_eq!(
+            gc_batches,
+            ["wallpapers (1)", "liquid glass (3)", "liquid glass (2)"]
         );
     }
 }

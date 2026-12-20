@@ -57,6 +57,7 @@ pub struct Scene {
     layers: VecDeque<Layer>,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
+    pub wallpaper_quads: Vec<WallpaperQuad>,
     pub glass_quads: Vec<LiquidGlassQuad>,
     pub paths: Vec<PaintedPath>,
     pub underlines: Vec<Underline>,
@@ -78,6 +79,7 @@ impl Scene {
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
+        self.wallpaper_quads.clear();
         self.glass_quads.clear();
         self.underlines.clear();
         self.monochrome_sprites.clear();
@@ -258,6 +260,9 @@ impl Scene {
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
             Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
+            Primitive::Wallpaper(wp) => self
+                .wallpaper_quads
+                .push(WallpaperQuad { order, ..wp }),
             Primitive::LiquidGlass(glass) => {
                 self.glass_quads.push(LiquidGlassQuad { order, ..glass })
             }
@@ -313,6 +318,7 @@ impl Scene {
         let keys = &mut Vec::new();
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
+        sort_in_place(&mut self.wallpaper_quads, keys, |wp| (wp.order, 0));
         sort_in_place(&mut self.glass_quads, keys, |glass| (glass.order, 0));
         self.paths.sort_by_key(|path| path.order);
         sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
@@ -387,6 +393,8 @@ impl Scene {
             shadows_iter: self.shadows.iter().peekable(),
             quads_start: 0,
             quads_iter: self.quads.iter().peekable(),
+            wallpaper_quads_start: 0,
+            wallpaper_quads_iter: self.wallpaper_quads.iter().peekable(),
             glass_quads_start: 0,
             glass_quads_iter: self.glass_quads.iter().peekable(),
             paths_start: 0,
@@ -470,6 +478,7 @@ pub(crate) enum PrimitiveKind {
     Shadow,
     #[default]
     Quad,
+    Wallpaper,
     Path,
     Underline,
     MonochromeSprite,
@@ -489,6 +498,7 @@ impl PrimitiveKind {
     /// one returned here. Otherwise, it needs a new draw order.
     fn max_shared_kind(self) -> Self {
         match self {
+            Self::Wallpaper => Self::Quad,
             Self::MonochromeSprite => Self::Underline,
             Self::SubpixelSprite => Self::MonochromeSprite,
             Self::PolychromeSprite => Self::SubpixelSprite,
@@ -512,6 +522,7 @@ pub(crate) enum PaintOperation {
 pub enum Primitive {
     Shadow(Shadow),
     Quad(Quad),
+    Wallpaper(WallpaperQuad),
     LiquidGlass(LiquidGlassQuad),
     Path(PaintedPath),
     Underline(Underline),
@@ -528,6 +539,7 @@ impl Primitive {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
             Primitive::Quad(_) => PrimitiveKind::Quad,
+            Primitive::Wallpaper(_) => PrimitiveKind::Wallpaper,
             Primitive::LiquidGlass(_) => PrimitiveKind::LiquidGlass,
             Primitive::Path(_) => PrimitiveKind::Path,
             Primitive::Underline(_) => PrimitiveKind::Underline,
@@ -543,6 +555,7 @@ impl Primitive {
         match self {
             Primitive::Shadow(shadow) => &shadow.bounds,
             Primitive::Quad(quad) => &quad.bounds,
+            Primitive::Wallpaper(wp) => &wp.bounds,
             Primitive::LiquidGlass(glass) => &glass.bounds,
             Primitive::Path(path) => &path.bounds,
             Primitive::Underline(underline) => &underline.bounds,
@@ -572,6 +585,7 @@ impl Primitive {
         match self {
             Primitive::Shadow(shadow) => &shadow.content_mask,
             Primitive::Quad(quad) => &quad.content_mask,
+            Primitive::Wallpaper(wp) => &wp.content_mask,
             Primitive::LiquidGlass(glass) => &glass.content_mask,
             Primitive::Path(path) => &path.paint.content_mask,
             Primitive::Underline(underline) => &underline.content_mask,
@@ -596,6 +610,8 @@ struct BatchIterator<'a> {
     shadows_iter: Peekable<slice::Iter<'a, Shadow>>,
     quads_start: usize,
     quads_iter: Peekable<slice::Iter<'a, Quad>>,
+    wallpaper_quads_start: usize,
+    wallpaper_quads_iter: Peekable<slice::Iter<'a, WallpaperQuad>>,
     glass_quads_start: usize,
     glass_quads_iter: Peekable<slice::Iter<'a, LiquidGlassQuad>>,
     paths_start: usize,
@@ -624,6 +640,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                 PrimitiveKind::Shadow,
             ),
             (self.quads_iter.peek().map(|q| q.order), PrimitiveKind::Quad),
+            (
+                self.wallpaper_quads_iter.peek().map(|w| w.order),
+                PrimitiveKind::Wallpaper,
+            ),
             (
                 self.glass_quads_iter.peek().map(|g| g.order),
                 PrimitiveKind::LiquidGlass,
@@ -698,13 +718,30 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.quads_start = quads_end;
                 Some(D3D11PrimitiveBatch::Quads(quads_start..quads_end))
             }
+            PrimitiveKind::Wallpaper => {
+                let start = self.wallpaper_quads_start;
+                let mut end = start + 1;
+                self.wallpaper_quads_iter.next();
+                while self
+                    .wallpaper_quads_iter
+                    .next_if(|wp| (wp.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    end += 1;
+                }
+                self.wallpaper_quads_start = end;
+                Some(D3D11PrimitiveBatch::Wallpapers(start..end))
+            }
             PrimitiveKind::LiquidGlass => {
+                let first_order = self.glass_quads_iter.peek().unwrap().order;
                 let start = self.glass_quads_start;
                 let mut end = start + 1;
                 self.glass_quads_iter.next();
                 while self
                     .glass_quads_iter
-                    .next_if(|glass| (glass.order, batch_kind) < max_order_and_kind)
+                    .next_if(|glass| {
+                        glass.order == first_order && (glass.order, batch_kind) < max_order_and_kind
+                    })
                     .is_some()
                 {
                     end += 1;
@@ -843,6 +880,7 @@ impl<'a> Iterator for BatchIterator<'a> {
 pub enum D3D11PrimitiveBatch {
     Shadows(Range<usize>),
     Quads(Range<usize>),
+    Wallpapers(Range<usize>),
     LiquidGlass(Range<usize>),
     Paths(Range<usize>),
     Underlines(Range<usize>),
@@ -863,11 +901,12 @@ pub enum D3D11PrimitiveBatch {
 }
 
 impl D3D11PrimitiveBatch {
-    /// Converts this D3D11 batch into the cross-platform [`PrimitiveBatch`], omitting glass passes.
+    /// Converts this D3D11 batch into the cross-platform [`PrimitiveBatch`], omitting glass & shader wallpaper passes.
     pub fn into_primitive_batch(self) -> Option<PrimitiveBatch> {
         match self {
             Self::Shadows(r) => Some(PrimitiveBatch::Shadows(r)),
             Self::Quads(r) => Some(PrimitiveBatch::Quads(r)),
+            Self::Wallpapers(_) => None,
             Self::LiquidGlass(_) => None,
             Self::Paths(r) => Some(PrimitiveBatch::Paths(r)),
             Self::Underlines(r) => Some(PrimitiveBatch::Underlines(r)),
@@ -888,6 +927,7 @@ impl D3D11PrimitiveBatch {
     /// Returns a human-readable GPU annotation label for this batch.
     pub fn label(&self) -> String {
         match self {
+            Self::Wallpapers(range) => format!("wallpapers ({})", range.len()),
             Self::LiquidGlass(range) => format!("liquid glass ({})", range.len()),
             other => match other {
                 Self::Shadows(r) => PrimitiveBatch::Shadows(r.clone()).label(),
@@ -913,7 +953,7 @@ impl D3D11PrimitiveBatch {
                 .label(),
                 Self::Surfaces(r) => PrimitiveBatch::Surfaces(r.clone()).label(),
                 Self::NativeViews(r) => PrimitiveBatch::NativeViews(r.clone()).label(),
-                Self::LiquidGlass(_) => unreachable!(),
+                Self::Wallpapers(_) | Self::LiquidGlass(_) => unreachable!(),
             },
         }
     }
@@ -1116,6 +1156,70 @@ const _: () = assert!(std::mem::size_of::<LiquidGlassQuad>() % 16 == 0);
 impl From<LiquidGlassQuad> for Primitive {
     fn from(glass: LiquidGlassQuad) -> Self {
         Primitive::LiquidGlass(glass)
+    }
+}
+
+/// Parameters for [`Window::paint_wallpaper`] driving the D3D11 procedural wallpaper pixel shader.
+#[derive(Clone, Copy, Debug)]
+pub struct WallpaperParams {
+    /// Shader preset (`0=Obsidian`, `1=Smoke`, `2=AuroraNoir`, `3=LiquidObsidian`, `4=DeepSpace`, `5=TacticalGrid`).
+    pub preset_id: u32,
+    /// Accent/smoke tint RGB in `[0.0, 1.0]`.
+    pub accent_rgb: [f32; 3],
+    /// Luminance multiplier (`0.0..=2.0`, default `1.0`).
+    pub brightness: f32,
+    /// Monotonic speed-integrated shader time in seconds.
+    pub time_secs: f32,
+    /// Normalized animation speed (`0.0..=2.0`).
+    pub speed: f32,
+    /// Enables deeper pure-black obsidian base (`#010102`..`#030306`).
+    pub amoled_black: bool,
+    /// `true` for the full-window backdrop stage, `false` for the inner `r = 22px` island.
+    pub open_stage: bool,
+    /// Whether animation is currently active.
+    pub animated: bool,
+    /// Subtle contrast scaling factor (`~0.86..=1.0`).
+    pub blur_soften: f32,
+}
+
+impl Default for WallpaperParams {
+    fn default() -> Self {
+        Self {
+            preset_id: 0,
+            accent_rgb: [0.486, 0.227, 0.929],
+            brightness: 1.0,
+            time_secs: 0.0,
+            speed: 1.0,
+            amoled_black: false,
+            open_stage: false,
+            animated: true,
+            blur_soften: 1.0,
+        }
+    }
+}
+
+/// GPU instance record for the Windows Direct3D 11 procedural wallpaper shader pass.
+#[derive(Default, Debug, Copy, Clone)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct WallpaperQuad {
+    pub order: DrawOrder,
+    pub preset_id: u32,
+    pub flags: u32,
+    pub scale_factor: f32,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+    pub accent_brightness: [f32; 4],
+    pub time_speed_pad: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<WallpaperQuad>() == 96);
+const _: () = assert!(std::mem::size_of::<WallpaperQuad>() % 16 == 0);
+
+impl From<WallpaperQuad> for Primitive {
+    fn from(wp: WallpaperQuad) -> Self {
+        Primitive::Wallpaper(wp)
     }
 }
 
