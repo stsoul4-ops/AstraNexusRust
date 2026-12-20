@@ -18,6 +18,8 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $PrevEncodedRustflags = $env:CARGO_ENCODED_RUSTFLAGS
+$PrevCflags = $env:CFLAGS
+$PrevCxxflags = $env:CXXFLAGS
 Push-Location $RepoRoot
 
 try {
@@ -57,6 +59,23 @@ try {
     if ($RustupHome) { $RustFlags.Add("--remap-path-prefix=$RustupHome=/rustup") }
     $RustFlags.Add("--remap-path-prefix=$RepoRoot=/astra")
     $env:CARGO_ENCODED_RUSTFLAGS = ($RustFlags -join [string][char]0x1f)
+
+    $TrimDirs = @($CargoHome, $env:USERPROFILE, $RepoRoot) |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { $_.TrimEnd('\', '/') + '\' } |
+        Select-Object -Unique
+    $MsvcTrimFlags = @(
+        foreach ($dir in $TrimDirs) {
+            if ($dir -notmatch '\s') {
+                "/d1trimfile:$dir"
+            }
+        }
+    )
+    if ($MsvcTrimFlags.Count -gt 0) {
+        $MsvcTrimJoined = $MsvcTrimFlags -join " "
+        $env:CFLAGS = if ([string]::IsNullOrWhiteSpace($PrevCflags)) { $MsvcTrimJoined } else { "$PrevCflags $MsvcTrimJoined" }
+        $env:CXXFLAGS = if ([string]::IsNullOrWhiteSpace($PrevCxxflags)) { $MsvcTrimJoined } else { "$PrevCxxflags $MsvcTrimJoined" }
+    }
 
     cargo build --release -p astra-desktop --target $Target
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
@@ -132,6 +151,16 @@ releaseDate: '$ReleaseDate'
         Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
     } else {
         $env:CARGO_ENCODED_RUSTFLAGS = $PrevEncodedRustflags
+    }
+    if ($null -eq $PrevCflags) {
+        Remove-Item Env:\CFLAGS -ErrorAction SilentlyContinue
+    } else {
+        $env:CFLAGS = $PrevCflags
+    }
+    if ($null -eq $PrevCxxflags) {
+        Remove-Item Env:\CXXFLAGS -ErrorAction SilentlyContinue
+    } else {
+        $env:CXXFLAGS = $PrevCxxflags
     }
     Pop-Location
 }
