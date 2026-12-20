@@ -31,6 +31,14 @@ pub enum VoiceConnectionState {
     Connecting {
         room_id: String,
     },
+    Reconnecting {
+        room_id: String,
+        muted: bool,
+        deafened: bool,
+        camera_on: bool,
+        screen_share_on: bool,
+        noise_suppression: bool,
+    },
     Connected {
         room_id: String,
         muted: bool,
@@ -58,6 +66,10 @@ pub struct VoiceParticipantView {
 #[derive(Clone)]
 pub enum VoiceEngineEvent {
     StateChanged(VoiceConnectionState),
+    UnexpectedDisconnect {
+        room_id: String,
+        reason: String,
+    },
     ParticipantsChanged(Vec<VoiceParticipantView>),
     ActiveSpeakersChanged(Vec<String>),
     LocalSpeakingChanged(bool),
@@ -92,6 +104,7 @@ pub struct VoiceJoinConfig {
     pub ice_servers_json: Vec<serde_json::Value>,
     pub force_relay_ice: bool,
     pub opus_bitrate_bps: u32,
+    pub start_muted: bool,
 }
 
 impl VoiceJoinConfig {
@@ -116,6 +129,7 @@ impl VoiceJoinConfig {
             ice_servers_json: resp.ice_servers.clone(),
             force_relay_ice: false,
             opus_bitrate_bps: 96_000,
+            start_muted: false,
         })
     }
 }
@@ -152,6 +166,9 @@ pub trait VoiceEngine: Send + Sync {
     fn dsp_config(&self) -> VoiceDspConfig;
     fn set_dsp_config(&self, config: VoiceDspConfig);
 
+    async fn prepare_room_switch(&self, _next_room_id: &str) -> Result<(), String> {
+        self.leave_room().await
+    }
     async fn join_room(&self, config: VoiceJoinConfig) -> Result<(), String>;
     async fn leave_room(&self) -> Result<(), String>;
     async fn set_microphone_muted(&self, muted: bool) -> Result<(), String>;
@@ -266,10 +283,21 @@ impl VoiceEngine for StubVoiceEngine {
         }
     }
 
+    async fn prepare_room_switch(&self, next_room_id: &str) -> Result<(), String> {
+        self.mixer.set_deafened(false);
+        let next = VoiceConnectionState::Connecting {
+            room_id: next_room_id.to_string(),
+        };
+        *self.state.write() = next.clone();
+        let _ = self.events_tx.send(VoiceEngineEvent::StateChanged(next));
+        Ok(())
+    }
+
     async fn join_room(&self, config: VoiceJoinConfig) -> Result<(), String> {
+        self.mixer.set_deafened(false);
         let next = VoiceConnectionState::Connected {
             room_id: config.room_id,
-            muted: false,
+            muted: config.start_muted,
             deafened: false,
             camera_on: false,
             screen_share_on: false,
@@ -282,6 +310,7 @@ impl VoiceEngine for StubVoiceEngine {
     }
 
     async fn leave_room(&self) -> Result<(), String> {
+        self.mixer.set_deafened(false);
         *self.state.write() = VoiceConnectionState::Disconnected;
         let _ = self.events_tx.send(VoiceEngineEvent::StateChanged(
             VoiceConnectionState::Disconnected,
@@ -292,16 +321,27 @@ impl VoiceEngine for StubVoiceEngine {
     async fn set_microphone_muted(&self, muted: bool) -> Result<(), String> {
         if let VoiceConnectionState::Connected {
             muted: ref mut m, ..
+        }
+        | VoiceConnectionState::Reconnecting {
+            muted: ref mut m, ..
         } = *self.state.write()
         {
             *m = muted;
         }
+        let _ = self
+            .events_tx
+            .send(VoiceEngineEvent::StateChanged(self.state()));
         Ok(())
     }
 
     async fn set_deafened(&self, deafened: bool) -> Result<(), String> {
         self.mixer.set_deafened(deafened);
         if let VoiceConnectionState::Connected {
+            deafened: ref mut d,
+            muted: ref mut m,
+            ..
+        }
+        | VoiceConnectionState::Reconnecting {
             deafened: ref mut d,
             muted: ref mut m,
             ..
@@ -312,12 +352,18 @@ impl VoiceEngine for StubVoiceEngine {
                 *m = true;
             }
         }
+        let _ = self
+            .events_tx
+            .send(VoiceEngineEvent::StateChanged(self.state()));
         Ok(())
     }
 
     async fn set_camera_enabled(&self, enabled: bool) -> Result<(), String> {
+        if enabled {
+            return Err("Передача видео с веб-камеры скоро появится".into());
+        }
         if let VoiceConnectionState::Connected { camera_on, .. } = &mut *self.state.write() {
-            *camera_on = enabled;
+            *camera_on = false;
         }
         Ok(())
     }
@@ -397,6 +443,23 @@ mod tests {
                 deafened: true,
                 screen_share_on: true,
                 noise_suppression: false,
+                ..
+            }
+        ));
+        engine.leave_room().await.unwrap();
+        assert_eq!(engine.state(), VoiceConnectionState::Disconnected);
+
+        // Starting with start_muted (e.g. Push-to-Talk) must enter Connected { muted: true }
+        // and clean reset after leave/rejoin without leaking prior deafened state.
+        let mut ptt_cfg = VoiceJoinConfig::from_token_response("voice-ptt".into(), &token_resp)
+            .expect("ptt voice config");
+        ptt_cfg.start_muted = true;
+        engine.join_room(ptt_cfg).await.unwrap();
+        assert!(matches!(
+            engine.state(),
+            VoiceConnectionState::Connected {
+                muted: true,
+                deafened: false,
                 ..
             }
         ));

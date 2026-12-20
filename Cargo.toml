@@ -37,7 +37,7 @@ hex = "0.4"
 uuid = { version = "1", features = ["v4"] }
 
 # Networking & TLS (anti-TSPU, direct-IP TLS pinning, DoH, WebSocket)
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "gzip", "deflate", "brotli", "stream", "multipart", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "gzip", "deflate", "brotli", "stream", "multipart", "http2", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"
 rustls-webpki = "0.103"

@@ -62,6 +62,71 @@ struct OutboundFrame {
     packet: EngineIoPacket,
 }
 
+enum PacketDispatchOutcome {
+    Continue,
+    Close,
+    FatalAuth(CoreError),
+}
+
+fn classify_connect_error(val: &Value) -> Option<CoreError> {
+    let status_code = val.get("status").and_then(|v| v.as_u64());
+    let detail = val
+        .get("message")
+        .or_else(|| val.get("error"))
+        .or_else(|| val.get("reason"))
+        .or_else(|| val.get("code"))
+        .and_then(|v| v.as_str())
+        .or_else(|| val.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("ban") || lower.contains("заблокир") {
+        let msg = if detail.is_empty() {
+            "Аккаунт заблокирован".to_string()
+        } else {
+            detail
+        };
+        return Some(CoreError::Banned(msg));
+    }
+    if matches!(status_code, Some(401 | 403))
+        || [
+            "unauthorized",
+            "invalid token",
+            "invalid_token",
+            "token expired",
+            "expired",
+            "revoked",
+            "jwt",
+            "forbidden",
+            "not authenticated",
+            "auth",
+            "401",
+            "403",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        return Some(CoreError::Unauthorized);
+    }
+    None
+}
+
+fn polling_http_status_error(status: u16, body: String) -> CoreError {
+    if status == 401 {
+        return CoreError::Unauthorized;
+    }
+    if status == 403 {
+        let lower = body.to_ascii_lowercase();
+        if lower.contains("ban") || lower.contains("заблокир") {
+            return CoreError::Banned(body);
+        }
+        return CoreError::Unauthorized;
+    }
+    CoreError::HttpStatus { status, body }
+}
+
 /// Engine.IO v4 / Socket.IO v4 realtime client with mandatory Anti-TSPU `polling-only` mode
 /// and dual-path HTTP fallback (`/api/socket-action`, `/api/background/sync`, `/api/dm/call`).
 #[derive(Clone)]
@@ -278,33 +343,36 @@ impl RealtimeClient {
         &self,
         pkt: EngineIoPacket,
         tx: &mpsc::UnboundedSender<OutboundFrame>,
-    ) -> bool {
+    ) -> PacketDispatchOutcome {
         match pkt {
             EngineIoPacket::Ping(data) => {
                 tracing::debug!(data = %data, "Engine.IO Ping received -> queuing Pong");
                 let _ = tx.send(OutboundFrame {
                     packet: EngineIoPacket::Pong(data),
                 });
-                true
+                PacketDispatchOutcome::Continue
             }
-            EngineIoPacket::Close => false,
+            EngineIoPacket::Close => PacketDispatchOutcome::Close,
             EngineIoPacket::Message(SocketIoPacket::Event { name, args, .. }) => {
                 let ev = ServerEvent::from_wire(&name, args);
                 let _ = self.events_tx.send(RealtimeNotification::Event(ev));
-                true
+                PacketDispatchOutcome::Continue
             }
             EngineIoPacket::Message(SocketIoPacket::Ack { ack_id, args }) => {
                 if let Some(waiter) = self.pending_acks.lock().remove(&ack_id) {
                     let _ = waiter.send(args);
                 }
-                true
+                PacketDispatchOutcome::Continue
             }
-            EngineIoPacket::Message(SocketIoPacket::Disconnect) => false,
+            EngineIoPacket::Message(SocketIoPacket::Disconnect) => PacketDispatchOutcome::Close,
             EngineIoPacket::Message(SocketIoPacket::ConnectError(val)) => {
                 tracing::warn!(?val, "Socket.IO connect error");
-                false
+                match classify_connect_error(&val) {
+                    Some(auth_err) => PacketDispatchOutcome::FatalAuth(auth_err),
+                    None => PacketDispatchOutcome::Close,
+                }
             }
-            _ => true,
+            _ => PacketDispatchOutcome::Continue,
         }
     }
 
@@ -352,6 +420,7 @@ impl RealtimeClient {
                         }
                         match ws_res {
                             Ok(()) => Ok(()),
+                            Err(err @ (CoreError::Unauthorized | CoreError::Banned(_))) => Err(err),
                             Err(err) => {
                                 if ws_start.elapsed() < Duration::from_secs(15) {
                                     tracing::warn!(
@@ -382,6 +451,24 @@ impl RealtimeClient {
 
             match res {
                 Ok(()) => break,
+                Err(CoreError::Unauthorized) => {
+                    tracing::warn!("Realtime rejected token (44 / 401); halting reconnects");
+                    let _ = self.events_tx.send(RealtimeNotification::Event(
+                        ServerEvent::AuthSessionRevoked(
+                            json!({ "reason": "Сессия истекла или была отозвана" }),
+                        ),
+                    ));
+                    break;
+                }
+                Err(CoreError::Banned(reason)) => {
+                    tracing::warn!(%reason, "Realtime reported account ban; halting reconnects");
+                    let _ =
+                        self.events_tx
+                            .send(RealtimeNotification::Event(ServerEvent::AuthBanned(
+                                json!({ "reason": reason }),
+                            )));
+                    break;
+                }
                 Err(err) => {
                     tracing::warn!(%err, backoff_ms, "Realtime transport dropped; reconnecting");
                     self.set_status(RealtimeStatus::Reconnecting {
@@ -430,10 +517,10 @@ impl RealtimeClient {
             res = open_req => res?,
         };
         if !open_resp.status().is_success() {
-            return Err(CoreError::HttpStatus {
-                status: open_resp.status().as_u16(),
-                body: open_resp.text().await.unwrap_or_default(),
-            });
+            return Err(polling_http_status_error(
+                open_resp.status().as_u16(),
+                open_resp.text().await.unwrap_or_default(),
+            ));
         }
         let open_body = open_resp.text().await?;
         let open_packets = decode_polling_payload(&open_body)?;
@@ -468,10 +555,10 @@ impl RealtimeClient {
             res = post_req => res?,
         };
         if !post_resp.status().is_success() {
-            return Err(CoreError::HttpStatus {
-                status: post_resp.status().as_u16(),
-                body: post_resp.text().await.unwrap_or_default(),
-            });
+            return Err(polling_http_status_error(
+                post_resp.status().as_u16(),
+                post_resp.text().await.unwrap_or_default(),
+            ));
         }
 
         if self.session_gen.load(Ordering::Acquire) != my_gen {
@@ -548,7 +635,7 @@ impl RealtimeClient {
                         }
                         if !(200..300).contains(&status) {
                             let body = resp.text().await.unwrap_or_default();
-                            let _ = post_err_tx.send(CoreError::HttpStatus { status, body });
+                            let _ = post_err_tx.send(polling_http_status_error(status, body));
                             return;
                         }
                         break;
@@ -558,10 +645,14 @@ impl RealtimeClient {
         });
 
         let mut alive = true;
+        let mut fatal_err: Option<CoreError> = None;
         let mut consecutive_empty_polls = 0u32;
         let mut get_net_retries = 0u8;
         let mut last_server_activity = Instant::now();
         let result: CoreResult<()> = loop {
+            if let Some(err) = fatal_err.take() {
+                break Err(err);
+            }
             if !alive {
                 break Err(CoreError::Network(
                     "polling session closed by server".into(),
@@ -624,7 +715,7 @@ impl RealtimeClient {
                     }
                     if !(200..300).contains(&status) {
                         let body = resp.text().await.unwrap_or_default();
-                        break Err(CoreError::HttpStatus { status, body });
+                        break Err(polling_http_status_error(status, body));
                     }
                     let body = match resp.text().await {
                         Ok(b) => b,
@@ -676,9 +767,17 @@ impl RealtimeClient {
                     }
                     consecutive_empty_polls = 0;
                     for pkt in pkts {
-                        if !self.dispatch_incoming_packet(pkt, &out_tx) {
-                            alive = false;
-                            break;
+                        match self.dispatch_incoming_packet(pkt, &out_tx) {
+                            PacketDispatchOutcome::Continue => {}
+                            PacketDispatchOutcome::Close => {
+                                alive = false;
+                                break;
+                            }
+                            PacketDispatchOutcome::FatalAuth(err) => {
+                                fatal_err = Some(err);
+                                alive = false;
+                                break;
+                            }
                         }
                     }
                 }
@@ -853,6 +952,9 @@ impl RealtimeClient {
                                         "Socket.IO WS ConnectError during handshake"
                                     );
                                     let _ = ws_stream.close(None).await;
+                                    if let Some(auth_err) = classify_connect_error(&val) {
+                                        return Err(auth_err);
+                                    }
                                     return Err(CoreError::Network(format!(
                                         "Socket.IO connect error: {val}"
                                     )));
@@ -923,8 +1025,12 @@ impl RealtimeClient {
             sid,
         });
         for pkt in early_packets {
-            if !self.dispatch_incoming_packet(pkt, &out_tx) {
-                return Err(CoreError::Network("WS session closed by server".into()));
+            match self.dispatch_incoming_packet(pkt, &out_tx) {
+                PacketDispatchOutcome::Continue => {}
+                PacketDispatchOutcome::Close => {
+                    return Err(CoreError::Network("WS session closed by server".into()));
+                }
+                PacketDispatchOutcome::FatalAuth(err) => return Err(err),
             }
         }
 
@@ -962,10 +1068,16 @@ impl RealtimeClient {
                             watchdog
                                 .as_mut()
                                 .reset(tokio::time::Instant::now() + heartbeat_timeout);
-                            if let Ok(pkt) = EngineIoPacket::decode(&txt)
-                                && !self.dispatch_incoming_packet(pkt, &out_tx)
-                            {
-                                return Err(CoreError::Network("WS session closed by server".into()));
+                            if let Ok(pkt) = EngineIoPacket::decode(&txt) {
+                                match self.dispatch_incoming_packet(pkt, &out_tx) {
+                                    PacketDispatchOutcome::Continue => {}
+                                    PacketDispatchOutcome::Close => {
+                                        return Err(CoreError::Network(
+                                            "WS session closed by server".into(),
+                                        ));
+                                    }
+                                    PacketDispatchOutcome::FatalAuth(err) => return Err(err),
+                                }
                             }
                         }
                         Some(Ok(WsMessage::Ping(p))) => {
@@ -1627,32 +1739,89 @@ mod tests {
         let mut rx = rt.subscribe();
         rt.start();
 
-        let saw_reconnecting_without_connected =
-            tokio::time::timeout(Duration::from_secs(3), async {
-                loop {
-                    match rx.recv().await {
-                        Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Connected {
-                            ..
-                        })) => {
-                            panic!("must NEVER emit Connected when server sends 44 ConnectError");
-                        }
-                        Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Reconnecting {
-                            reason,
-                        })) => {
-                            assert!(
-                                reason.contains("connect error") || reason.contains("unauthorized")
-                            );
-                            return true;
-                        }
-                        Ok(_) => continue,
-                        Err(_) => return false,
+        let saw_revoked_and_disconnected = tokio::time::timeout(Duration::from_secs(3), async {
+            let mut saw_revoked = false;
+            loop {
+                match rx.recv().await {
+                    Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Connected {
+                        ..
+                    })) => {
+                        panic!("must NEVER emit Connected when server sends 44 ConnectError");
                     }
+                    Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Reconnecting {
+                        ..
+                    })) => {
+                        panic!("must NEVER enter Reconnecting loop on auth 44 ConnectError");
+                    }
+                    Ok(RealtimeNotification::Event(ServerEvent::AuthSessionRevoked(_))) => {
+                        saw_revoked = true;
+                    }
+                    Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Disconnected))
+                        if saw_revoked =>
+                    {
+                        return true;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return false,
                 }
-            })
-            .await
-            .unwrap_or(false);
+            }
+        })
+        .await
+        .unwrap_or(false);
 
-        assert!(saw_reconnecting_without_connected);
+        assert!(saw_revoked_and_disconnected);
+        rt.stop();
+    }
+
+    #[tokio::test]
+    async fn ws_handshake_non_auth_connect_error_retries_without_revoking() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((sock, _)) = listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await
+            {
+                let _ = ws
+                    .send(WsMessage::Text(
+                        r#"0{"sid":"ws_busy","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#
+                            .into(),
+                    ))
+                    .await;
+                let _ = ws.next().await;
+                let _ = ws
+                    .send(WsMessage::Text(r#"44{"message":"server busy"}"#.into()))
+                    .await;
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let rt = RealtimeClient::new(http, RealtimeTransportMode::WebSocket);
+        let mut rx = rt.subscribe();
+        rt.start();
+
+        let saw_reconnecting = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match rx.recv().await {
+                    Ok(RealtimeNotification::Event(ServerEvent::AuthSessionRevoked(_))) => {
+                        panic!("transient 44 ConnectError must not revoke session");
+                    }
+                    Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Reconnecting {
+                        reason,
+                    })) => {
+                        assert!(reason.contains("connect error") || reason.contains("busy"));
+                        return true;
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+
+        assert!(saw_reconnecting);
         rt.stop();
     }
 

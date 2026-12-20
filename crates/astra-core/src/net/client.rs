@@ -238,11 +238,8 @@ fn apply_proxy_env_values(
     https_proxy: Option<&str>,
     no_proxy: Option<&str>,
 ) -> reqwest::ClientBuilder {
-    // Always clear reqwest's un-filtered auto_sys_proxy first so loopback targets
-    // (e.g. local test mock servers) never get routed through 127.0.0.1:2080 when NO_PROXY is unset.
-    let mut builder = builder.no_proxy();
     if force_no_proxy || is_cgi {
-        return builder;
+        return builder.no_proxy();
     }
 
     let eff_http = http_proxy
@@ -251,19 +248,26 @@ fn apply_proxy_env_values(
     let eff_https = https_proxy
         .and_then(normalize_env_proxy_url)
         .or_else(|| all_proxy.and_then(normalize_env_proxy_url));
-    let no_proxy_rule = reqwest::NoProxy::from_string(&merge_loopback_no_proxy(no_proxy));
+    if eff_http.is_some() || eff_https.is_some() {
+        // When explicit proxy env vars are present, replace default matching so loopback
+        // targets (e.g. local mock servers) always bypass them even if NO_PROXY is unset.
+        let mut builder = builder.no_proxy();
+        let no_proxy_rule = reqwest::NoProxy::from_string(&merge_loopback_no_proxy(no_proxy));
 
-    if let Some(u) = eff_http
-        && let Ok(p) = reqwest::Proxy::http(&u)
-    {
-        builder = builder.proxy(p.no_proxy(no_proxy_rule.clone()));
-    }
-    if let Some(u) = eff_https
-        && let Ok(p) = reqwest::Proxy::https(&u)
-    {
-        builder = builder.proxy(p.no_proxy(no_proxy_rule));
+        if let Some(u) = eff_http
+            && let Ok(p) = reqwest::Proxy::http(&u)
+        {
+            builder = builder.proxy(p.no_proxy(no_proxy_rule.clone()));
+        }
+        if let Some(u) = eff_https
+            && let Ok(p) = reqwest::Proxy::https(&u)
+        {
+            builder = builder.proxy(p.no_proxy(no_proxy_rule));
+        }
+        return builder;
     }
 
+    // No explicit env proxy set: leave reqwest's Windows/OS system proxy matcher enabled.
     builder
 }
 
@@ -3361,6 +3365,17 @@ mod tests {
             ),
             None
         );
+        let _ = apply_proxy_env_values(
+            reqwest::Client::builder(),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .build()
+        .expect("system-proxy enabled builder");
     }
 
     #[test]

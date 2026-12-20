@@ -94,6 +94,11 @@ pub enum DesktopCoreEvent {
         reason: String,
     },
     VoiceKicked(String),
+    VoiceUnexpectedlyDisconnected {
+        room_id: String,
+        reason: String,
+    },
+    DmCallStartFinished(Result<(), String>),
     // --- Stage 4 Win32 Platform Events, Local FTS5 Search & Anti-TSPU Updater ---
     PlatformAction(PlatformEvent),
     LocalSearchCompleted {

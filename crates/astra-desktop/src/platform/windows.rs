@@ -309,4 +309,16 @@ impl DesktopPlatformHooks for WindowsPlatformHooks {
             tracing::debug!(%err, title, "Windows Toast fallback log");
         }
     }
+
+    fn show_incoming_call_notification(&self, caller_name: &str, with_video: bool) {
+        if let Err(err) = toast::show_incoming_call_toast(caller_name, with_video) {
+            tracing::debug!(%err, caller_name, "Windows incoming call Toast fallback log");
+            let label = if with_video {
+                "Входящий видеозвонок"
+            } else {
+                "Входящий аудиозвонок"
+            };
+            self.show_desktop_notification(caller_name, label);
+        }
+    }
 }

@@ -99,6 +99,16 @@ pub trait DesktopPlatformHooks: Send + Sync {
 
     /// Displays an OS desktop notification (Windows Toast / macOS UserNotifications).
     fn show_desktop_notification(&self, title: &str, body: &str);
+
+    /// Displays an incoming call OS notification, falling back to a standard notification.
+    fn show_incoming_call_notification(&self, caller_name: &str, with_video: bool) {
+        let label = if with_video {
+            "Входящий видеозвонок"
+        } else {
+            "Входящий аудиозвонок"
+        };
+        self.show_desktop_notification(caller_name, label);
+    }
 }
 
 pub fn create_platform_hooks() -> Arc<dyn DesktopPlatformHooks> {

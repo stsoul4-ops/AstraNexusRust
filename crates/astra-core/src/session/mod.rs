@@ -90,6 +90,7 @@ pub struct AstraSessionEngine {
     outbox_notify: Arc<Notify>,
     ui_tx: broadcast::Sender<SessionUiEvent>,
     running: Arc<AtomicBool>,
+    active_voice_muted: Arc<AtomicBool>,
     stop_txs: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
     last_typing_sent_ms: Arc<Mutex<HashMap<String, i64>>>,
 }
@@ -256,6 +257,7 @@ impl AstraSessionEngine {
             outbox_notify: Arc::new(Notify::new()),
             ui_tx,
             running: Arc::new(AtomicBool::new(false)),
+            active_voice_muted: Arc::new(AtomicBool::new(false)),
             stop_txs: Arc::new(Mutex::new(Vec::new())),
             last_typing_sent_ms: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -1071,7 +1073,35 @@ impl AstraSessionEngine {
                 unix_now_ms().saturating_sub(60_000)
             }
         };
-        let mut payload = self.realtime.poll_background_sync(since).await?;
+        let mut payload = match self.realtime.poll_background_sync(since).await {
+            Ok(p) => p,
+            Err(CoreError::Unauthorized) => {
+                self.stop();
+                let _ = self.ui_tx.send(SessionUiEvent::SessionRevoked);
+                return Err(CoreError::Unauthorized);
+            }
+            Err(CoreError::Banned(reason)) => {
+                self.stop();
+                let _ = self
+                    .ui_tx
+                    .send(SessionUiEvent::AccountBanned(reason.clone()));
+                return Err(CoreError::Banned(reason));
+            }
+            Err(CoreError::HttpStatus {
+                status: status @ (401 | 403),
+                body,
+            }) => {
+                self.stop();
+                let lower = body.to_ascii_lowercase();
+                if status == 403 && (lower.contains("ban") || lower.contains("заблокир")) {
+                    let _ = self.ui_tx.send(SessionUiEvent::AccountBanned(body.clone()));
+                    return Err(CoreError::Banned(body));
+                }
+                let _ = self.ui_tx.send(SessionUiEvent::SessionRevoked);
+                return Err(CoreError::Unauthorized);
+            }
+            Err(err) => return Err(err),
+        };
         let count = payload.messages.len();
         {
             let st = self.state.read();
@@ -1111,6 +1141,17 @@ impl AstraSessionEngine {
         self.http.refresh_livekit_token(&canon).await
     }
 
+    pub fn clear_active_voice_channel(&self) {
+        self.active_voice_muted.store(false, Ordering::SeqCst);
+        {
+            let mut st = self.state.write();
+            if st.active_voice_channel_id.is_some() {
+                reduce(&mut st, CoreAction::SetActiveVoiceChannel(None));
+            }
+        }
+        self.notify_ui();
+    }
+
     pub async fn join_voice_signaling(
         &self,
         channel_id: &str,
@@ -1120,6 +1161,7 @@ impl AstraSessionEngine {
         has_screen: bool,
     ) {
         let canon = canonicalize_channel_id(channel_id);
+        self.active_voice_muted.store(is_muted, Ordering::SeqCst);
         {
             let mut st = self.state.write();
             reduce(
@@ -1144,6 +1186,7 @@ impl AstraSessionEngine {
     }
 
     pub async fn leave_voice_signaling(&self) {
+        self.active_voice_muted.store(false, Ordering::SeqCst);
         {
             let mut st = self.state.write();
             reduce(&mut st, CoreAction::SetActiveVoiceChannel(None));
@@ -1152,7 +1195,37 @@ impl AstraSessionEngine {
         self.notify_ui();
     }
 
+    pub async fn shutdown_voice_and_calls(
+        &self,
+        active_room: Option<String>,
+        dm_peer: Option<String>,
+        outgoing: Option<DmCallBanner>,
+        incoming: Option<DmCallBanner>,
+    ) {
+        let tracked_voice = self.state.read().active_voice_channel_id.clone();
+        let room_to_leave = active_room.or(tracked_voice);
+        if let Some(ref room_id) = room_to_leave {
+            self.leave_voice_signaling().await;
+            if room_id.starts_with("dm:")
+                && let Some(peer) = dm_peer
+            {
+                self.cancel_or_end_dm_call(room_id, &peer, false).await;
+            }
+        } else {
+            self.clear_active_voice_channel();
+        }
+        if let Some(out) = outgoing {
+            self.cancel_or_end_dm_call(&out.channel_id, &out.target_user_id, true)
+                .await;
+        }
+        if let Some(inc) = incoming {
+            self.decline_dm_call(&inc.channel_id, &inc.caller_id).await;
+        }
+        self.stop();
+    }
+
     pub async fn emit_voice_mute_state(&self, is_muted: bool) {
+        self.active_voice_muted.store(is_muted, Ordering::SeqCst);
         let _ = self
             .realtime
             .emit(ClientEvent::VoiceMuteState(json!({ "isMuted": is_muted })))
@@ -1195,6 +1268,17 @@ impl AstraSessionEngine {
         target_user_id: &str,
         with_video: bool,
     ) -> CoreResult<DmCallBanner> {
+        {
+            let st = self.state.read();
+            if st.outgoing_call.is_some()
+                || st.incoming_call.is_some()
+                || st.active_voice_channel_id.is_some()
+            {
+                return Err(CoreError::InvalidArgument(
+                    "Уже идёт активный звонок или вызов".into(),
+                ));
+            }
+        }
         let canon = canonicalize_channel_id(channel_id);
         let call_id = format!("call_{}", Uuid::new_v4().simple());
         let now = unix_now_ms();
@@ -1434,12 +1518,13 @@ impl AstraSessionEngine {
         // Re-join voice room signaling automatically after reconnect
         let active_voice = self.state.read().active_voice_channel_id.clone();
         if let Some(voice_ch) = active_voice {
+            let is_muted = self.active_voice_muted.load(Ordering::Acquire);
             let _ = self
                 .realtime
                 .emit(ClientEvent::VoiceJoin(json!({
                     "channelId": voice_ch,
                     "sfu": true,
-                    "isMuted": false,
+                    "isMuted": is_muted,
                     "hasVideo": false,
                     "hasCamera": false,
                     "hasScreen": false,
@@ -2081,6 +2166,46 @@ impl AstraSessionEngine {
                     incoming: true,
                 };
                 if !banner.channel_id.is_empty() {
+                    let (is_duplicate, is_busy) = {
+                        let st = self.state.read();
+                        let dup = st.incoming_call.as_ref().is_some_and(|existing| {
+                            (!banner.call_id.is_empty() && existing.call_id == banner.call_id)
+                                || (existing.channel_id == banner.channel_id
+                                    && existing.caller_id == banner.caller_id)
+                        });
+                        let busy = !dup
+                            && (st.active_voice_channel_id.is_some()
+                                || st.outgoing_call.is_some()
+                                || st.incoming_call.is_some());
+                        (dup, busy)
+                    };
+                    if is_duplicate {
+                        return;
+                    }
+                    if is_busy {
+                        let busy_engine = self.clone();
+                        let busy_ch = banner.channel_id;
+                        let busy_caller = banner.caller_id;
+                        tokio::spawn(async move {
+                            let payload = json!({
+                                "channelId": busy_ch,
+                                "targetUserId": busy_caller,
+                                "reason": "busy",
+                            });
+                            if busy_engine
+                                .realtime
+                                .emit_with_ack(
+                                    ClientEvent::DmCallDecline(payload.clone()),
+                                    Duration::from_secs(3),
+                                )
+                                .await
+                                .is_err()
+                            {
+                                let _ = busy_engine.http.dm_call_http("decline", &payload).await;
+                            }
+                        });
+                        return;
+                    }
                     {
                         let mut st = self.state.write();
                         reduce(&mut st, CoreAction::SetIncomingCall(Some(banner.clone())));
@@ -4568,5 +4693,177 @@ mod tests {
         assert!(joined.contains("Обычный открытый текст"));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_delta_now_revokes_session_on_401_and_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for (status_line, expect_ban) in [
+            ("401 Unauthorized", false),
+            ("403 Forbidden", false),
+            ("403 Forbidden", true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let status_owned = status_line.to_string();
+            let srv = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let st_line = status_owned.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 2048];
+                        let _ = sock.read(&mut buf).await;
+                        let body = if expect_ban {
+                            r#"{"error":"Ваш аккаунт заблокирован"}"#
+                        } else {
+                            r#"{"error":"session expired"}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {st_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let http = AstraHttpClient::new(format!("http://{addr}")).unwrap();
+            let store = LocalStore::open_in_memory().unwrap();
+            let me = NexusUser {
+                id: "usr_me".into(),
+                username: "me".into(),
+                display_name: "Me".into(),
+                ..Default::default()
+            };
+            let engine = AstraSessionEngine::from_bootstrap(
+                http,
+                store,
+                BootstrapBundle {
+                    token: "tok_sync_err".into(),
+                    user: me.clone(),
+                    e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+                    initial_data: crate::models::InitialDataResponse {
+                        user: Some(me),
+                        ..Default::default()
+                    },
+                    contacts: vec![],
+                    offline_cached: false,
+                },
+            );
+            let mut rx = engine.subscribe_ui();
+            let err = engine.sync_delta_now().await.unwrap_err();
+            if expect_ban {
+                assert!(matches!(err, CoreError::Banned(_)));
+                let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(ev, SessionUiEvent::AccountBanned(_)));
+            } else {
+                assert!(matches!(err, CoreError::Unauthorized));
+                let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(ev, SessionUiEvent::SessionRevoked));
+            }
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_incoming_and_parallel_calls_are_guarded_and_clear_voice_prevents_ghost() {
+        let http = AstraHttpClient::new("http://127.0.0.1:1").unwrap();
+        let store = LocalStore::open_in_memory().unwrap();
+        let me = NexusUser {
+            id: "usr_a".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            ..Default::default()
+        };
+        let engine = AstraSessionEngine::from_bootstrap(
+            http,
+            store,
+            BootstrapBundle {
+                token: "tok_call_guard".into(),
+                user: me.clone(),
+                e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me),
+                    ..Default::default()
+                },
+                contacts: vec![],
+                offline_cached: false,
+            },
+        );
+        let mut rx = engine.subscribe_ui();
+
+        // 1. Incoming call sets ringing banner and emits IncomingCall once; duplicate is ignored
+        engine
+            .handle_server_event(ServerEvent::DmIncomingCall(json!({
+                "callId": "c1",
+                "channelId": "dm:usr_a_usr_b",
+                "callerId": "usr_b",
+                "callerName": "Bob",
+                "withVideo": false
+            })))
+            .await;
+        engine
+            .handle_server_event(ServerEvent::DmIncomingCall(json!({
+                "callId": "c1",
+                "channelId": "dm:usr_a_usr_b",
+                "callerId": "usr_b",
+                "callerName": "Bob",
+                "withVideo": false
+            })))
+            .await;
+
+        let mut incoming_events = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, SessionUiEvent::IncomingCall(_)) {
+                incoming_events += 1;
+            }
+        }
+        assert_eq!(incoming_events, 1, "duplicate call event must not re-ring");
+
+        // 2. Starting an outgoing call while incoming is active MUST be rejected
+        let parallel_err = engine
+            .start_dm_call("dm:usr_a_usr_c", "usr_c", false)
+            .await
+            .unwrap_err();
+        assert!(matches!(parallel_err, CoreError::InvalidArgument(_)));
+
+        // 3. Another caller calling while already ringing must NOT overwrite active incoming call
+        engine
+            .handle_server_event(ServerEvent::DmIncomingCall(json!({
+                "callId": "c2",
+                "channelId": "dm:usr_a_usr_c",
+                "callerId": "usr_c",
+                "callerName": "Charlie",
+                "withVideo": false
+            })))
+            .await;
+        assert_eq!(
+            engine
+                .snapshot_state()
+                .incoming_call
+                .as_ref()
+                .map(|b| b.call_id.as_str()),
+            Some("c1")
+        );
+
+        // 4. clear_active_voice_channel synchronously removes active voice room to stop reconnect ghost
+        engine
+            .join_voice_signaling("voice-lobby", true, true, false, false)
+            .await;
+        assert_eq!(
+            engine.snapshot_state().active_voice_channel_id.as_deref(),
+            Some("voice-lobby")
+        );
+        assert!(engine.active_voice_muted.load(Ordering::Acquire));
+        engine.clear_active_voice_channel();
+        assert!(engine.snapshot_state().active_voice_channel_id.is_none());
+        assert!(!engine.active_voice_muted.load(Ordering::Acquire));
     }
 }
