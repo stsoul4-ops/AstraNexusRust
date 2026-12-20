@@ -89,8 +89,13 @@ pub enum DesktopCoreEvent {
         identity: String,
         kind: VideoTrackKind,
     },
+    VoiceScreenShareEnded(String),
     VoiceAudioDevicesLoaded(AudioDevicesSnapshot),
     VoiceInputApplied {
+        device_id: Option<String>,
+        snap: AudioDevicesSnapshot,
+    },
+    VoiceOutputApplied {
         device_id: Option<String>,
         snap: AudioDevicesSnapshot,
     },

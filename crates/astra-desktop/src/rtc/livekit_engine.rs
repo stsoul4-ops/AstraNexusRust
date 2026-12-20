@@ -28,6 +28,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::rtc::audio::{
     AudioDevicesSnapshot, ParticipantAudioMixer, VOICE_SAMPLE_RATE, VoiceDspAtomic, VoiceDspConfig,
     enumerate_audio_devices, spawn_cpal_input_stream, spawn_cpal_output_stream,
+    validate_cpal_output_device,
 };
 use crate::rtc::{
     LOCAL_CAMERA_PREVIEW_IDENTITY, ScreenShareTarget, VideoTrackKind, VoiceConnectionState,
@@ -404,7 +405,7 @@ impl LiveKitVoiceEngine {
 
         let (pcm_tx, mut pcm_rx) = mpsc::channel::<([i16; RNNOISE_FRAME_SIZE], bool)>(32);
         let input_guard = self.start_input_device_thread(pcm_tx.clone(), true);
-        let output_guard = self.start_output_device_thread();
+        let output_guard = self.start_output_device_thread(true);
         let session_audio_source = audio_source.clone();
 
         // Pump captured 10 ms 48 kHz DSP frames into LiveKit NativeAudioSource + emit VAD speaking events
@@ -462,11 +463,7 @@ impl LiveKitVoiceEngine {
         self.mixer.set_deafened(false);
         if let Some(mut sess) = self.session.lock().await.take() {
             stop_session_camera_parts(&mut sess, &self.events_tx, false).await;
-            if let Some(flag) = sess.screen_capture_stop.take() {
-                flag.store(true, Ordering::SeqCst);
-            }
-            sess.screen_wgc_guard = None;
-            sess.screen_audio_guard = None;
+            stop_session_screen_share_parts(&mut sess, false).await;
             sess.input_stream_handle = None;
             sess.output_stream_handle = None;
             sess.input_pcm_tx = None;
@@ -489,28 +486,76 @@ impl LiveKitVoiceEngine {
         list
     }
 
-    fn start_output_device_thread(&self) -> Option<SendStreamGuard> {
+    fn start_output_device_thread(&self, allow_default_fallback: bool) -> Option<SendStreamGuard> {
         let out_name = self.selected_output.read().clone();
         let mixer = self.mixer.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("astra-cpal-out".into())
-            .spawn(
-                move || match spawn_cpal_output_stream(out_name.as_deref(), mixer) {
+            .spawn(move || {
+                match spawn_cpal_output_stream(out_name.as_deref(), mixer, allow_default_fallback) {
                     Ok(_stream) => {
                         let _ = stop_rx.recv();
                     }
                     Err(err) => {
                         tracing::warn!(%err, "cpal speaker stream unavailable");
                     }
-                },
-            );
+                }
+            });
         match spawned {
             Ok(handle) => Some(SendStreamGuard {
                 stop_tx: Some(stop_tx),
                 join_handle: Some(handle),
             }),
             Err(_) => None,
+        }
+    }
+
+    async fn start_output_device_thread_checked(
+        &self,
+        allow_default_fallback: bool,
+    ) -> Result<SendStreamGuard, String> {
+        let out_name = self.selected_output.read().clone();
+        let mixer = self.mixer.clone();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let (init_tx, init_rx) = tokio::sync::oneshot::channel();
+
+        let spawned = std::thread::Builder::new()
+            .name("astra-cpal-out".into())
+            .spawn(move || {
+                match spawn_cpal_output_stream(out_name.as_deref(), mixer, allow_default_fallback) {
+                    Ok(_stream) => {
+                        let _ = init_tx.send(Ok(()));
+                        let _ = stop_rx.recv();
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "cpal speaker stream unavailable");
+                        let _ = init_tx.send(Err(err));
+                    }
+                }
+            });
+        let handle = spawned.map_err(|e| format!("Не удалось создать поток аудиовыхода: {e}"))?;
+        let mut guard = SendStreamGuard {
+            stop_tx: Some(stop_tx),
+            join_handle: Some(handle),
+        };
+        match tokio::time::timeout(Duration::from_secs(3), init_rx).await {
+            Ok(Ok(Ok(()))) => Ok(guard),
+            Ok(Ok(Err(err))) => {
+                let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+                Err(err)
+            }
+            Ok(Err(_)) => {
+                let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+                Err("Поток аудиовыхода завершился неожиданно".into())
+            }
+            Err(_) => {
+                if let Some(tx) = guard.stop_tx.take() {
+                    let _ = tx.send(());
+                }
+                guard.join_handle = None;
+                Err("Таймаут инициализации динамиков (3 с)".into())
+            }
         }
     }
 
@@ -684,9 +729,7 @@ impl LiveKitVoiceEngine {
         };
         if let Some(mut old) = prev_session_to_close {
             stop_session_camera_parts(&mut old, &self.events_tx, false).await;
-            if let Some(flag) = old.screen_capture_stop.take() {
-                flag.store(true, Ordering::SeqCst);
-            }
+            stop_session_screen_share_parts(&mut old, false).await;
             old.stop_signal.store(true, Ordering::SeqCst);
             if let Some(prev_room) = old.room.take() {
                 let _ = prev_room.close().await;
@@ -1054,11 +1097,7 @@ impl LiveKitVoiceEngine {
                 };
                 if let Some(mut sess) = maybe_sess {
                     stop_session_camera_parts(&mut sess, &ev_tx, false).await;
-                    if let Some(flag) = sess.screen_capture_stop.take() {
-                        flag.store(true, Ordering::SeqCst);
-                    }
-                    sess.screen_wgc_guard = None;
-                    sess.screen_audio_guard = None;
+                    stop_session_screen_share_parts(&mut sess, false).await;
                     sess.input_stream_handle = None;
                     sess.output_stream_handle = None;
                     sess.input_pcm_tx = None;
@@ -1156,11 +1195,43 @@ impl VoiceEngine for LiveKitVoiceEngine {
     }
 
     async fn select_output_device(&self, device_id: Option<String>) -> Result<(), String> {
-        *self.selected_output.write() = device_id;
+        let normalized = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let prev_output = self.selected_output.read().clone();
+
         let mut guard = self.session.lock().await;
         if let Some(ref mut sess) = *guard {
+            *self.selected_output.write() = normalized.clone();
             sess.output_stream_handle = None;
-            sess.output_stream_handle = self.start_output_device_thread();
+            let allow_fallback = normalized.is_none();
+            match self
+                .start_output_device_thread_checked(allow_fallback)
+                .await
+            {
+                Ok(new_guard) => {
+                    sess.output_stream_handle = Some(new_guard);
+                    tracing::info!(
+                        device = ?normalized,
+                        "Hot-swapped active speaker output stream"
+                    );
+                }
+                Err(err) => {
+                    *self.selected_output.write() = prev_output;
+                    sess.output_stream_handle = self.start_output_device_thread(true);
+                    return Err(err);
+                }
+            }
+        } else {
+            let check_name = normalized.clone();
+            let allow_fallback = normalized.is_none();
+            let validated = tokio::task::spawn_blocking(move || {
+                validate_cpal_output_device(check_name.as_deref(), allow_fallback)
+            })
+            .await
+            .map_err(|e| format!("Ошибка проверки аудиовыхода: {e}"))?;
+            validated?;
+            *self.selected_output.write() = normalized;
         }
         Ok(())
     }
@@ -1530,166 +1601,215 @@ impl VoiceEngine for LiveKitVoiceEngine {
         enabled: bool,
         target: Option<ScreenShareTarget>,
     ) -> Result<(), String> {
+        if !enabled {
+            {
+                let mut guard = self.session.lock().await;
+                if let Some(ref mut sess) = *guard {
+                    stop_session_screen_share_parts(sess, true).await;
+                }
+            }
+            set_state_screen_share_on(&self.state, &self.events_tx, false);
+            return Ok(());
+        }
+
         let mut guard = self.session.lock().await;
-        if let Some(ref mut sess) = *guard {
-            if enabled {
-                // Stop any existing screen capture first before starting a new target
-                if let Some(flag) = sess.screen_capture_stop.take() {
-                    flag.store(true, Ordering::SeqCst);
-                }
-                sess.screen_wgc_guard = None;
-                sess.screen_audio_guard = None;
-                if let (Some(sid), Some(room)) = (sess.screen_track_sid.take(), sess.room.as_ref())
-                {
-                    let _ = room.local_participant().unpublish_track(&sid).await;
-                }
-                if let (Some(sid), Some(room)) =
-                    (sess.screen_audio_track_sid.take(), sess.room.as_ref())
-                {
-                    let _ = room.local_participant().unpublish_track(&sid).await;
-                }
+        let Some(ref mut sess) = *guard else {
+            return Err("Голосовая сессия не активна".into());
+        };
+        stop_session_screen_share_parts(sess, true).await;
 
-                let Some(room) = sess.room.as_ref() else {
-                    return Err("LiveKit room not active".into());
-                };
-                let video_source = NativeVideoSource::new(
-                    VideoResolution {
-                        width: 1920,
-                        height: 1080,
-                    },
-                    true,
-                );
-                let track = LocalVideoTrack::create_video_track(
-                    "screen",
-                    RtcVideoSource::Native(video_source.clone()),
-                );
-                let opts = TrackPublishOptions {
-                    source: TrackSource::Screenshare,
-                    video_codec: VideoCodec::H264,
-                    simulcast: false,
-                    ..Default::default()
-                };
-                match room
-                    .local_participant()
-                    .publish_track(LocalTrack::Video(track), opts)
-                    .await
-                {
-                    Ok(pub_track) => {
-                        sess.screen_track_sid = Some(pub_track.sid());
-                    }
-                    Err(err) => {
-                        return Err(format!("ScreenShare publish failed: {err}"));
-                    }
-                }
-
-                let cap_stop = Arc::new(AtomicBool::new(false));
-                sess.screen_capture_stop = Some(cap_stop.clone());
-
-                // On Windows: start native WGC (window or monitor) -> SIMD BGRA->I420 -> LiveKit,
-                // and optionally pair WASAPI Process Loopback (48 kHz stereo game audio, zero voice echo!)
-                #[cfg(target_os = "windows")]
-                if let Some(ref tgt) = target {
-                    if tgt.handle_raw != 0 {
-                        match spawn_windows_wgc_pump(
-                            tgt.is_monitor,
-                            tgt.handle_raw,
-                            video_source,
-                            cap_stop.clone(),
-                        ) {
-                            Ok(wgc_guard) => {
-                                sess.screen_wgc_guard = Some(wgc_guard);
-                            }
-                            Err(err) => {
-                                tracing::warn!(%err, "Windows WGC capture start failed");
-                            }
-                        }
-                    }
-
-                    if tgt.capture_process_audio && tgt.process_id > 0 {
-                        let screen_audio_src = NativeAudioSource::new(
-                            AudioSourceOptions {
-                                echo_cancellation: false,
-                                noise_suppression: false,
-                                auto_gain_control: false,
-                            },
-                            VOICE_SAMPLE_RATE,
-                            2,
-                            100,
-                        );
-                        let screen_audio_track = LocalAudioTrack::create_audio_track(
-                            "screen-audio",
-                            RtcAudioSource::Native(screen_audio_src.clone()),
-                        );
-                        let audio_opts = TrackPublishOptions {
-                            source: TrackSource::ScreenshareAudio,
-                            audio_encoding: Some(AudioEncoding {
-                                max_bitrate: 128_000,
-                            }),
-                            dtx: false,
-                            red: true,
-                            ..Default::default()
-                        };
-                        if let Some(room) = sess.room.as_ref() {
-                            match room
-                                .local_participant()
-                                .publish_track(LocalTrack::Audio(screen_audio_track), audio_opts)
-                                .await
-                            {
-                                Ok(pub_audio) => {
-                                    sess.screen_audio_track_sid = Some(pub_audio.sid());
-                                    match spawn_windows_wasapi_loopback_pump(
-                                        tgt.process_id,
-                                        screen_audio_src,
-                                        cap_stop,
-                                    ) {
-                                        Ok(aud_guard) => {
-                                            sess.screen_audio_guard = Some(aud_guard);
-                                        }
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                pid = tgt.process_id,
-                                                %err,
-                                                "WASAPI Process Loopback start failed"
-                                            );
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    tracing::warn!(%err, "ScreenshareAudio publish failed");
-                                }
-                            }
-                        }
-                    }
-                }
-                #[cfg(not(target_os = "windows"))]
-                let _ = (&target, &video_source, &cap_stop);
-            } else {
-                if let Some(flag) = sess.screen_capture_stop.take() {
-                    flag.store(true, Ordering::SeqCst);
-                }
-                sess.screen_wgc_guard = None;
-                sess.screen_audio_guard = None;
-                if let (Some(sid), Some(room)) = (sess.screen_track_sid.take(), sess.room.as_ref())
-                {
-                    let _ = room.local_participant().unpublish_track(&sid).await;
-                }
-                if let (Some(sid), Some(room)) =
-                    (sess.screen_audio_track_sid.take(), sess.room.as_ref())
-                {
-                    let _ = room.local_participant().unpublish_track(&sid).await;
-                }
+        let Some(room) = sess.room.as_ref() else {
+            return Err("LiveKit room not active".into());
+        };
+        let video_source = NativeVideoSource::new(
+            VideoResolution {
+                width: 1920,
+                height: 1080,
+            },
+            true,
+        );
+        let track = LocalVideoTrack::create_video_track(
+            "screen",
+            RtcVideoSource::Native(video_source.clone()),
+        );
+        let opts = TrackPublishOptions {
+            source: TrackSource::Screenshare,
+            video_codec: VideoCodec::H264,
+            simulcast: false,
+            ..Default::default()
+        };
+        match room
+            .local_participant()
+            .publish_track(LocalTrack::Video(track), opts)
+            .await
+        {
+            Ok(pub_track) => {
+                sess.screen_track_sid = Some(pub_track.sid());
+            }
+            Err(err) => {
+                return Err(format!("ScreenShare publish failed: {err}"));
             }
         }
 
-        if let VoiceConnectionState::Connected {
-            screen_share_on: ref mut s,
-            ..
-        } = *self.state.write()
-        {
-            *s = enabled;
+        let cap_stop = Arc::new(AtomicBool::new(false));
+        sess.screen_capture_stop = Some(cap_stop.clone());
+
+        // On Windows: start native WGC (window or monitor) -> SIMD BGRA->I420 -> LiveKit,
+        // and optionally pair WASAPI Process Loopback (either target process tree for a window or
+        // exclude Astra PID for full-monitor system audio with zero voice echo).
+        #[cfg(target_os = "windows")]
+        if let Some(ref tgt) = target {
+            if tgt.handle_raw != 0 {
+                match spawn_windows_wgc_pump(
+                    tgt.is_monitor,
+                    tgt.handle_raw,
+                    video_source,
+                    self.session.clone(),
+                    self.state.clone(),
+                    self.events_tx.clone(),
+                    cap_stop.clone(),
+                ) {
+                    Ok(wgc_guard) => {
+                        sess.screen_wgc_guard = Some(wgc_guard);
+                    }
+                    Err(err) => {
+                        stop_session_screen_share_parts(sess, true).await;
+                        drop(guard);
+                        set_state_screen_share_on(&self.state, &self.events_tx, false);
+                        return Err(format!("Не удалось начать захват экрана: {err}"));
+                    }
+                }
+            }
+
+            let loopback_target = if tgt.capture_process_audio {
+                if tgt.is_monitor {
+                    Some((std::process::id(), true))
+                } else if tgt.process_id > 0 {
+                    Some((tgt.process_id, false))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((pid, exclude_pid)) = loopback_target {
+                let screen_audio_src = NativeAudioSource::new(
+                    AudioSourceOptions {
+                        echo_cancellation: false,
+                        noise_suppression: false,
+                        auto_gain_control: false,
+                    },
+                    VOICE_SAMPLE_RATE,
+                    2,
+                    100,
+                );
+                let screen_audio_track = LocalAudioTrack::create_audio_track(
+                    "screen-audio",
+                    RtcAudioSource::Native(screen_audio_src.clone()),
+                );
+                let audio_opts = TrackPublishOptions {
+                    source: TrackSource::ScreenshareAudio,
+                    audio_encoding: Some(AudioEncoding {
+                        max_bitrate: 128_000,
+                    }),
+                    dtx: false,
+                    red: true,
+                    ..Default::default()
+                };
+                if let Some(room) = sess.room.as_ref() {
+                    match room
+                        .local_participant()
+                        .publish_track(LocalTrack::Audio(screen_audio_track), audio_opts)
+                        .await
+                    {
+                        Ok(pub_audio) => {
+                            let audio_sid = pub_audio.sid();
+                            sess.screen_audio_track_sid = Some(audio_sid.clone());
+                            match spawn_windows_wasapi_loopback_pump(
+                                pid,
+                                exclude_pid,
+                                screen_audio_src,
+                                cap_stop,
+                            ) {
+                                Ok(aud_guard) => {
+                                    sess.screen_audio_guard = Some(aud_guard);
+                                }
+                                Err(err) => {
+                                    if let (Some(sid), Some(room)) =
+                                        (sess.screen_audio_track_sid.take(), sess.room.as_ref())
+                                    {
+                                        let _ =
+                                            room.local_participant().unpublish_track(&sid).await;
+                                    }
+                                    tracing::warn!(
+                                        pid,
+                                        exclude_pid,
+                                        %err,
+                                        "WASAPI Process Loopback start failed"
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "ScreenshareAudio publish failed");
+                        }
+                    }
+                }
+            }
         }
-        self.emit_event(VoiceEngineEvent::StateChanged(self.state()));
+        #[cfg(not(target_os = "windows"))]
+        let _ = (&target, &video_source, &cap_stop);
+        drop(guard);
+
+        set_state_screen_share_on(&self.state, &self.events_tx, true);
         Ok(())
+    }
+}
+
+async fn stop_session_screen_share_parts(sess: &mut ActiveSession, unpublish: bool) {
+    if let Some(flag) = sess.screen_capture_stop.take() {
+        flag.store(true, Ordering::SeqCst);
+    }
+    let wgc_guard = sess.screen_wgc_guard.take();
+    let audio_guard = sess.screen_audio_guard.take();
+    if wgc_guard.is_some() || audio_guard.is_some() {
+        let _ = tokio::task::spawn_blocking(move || drop((wgc_guard, audio_guard))).await;
+    }
+    if unpublish {
+        if let (Some(sid), Some(room)) = (sess.screen_track_sid.take(), sess.room.as_ref()) {
+            let _ = room.local_participant().unpublish_track(&sid).await;
+        }
+        if let (Some(sid), Some(room)) = (sess.screen_audio_track_sid.take(), sess.room.as_ref()) {
+            let _ = room.local_participant().unpublish_track(&sid).await;
+        }
+    } else {
+        sess.screen_track_sid = None;
+        sess.screen_audio_track_sid = None;
+    }
+}
+
+fn set_state_screen_share_on(
+    state: &RwLock<VoiceConnectionState>,
+    ev_tx: &broadcast::Sender<VoiceEngineEvent>,
+    on: bool,
+) {
+    let mut changed = false;
+    {
+        let mut st = state.write();
+        if let VoiceConnectionState::Connected {
+            screen_share_on, ..
+        }
+        | VoiceConnectionState::Reconnecting {
+            screen_share_on, ..
+        } = &mut *st
+        {
+            changed = *screen_share_on != on;
+            *screen_share_on = on;
+        }
+    }
+    if changed {
+        let _ = ev_tx.send(VoiceEngineEvent::StateChanged(state.read().clone()));
     }
 }
 
@@ -1980,10 +2100,14 @@ async fn spawn_windows_camera_pump(
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 fn spawn_windows_wgc_pump(
     is_monitor: bool,
     handle_raw: isize,
     video_source: NativeVideoSource,
+    session_ref: Arc<tokio::sync::Mutex<Option<ActiveSession>>>,
+    state_ref: Arc<RwLock<VoiceConnectionState>>,
+    events_tx: broadcast::Sender<VoiceEngineEvent>,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<SendStreamGuard, String> {
     use livekit::webrtc::native::yuv_helper;
@@ -1993,6 +2117,7 @@ fn spawn_windows_wgc_pump(
     let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let local_stop = Arc::new(AtomicBool::new(false));
     let local_stop_t = local_stop.clone();
+    let rt_handle = tokio::runtime::Handle::current();
 
     let join_handle = std::thread::Builder::new()
         .name("astra-wgc-livekit-pump".into())
@@ -2006,6 +2131,7 @@ fn spawn_windows_wgc_pump(
                 Ok((capture, frame_rx)) => {
                     let _ = init_tx.send(Ok(()));
                     let mut last_sent = Instant::now() - Duration::from_millis(40);
+                    let mut disconnected_unexpectedly = false;
                     while !stop_flag.load(Ordering::Relaxed)
                         && !local_stop_t.load(Ordering::Relaxed)
                         && matches!(
@@ -2055,10 +2181,51 @@ fn spawn_windows_wgc_pump(
                                 last_sent = Instant::now();
                             }
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                disconnected_unexpectedly = true;
+                                break;
+                            }
                         }
                     }
                     capture.stop();
+                    drop(capture);
+
+                    if disconnected_unexpectedly
+                        && !stop_flag.load(Ordering::Relaxed)
+                        && !local_stop_t.load(Ordering::Relaxed)
+                        && matches!(
+                            stop_rx.try_recv(),
+                            Err(std::sync::mpsc::TryRecvError::Empty)
+                        )
+                    {
+                        let reason = if is_monitor {
+                            "Захваченный монитор стал недоступен — демонстрация экрана остановлена"
+                                .to_string()
+                        } else {
+                            "Захваченное окно закрыто — демонстрация экрана остановлена".to_string()
+                        };
+                        let flag_match = stop_flag;
+                        rt_handle.spawn(async move {
+                            let mut ended = false;
+                            {
+                                let mut guard = session_ref.lock().await;
+                                if let Some(ref mut sess) = *guard
+                                    && sess
+                                        .screen_capture_stop
+                                        .as_ref()
+                                        .is_some_and(|f| Arc::ptr_eq(f, &flag_match))
+                                {
+                                    stop_session_screen_share_parts(sess, true).await;
+                                    ended = true;
+                                }
+                            }
+                            if ended {
+                                set_state_screen_share_on(&state_ref, &events_tx, false);
+                                let _ =
+                                    events_tx.send(VoiceEngineEvent::ScreenShareEnded { reason });
+                            }
+                        });
+                    }
                 }
                 Err(err) => {
                     let _ = init_tx.send(Err(err));
@@ -2089,11 +2256,17 @@ fn spawn_windows_wgc_pump(
 #[cfg(target_os = "windows")]
 fn spawn_windows_wasapi_loopback_pump(
     process_id: u32,
+    exclude_pid: bool,
     audio_source: NativeAudioSource,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<SendStreamGuard, String> {
-    let (mut loopback, audio_rx) =
-        astra_win32::wasapi_loopback::WasapiProcessLoopbackCapture::start(process_id)?;
+    let (mut loopback, audio_rx) = if exclude_pid {
+        astra_win32::wasapi_loopback::WasapiProcessLoopbackCapture::start_system_excluding_pid(
+            process_id,
+        )?
+    } else {
+        astra_win32::wasapi_loopback::WasapiProcessLoopbackCapture::start(process_id)?
+    };
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let rt_handle = tokio::runtime::Handle::current();
 
@@ -2896,5 +3069,94 @@ mod tests {
         assert!(closed_on_dc, "disconnect must emit Camera VideoTrackClosed");
         assert!(cam_stop2.load(Ordering::SeqCst));
         assert_eq!(engine.state(), VoiceConnectionState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn select_output_device_returns_error_and_preserves_previous_on_missing_device() {
+        let engine = LiveKitVoiceEngine::new();
+        *engine.selected_output.write() = Some("Initial Speaker".to_string());
+
+        let err = engine
+            .select_output_device(Some("__astra_missing_speaker_999__".to_string()))
+            .await
+            .expect_err("selecting nonexistent output device must return error");
+        assert!(err.contains("не найден"), "unexpected error: {err}");
+        assert_eq!(
+            engine.selected_output.read().as_deref(),
+            Some("Initial Speaker"),
+            "failed output device switch must preserve previous selected_output"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_state_screen_share_on_updates_connected_and_reconnecting_and_emits_event() {
+        let engine = LiveKitVoiceEngine::new();
+        let mut rx = engine.subscribe_events();
+        let (_ev_tx, ev_rx) = mpsc::unbounded_channel::<RoomEvent>();
+        engine
+            .activate_session_and_spawn_events(
+                None,
+                None,
+                None,
+                ev_rx,
+                "voice-screen-state".into(),
+                10,
+                None,
+                None,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .unwrap();
+
+        set_state_screen_share_on(&engine.state, &engine.events_tx, true);
+        assert!(matches!(
+            engine.state(),
+            VoiceConnectionState::Connected {
+                screen_share_on: true,
+                ..
+            }
+        ));
+
+        *engine.state.write() = VoiceConnectionState::Reconnecting {
+            room_id: "voice-screen-state".into(),
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            screen_share_on: true,
+            noise_suppression: true,
+        };
+        set_state_screen_share_on(&engine.state, &engine.events_tx, false);
+        assert!(matches!(
+            engine.state(),
+            VoiceConnectionState::Reconnecting {
+                screen_share_on: false,
+                ..
+            }
+        ));
+
+        let mut states_seen = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let VoiceEngineEvent::StateChanged(st) = ev {
+                states_seen.push(st);
+            }
+        }
+        assert!(states_seen.iter().any(|s| matches!(
+            s,
+            VoiceConnectionState::Connected {
+                screen_share_on: true,
+                ..
+            }
+        )));
+        assert!(states_seen.iter().any(|s| matches!(
+            s,
+            VoiceConnectionState::Reconnecting {
+                screen_share_on: false,
+                ..
+            }
+        )));
+
+        engine.leave_room().await.unwrap();
     }
 }

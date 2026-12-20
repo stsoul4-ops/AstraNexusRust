@@ -11,8 +11,9 @@ use windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
     ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
+    IAudioCaptureClient, IAudioClient, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    WAVEFORMATEX,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -61,10 +62,16 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
     }
 }
 
-/// Captures 48 kHz stereo PCM audio strictly from a target Windows process tree (`target_process_id`)
-/// using Windows 10 20348+ / Windows 11 WASAPI Process Loopback (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`),
-/// ensuring friends in the Astra Nexus voice channel hear ONLY the shared game/app audio — never
-/// their own voices!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessLoopbackMode {
+    IncludeProcessTree,
+    ExcludeProcessTree,
+}
+
+/// Captures 48 kHz stereo PCM audio via Windows 10 20348+ / Windows 11 WASAPI Process Loopback
+/// (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`), either isolating a target app/game process tree
+/// (`IncludeProcessTree`) or capturing all system audio while excluding Astra Nexus itself
+/// (`ExcludeProcessTree`), ensuring friends never hear their own voices!
 pub struct WasapiProcessLoopbackCapture {
     running: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
@@ -72,6 +79,19 @@ pub struct WasapiProcessLoopbackCapture {
 
 impl WasapiProcessLoopbackCapture {
     pub fn start(target_process_id: u32) -> Result<(Self, Receiver<CapturedAudioFrame>), String> {
+        Self::start_with_mode(target_process_id, ProcessLoopbackMode::IncludeProcessTree)
+    }
+
+    pub fn start_system_excluding_pid(
+        exclude_process_id: u32,
+    ) -> Result<(Self, Receiver<CapturedAudioFrame>), String> {
+        Self::start_with_mode(exclude_process_id, ProcessLoopbackMode::ExcludeProcessTree)
+    }
+
+    pub fn start_with_mode(
+        target_process_id: u32,
+        mode: ProcessLoopbackMode,
+    ) -> Result<(Self, Receiver<CapturedAudioFrame>), String> {
         if target_process_id == 0 {
             return Err("target_process_id must be non-zero".into());
         }
@@ -89,10 +109,15 @@ impl WasapiProcessLoopbackCapture {
                     return;
                 }
 
-                let run_res =
-                    run_process_loopback_thread(target_process_id, run_flag, frame_tx, init_tx);
+                let run_res = run_process_loopback_thread(
+                    target_process_id,
+                    mode,
+                    run_flag,
+                    frame_tx,
+                    init_tx,
+                );
                 if let Err(err) = run_res {
-                    tracing::warn!(target_process_id, %err, "WASAPI Process Loopback stopped");
+                    tracing::warn!(target_process_id, ?mode, %err, "WASAPI Process Loopback stopped");
                 }
                 unsafe {
                     CoUninitialize();
@@ -138,16 +163,25 @@ impl Drop for WasapiProcessLoopbackCapture {
 
 fn run_process_loopback_thread(
     target_process_id: u32,
+    mode: ProcessLoopbackMode,
     running: Arc<AtomicBool>,
     frame_tx: SyncSender<CapturedAudioFrame>,
     init_tx: mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
+    let loopback_mode = match mode {
+        ProcessLoopbackMode::IncludeProcessTree => {
+            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+        }
+        ProcessLoopbackMode::ExcludeProcessTree => {
+            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+        }
+    };
     let mut activation_params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                 TargetProcessId: target_process_id,
-                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                ProcessLoopbackMode: loopback_mode,
             },
         },
     };
@@ -309,4 +343,15 @@ fn run_process_loopback_thread(
         let _ = audio_client.Stop();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_system_excluding_pid_rejects_zero_pid() {
+        assert!(WasapiProcessLoopbackCapture::start_system_excluding_pid(0).is_err());
+        assert!(WasapiProcessLoopbackCapture::start(0).is_err());
+    }
 }

@@ -35,6 +35,8 @@ pub mod wgc;
 pub use video_note_capture::{
     CameraStreamSession, VideoNoteCaptureSession, list_camera_devices_mf,
 };
+#[cfg(target_os = "windows")]
+pub use wasapi_loopback::{ProcessLoopbackMode, WasapiProcessLoopbackCapture};
 
 pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\AstraNexusRust_SingleInstance";
 

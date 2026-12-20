@@ -37,6 +37,7 @@ use astra_core::updater::{
 use crate::platform::{
     DesktopPlatformHooks, PlatformEvent, PlatformSecretStoreAdapter, create_platform_hooks,
 };
+use crate::rtc::audio::{CallToneKind, CallTonePlayer};
 use crate::rtc::voice_notes::{
     VIDEO_NOTE_MAX_SECS, VideoNoteRecorder, VoiceNoteRecorder, decode_audio_attachment_bytes,
     decode_video_note_attachment_bytes, is_sticker_attachment, is_video_note_attachment,
@@ -667,6 +668,25 @@ fn should_timeout_ringing_call(
     !is_preview && has_ringing_call && elapsed_secs.is_some_and(|s| s >= CALL_RING_TIMEOUT_SECS)
 }
 
+pub(crate) fn desired_call_tone(
+    incoming_call: bool,
+    outgoing_call: bool,
+    ringing_active: bool,
+    voice_state: &VoiceConnectionState,
+    preview_mode_active: bool,
+) -> Option<CallToneKind> {
+    if preview_mode_active || !matches!(voice_state, VoiceConnectionState::Disconnected) {
+        return None;
+    }
+    if incoming_call && ringing_active {
+        Some(CallToneKind::IncomingRing)
+    } else if outgoing_call && ringing_active {
+        Some(CallToneKind::OutgoingRingback)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DmSafetyCacheKey {
     channel_id: String,
@@ -1084,6 +1104,7 @@ pub struct AstraWorkspaceView {
     pub(crate) store: LocalStore,
     platform: Arc<dyn DesktopPlatformHooks>,
     pub(crate) voice: Arc<dyn VoiceEngine>,
+    call_tone: CallTonePlayer,
     rt_handle: tokio::runtime::Handle,
     shutdown_signaled: bool,
     logout_in_flight: bool,
@@ -1111,6 +1132,8 @@ impl Drop for AstraWorkspaceView {
             return;
         }
         self.shutdown_signaled = true;
+        self.call_tone.stop();
+        let _ = self.platform.set_push_to_talk_hotkey(None);
         let cleanup = extract_shutdown_call_state(&mut self.screen);
         let voice = self.voice.clone();
         if cleanup.is_some() || !matches!(voice.state(), VoiceConnectionState::Disconnected) {
@@ -1165,6 +1188,8 @@ impl AstraWorkspaceView {
         let rt_handle = tokio_handle_on_quit.clone();
         cx.on_app_quit(move |view, cx| {
             view.shutdown_signaled = true;
+            view.call_tone.stop();
+            let _ = view.platform.set_push_to_talk_hotkey(None);
             view.clear_workspace_gpu_assets(cx);
             let cleanup = extract_shutdown_call_state(&mut view.screen);
             let voice_q = voice_on_quit.clone();
@@ -1267,6 +1292,11 @@ impl AstraWorkspaceView {
                             .send(DesktopCoreEvent::VoiceVideoTrackClosed { identity, kind })
                             .await;
                     }
+                    Ok(VoiceEngineEvent::ScreenShareEnded { reason }) => {
+                        let _ = voice_tx
+                            .send(DesktopCoreEvent::VoiceScreenShareEnded(reason))
+                            .await;
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -1332,6 +1362,7 @@ impl AstraWorkspaceView {
             store,
             platform,
             voice,
+            call_tone: CallTonePlayer::new(),
             rt_handle,
             shutdown_signaled: false,
             logout_in_flight: false,
@@ -1418,6 +1449,22 @@ impl AstraWorkspaceView {
         self.status_toast_visible = false;
         self.status_toast_shown_at = None;
         cx.notify();
+    }
+
+    fn sync_call_tone(&self) {
+        if let AppScreen::Workspace(ref ws) = self.screen {
+            let desired = desired_call_tone(
+                ws.snapshot.incoming_call.is_some(),
+                ws.snapshot.outgoing_call.is_some(),
+                ws.voice_ui.ringing_call_key.is_some(),
+                &ws.voice_ui.connection,
+                ws.voice_ui.preview_mode.is_some(),
+            );
+            self.call_tone
+                .sync(desired, ws.voice_dsp.selected_output_id.as_deref());
+        } else {
+            self.call_tone.stop();
+        }
     }
 
     fn enter_workspace(&mut self, bundle: BootstrapBundle, cx: &mut Context<Self>) {
@@ -1571,6 +1618,7 @@ impl AstraWorkspaceView {
         let current_user_banner_seed = ws.snapshot.current_user.clone();
         self.logout_in_flight = false;
         self.screen = AppScreen::Workspace(Box::new(ws));
+        self.sync_call_tone();
         if offline_cached {
             self.set_status_banner_with_level(
                 "Офлайн-режим (кэш SQLite WAL) • ожидание связи...",
@@ -1870,6 +1918,7 @@ impl AstraWorkspaceView {
             }
             DesktopCoreEvent::SessionRevoked(reason) => {
                 self.logout_in_flight = false;
+                self.call_tone.stop();
                 self.platform.set_tray_unread_count(0);
                 let _ = self.platform.set_push_to_talk_hotkey(None);
                 let disk_cache = if let AppScreen::Workspace(ref ws) = self.screen {
@@ -2183,6 +2232,27 @@ impl AstraWorkspaceView {
                     ws.voice_ui.remove_video_frame(&identity, kind, cx);
                 }
             }
+            DesktopCoreEvent::VoiceScreenShareEnded(reason) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    let camera_on = matches!(
+                        ws.voice_ui.connection,
+                        VoiceConnectionState::Connected {
+                            camera_on: true,
+                            ..
+                        } | VoiceConnectionState::Reconnecting {
+                            camera_on: true,
+                            ..
+                        }
+                    );
+                    let engine = ws.engine.clone();
+                    cx.global::<TokioBridge>().spawn(async move {
+                        engine
+                            .emit_voice_video_state("screen", camera_on, false)
+                            .await;
+                    });
+                }
+                self.set_status_banner_with_level(reason, ToastLevel::Warning, cx);
+            }
             DesktopCoreEvent::VoiceAudioDevicesLoaded(snap) => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.voice_ui.audio_devices = snap;
@@ -2192,6 +2262,13 @@ impl AstraWorkspaceView {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.voice_ui.audio_devices = snap;
                     ws.voice_dsp.selected_input_id = device_id;
+                    let _ = DesktopPrefsStore::save_json(&self.store, KEY_VOICE_DSP, &ws.voice_dsp);
+                }
+            }
+            DesktopCoreEvent::VoiceOutputApplied { device_id, snap } => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.voice_ui.audio_devices = snap;
+                    ws.voice_dsp.selected_output_id = device_id;
                     let _ = DesktopPrefsStore::save_json(&self.store, KEY_VOICE_DSP, &ws.voice_dsp);
                 }
             }
@@ -2308,6 +2385,8 @@ impl AstraWorkspaceView {
                     self.handle_push_to_talk(down, cx);
                 }
                 PlatformEvent::TrayQuit => {
+                    self.call_tone.stop();
+                    let _ = self.platform.set_push_to_talk_hotkey(None);
                     self.clear_workspace_gpu_assets(cx);
                     cx.quit();
                 }
@@ -3495,6 +3574,7 @@ impl AstraWorkspaceView {
             },
             DesktopCoreEvent::LoggedOut => {
                 self.logout_in_flight = false;
+                self.call_tone.stop();
                 self.platform.set_tray_unread_count(0);
                 let _ = self.platform.set_push_to_talk_hotkey(None);
                 self.clear_workspace_gpu_assets(cx);
@@ -3508,6 +3588,7 @@ impl AstraWorkspaceView {
                 self.set_status_banner(msg, cx);
             }
         }
+        self.sync_call_tone();
         cx.notify();
     }
 
@@ -3694,6 +3775,7 @@ impl AstraWorkspaceView {
             return;
         }
         self.logout_in_flight = true;
+        self.call_tone.stop();
         self.platform.set_tray_unread_count(0);
         let _ = self.platform.set_push_to_talk_hotkey(None);
         let disk_cache = if let AppScreen::Workspace(ref mut ws) = self.screen {
@@ -3790,6 +3872,7 @@ impl AstraWorkspaceView {
         ws.voice_refresh_stop = Some(stop_tx);
 
         let engine = ws.engine.clone();
+        self.sync_call_tone();
         let voice = self.voice.clone();
         let tx = cx.global::<TokioBridge>().sender();
         let ch = channel_id.clone();
@@ -4014,6 +4097,7 @@ impl AstraWorkspaceView {
             ws.voice_ui.show_audio_picker = false;
             ws.voice_ui.show_screen_picker = false;
         }
+        self.sync_call_tone();
         cx.notify();
     }
 
@@ -4054,6 +4138,7 @@ impl AstraWorkspaceView {
         ws.voice_ui.capture_sources.clear();
 
         let engine = ws.engine.clone();
+        self.sync_call_tone();
         let voice = self.voice.clone();
         cx.global::<TokioBridge>().spawn(async move {
             let _ = voice.leave_room().await;
@@ -4346,8 +4431,10 @@ impl AstraWorkspaceView {
 
         let (target, label) = match chosen {
             Some(src) => {
-                let with_audio = cap_audio && src.process_id > 0;
-                let desc = if with_audio {
+                let with_audio = cap_audio && (src.is_monitor || src.process_id > 0);
+                let desc = if with_audio && src.is_monitor {
+                    format!("🖥️ Экран: {} + 🔊 системный звук (WASAPI)", src.title)
+                } else if with_audio {
                     format!("🖥️ Экран: {} + 🔊 звук процесса (WASAPI)", src.title)
                 } else {
                     format!("🖥️ Экран: {}", src.title)
@@ -4887,7 +4974,10 @@ impl AstraWorkspaceView {
                 Ok(()) => {
                     let snap = voice.list_audio_devices();
                     let _ = tx
-                        .send(DesktopCoreEvent::VoiceAudioDevicesLoaded(snap))
+                        .send(DesktopCoreEvent::VoiceOutputApplied {
+                            device_id: Some(device_id.clone()),
+                            snap,
+                        })
                         .await;
                     let _ = tx
                         .send(DesktopCoreEvent::StatusNotice(format!(
@@ -4896,6 +4986,10 @@ impl AstraWorkspaceView {
                         .await;
                 }
                 Err(err) => {
+                    let snap = voice.list_audio_devices();
+                    let _ = tx
+                        .send(DesktopCoreEvent::VoiceAudioDevicesLoaded(snap))
+                        .await;
                     let _ = tx
                         .send(DesktopCoreEvent::StatusNotice(format!(
                             "Ошибка выбора динамиков: {err}"
@@ -5054,10 +5148,12 @@ impl AstraWorkspaceView {
             self.clear_call_ui_preview(cx);
             return;
         }
+        ws.snapshot.incoming_call = None;
         ws.voice_ui.ringing_started_at = None;
         ws.voice_ui.ringing_call_key = None;
         ws.voice_ui.outgoing_call_in_flight = false;
         let engine = ws.engine.clone();
+        self.sync_call_tone();
         cx.global::<TokioBridge>().spawn(async move {
             engine
                 .decline_dm_call(&banner.channel_id, &banner.caller_id)
@@ -5074,10 +5170,12 @@ impl AstraWorkspaceView {
             self.clear_call_ui_preview(cx);
             return;
         }
+        ws.snapshot.outgoing_call = None;
         ws.voice_ui.ringing_started_at = None;
         ws.voice_ui.ringing_call_key = None;
         ws.voice_ui.outgoing_call_in_flight = false;
         let engine = ws.engine.clone();
+        self.sync_call_tone();
         cx.global::<TokioBridge>().spawn(async move {
             engine
                 .cancel_or_end_dm_call(&banner.channel_id, &banner.target_user_id, true)
@@ -17751,5 +17849,53 @@ mod tests {
         });
         assert_eq!(calls, 3);
         assert_eq!(fourth.unwrap().peer_public_key, "PUB_2");
+    }
+
+    #[test]
+    fn desired_call_tone_matches_ringing_and_stops_when_connecting_connected_or_preview() {
+        let dc = VoiceConnectionState::Disconnected;
+        assert_eq!(
+            desired_call_tone(true, false, true, &dc, false),
+            Some(CallToneKind::IncomingRing)
+        );
+        assert_eq!(
+            desired_call_tone(false, true, true, &dc, false),
+            Some(CallToneKind::OutgoingRingback)
+        );
+        // If ringing timed out / cancelled locally (`ringing_active = false`), tone must stop.
+        assert_eq!(desired_call_tone(true, false, false, &dc, false), None);
+        assert_eq!(desired_call_tone(false, true, false, &dc, false), None);
+        // Never play call tones during UI preview mode or when Connecting / Connected.
+        assert_eq!(desired_call_tone(true, false, true, &dc, true), None);
+        assert_eq!(
+            desired_call_tone(
+                true,
+                false,
+                true,
+                &VoiceConnectionState::Connecting {
+                    room_id: "dm:1".into()
+                },
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            desired_call_tone(
+                false,
+                true,
+                true,
+                &VoiceConnectionState::Connected {
+                    room_id: "dm:1".into(),
+                    muted: false,
+                    deafened: false,
+                    camera_on: false,
+                    screen_share_on: false,
+                    noise_suppression: true,
+                    ping_ms: 15,
+                },
+                false
+            ),
+            None
+        );
     }
 }

@@ -86,6 +86,9 @@ pub enum VoiceEngineEvent {
         identity: String,
         kind: VideoTrackKind,
     },
+    ScreenShareEnded {
+        reason: String,
+    },
 }
 
 #[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]

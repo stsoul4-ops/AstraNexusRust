@@ -4,8 +4,10 @@ use std::collections::{HashMap, VecDeque};
 use std::f64::consts::TAU;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
+use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use nnnoiseless::{DenoiseState, FRAME_SIZE as RNNOISE_FRAME_SIZE};
 use parking_lot::Mutex;
@@ -780,46 +782,258 @@ pub fn resample_interleaved_to_48k_mono(input: &[f32], channels: usize, src_rate
     out
 }
 
+/// Converts interleaved `i16` samples into normalized `[-1.0, 1.0]` `f32` samples in `out`.
+pub fn convert_i16_slice_to_f32(input: &[i16], out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(input.len());
+    out.extend(input.iter().map(|&s| f32::from(s) / 32_768.0));
+}
+
+/// Converts unsigned `u16` PCM samples (`32_768` = center) into normalized `[-1.0, 1.0]` `f32`.
+pub fn convert_u16_slice_to_f32(input: &[u16], out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(input.len());
+    out.extend(input.iter().map(|&s| (f32::from(s) - 32_768.0) / 32_768.0));
+}
+
+/// Converts signed `i32` PCM samples into normalized `[-1.0, 1.0]` `f32`.
+pub fn convert_i32_slice_to_f32(input: &[i32], out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(input.len());
+    out.extend(
+        input
+            .iter()
+            .map(|&s| (f64::from(s) / 2_147_483_648.0) as f32),
+    );
+}
+
+#[inline]
+fn clamp_audio_sample(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Writes normalized `f32` samples into `i16` PCM destination slice.
+pub fn write_f32_to_i16_slice(src: &[f32], dst: &mut [i16]) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        let clamped = clamp_audio_sample(s);
+        *d = (clamped * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
+    }
+}
+
+/// Writes normalized `f32` samples into unsigned `u16` PCM destination slice.
+pub fn write_f32_to_u16_slice(src: &[f32], dst: &mut [u16]) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        let clamped = clamp_audio_sample(s);
+        *d = ((clamped * 32_767.0) + 32_768.0)
+            .round()
+            .clamp(0.0, 65_535.0) as u16;
+    }
+}
+
+/// Writes normalized `f32` samples into signed `i32` PCM destination slice.
+pub fn write_f32_to_i32_slice(src: &[f32], dst: &mut [i32]) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        let clamped = clamp_audio_sample(s);
+        *d = (f64::from(clamped) * 2_147_483_647.0)
+            .round()
+            .clamp(-2_147_483_648.0, 2_147_483_647.0) as i32;
+    }
+}
+
+fn fill_mixer_interleaved_at_rate(
+    mixer: &ParticipantAudioMixer,
+    out_f32: &mut [f32],
+    channels: usize,
+    dst_rate: u32,
+    src_mono_scratch: &mut Vec<f32>,
+) {
+    if channels == 0 || dst_rate == 0 || out_f32.is_empty() {
+        out_f32.fill(0.0);
+        return;
+    }
+    if dst_rate == VOICE_SAMPLE_RATE {
+        mixer.mix_into_interleaved(out_f32, channels);
+        return;
+    }
+
+    let dst_frames = out_f32.len() / channels;
+    if dst_frames == 0 {
+        out_f32.fill(0.0);
+        return;
+    }
+    let ratio = f64::from(VOICE_SAMPLE_RATE) / f64::from(dst_rate);
+    let src_frames = ((dst_frames as f64) * ratio).round().max(1.0) as usize;
+    src_mono_scratch.resize(src_frames, 0.0);
+    mixer.mix_into_interleaved(&mut src_mono_scratch[..src_frames], 1);
+
+    let last_idx = src_frames - 1;
+    for f in 0..dst_frames {
+        let pos = (f as f64) * ratio;
+        let idx = (pos.floor() as usize).min(last_idx);
+        let next = (idx + 1).min(last_idx);
+        let frac = (pos - idx as f64) as f32;
+        let sample = src_mono_scratch[idx] * (1.0 - frac) + src_mono_scratch[next] * frac;
+        let base = f * channels;
+        for ch in 0..channels {
+            out_f32[base + ch] = sample;
+        }
+    }
+}
+
+fn resolve_output_device(
+    host: &cpal::Host,
+    device_name: Option<&str>,
+    allow_default_fallback: bool,
+) -> Result<cpal::Device, String> {
+    let target = device_name.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(target_name) = target {
+        if let Ok(mut devs) = host.output_devices()
+            && let Some(matched) = devs.find(|d| {
+                d.description()
+                    .ok()
+                    .is_some_and(|desc| desc.name() == target_name)
+            })
+        {
+            return Ok(matched);
+        }
+        if !allow_default_fallback {
+            return Err(format!("Устройство вывода «{target_name}» не найдено"));
+        }
+        tracing::warn!(
+            requested_output = target_name,
+            "Saved output device not found; falling back to default output device"
+        );
+    }
+    host.default_output_device()
+        .ok_or_else(|| "Не найдено устройство вывода звука".to_string())
+}
+
+fn build_output_stream_for_device<F>(
+    device: &cpal::Device,
+    sample_format: SampleFormat,
+    stream_cfg: cpal::StreamConfig,
+    mut fill_f32: F,
+) -> Result<cpal::Stream, String>
+where
+    F: FnMut(&mut [f32]) + Send + 'static,
+{
+    match sample_format {
+        SampleFormat::F32 => device
+            .build_output_stream(
+                stream_cfg,
+                move |data: &mut [f32], _| fill_f32(data),
+                |err| tracing::warn!(%err, "cpal f32 output stream error"),
+                None,
+            )
+            .map_err(|e| format!("Не удалось открыть аудиовыход (f32): {e}")),
+        SampleFormat::I16 => {
+            let mut f32_scratch = Vec::<f32>::new();
+            device
+                .build_output_stream(
+                    stream_cfg,
+                    move |data: &mut [i16], _| {
+                        f32_scratch.resize(data.len(), 0.0);
+                        fill_f32(&mut f32_scratch[..data.len()]);
+                        write_f32_to_i16_slice(&f32_scratch[..data.len()], data);
+                    },
+                    |err| tracing::warn!(%err, "cpal i16 output stream error"),
+                    None,
+                )
+                .map_err(|e| format!("Не удалось открыть аудиовыход (i16): {e}"))
+        }
+        SampleFormat::U16 => {
+            let mut f32_scratch = Vec::<f32>::new();
+            device
+                .build_output_stream(
+                    stream_cfg,
+                    move |data: &mut [u16], _| {
+                        f32_scratch.resize(data.len(), 0.0);
+                        fill_f32(&mut f32_scratch[..data.len()]);
+                        write_f32_to_u16_slice(&f32_scratch[..data.len()], data);
+                    },
+                    |err| tracing::warn!(%err, "cpal u16 output stream error"),
+                    None,
+                )
+                .map_err(|e| format!("Не удалось открыть аудиовыход (u16): {e}"))
+        }
+        SampleFormat::I32 => {
+            let mut f32_scratch = Vec::<f32>::new();
+            device
+                .build_output_stream(
+                    stream_cfg,
+                    move |data: &mut [i32], _| {
+                        f32_scratch.resize(data.len(), 0.0);
+                        fill_f32(&mut f32_scratch[..data.len()]);
+                        write_f32_to_i32_slice(&f32_scratch[..data.len()], data);
+                    },
+                    |err| tracing::warn!(%err, "cpal i32 output stream error"),
+                    None,
+                )
+                .map_err(|e| format!("Не удалось открыть аудиовыход (i32): {e}"))
+        }
+        other => Err(format!("Неподдерживаемый формат аудиовыхода: {other:?}")),
+    }
+}
+
+/// Verifies that the requested output device exists and can actually open a playback stream.
+pub fn validate_cpal_output_device(
+    device_name: Option<&str>,
+    allow_default_fallback: bool,
+) -> Result<(), String> {
+    let host = cpal::default_host();
+    let device = resolve_output_device(&host, device_name, allow_default_fallback)?;
+    let default_cfg = device
+        .default_output_config()
+        .map_err(|e| format!("Не удалось получить конфигурацию аудиовыхода: {e}"))?;
+    let sample_format = default_cfg.sample_format();
+    let stream_cfg = cpal::StreamConfig {
+        channels: default_cfg.channels(),
+        sample_rate: default_cfg.sample_rate().max(8_000),
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let stream =
+        build_output_stream_for_device(&device, sample_format, stream_cfg, |data| data.fill(0.0))?;
+    drop(stream);
+    Ok(())
+}
+
 /// Manages active `cpal` speaker playback stream reading from `ParticipantAudioMixer`.
 pub fn spawn_cpal_output_stream(
     device_name: Option<&str>,
     mixer: ParticipantAudioMixer,
+    allow_default_fallback: bool,
 ) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
-    let device = device_name
-        .and_then(|target| {
-            host.output_devices().ok()?.find(|d| {
-                d.description()
-                    .ok()
-                    .is_some_and(|desc| desc.name() == target)
-            })
-        })
-        .or_else(|| host.default_output_device())
-        .ok_or_else(|| "no audio output device available".to_string())?;
+    let device = resolve_output_device(&host, device_name, allow_default_fallback)?;
 
     let default_cfg = device
         .default_output_config()
-        .map_err(|e| format!("default_output_config failed: {e}"))?;
-    let channels = usize::from(default_cfg.channels());
+        .map_err(|e| format!("Не удалось получить конфигурацию аудиовыхода: {e}"))?;
+    let sample_format = default_cfg.sample_format();
+    let channels = usize::from(default_cfg.channels()).max(1);
+    let dst_rate = default_cfg.sample_rate().max(8_000);
     let stream_cfg = cpal::StreamConfig {
         channels: default_cfg.channels(),
-        sample_rate: VOICE_SAMPLE_RATE,
+        sample_rate: dst_rate,
         buffer_size: cpal::BufferSize::Default,
     };
 
-    let build_res = device
-        .build_output_stream(
-            stream_cfg,
-            move |data: &mut [f32], _| {
-                mixer.mix_into_interleaved(data, channels);
-            },
-            |err| tracing::warn!(%err, "cpal output stream error"),
-            None,
-        )
-        .map_err(|e| format!("build_output_stream failed: {e}"))?;
+    let mut mono_scratch = Vec::<f32>::new();
+    let build_res = build_output_stream_for_device(
+        &device,
+        sample_format,
+        stream_cfg,
+        move |data: &mut [f32]| {
+            fill_mixer_interleaved_at_rate(&mixer, data, channels, dst_rate, &mut mono_scratch);
+        },
+    )?;
     build_res
         .play()
-        .map_err(|e| format!("output stream play failed: {e}"))?;
+        .map_err(|e| format!("Не удалось запустить поток вывода: {e}"))?;
     Ok(build_res)
 }
 
@@ -868,35 +1082,289 @@ where
     let default_cfg = device
         .default_input_config()
         .map_err(|e| format!("default_input_config failed: {e}"))?;
-    let channels = usize::from(default_cfg.channels());
-    let src_rate = default_cfg.sample_rate();
+    let sample_format = default_cfg.sample_format();
+    let channels = usize::from(default_cfg.channels()).max(1);
+    let src_rate = default_cfg.sample_rate().max(8_000);
     let stream_cfg: cpal::StreamConfig = default_cfg.into();
     let mut processor = RnnoiseVadProcessor::new();
 
-    let stream = device
-        .build_input_stream(
+    let mut process_f32 = move |data: &[f32]| {
+        let mono = resample_interleaved_to_48k_mono(data, channels, src_rate);
+        let cfg = dsp_config.load();
+        let is_muted = muted.load(Ordering::Relaxed);
+        let (frames, speaking) = processor.process_samples_with_dsp(&mono, cfg);
+        for frame in frames {
+            if is_muted {
+                on_frame([0i16; RNNOISE_FRAME_SIZE], false);
+            } else {
+                on_frame(frame, speaking);
+            }
+        }
+    };
+
+    let stream = match sample_format {
+        SampleFormat::F32 => device.build_input_stream(
             stream_cfg,
-            move |data: &[f32], _| {
-                let mono = resample_interleaved_to_48k_mono(data, channels, src_rate);
-                let cfg = dsp_config.load();
-                let is_muted = muted.load(Ordering::Relaxed);
-                let (frames, speaking) = processor.process_samples_with_dsp(&mono, cfg);
-                for frame in frames {
-                    if is_muted {
-                        on_frame([0i16; RNNOISE_FRAME_SIZE], false);
-                    } else {
-                        on_frame(frame, speaking);
-                    }
-                }
-            },
-            |err| tracing::warn!(%err, "cpal input stream error"),
+            move |data: &[f32], _| process_f32(data),
+            |err| tracing::warn!(%err, "cpal f32 input stream error"),
             None,
-        )
-        .map_err(|e| format!("build_input_stream failed: {e}"))?;
+        ),
+        SampleFormat::I16 => {
+            let mut f32_scratch = Vec::<f32>::new();
+            device.build_input_stream(
+                stream_cfg,
+                move |data: &[i16], _| {
+                    convert_i16_slice_to_f32(data, &mut f32_scratch);
+                    process_f32(&f32_scratch);
+                },
+                |err| tracing::warn!(%err, "cpal i16 input stream error"),
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let mut f32_scratch = Vec::<f32>::new();
+            device.build_input_stream(
+                stream_cfg,
+                move |data: &[u16], _| {
+                    convert_u16_slice_to_f32(data, &mut f32_scratch);
+                    process_f32(&f32_scratch);
+                },
+                |err| tracing::warn!(%err, "cpal u16 input stream error"),
+                None,
+            )
+        }
+        SampleFormat::I32 => {
+            let mut f32_scratch = Vec::<f32>::new();
+            device.build_input_stream(
+                stream_cfg,
+                move |data: &[i32], _| {
+                    convert_i32_slice_to_f32(data, &mut f32_scratch);
+                    process_f32(&f32_scratch);
+                },
+                |err| tracing::warn!(%err, "cpal i32 input stream error"),
+                None,
+            )
+        }
+        other => {
+            return Err(format!("Неподдерживаемый формат микрофона cpal: {other:?}"));
+        }
+    }
+    .map_err(|e| format!("build_input_stream failed: {e}"))?;
     stream
         .play()
         .map_err(|e| format!("input stream play failed: {e}"))?;
     Ok(stream)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallToneKind {
+    IncomingRing,
+    OutgoingRingback,
+}
+
+#[inline]
+fn raised_cosine_window(t: f64, dur: f64, attack: f64, release: f64) -> f64 {
+    if t < 0.0 || t >= dur || dur <= 0.0 {
+        return 0.0;
+    }
+    let att = if attack > 0.0 && t < attack {
+        0.5 * (1.0 - (std::f64::consts::PI * (t / attack)).cos())
+    } else {
+        1.0
+    };
+    let rem = dur - t;
+    let rel = if release > 0.0 && rem < release {
+        0.5 * (1.0 - (std::f64::consts::PI * (rem / release)).cos())
+    } else {
+        1.0
+    };
+    att * rel
+}
+
+/// Synthesizes one mono float sample in `[-0.25, 0.25]` for incoming call ringtones or soft
+/// outgoing call ringback pulses with click-free raised-cosine envelopes.
+pub fn synthesize_call_tone_sample(kind: CallToneKind, t_secs: f64) -> f32 {
+    if !t_secs.is_finite() || t_secs < 0.0 {
+        return 0.0;
+    }
+    match kind {
+        CallToneKind::IncomingRing => {
+            let cycle = t_secs.rem_euclid(3.2);
+            if cycle < 0.42 {
+                let env = raised_cosine_window(cycle, 0.42, 0.025, 0.040) * (-3.4 * cycle).exp();
+                let sig = 0.55 * (TAU * 523.25 * cycle).sin()
+                    + 0.35 * (TAU * 659.25 * cycle).sin()
+                    + 0.10 * (TAU * 1046.50 * cycle).sin();
+                ((sig * env * 0.18) as f32).clamp(-0.25, 0.25)
+            } else if (0.50..1.05).contains(&cycle) {
+                let local = cycle - 0.50;
+                let env = raised_cosine_window(local, 0.55, 0.025, 0.045) * (-3.1 * local).exp();
+                let sig = 0.55 * (TAU * 659.25 * local).sin()
+                    + 0.35 * (TAU * 783.99 * local).sin()
+                    + 0.10 * (TAU * 1318.51 * local).sin();
+                ((sig * env * 0.18) as f32).clamp(-0.25, 0.25)
+            } else {
+                0.0
+            }
+        }
+        CallToneKind::OutgoingRingback => {
+            let cycle = t_secs.rem_euclid(4.0);
+            if cycle < 1.0 {
+                let env = raised_cosine_window(cycle, 1.0, 0.035, 0.060);
+                let sig = 0.88 * (TAU * 425.0 * cycle).sin() + 0.12 * (TAU * 850.0 * cycle).sin();
+                ((sig * env * 0.11) as f32).clamp(-0.20, 0.20)
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+struct ActiveToneHandle {
+    kind: CallToneKind,
+    output_device: Option<String>,
+    stop_flag: Arc<AtomicBool>,
+    stop_tx: Option<mpsc::Sender<()>>,
+}
+
+/// Non-blocking call ringtone & outgoing ringback player using `cpal` on a background thread.
+/// Calling [`Self::stop`] or [`Self::sync`] from the UI thread never blocks on audio device teardown.
+pub struct CallTonePlayer {
+    active: Mutex<Option<ActiveToneHandle>>,
+}
+
+impl CallTonePlayer {
+    pub fn new() -> Self {
+        Self {
+            active: Mutex::new(None),
+        }
+    }
+
+    pub fn stop(&self) {
+        let mut guard = self.active.lock();
+        if let Some(mut handle) = guard.take() {
+            handle.stop_flag.store(true, Ordering::SeqCst);
+            if let Some(tx) = handle.stop_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    pub fn sync(&self, desired: Option<CallToneKind>, output_device: Option<&str>) {
+        let normalized_out = output_device
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let Some(kind) = desired else {
+            self.stop();
+            return;
+        };
+
+        let mut guard = self.active.lock();
+        if let Some(ref cur) = *guard
+            && cur.kind == kind
+            && cur.output_device == normalized_out
+            && !cur.stop_flag.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        if let Some(mut prev) = guard.take() {
+            prev.stop_flag.store(true, Ordering::SeqCst);
+            if let Some(tx) = prev.stop_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_flag_cb = stop_flag.clone();
+        let stop_flag_handle = stop_flag.clone();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let out_for_thread = normalized_out.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("astra-call-tone".into())
+            .spawn(move || {
+                let res = (|| -> Result<cpal::Stream, String> {
+                    let host = cpal::default_host();
+                    let device = resolve_output_device(&host, out_for_thread.as_deref(), true)?;
+                    let default_cfg = device
+                        .default_output_config()
+                        .map_err(|e| format!("call tone default_output_config failed: {e}"))?;
+                    let sample_format = default_cfg.sample_format();
+                    let channels = usize::from(default_cfg.channels()).max(1);
+                    let dst_rate = default_cfg.sample_rate().max(8_000);
+                    let stream_cfg = cpal::StreamConfig {
+                        channels: default_cfg.channels(),
+                        sample_rate: dst_rate,
+                        buffer_size: cpal::BufferSize::Default,
+                    };
+                    let mut sample_idx: u64 = 0;
+                    let stream = build_output_stream_for_device(
+                        &device,
+                        sample_format,
+                        stream_cfg,
+                        move |out: &mut [f32]| {
+                            if stop_flag_cb.load(Ordering::Acquire) {
+                                out.fill(0.0);
+                                return;
+                            }
+                            let frames = out.len() / channels;
+                            for f in 0..frames {
+                                let t_secs = (sample_idx as f64) / f64::from(dst_rate);
+                                let s = synthesize_call_tone_sample(kind, t_secs);
+                                sample_idx = sample_idx.wrapping_add(1);
+                                let base = f * channels;
+                                for ch in 0..channels {
+                                    out[base + ch] = s;
+                                }
+                            }
+                        },
+                    )?;
+                    stream
+                        .play()
+                        .map_err(|e| format!("call tone play failed: {e}"))?;
+                    Ok(stream)
+                })();
+
+                match res {
+                    Ok(stream) => {
+                        while !stop_flag.load(Ordering::Relaxed) {
+                            match stop_rx.recv_timeout(Duration::from_millis(60)) {
+                                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            }
+                        }
+                        drop(stream);
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "Call tone playback unavailable");
+                        stop_flag.store(true, Ordering::SeqCst);
+                    }
+                }
+            });
+
+        if spawned.is_ok() {
+            *guard = Some(ActiveToneHandle {
+                kind,
+                output_device: normalized_out,
+                stop_flag: stop_flag_handle,
+                stop_tx: Some(stop_tx),
+            });
+        }
+    }
+}
+
+impl Default for CallTonePlayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for CallTonePlayer {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 #[cfg(test)]
@@ -1287,5 +1755,68 @@ mod tests {
             recovery_rms > 0.05 && recovery_rms <= 1.0,
             "recovery RMS={recovery_rms}"
         );
+    }
+
+    #[test]
+    fn cpal_sample_format_conversions_roundtrip_and_clamp() {
+        let mut f32_buf = Vec::new();
+        convert_i16_slice_to_f32(&[i16::MIN, 0, i16::MAX], &mut f32_buf);
+        assert!((f32_buf[0] - (-1.0)).abs() < 1e-4);
+        assert_eq!(f32_buf[1], 0.0);
+        assert!((f32_buf[2] - 1.0).abs() < 1e-4);
+
+        let mut i16_out = [0i16; 4];
+        write_f32_to_i16_slice(&[-1.5, 0.0, 1.5, f32::NAN], &mut i16_out);
+        assert_eq!(i16_out, [-32_767, 0, 32_767, 0]);
+
+        convert_u16_slice_to_f32(&[0, 32_768, 65_535], &mut f32_buf);
+        assert!((f32_buf[0] - (-1.0)).abs() < 1e-4);
+        assert_eq!(f32_buf[1], 0.0);
+        assert!((f32_buf[2] - 1.0).abs() < 1e-4);
+
+        let mut u16_out = [0u16; 3];
+        write_f32_to_u16_slice(&[-1.0, 0.0, 1.0], &mut u16_out);
+        assert_eq!(u16_out, [1, 32_768, 65_535]);
+
+        convert_i32_slice_to_f32(&[i32::MIN, 0, i32::MAX], &mut f32_buf);
+        assert!((f32_buf[0] - (-1.0)).abs() < 1e-6);
+        assert_eq!(f32_buf[1], 0.0);
+        assert!((f32_buf[2] - 1.0).abs() < 1e-6);
+
+        let mut i32_out = [0i32; 3];
+        write_f32_to_i32_slice(&[-1.0, 0.0, 1.0], &mut i32_out);
+        assert_eq!(i32_out, [-2_147_483_647, 0, i32::MAX]);
+    }
+
+    #[test]
+    fn synthesize_call_tone_produces_bounded_enveloped_waveforms_and_silence_windows() {
+        for kind in [CallToneKind::IncomingRing, CallToneKind::OutgoingRingback] {
+            assert_eq!(synthesize_call_tone_sample(kind, -1.0), 0.0);
+            assert_eq!(synthesize_call_tone_sample(kind, f64::NAN), 0.0);
+            assert_eq!(synthesize_call_tone_sample(kind, 0.0), 0.0);
+
+            let active_window: Vec<f32> = (0..4_800)
+                .map(|i| synthesize_call_tone_sample(kind, 0.12 + f64::from(i) / 48_000.0))
+                .collect();
+            let max_abs = active_window.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+            let sum_sq: f64 = active_window
+                .iter()
+                .map(|&s| f64::from(s) * f64::from(s))
+                .sum();
+            let rms = (sum_sq / active_window.len() as f64).sqrt();
+            assert!(
+                rms > 0.01 && max_abs <= 0.25,
+                "kind={kind:?} rms={rms} max_abs={max_abs}"
+            );
+
+            // Quiet pause gap in the loop must be strictly silent (0.0)
+            for t in [1.5, 2.5, 3.0] {
+                assert_eq!(
+                    synthesize_call_tone_sample(kind, t),
+                    0.0,
+                    "expected silence at t={t} for {kind:?}"
+                );
+            }
+        }
     }
 }

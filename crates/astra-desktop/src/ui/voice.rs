@@ -1333,10 +1333,12 @@ pub fn render_active_call_dock(
 
     // Floating WGC screen / window picker popover above the dock
     if props.show_screen_picker {
-        let selected_is_window = props
+        let selected_src = props
             .selected_source_id
-            .and_then(|id| props.capture_sources.iter().find(|s| s.id == id))
-            .is_some_and(|s| !s.is_monitor && s.process_id > 0);
+            .and_then(|id| props.capture_sources.iter().find(|s| s.id == id));
+        let selected_is_monitor = selected_src.is_some_and(|s| s.is_monitor);
+        let selected_supports_audio =
+            selected_src.is_some_and(|s| s.is_monitor || s.process_id > 0);
         wrapper = wrapper.child(
             div()
                 .id("voice-screen-picker-glass")
@@ -1373,7 +1375,7 @@ pub fn render_active_call_dock(
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(AstraTheme::text_primary())
-                                .child("🖥️ Выберите экран или окно (WGC + WASAPI аудио процесса)"),
+                                .child("🖥️ Выберите экран или окно (WGC + WASAPI звук)"),
                         )
                         .child(
                             div()
@@ -1475,13 +1477,13 @@ pub fn render_active_call_dock(
                         .cursor_pointer()
                         .bg(AstraTheme::input_recessed())
                         .border_1()
-                        .border_color(if props.capture_process_audio && selected_is_window {
+                        .border_color(if props.capture_process_audio && selected_supports_audio {
                             AstraTheme::accent_e2ee()
                         } else {
                             AstraTheme::divider()
                         })
                         .text_xs()
-                        .text_color(if selected_is_window {
+                        .text_color(if selected_supports_audio {
                             AstraTheme::text_primary()
                         } else {
                             AstraTheme::text_muted()
@@ -1493,10 +1495,16 @@ pub fn render_active_call_dock(
                                 cx.notify();
                             }
                         }))
-                        .child(if props.capture_process_audio {
-                            "☑ 🔊 Захватывать звук выбранного окна/игры (без эха голосов)"
+                        .child(if !props.capture_process_audio {
+                            if selected_is_monitor {
+                                "☐ 🔇 Без системного звука (только видео экрана)"
+                            } else {
+                                "☐ 🔇 Без звука приложения (только видео)"
+                            }
+                        } else if selected_is_monitor {
+                            "☑ 🔊 Захватывать системный звук монитора (без эха голосов Astra)"
                         } else {
-                            "☐ 🔇 Без звука приложения (только видео)"
+                            "☑ 🔊 Захватывать звук выбранного окна/игры (без эха голосов)"
                         }),
                 ),
         );

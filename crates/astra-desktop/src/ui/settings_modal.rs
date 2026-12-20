@@ -1628,9 +1628,11 @@ fn render_voice_tab(
                         )
                         .children(devices.outputs.iter().take(6).enumerate().map(|(idx, dev)| {
                             let dev_id = dev.id.clone();
-                            let selected = devices.selected_output.as_deref()
-                                == Some(dev.id.as_str())
-                                || dsp.selected_output_id.as_deref() == Some(dev.id.as_str());
+                            let selected = devices
+                                .selected_output
+                                .as_deref()
+                                .or(dsp.selected_output_id.as_deref())
+                                == Some(dev.id.as_str());
                             div()
                                 .id(SharedString::from(format!("set-spk-{idx}")))
                                 .px_3()
@@ -1651,14 +1653,6 @@ fn render_voice_tab(
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.select_audio_output(dev_id.clone(), cx);
-                                    if let AppScreen::Workspace(ref mut w) = this.screen {
-                                        w.voice_dsp.selected_output_id = Some(dev_id.clone());
-                                        let _ = DesktopPrefsStore::save_json(
-                                            &this.store,
-                                            KEY_VOICE_DSP,
-                                            &w.voice_dsp,
-                                        );
-                                    }
                                     cx.notify();
                                 }))
                                 .child(if selected {
