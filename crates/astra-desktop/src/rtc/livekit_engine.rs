@@ -25,10 +25,11 @@ use nnnoiseless::FRAME_SIZE as RNNOISE_FRAME_SIZE;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::rtc::apm::{APM_FRAME_SAMPLES, ApmReverseRingBuffer, WebRtcApmProcessor};
 use crate::rtc::audio::{
-    AudioDevicesSnapshot, ParticipantAudioMixer, VOICE_SAMPLE_RATE, VoiceDspAtomic, VoiceDspConfig,
-    enumerate_audio_devices, spawn_cpal_input_stream, spawn_cpal_output_stream,
-    validate_cpal_output_device,
+    AudioDevicesSnapshot, ParticipantAudioMixer, RnnoiseVadProcessor, VOICE_SAMPLE_RATE,
+    VoiceDspAtomic, VoiceDspConfig, enumerate_audio_devices, spawn_cpal_input_stream,
+    spawn_cpal_output_stream, validate_cpal_output_device,
 };
 use crate::rtc::{
     LOCAL_CAMERA_PREVIEW_IDENTITY, ScreenShareTarget, VideoTrackKind, VoiceConnectionState,
@@ -67,7 +68,7 @@ struct ActiveSession {
     input_stream_handle: Option<SendStreamGuard>,
     #[allow(dead_code)]
     output_stream_handle: Option<SendStreamGuard>,
-    input_pcm_tx: Option<mpsc::Sender<([i16; RNNOISE_FRAME_SIZE], bool)>>,
+    input_pcm_tx: Option<mpsc::Sender<[i16; APM_FRAME_SAMPLES]>>,
     stop_signal: Arc<AtomicBool>,
 }
 
@@ -157,6 +158,7 @@ pub struct LiveKitVoiceEngine {
     state: Arc<RwLock<VoiceConnectionState>>,
     participants: Arc<RwLock<HashMap<String, VoiceParticipantView>>>,
     mixer: ParticipantAudioMixer,
+    reverse_ring: Arc<ApmReverseRingBuffer>,
     muted: Arc<AtomicBool>,
     dsp_config: Arc<VoiceDspAtomic>,
     active_audio_source: Arc<RwLock<Option<NativeAudioSource>>>,
@@ -178,6 +180,7 @@ impl LiveKitVoiceEngine {
             state: Arc::new(RwLock::new(VoiceConnectionState::Disconnected)),
             participants: Arc::new(RwLock::new(HashMap::new())),
             mixer: ParticipantAudioMixer::new(),
+            reverse_ring: Arc::new(ApmReverseRingBuffer::new()),
             muted: Arc::new(AtomicBool::new(false)),
             dsp_config: Arc::new(VoiceDspAtomic::new(VoiceDspConfig::default())),
             active_audio_source: Arc::new(RwLock::new(None)),
@@ -403,20 +406,46 @@ impl LiveKitVoiceEngine {
             return Err("Подключение отменено".into());
         }
 
-        let (pcm_tx, mut pcm_rx) = mpsc::channel::<([i16; RNNOISE_FRAME_SIZE], bool)>(32);
+        self.reverse_ring.drain_discard();
+        let (pcm_tx, mut pcm_rx) = mpsc::channel::<[i16; APM_FRAME_SAMPLES]>(32);
         let input_guard = self.start_input_device_thread(pcm_tx.clone(), true);
         let output_guard = self.start_output_device_thread(true);
         let session_audio_source = audio_source.clone();
 
-        // Pump captured 10 ms 48 kHz DSP frames into LiveKit NativeAudioSource + emit VAD speaking events
+        // Pump captured 10 ms 48 kHz frames through WebRTC APM (AEC3 + AGC2 + HPF) -> RNNoise/Gate/EQ -> LiveKit
         let stop_mic = stop_signal.clone();
         let ev_tx_mic = self.events_tx.clone();
+        let dsp_cfg_mic = self.dsp_config.clone();
+        let muted_mic = self.muted.clone();
+        let reverse_ring_mic = self.reverse_ring.clone();
         tokio::spawn(async move {
             let mut prev_speaking = false;
+            let mut apm = WebRtcApmProcessor::new();
+            let mut rnnoise_vad = RnnoiseVadProcessor::new();
+            let mut f32_frame = [0.0f32; RNNOISE_FRAME_SIZE];
             while !stop_mic.load(Ordering::Relaxed) {
-                let Some((pcm, speaking)) = pcm_rx.recv().await else {
+                let Some(mut raw_frame) = pcm_rx.recv().await else {
                     break;
                 };
+                let cfg = dsp_cfg_mic.load();
+                let is_muted = muted_mic.load(Ordering::Relaxed);
+                apm.sync_config(cfg);
+                // Always drain buffered speaker audio so AEC3 keeps adapting during mute/PTT pauses.
+                apm.drain_reverse_ring(&reverse_ring_mic);
+
+                let (pcm, speaking) = if is_muted {
+                    rnnoise_vad.reset_speaking();
+                    ([0i16; APM_FRAME_SAMPLES], false)
+                } else {
+                    if let Err(err) = apm.process_capture_frame(&mut raw_frame, cfg) {
+                        tracing::warn!(%err, "WebRTC APM capture frame error");
+                    }
+                    for (dst, &s) in f32_frame.iter_mut().zip(raw_frame.iter()) {
+                        *dst = f32::from(s) / 32_768.0;
+                    }
+                    rnnoise_vad.process_single_frame_with_dsp(&f32_frame, cfg)
+                };
+
                 if speaking != prev_speaking {
                     prev_speaking = speaking;
                     let _ = ev_tx_mic.send(VoiceEngineEvent::LocalSpeakingChanged(speaking));
@@ -425,7 +454,7 @@ impl LiveKitVoiceEngine {
                     data: Cow::Borrowed(&pcm),
                     sample_rate: VOICE_SAMPLE_RATE,
                     num_channels: 1,
-                    samples_per_channel: RNNOISE_FRAME_SIZE as u32,
+                    samples_per_channel: APM_FRAME_SAMPLES as u32,
                 };
                 let _ = audio_source.capture_frame(&frame).await;
             }
@@ -461,6 +490,7 @@ impl LiveKitVoiceEngine {
         *self.active_audio_source.write() = None;
         self.muted.store(false, Ordering::SeqCst);
         self.mixer.set_deafened(false);
+        self.reverse_ring.drain_discard();
         if let Some(mut sess) = self.session.lock().await.take() {
             stop_session_camera_parts(&mut sess, &self.events_tx, false).await;
             stop_session_screen_share_parts(&mut sess, false).await;
@@ -489,11 +519,17 @@ impl LiveKitVoiceEngine {
     fn start_output_device_thread(&self, allow_default_fallback: bool) -> Option<SendStreamGuard> {
         let out_name = self.selected_output.read().clone();
         let mixer = self.mixer.clone();
+        let reverse_ring = self.reverse_ring.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("astra-cpal-out".into())
             .spawn(move || {
-                match spawn_cpal_output_stream(out_name.as_deref(), mixer, allow_default_fallback) {
+                match spawn_cpal_output_stream(
+                    out_name.as_deref(),
+                    mixer,
+                    allow_default_fallback,
+                    Some(reverse_ring),
+                ) {
                     Ok(_stream) => {
                         let _ = stop_rx.recv();
                     }
@@ -517,13 +553,19 @@ impl LiveKitVoiceEngine {
     ) -> Result<SendStreamGuard, String> {
         let out_name = self.selected_output.read().clone();
         let mixer = self.mixer.clone();
+        let reverse_ring = self.reverse_ring.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         let (init_tx, init_rx) = tokio::sync::oneshot::channel();
 
         let spawned = std::thread::Builder::new()
             .name("astra-cpal-out".into())
             .spawn(move || {
-                match spawn_cpal_output_stream(out_name.as_deref(), mixer, allow_default_fallback) {
+                match spawn_cpal_output_stream(
+                    out_name.as_deref(),
+                    mixer,
+                    allow_default_fallback,
+                    Some(reverse_ring),
+                ) {
                     Ok(_stream) => {
                         let _ = init_tx.send(Ok(()));
                         let _ = stop_rx.recv();
@@ -561,12 +603,10 @@ impl LiveKitVoiceEngine {
 
     fn start_input_device_thread(
         &self,
-        pcm_tx: mpsc::Sender<([i16; RNNOISE_FRAME_SIZE], bool)>,
+        pcm_tx: mpsc::Sender<[i16; APM_FRAME_SAMPLES]>,
         allow_default_fallback: bool,
     ) -> Option<SendStreamGuard> {
         let in_name = self.selected_input.read().clone();
-        let muted = self.muted.clone();
-        let dsp_config = self.dsp_config.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
 
         let spawned = std::thread::Builder::new()
@@ -574,11 +614,9 @@ impl LiveKitVoiceEngine {
             .spawn(move || {
                 match spawn_cpal_input_stream(
                     in_name.as_deref(),
-                    muted,
-                    dsp_config,
                     allow_default_fallback,
-                    move |frame, speaking| {
-                        let _ = pcm_tx.try_send((frame, speaking));
+                    move |frame| {
+                        let _ = pcm_tx.try_send(frame);
                     },
                 ) {
                     Ok(_stream) => {
@@ -600,12 +638,10 @@ impl LiveKitVoiceEngine {
 
     async fn start_input_device_thread_checked(
         &self,
-        pcm_tx: mpsc::Sender<([i16; RNNOISE_FRAME_SIZE], bool)>,
+        pcm_tx: mpsc::Sender<[i16; APM_FRAME_SAMPLES]>,
         allow_default_fallback: bool,
     ) -> Result<SendStreamGuard, String> {
         let in_name = self.selected_input.read().clone();
-        let muted = self.muted.clone();
-        let dsp_config = self.dsp_config.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
         let (init_tx, init_rx) = tokio::sync::oneshot::channel();
 
@@ -614,11 +650,9 @@ impl LiveKitVoiceEngine {
             .spawn(move || {
                 match spawn_cpal_input_stream(
                     in_name.as_deref(),
-                    muted,
-                    dsp_config,
                     allow_default_fallback,
-                    move |frame, speaking| {
-                        let _ = pcm_tx.try_send((frame, speaking));
+                    move |frame| {
+                        let _ = pcm_tx.try_send(frame);
                     },
                 ) {
                     Ok(_stream) => {
@@ -668,7 +702,7 @@ impl LiveKitVoiceEngine {
         input_guard: Option<SendStreamGuard>,
         output_guard: Option<SendStreamGuard>,
         audio_source: Option<NativeAudioSource>,
-        input_pcm_tx: Option<mpsc::Sender<([i16; RNNOISE_FRAME_SIZE], bool)>>,
+        input_pcm_tx: Option<mpsc::Sender<[i16; APM_FRAME_SAMPLES]>>,
         stop_signal: Arc<AtomicBool>,
     ) -> Result<(), String> {
         let connected_state = VoiceConnectionState::Connected {
@@ -2711,7 +2745,7 @@ mod tests {
         let engine = LiveKitVoiceEngine::new();
         *engine.selected_input.write() = Some("Initial Mic".to_string());
 
-        let (pcm_tx, _pcm_rx) = mpsc::channel::<([i16; RNNOISE_FRAME_SIZE], bool)>(4);
+        let (pcm_tx, _pcm_rx) = mpsc::channel::<[i16; APM_FRAME_SAMPLES]>(4);
         let (_ev_tx, ev_rx) = mpsc::unbounded_channel::<RoomEvent>();
         engine
             .activate_session_and_spawn_events(

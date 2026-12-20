@@ -12,6 +12,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use nnnoiseless::{DenoiseState, FRAME_SIZE as RNNOISE_FRAME_SIZE};
 use parking_lot::Mutex;
 
+use crate::rtc::apm::ApmReverseRingBuffer;
+
 pub const VOICE_SAMPLE_RATE: u32 = 48_000;
 const MAX_MIXER_BUFFER_SAMPLES: usize = (VOICE_SAMPLE_RATE as usize) / 4; // 250 ms jitter ceiling
 const VOICE_GATE_HOLD_SAMPLES: usize = (VOICE_SAMPLE_RATE as usize * 140) / 1000; // 140 ms hold
@@ -506,6 +508,104 @@ impl RnnoiseVadProcessor {
         )
     }
 
+    pub fn reset_speaking(&mut self) {
+        self.speaking = false;
+        self.last_voice_at = None;
+    }
+
+    /// Processes a single 10 ms (480-sample) 48 kHz mono `f32` frame through:
+    /// RNNoise (phase-aligned wet/dry blend) -> smooth Voice Gate -> 3-band RBJ biquad EQ -> `i16`.
+    pub fn process_single_frame_with_dsp(
+        &mut self,
+        curr_dry_in: &[f32; RNNOISE_FRAME_SIZE],
+        cfg: VoiceDspConfig,
+    ) -> ([i16; RNNOISE_FRAME_SIZE], bool) {
+        let cfg = cfg.sanitized();
+        let mut curr_dry = [0.0f32; RNNOISE_FRAME_SIZE];
+        let mut in_scaled = [0.0f32; RNNOISE_FRAME_SIZE];
+        let mut rms_acc = 0.0f32;
+        for (i, &s) in curr_dry_in.iter().enumerate() {
+            let clean = if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            curr_dry[i] = clean;
+            rms_acc += clean * clean;
+            in_scaled[i] = clean * 32_767.0;
+        }
+        let raw_rms = (rms_acc / RNNOISE_FRAME_SIZE as f32).sqrt();
+
+        let mut denoised_scaled = [0.0f32; RNNOISE_FRAME_SIZE];
+        let vad_prob = self.state.process_frame(&mut denoised_scaled, &in_scaled);
+
+        // `nnnoiseless::DenoiseState::process_frame` outputs overlap-add aligned with `prev_dry_frame`
+        // (1 frame = 10 ms delay), so partial wet/dry mixes must align with `prev_dry_frame`.
+        let mut work = [0.0f32; RNNOISE_FRAME_SIZE];
+        if !cfg.noise_suppression || cfg.ns_strength_pct == 0 {
+            work = curr_dry;
+        } else if cfg.ns_strength_pct >= 100 {
+            for (dst, &s) in work.iter_mut().zip(denoised_scaled.iter()) {
+                *dst = if s.is_finite() {
+                    (s / 32_767.0).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+        } else {
+            let wet_mix = f32::from(cfg.ns_strength_pct) / 100.0;
+            let dry_mix = 1.0 - wet_mix;
+            for (i, &s) in denoised_scaled.iter().enumerate() {
+                let wet = if s.is_finite() {
+                    (s / 32_767.0).clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                work[i] = (self.prev_dry_frame[i] * dry_mix + wet * wet_mix).clamp(-1.0, 1.0);
+            }
+        }
+        self.prev_dry_frame = curr_dry;
+
+        let mut post_ns_rms_acc = 0.0f32;
+        for &s in &work {
+            post_ns_rms_acc += s * s;
+        }
+        let post_ns_rms = (post_ns_rms_acc / RNNOISE_FRAME_SIZE as f32).sqrt();
+
+        self.gate
+            .process_frame(&mut work, post_ns_rms, cfg.voice_gate_pct);
+        self.eq
+            .process_frame(&mut work, cfg.eq_low_db, cfg.eq_mid_db, cfg.eq_high_db);
+
+        // Speech detected when RNNoise neural VAD > 0.55 AND signal above noise floor,
+        // suppressed while Voice Gate is actively closed.
+        let gate_blocks = cfg.voice_gate_pct > 0 && !self.gate.is_open && self.gate.gain < 0.05;
+        let frame_has_speech =
+            !gate_blocks && ((vad_prob >= 0.55 && raw_rms >= 0.008) || raw_rms >= 0.045);
+        let now = Instant::now();
+        if frame_has_speech {
+            self.speaking = true;
+            self.last_voice_at = Some(now);
+        } else if self.speaking
+            && self
+                .last_voice_at
+                .is_some_and(|t| now.duration_since(t).as_millis() > 280)
+        {
+            self.speaking = false;
+        }
+
+        let mut frame_i16 = [0i16; RNNOISE_FRAME_SIZE];
+        for (dst, &sample) in frame_i16.iter_mut().zip(work.iter()) {
+            let clamped = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            *dst = (clamped * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
+        }
+        (frame_i16, self.speaking)
+    }
+
     /// Feeds 48 kHz mono normalized `f32` (`-1.0..=1.0`) samples through:
     /// RNNoise (phase-aligned wet/dry blend) -> smooth Voice Gate -> 3-band RBJ biquad EQ -> `i16`.
     pub fn process_samples_with_dsp(
@@ -513,94 +613,14 @@ impl RnnoiseVadProcessor {
         mono_f32: &[f32],
         cfg: VoiceDspConfig,
     ) -> (Vec<[i16; RNNOISE_FRAME_SIZE]>, bool) {
-        let cfg = cfg.sanitized();
         self.input_accum.extend_from_slice(mono_f32);
         let mut out_frames = Vec::new();
+        let mut scratch = [0.0f32; RNNOISE_FRAME_SIZE];
 
         while self.input_accum.len() >= RNNOISE_FRAME_SIZE {
-            let chunk: Vec<f32> = self.input_accum.drain(..RNNOISE_FRAME_SIZE).collect();
-            let mut curr_dry = [0.0f32; RNNOISE_FRAME_SIZE];
-            let mut in_scaled = [0.0f32; RNNOISE_FRAME_SIZE];
-            let mut rms_acc = 0.0f32;
-            for (i, &s) in chunk.iter().enumerate() {
-                let clean = if s.is_finite() {
-                    s.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                curr_dry[i] = clean;
-                rms_acc += clean * clean;
-                in_scaled[i] = clean * 32_767.0;
-            }
-            let raw_rms = (rms_acc / RNNOISE_FRAME_SIZE as f32).sqrt();
-
-            let mut denoised_scaled = [0.0f32; RNNOISE_FRAME_SIZE];
-            let vad_prob = self.state.process_frame(&mut denoised_scaled, &in_scaled);
-
-            // `nnnoiseless::DenoiseState::process_frame` outputs overlap-add aligned with `prev_dry_frame`
-            // (1 frame = 10 ms delay), so partial wet/dry mixes must align with `prev_dry_frame`.
-            let mut work = [0.0f32; RNNOISE_FRAME_SIZE];
-            if !cfg.noise_suppression || cfg.ns_strength_pct == 0 {
-                work = curr_dry;
-            } else if cfg.ns_strength_pct >= 100 {
-                for (dst, &s) in work.iter_mut().zip(denoised_scaled.iter()) {
-                    *dst = if s.is_finite() {
-                        (s / 32_767.0).clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                }
-            } else {
-                let wet_mix = f32::from(cfg.ns_strength_pct) / 100.0;
-                let dry_mix = 1.0 - wet_mix;
-                for (i, &s) in denoised_scaled.iter().enumerate() {
-                    let wet = if s.is_finite() {
-                        (s / 32_767.0).clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    work[i] = (self.prev_dry_frame[i] * dry_mix + wet * wet_mix).clamp(-1.0, 1.0);
-                }
-            }
-            self.prev_dry_frame = curr_dry;
-
-            let mut post_ns_rms_acc = 0.0f32;
-            for &s in &work {
-                post_ns_rms_acc += s * s;
-            }
-            let post_ns_rms = (post_ns_rms_acc / RNNOISE_FRAME_SIZE as f32).sqrt();
-
-            self.gate
-                .process_frame(&mut work, post_ns_rms, cfg.voice_gate_pct);
-            self.eq
-                .process_frame(&mut work, cfg.eq_low_db, cfg.eq_mid_db, cfg.eq_high_db);
-
-            // Speech detected when RNNoise neural VAD > 0.55 AND signal above noise floor,
-            // suppressed while Voice Gate is actively closed.
-            let gate_blocks = cfg.voice_gate_pct > 0 && !self.gate.is_open && self.gate.gain < 0.05;
-            let frame_has_speech =
-                !gate_blocks && ((vad_prob >= 0.55 && raw_rms >= 0.008) || raw_rms >= 0.045);
-            let now = Instant::now();
-            if frame_has_speech {
-                self.speaking = true;
-                self.last_voice_at = Some(now);
-            } else if self.speaking
-                && self
-                    .last_voice_at
-                    .is_some_and(|t| now.duration_since(t).as_millis() > 280)
-            {
-                self.speaking = false;
-            }
-
-            let mut frame_i16 = [0i16; RNNOISE_FRAME_SIZE];
-            for (dst, &sample) in frame_i16.iter_mut().zip(work.iter()) {
-                let clamped = if sample.is_finite() {
-                    sample.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                *dst = (clamped * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
-            }
+            scratch.copy_from_slice(&self.input_accum[..RNNOISE_FRAME_SIZE]);
+            self.input_accum.drain(..RNNOISE_FRAME_SIZE);
+            let (frame_i16, _) = self.process_single_frame_with_dsp(&scratch, cfg);
             out_frames.push(frame_i16);
         }
 
@@ -748,38 +768,56 @@ impl Default for ParticipantAudioMixer {
     }
 }
 
-/// Linear resampler from arbitrary capture `src_rate` to 48 kHz mono.
-pub fn resample_interleaved_to_48k_mono(input: &[f32], channels: usize, src_rate: u32) -> Vec<f32> {
+/// Allocation-free linear resampler writing 48 kHz mono samples into `out` (reusing buffers).
+pub fn resample_interleaved_to_48k_mono_into(
+    input: &[f32],
+    channels: usize,
+    src_rate: u32,
+    downmix_scratch: &mut Vec<f32>,
+    out: &mut Vec<f32>,
+) {
+    out.clear();
     if input.is_empty() || channels == 0 || src_rate == 0 {
-        return Vec::new();
+        return;
     }
     let src_frames = input.len() / channels;
     if src_frames == 0 {
-        return Vec::new();
+        return;
     }
-    let mut mono = Vec::with_capacity(src_frames);
     let inv_ch = 1.0 / (channels as f32);
+    if src_rate == VOICE_SAMPLE_RATE {
+        out.reserve(src_frames);
+        for f in 0..src_frames {
+            let mut sum = 0.0f32;
+            for c in 0..channels {
+                sum += input[f * channels + c];
+            }
+            out.push(sum * inv_ch);
+        }
+        return;
+    }
+
+    downmix_scratch.clear();
+    downmix_scratch.reserve(src_frames);
     for f in 0..src_frames {
         let mut sum = 0.0f32;
         for c in 0..channels {
             sum += input[f * channels + c];
         }
-        mono.push(sum * inv_ch);
+        downmix_scratch.push(sum * inv_ch);
     }
-    if src_rate == VOICE_SAMPLE_RATE {
-        return mono;
-    }
+
     let ratio = (VOICE_SAMPLE_RATE as f64) / (src_rate as f64);
-    let dst_len = ((mono.len() as f64) * ratio).round().max(1.0) as usize;
-    let mut out = Vec::with_capacity(dst_len);
+    let dst_len = ((downmix_scratch.len() as f64) * ratio).round().max(1.0) as usize;
+    out.reserve(dst_len);
+    let last_idx = downmix_scratch.len() - 1;
     for i in 0..dst_len {
         let pos = (i as f64) / ratio;
-        let idx = (pos.floor() as usize).min(mono.len() - 1);
-        let next = (idx + 1).min(mono.len() - 1);
+        let idx = (pos.floor() as usize).min(last_idx);
+        let next = (idx + 1).min(last_idx);
         let frac = (pos - idx as f64) as f32;
-        out.push(mono[idx] * (1.0 - frac) + mono[next] * frac);
+        out.push(downmix_scratch[idx] * (1.0 - frac) + downmix_scratch[next] * frac);
     }
-    out
 }
 
 /// Converts interleaved `i16` samples into normalized `[-1.0, 1.0]` `f32` samples in `out`.
@@ -850,6 +888,7 @@ fn fill_mixer_interleaved_at_rate(
     channels: usize,
     dst_rate: u32,
     src_mono_scratch: &mut Vec<f32>,
+    reverse_ring: Option<&ApmReverseRingBuffer>,
 ) {
     if channels == 0 || dst_rate == 0 || out_f32.is_empty() {
         out_f32.fill(0.0);
@@ -857,6 +896,9 @@ fn fill_mixer_interleaved_at_rate(
     }
     if dst_rate == VOICE_SAMPLE_RATE {
         mixer.mix_into_interleaved(out_f32, channels);
+        if let Some(ring) = reverse_ring {
+            ring.push_strided_f32(out_f32, channels);
+        }
         return;
     }
 
@@ -869,6 +911,9 @@ fn fill_mixer_interleaved_at_rate(
     let src_frames = ((dst_frames as f64) * ratio).round().max(1.0) as usize;
     src_mono_scratch.resize(src_frames, 0.0);
     mixer.mix_into_interleaved(&mut src_mono_scratch[..src_frames], 1);
+    if let Some(ring) = reverse_ring {
+        ring.push_strided_f32(&src_mono_scratch[..src_frames], 1);
+    }
 
     let last_idx = src_frames - 1;
     for f in 0..dst_frames {
@@ -931,7 +976,7 @@ where
             )
             .map_err(|e| format!("Не удалось открыть аудиовыход (f32): {e}")),
         SampleFormat::I16 => {
-            let mut f32_scratch = Vec::<f32>::new();
+            let mut f32_scratch = Vec::<f32>::with_capacity(4_096);
             device
                 .build_output_stream(
                     stream_cfg,
@@ -946,7 +991,7 @@ where
                 .map_err(|e| format!("Не удалось открыть аудиовыход (i16): {e}"))
         }
         SampleFormat::U16 => {
-            let mut f32_scratch = Vec::<f32>::new();
+            let mut f32_scratch = Vec::<f32>::with_capacity(4_096);
             device
                 .build_output_stream(
                     stream_cfg,
@@ -961,7 +1006,7 @@ where
                 .map_err(|e| format!("Не удалось открыть аудиовыход (u16): {e}"))
         }
         SampleFormat::I32 => {
-            let mut f32_scratch = Vec::<f32>::new();
+            let mut f32_scratch = Vec::<f32>::with_capacity(4_096);
             device
                 .build_output_stream(
                     stream_cfg,
@@ -1001,11 +1046,13 @@ pub fn validate_cpal_output_device(
     Ok(())
 }
 
-/// Manages active `cpal` speaker playback stream reading from `ParticipantAudioMixer`.
+/// Manages active `cpal` speaker playback stream reading from `ParticipantAudioMixer`,
+/// pushing mixed 48 kHz mono reference frames lock-free into `reverse_ring` for WebRTC AEC3.
 pub fn spawn_cpal_output_stream(
     device_name: Option<&str>,
     mixer: ParticipantAudioMixer,
     allow_default_fallback: bool,
+    reverse_ring: Option<Arc<ApmReverseRingBuffer>>,
 ) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = resolve_output_device(&host, device_name, allow_default_fallback)?;
@@ -1022,13 +1069,20 @@ pub fn spawn_cpal_output_stream(
         buffer_size: cpal::BufferSize::Default,
     };
 
-    let mut mono_scratch = Vec::<f32>::new();
+    let mut mono_scratch = Vec::<f32>::with_capacity(4_096);
     let build_res = build_output_stream_for_device(
         &device,
         sample_format,
         stream_cfg,
         move |data: &mut [f32]| {
-            fill_mixer_interleaved_at_rate(&mixer, data, channels, dst_rate, &mut mono_scratch);
+            fill_mixer_interleaved_at_rate(
+                &mixer,
+                data,
+                channels,
+                dst_rate,
+                &mut mono_scratch,
+                reverse_ring.as_deref(),
+            );
         },
     )?;
     build_res
@@ -1065,16 +1119,15 @@ fn resolve_input_device(
         .ok_or_else(|| "no audio input device available".to_string())
 }
 
-/// Manages active `cpal` microphone capture stream piping 48 kHz DSP-processed/VAD frames to `on_frame`.
+/// Manages active `cpal` microphone capture stream emitting 10 ms (480-sample) 48 kHz mono
+/// `i16` frames without performing locks or heavy DSP inside the real-time audio callback.
 pub fn spawn_cpal_input_stream<F>(
     device_name: Option<&str>,
-    muted: Arc<AtomicBool>,
-    dsp_config: Arc<VoiceDspAtomic>,
     allow_default_fallback: bool,
     mut on_frame: F,
 ) -> Result<cpal::Stream, String>
 where
-    F: FnMut([i16; RNNOISE_FRAME_SIZE], bool) + Send + 'static,
+    F: FnMut([i16; RNNOISE_FRAME_SIZE]) + Send + 'static,
 {
     let host = cpal::default_host();
     let device = resolve_input_device(&host, device_name, allow_default_fallback)?;
@@ -1086,18 +1139,27 @@ where
     let channels = usize::from(default_cfg.channels()).max(1);
     let src_rate = default_cfg.sample_rate().max(8_000);
     let stream_cfg: cpal::StreamConfig = default_cfg.into();
-    let mut processor = RnnoiseVadProcessor::new();
+
+    let mut downmix_scratch = Vec::<f32>::with_capacity(4_096);
+    let mut mono_scratch = Vec::<f32>::with_capacity(4_096);
+    let mut accum = [0i16; RNNOISE_FRAME_SIZE];
+    let mut accum_len = 0usize;
 
     let mut process_f32 = move |data: &[f32]| {
-        let mono = resample_interleaved_to_48k_mono(data, channels, src_rate);
-        let cfg = dsp_config.load();
-        let is_muted = muted.load(Ordering::Relaxed);
-        let (frames, speaking) = processor.process_samples_with_dsp(&mono, cfg);
-        for frame in frames {
-            if is_muted {
-                on_frame([0i16; RNNOISE_FRAME_SIZE], false);
-            } else {
-                on_frame(frame, speaking);
+        resample_interleaved_to_48k_mono_into(
+            data,
+            channels,
+            src_rate,
+            &mut downmix_scratch,
+            &mut mono_scratch,
+        );
+        for &s in &mono_scratch {
+            let clamped = clamp_audio_sample(s);
+            accum[accum_len] = (clamped * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
+            accum_len += 1;
+            if accum_len == RNNOISE_FRAME_SIZE {
+                on_frame(accum);
+                accum_len = 0;
             }
         }
     };
@@ -1110,7 +1172,7 @@ where
             None,
         ),
         SampleFormat::I16 => {
-            let mut f32_scratch = Vec::<f32>::new();
+            let mut f32_scratch = Vec::<f32>::with_capacity(4_096);
             device.build_input_stream(
                 stream_cfg,
                 move |data: &[i16], _| {
@@ -1122,7 +1184,7 @@ where
             )
         }
         SampleFormat::U16 => {
-            let mut f32_scratch = Vec::<f32>::new();
+            let mut f32_scratch = Vec::<f32>::with_capacity(4_096);
             device.build_input_stream(
                 stream_cfg,
                 move |data: &[u16], _| {
@@ -1134,7 +1196,7 @@ where
             )
         }
         SampleFormat::I32 => {
-            let mut f32_scratch = Vec::<f32>::new();
+            let mut f32_scratch = Vec::<f32>::with_capacity(4_096);
             device.build_input_stream(
                 stream_cfg,
                 move |data: &[i32], _| {

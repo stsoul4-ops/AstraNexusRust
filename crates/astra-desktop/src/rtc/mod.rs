@@ -1,3 +1,4 @@
+pub mod apm;
 pub mod audio;
 #[cfg(feature = "livekit-rtc")]
 pub mod livekit_engine;
