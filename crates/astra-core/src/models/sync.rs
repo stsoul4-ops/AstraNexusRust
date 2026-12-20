@@ -610,3 +610,67 @@ pub struct OutboxItem {
     pub created_at: i64,
     pub updated_at: i64,
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickerItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub emoji: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub url: String,
+    #[serde(default)]
+    pub author_id: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickerPack {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub icon: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub stickers: Vec<StickerItem>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GifItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub url: String,
+    #[serde(default)]
+    pub preview_url: Option<String>,
+    #[serde(default)]
+    pub mp4_url: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomEmojiItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub url: String,
+    #[serde(default)]
+    pub animated: Option<bool>,
+}

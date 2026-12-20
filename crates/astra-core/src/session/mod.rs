@@ -16,9 +16,10 @@ use crate::crypto::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    DmCallBanner, E2eeAttachmentMetaItem, LivekitTokenResponse, NexusAttachment, NexusChannel,
-    NexusMessage, NexusPoll, NexusUser, OutboxState, PinnedMessageRecord, ReplyToInfo,
-    SendMessageRequest, TicTacToeGame, UserCustomMeta, VoicePeerState, canonicalize_channel_id,
+    CustomEmojiItem, DmCallBanner, E2eeAttachmentMetaItem, GifItem, LivekitTokenResponse,
+    NexusAttachment, NexusChannel, NexusMessage, NexusPoll, NexusUser, OutboxState,
+    PinnedMessageRecord, ReplyToInfo, SendMessageRequest, StickerPack, TicTacToeGame,
+    UserCustomMeta, VoicePeerState, canonicalize_channel_id,
 };
 use crate::net::{AstraHttpClient, ChunkedUploadRequest};
 use crate::realtime::{
@@ -45,7 +46,19 @@ pub enum SessionUiEvent {
     VoiceKicked {
         channel_id: String,
     },
+    StickersInvalidated,
     Notice(String),
+}
+
+struct OutgoingAttachmentQueueSpec {
+    canon: String,
+    temp_id: String,
+    display_text: String,
+    is_e2ee: bool,
+    uploaded_att: NexusAttachment,
+    attachments_list: Option<Vec<NexusAttachment>>,
+    effective_plaintext: String,
+    reply_to: Option<ReplyToInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -557,7 +570,6 @@ impl AstraSessionEngine {
     ) -> CoreResult<String> {
         let canon = canonicalize_channel_id(channel_id);
         let temp_id = format!("tmp_{}", Uuid::new_v4().simple());
-        let now = unix_now_ms();
         let is_e2ee = self.should_encrypt_channel(&canon);
 
         let (uploaded_att, effective_plaintext) = if is_e2ee {
@@ -607,16 +619,6 @@ impl AstraSessionEngine {
             (att, caption.trim().to_string())
         };
 
-        if is_e2ee {
-            self.ram_e2ee_outbox.lock().insert(
-                temp_id.clone(),
-                PendingE2eePayload {
-                    plaintext: effective_plaintext.clone(),
-                    attachment: Some(uploaded_att.clone()),
-                },
-            );
-        }
-
         let display_text = if is_e2ee {
             if caption.trim().is_empty() {
                 format!("🔒 Файл: {file_name}")
@@ -629,6 +631,132 @@ impl AstraSessionEngine {
             caption.trim().to_string()
         };
 
+        self.finalize_outgoing_attachment_queue(OutgoingAttachmentQueueSpec {
+            canon,
+            temp_id,
+            display_text,
+            is_e2ee,
+            uploaded_att,
+            attachments_list: None,
+            effective_plaintext,
+            reply_to,
+        })
+        .await
+    }
+
+    /// Sends a pre-uploaded sticker or GIF attachment (plain chat passes direct `/uploads/...`
+    /// metadata with zero re-upload; E2EE DM downloads the asset, encrypts in RAM, uploads
+    /// `encrypted.bin`, and preserves original filename/dimensions in `_e2eeAttMeta`).
+    pub async fn send_remote_media_message_with_reply(
+        &self,
+        channel_id: &str,
+        mut attachment: NexusAttachment,
+        reply_to: Option<ReplyToInfo>,
+    ) -> CoreResult<String> {
+        if attachment.url.trim().is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "attachment url cannot be empty".into(),
+            ));
+        }
+        let canon = canonicalize_channel_id(channel_id);
+        let temp_id = format!("tmp_{}", Uuid::new_v4().simple());
+        let is_e2ee = self.should_encrypt_channel(&canon);
+
+        if is_e2ee {
+            if self.collect_e2ee_target_keys(&canon).0.is_none() {
+                return Err(CoreError::Crypto(
+                    "Невозможно отправить медиа в E2EE-чат: публичный ключ собеседника ещё не опубликован.".into(),
+                ));
+            }
+            let rel_path = extract_upload_rel_path(&attachment.url)?;
+            let media = self.http.download_media(&rel_path, false).await?;
+            if media.bytes.is_empty() {
+                return Err(CoreError::Network(
+                    "Сервер вернул пустой файл при загрузке медиа.".into(),
+                ));
+            }
+            let mime = attachment
+                .file_type
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    (!media.mime_type.trim().is_empty()).then_some(media.mime_type.clone())
+                });
+            let enc = encrypt_attachment_bytes(
+                &media.bytes,
+                AttachmentEncryptInput {
+                    mime,
+                    name: attachment.file_name.clone(),
+                    width: attachment.width,
+                    height: attachment.height,
+                    blur: None,
+                    spoiler: false,
+                },
+            )?;
+            let mut att = self
+                .http
+                .upload_attachment(ChunkedUploadRequest {
+                    file_name: E2EE_ATTACHMENT_FILENAME,
+                    mime_type: E2EE_ATTACHMENT_MIME,
+                    data: &enc.ciphertext,
+                    view_once: false,
+                })
+                .await?;
+            att.encrypted = Some(true);
+            att.size = Some(media.bytes.len() as u64);
+            let meta_payload = format_payload_with_meta(&[enc.meta], "");
+            self.finalize_outgoing_attachment_queue(OutgoingAttachmentQueueSpec {
+                canon,
+                temp_id,
+                display_text: String::new(),
+                is_e2ee: true,
+                uploaded_att: att,
+                attachments_list: None,
+                effective_plaintext: meta_payload,
+                reply_to,
+            })
+            .await
+        } else {
+            attachment.encrypted = None;
+            let atts_vec = Some(vec![attachment.clone()]);
+            self.finalize_outgoing_attachment_queue(OutgoingAttachmentQueueSpec {
+                canon,
+                temp_id,
+                display_text: String::new(),
+                is_e2ee: false,
+                uploaded_att: attachment,
+                attachments_list: atts_vec,
+                effective_plaintext: String::new(),
+                reply_to,
+            })
+            .await
+        }
+    }
+
+    async fn finalize_outgoing_attachment_queue(
+        &self,
+        spec: OutgoingAttachmentQueueSpec,
+    ) -> CoreResult<String> {
+        let now = unix_now_ms();
+        let OutgoingAttachmentQueueSpec {
+            canon,
+            temp_id,
+            display_text,
+            is_e2ee,
+            uploaded_att,
+            attachments_list,
+            effective_plaintext,
+            reply_to,
+        } = spec;
+        if is_e2ee {
+            self.ram_e2ee_outbox.lock().insert(
+                temp_id.clone(),
+                PendingE2eePayload {
+                    plaintext: effective_plaintext.clone(),
+                    attachment: Some(uploaded_att.clone()),
+                },
+            );
+        }
         let safe_reply = if is_e2ee {
             scrub_reply_for_e2ee(reply_to)
         } else {
@@ -643,6 +771,7 @@ impl AstraSessionEngine {
             },
             client_temp_id: Some(temp_id.clone()),
             attachment: Some(uploaded_att),
+            attachments: attachments_list,
             reply_to: safe_reply.clone(),
             internal_requires_e2ee: if is_e2ee { Some(true) } else { None },
             ..Default::default()
@@ -2265,6 +2394,9 @@ impl AstraSessionEngine {
                 });
                 self.notify_ui();
             }
+            ServerEvent::StickersUpdated(_) | ServerEvent::StickersPackAdded(_) => {
+                let _ = self.ui_tx.send(SessionUiEvent::StickersInvalidated);
+            }
             _ => {}
         }
     }
@@ -2915,6 +3047,22 @@ impl AstraSessionEngine {
         self.http.disable_2fa(password, code).await
     }
 
+    pub async fn fetch_stickers(&self) -> CoreResult<Vec<StickerPack>> {
+        self.http.fetch_stickers().await
+    }
+
+    pub async fn fetch_trending_gifs(&self) -> CoreResult<Vec<GifItem>> {
+        self.http.fetch_trending_gifs().await
+    }
+
+    pub async fn search_gifs(&self, query: &str) -> CoreResult<Vec<GifItem>> {
+        self.http.search_gifs(query).await
+    }
+
+    pub async fn fetch_custom_emojis(&self) -> CoreResult<Vec<CustomEmojiItem>> {
+        self.http.fetch_custom_emojis().await
+    }
+
     fn notify_ui(&self) {
         let _ = self.ui_tx.send(SessionUiEvent::StateChanged);
     }
@@ -2946,7 +3094,7 @@ fn decrypt_with_state_keys(
 fn extract_upload_rel_path(raw_url: &str) -> CoreResult<String> {
     let clean = raw_url.trim();
     if clean.starts_with("/uploads/") || clean.starts_with("/downloads/") {
-        return Ok(clean.split('?').next().unwrap_or(clean).to_string());
+        return Ok(clean.split(['?', '#']).next().unwrap_or(clean).to_string());
     }
     if let Ok(parsed) = url::Url::parse(clean) {
         let p = parsed.path();
@@ -5056,5 +5204,209 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn send_remote_media_message_supports_plain_and_e2ee_channels() {
+        let alice = Arc::new(E2eeIdentity::generate().unwrap());
+        let bob = E2eeIdentity::generate().unwrap();
+        let bob_pub = bob.public_key_base64().to_string();
+        let sent_bodies: Arc<tokio::sync::Mutex<Vec<Value>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let upload_hits = Arc::new(AtomicUsize::new(0));
+        let encrypted_blob: Arc<tokio::sync::Mutex<Vec<u8>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sticker_bytes = b"RIFF____WEBPsticker_bytes".to_vec();
+
+        let sent_srv = sent_bodies.clone();
+        let upload_srv = upload_hits.clone();
+        let blob_srv = encrypted_blob.clone();
+        let stk_srv = sticker_bytes.clone();
+
+        let origin = spawn_session_mock(move |method, path, body| {
+            let sent_c = sent_srv.clone();
+            let up_c = upload_srv.clone();
+            let blb = blob_srv.clone();
+            let stk = stk_srv.clone();
+            async move {
+                if method == "POST" && path == "/api/chat/upload/init" {
+                    up_c.fetch_add(1, Ordering::SeqCst);
+                    blb.lock().await.clear();
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true,"uploadId":"upl_stk_1","chunkSize":65536}"#.to_vec(),
+                    );
+                }
+                if method == "POST" && path.starts_with("/api/chat/upload/chunk") {
+                    blb.lock().await.extend_from_slice(&body);
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true}"#.to_vec(),
+                    );
+                }
+                if method == "POST" && path == "/api/chat/upload/complete" {
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"success":true,"fileUrl":"/uploads/e2ee_stk.bin","fileName":"encrypted.bin","fileType":"application/AstraE2EE"}"#.to_vec(),
+                    );
+                }
+                if method == "GET" && path.starts_with("/api/media/chunk") {
+                    return (
+                        200,
+                        vec![
+                            ("X-Total-Size".into(), stk.len().to_string()),
+                            ("X-Mime-Type".into(), "image/webp".into()),
+                        ],
+                        stk,
+                    );
+                }
+                if method == "POST" && path == "/api/messages/send" {
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let mut guard = sent_c.lock().await;
+                    guard.push(req.clone());
+                    let id = format!("srv_msg_{}", guard.len());
+                    let msg = json!({
+                        "id": id,
+                        "channelId": req["channelId"],
+                        "userId": "usr_alice",
+                        "displayName": "Alice",
+                        "text": req["text"],
+                        "e2ee": req["e2ee"],
+                        "attachment": req["attachment"],
+                        "attachments": req["attachments"],
+                        "clientTempId": req["clientTempId"],
+                        "timestamp": 2000 + guard.len() as i64,
+                    });
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&json!({ "success": true, "message": msg })).unwrap(),
+                    );
+                }
+                (404, vec![], b"{}".to_vec())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_test".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let bundle = BootstrapBundle {
+            token: "tok_test".into(),
+            user: NexusUser {
+                id: "usr_alice".into(),
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            },
+            e2ee_identity: alice,
+            initial_data: crate::models::InitialDataResponse {
+                channels: vec![NexusChannel {
+                    id: "general".into(),
+                    name: "Общий".into(),
+                    kind: "text".into(),
+                    ..Default::default()
+                }],
+                channel_settings: HashMap::from([(
+                    "dm:usr_alice_usr_bob".into(),
+                    crate::models::ChannelSettingsRecord {
+                        e2ee_enabled: Some(true),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+            contacts: vec![NexusUser {
+                id: "usr_bob".into(),
+                username: "bob".into(),
+                display_name: "Bob".into(),
+                e2ee_public_key: Some(bob_pub),
+                ..Default::default()
+            }],
+            offline_cached: false,
+        };
+        let engine = AstraSessionEngine::from_bootstrap(http, store, bundle);
+
+        // 1. Plain channel sends sticker directly without re-uploading
+        let plain_att = NexusAttachment {
+            url: "/uploads/stickers/stk_voice.webp?v=2".into(),
+            file_name: Some("sticker_stk_voice.webp".into()),
+            file_type: Some("image/webp".into()),
+            width: Some(512),
+            height: Some(512),
+            ..Default::default()
+        };
+        let plain_tid = engine
+            .send_remote_media_message_with_reply("general", plain_att, None)
+            .await
+            .expect("plain sticker send");
+        assert_eq!(upload_hits.load(Ordering::SeqCst), 0);
+        let opt_general = engine
+            .snapshot_state()
+            .messages_by_channel
+            .get("general")
+            .and_then(|v| v.iter().find(|m| m.id == plain_tid).cloned())
+            .expect("optimistic sticker message");
+        assert_eq!(opt_general.text, "");
+        assert_eq!(
+            opt_general.attachment.as_ref().map(|a| a.url.as_str()),
+            Some("/uploads/stickers/stk_voice.webp?v=2")
+        );
+
+        engine.flush_outbox_once().await;
+        {
+            let bodies = sent_bodies.lock().await;
+            assert_eq!(bodies.len(), 1);
+            assert_eq!(bodies[0]["channelId"], "general");
+            assert_eq!(bodies[0]["text"], "");
+            assert_eq!(
+                bodies[0]["attachment"]["url"],
+                "/uploads/stickers/stk_voice.webp?v=2"
+            );
+            assert_eq!(
+                bodies[0]["attachments"][0]["fileName"],
+                "sticker_stk_voice.webp"
+            );
+        }
+
+        // 2. E2EE DM downloads, encrypts, uploads encrypted.bin, and wraps sticker metadata in E2EE envelope
+        let gif_att = NexusAttachment {
+            url: "/uploads/stickers/stk_fire.webp?v=2".into(),
+            file_name: Some("sticker_stk_fire.webp".into()),
+            file_type: Some("image/webp".into()),
+            width: Some(512),
+            height: Some(512),
+            ..Default::default()
+        };
+        engine
+            .send_remote_media_message_with_reply("dm:usr_alice_usr_bob", gif_att, None)
+            .await
+            .expect("e2ee sticker send");
+        assert_eq!(upload_hits.load(Ordering::SeqCst), 1);
+
+        engine.flush_outbox_once().await;
+        let bodies = sent_bodies.lock().await;
+        assert_eq!(bodies.len(), 2);
+        let dm_req = &bodies[1];
+        assert_eq!(dm_req["channelId"], "dm:usr_alice_usr_bob");
+        assert_eq!(dm_req["text"], "🔒 Зашифрованное медиа");
+        assert_eq!(dm_req["attachment"]["url"], "/uploads/e2ee_stk.bin");
+        assert_eq!(dm_req["attachment"]["encrypted"], true);
+        let env: crate::models::E2eeEnvelope =
+            serde_json::from_value(dm_req["e2ee"].clone()).unwrap();
+        let decrypted = bob
+            .decrypt_envelope(&env, "dm:usr_alice_usr_bob", false, None)
+            .expect("bob decrypts sticker envelope");
+        assert!(decrypted.starts_with(crate::crypto::E2EE_META_PREFIX));
+        let parsed = crate::crypto::parse_payload_with_meta(&decrypted);
+        let atts = parsed.atts.expect("e2ee attachment meta");
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].name, "sticker_stk_fire.webp");
+        assert_eq!(atts[0].mime, "image/webp");
+        assert_eq!(atts[0].w, Some(512));
+        assert_eq!(atts[0].h, Some(512));
     }
 }

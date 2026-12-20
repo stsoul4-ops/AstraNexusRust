@@ -1753,6 +1753,64 @@ impl AstraHttpClient {
             .await
     }
 
+    /// Fetches available sticker packs (`GET /api/stickers`).
+    pub async fn fetch_stickers(&self) -> CoreResult<Vec<crate::models::StickerPack>> {
+        #[derive(serde::Deserialize)]
+        struct StickersResp {
+            #[serde(default, deserialize_with = "crate::models::de_null_default")]
+            packs: Vec<crate::models::StickerPack>,
+        }
+        let resp: StickersResp = self
+            .request_json(Method::GET, "/api/stickers", Option::<&()>::None)
+            .await?;
+        Ok(resp.packs)
+    }
+
+    /// Fetches trending cached/Tenor GIFs (`GET /api/gifs/trending`).
+    pub async fn fetch_trending_gifs(&self) -> CoreResult<Vec<crate::models::GifItem>> {
+        #[derive(serde::Deserialize)]
+        struct GifsResp {
+            #[serde(default, deserialize_with = "crate::models::de_null_default")]
+            gifs: Vec<crate::models::GifItem>,
+        }
+        let resp: GifsResp = self
+            .request_json(Method::GET, "/api/gifs/trending", Option::<&()>::None)
+            .await?;
+        Ok(resp.gifs)
+    }
+
+    /// Searches GIFs via the server Tenor proxy (`GET /api/gifs/search?q=...`), falling back to
+    /// trending GIFs when `query.trim()` is empty.
+    pub async fn search_gifs(&self, query: &str) -> CoreResult<Vec<crate::models::GifItem>> {
+        let clean = query.trim();
+        if clean.is_empty() {
+            return self.fetch_trending_gifs().await;
+        }
+        #[derive(serde::Deserialize)]
+        struct GifsResp {
+            #[serde(default, deserialize_with = "crate::models::de_null_default")]
+            gifs: Vec<crate::models::GifItem>,
+        }
+        let path = format!("/api/gifs/search?q={}", urlencoding_component(clean));
+        let resp: GifsResp = self
+            .request_json(Method::GET, &path, Option::<&()>::None)
+            .await?;
+        Ok(resp.gifs)
+    }
+
+    /// Fetches server custom emojis (`GET /api/emojis`).
+    pub async fn fetch_custom_emojis(&self) -> CoreResult<Vec<crate::models::CustomEmojiItem>> {
+        #[derive(serde::Deserialize)]
+        struct CustomEmojisResp {
+            #[serde(default, deserialize_with = "crate::models::de_null_default")]
+            emojis: Vec<crate::models::CustomEmojiItem>,
+        }
+        let resp: CustomEmojisResp = self
+            .request_json(Method::GET, "/api/emojis", Option::<&()>::None)
+            .await?;
+        Ok(resp.emojis)
+    }
+
     pub async fn download_media(
         &self,
         upload_rel_path: &str,
@@ -3409,5 +3467,100 @@ mod tests {
                 .unwrap(),
             "https://arlekin.com.ru:8443"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_stickers_gifs_and_custom_emojis_parse_wire_and_surface_errors() {
+        let fail_status = Arc::new(AtomicUsize::new(0));
+        let seen_paths = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let fail_srv = fail_status.clone();
+        let seen_srv = seen_paths.clone();
+
+        let origin = spawn_mock_server(move |_method, path, _headers, _body| {
+            let fail_code = fail_srv.load(Ordering::Acquire);
+            seen_srv.lock().push(path.clone());
+            async move {
+                if fail_code != 0 {
+                    return (
+                        fail_code as u16,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        r#"{"error":"Сервис временно недоступен"}"#.as_bytes().to_vec(),
+                    );
+                }
+                if path == "/api/stickers" {
+                    (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        r#"{"packs":[{"id":"astra_neon","name":"Astra Neon","icon":"⚡","stickers":[{"id":"stk_voice","title":"Го в войс!","emoji":"🎙️","url":"/uploads/stickers/stk_voice.webp?v=2","width":512,"height":512,"extra":true}]}]}"#.as_bytes().to_vec(),
+                    )
+                } else if path == "/api/gifs/trending" {
+                    (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"gifs":[{"id":"ten_1","title":"Cat Dance","url":"/uploads/gifcache/ten_1__cat.gif","previewUrl":"/uploads/gifcache/ten_1__cat.gif?preview=1","mp4Url":null,"width":320,"height":240}]}"#.to_vec(),
+                    )
+                } else if path.starts_with("/api/gifs/search?q=") {
+                    (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        r#"{"query":"кот lol","gifs":[{"id":"ten_2","title":"Funny Cat","url":"/uploads/gifcache/ten_2__funny.gif","previewUrl":"/uploads/gifcache/ten_2__funny.gif?preview=1"}]}"#.as_bytes().to_vec(),
+                    )
+                } else if path == "/api/emojis" {
+                    (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true,"emojis":[{"id":"ce_1","name":"pepe_love","url":"/uploads/emojis/pepe.webp","animated":true}]}"#.to_vec(),
+                    )
+                } else {
+                    (404, vec![], br#"{"error":"not found"}"#.to_vec())
+                }
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(origin).expect("client");
+        client.set_bearer_token(Some("tok_test".into()));
+
+        let packs = client.fetch_stickers().await.expect("stickers");
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].id, "astra_neon");
+        assert_eq!(
+            packs[0].stickers[0].url,
+            "/uploads/stickers/stk_voice.webp?v=2"
+        );
+
+        let trending = client.fetch_trending_gifs().await.expect("trending");
+        assert_eq!(trending.len(), 1);
+        assert_eq!(trending[0].id, "ten_1");
+        assert_eq!(trending[0].width, Some(320));
+
+        let empty_q = client
+            .search_gifs("   ")
+            .await
+            .expect("empty delegates to trending");
+        assert_eq!(empty_q[0].id, "ten_1");
+
+        let searched = client.search_gifs("кот lol").await.expect("search");
+        assert_eq!(searched.len(), 1);
+        assert_eq!(searched[0].id, "ten_2");
+        assert!(
+            seen_paths
+                .lock()
+                .iter()
+                .any(|p| p == "/api/gifs/search?q=%D0%BA%D0%BE%D1%82%20lol")
+        );
+
+        let emojis = client.fetch_custom_emojis().await.expect("emojis");
+        assert_eq!(emojis.len(), 1);
+        assert_eq!(emojis[0].name, "pepe_love");
+        assert_eq!(emojis[0].animated, Some(true));
+
+        fail_status.store(500, Ordering::Release);
+        let err500 = client.fetch_stickers().await.unwrap_err();
+        assert_eq!(err500.api_error_message(), "Сервис временно недоступен");
+
+        fail_status.store(401, Ordering::Release);
+        let err401 = client.search_gifs("cat").await.unwrap_err();
+        assert!(matches!(err401, CoreError::Unauthorized));
     }
 }

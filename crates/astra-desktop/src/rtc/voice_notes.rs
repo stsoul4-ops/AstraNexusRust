@@ -68,7 +68,13 @@ pub fn is_sticker_attachment(att: &NexusAttachment, meta: Option<&E2eeAttachment
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    lower.contains("sticker_")
+    let url_lower = att
+        .url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&att.url)
+        .to_ascii_lowercase();
+    lower.contains("sticker_") || url_lower.contains("/uploads/stickers/")
 }
 
 /// Returns `true` for circular video notes (`videonote_*.mp4/.mov/.webm`, matching Electron `MessageBubble.tsx`).
@@ -1205,6 +1211,33 @@ mod tests {
             parse_duration_hint_secs(&e2ee_att, Some(&e2ee_meta)),
             Some(33)
         );
+
+        let sticker_by_url = NexusAttachment {
+            url: "/uploads/stickers/stk_voice.webp?v=2".into(),
+            file_type: Some("image/webp".into()),
+            ..Default::default()
+        };
+        assert!(is_sticker_attachment(&sticker_by_url, None));
+        assert!(!is_voice_note_attachment(&sticker_by_url, None));
+        assert!(!is_video_note_attachment(&sticker_by_url, None));
+
+        let sticker_by_name = NexusAttachment {
+            url: "/uploads/enc_stk.bin".into(),
+            file_name: Some("encrypted.bin".into()),
+            encrypted: Some(true),
+            ..Default::default()
+        };
+        let sticker_meta = E2eeAttachmentMetaItem {
+            k: "k_s".into(),
+            iv: "iv_s".into(),
+            mime: "image/webp".into(),
+            name: "sticker_stk_fire.webp".into(),
+            w: Some(512),
+            h: Some(512),
+            blur: None,
+            spoiler: None,
+        };
+        assert!(is_sticker_attachment(&sticker_by_name, Some(&sticker_meta)));
     }
 
     #[test]

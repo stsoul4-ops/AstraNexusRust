@@ -19,10 +19,10 @@ use astra_core::auth::{
 };
 use astra_core::config::ALT_TLS_ORIGINS;
 use astra_core::models::{
-    CreateFeedbackRequest, DeliveryState, DmCallBanner, E2eeAttachmentMetaItem, NexusAttachment,
-    NexusChannel, NexusMessage, NexusPoll, NexusUser, PinnedMessageRecord, ReplyFeedbackRequest,
-    ReplyToInfo, RevokeSessionRequest, ServerHealthReport, TwoFactorStatus, UpdateProfileRequest,
-    VoicePeerState, make_dm_channel_id,
+    CreateFeedbackRequest, DeliveryState, DmCallBanner, E2eeAttachmentMetaItem, GifItem,
+    NexusAttachment, NexusChannel, NexusMessage, NexusPoll, NexusUser, PinnedMessageRecord,
+    ReplyFeedbackRequest, ReplyToInfo, RevokeSessionRequest, ServerHealthReport, StickerItem,
+    TwoFactorStatus, UpdateProfileRequest, VoicePeerState, make_dm_channel_id,
 };
 use astra_core::net::AstraHttpClient;
 use astra_core::reducer::AppState;
@@ -38,8 +38,8 @@ use crate::platform::{
 };
 use crate::rtc::voice_notes::{
     VIDEO_NOTE_MAX_SECS, VideoNoteRecorder, VoiceNoteRecorder, decode_audio_attachment_bytes,
-    decode_video_note_attachment_bytes, is_video_note_attachment, is_voice_note_attachment,
-    list_camera_devices, probe_video_duration_secs,
+    decode_video_note_attachment_bytes, is_sticker_attachment, is_video_note_attachment,
+    is_voice_note_attachment, list_camera_devices, probe_video_duration_secs,
 };
 use crate::rtc::{
     ScreenShareTarget, VideoTrackKind, VoiceConnectionState, VoiceEngine, VoiceEngineEvent,
@@ -68,12 +68,20 @@ use crate::ui::media_notes::{
     CachedVideoNote, MediaNotesUiState, SilentVideoPlayback, render_video_note_modal,
     render_video_note_player, render_voice_note_player, render_voice_recording_bar,
 };
+use crate::ui::media_picker::{
+    EmojiCategoryId, MediaPickerState, MediaPickerTab, PICKER_GIF_MAX_BYTES, PICKER_GIF_MAX_DIM,
+    PICKER_GIF_MAX_FRAMES, PICKER_STICKER_MAX_BYTES, PICKER_STICKER_MAX_DIM,
+    PICKER_STICKER_MAX_FRAMES, canonicalize_gif_url, decode_picker_render_image,
+    make_safe_gif_filename, picker_custom_emoji_cache_key, picker_gif_cache_key,
+    picker_sticker_cache_key, render_media_picker_popover, render_media_picker_trigger_icon,
+};
 use crate::ui::prefs::{
     AppearancePrefs, CUSTOM_BANNER_HINT, ChatCanvasMode, DesktopPrefsStore, FeedbackStatus,
-    KEY_APPEARANCE, KEY_FEEDBACK_LOCAL, KEY_PROFILE_DRAFT, KEY_VOICE_DSP, LocalFeedbackTicket,
-    LocalProfileOverrides, MAX_CUSTOM_BANNER_BYTES, VoiceDspPrefs, decode_banner_render_image,
-    load_local_banner_bytes, load_local_banner_map, normalize_ptt_hotkey_label,
-    remove_local_banner_file, save_local_banner_file, save_local_banner_map, unix_ms_to_utc_ymdhms,
+    KEY_APPEARANCE, KEY_FEEDBACK_LOCAL, KEY_PROFILE_DRAFT, KEY_RECENT_EMOJIS, KEY_VOICE_DSP,
+    LocalFeedbackTicket, LocalProfileOverrides, MAX_CUSTOM_BANNER_BYTES, VoiceDspPrefs,
+    decode_banner_render_image, edit_text_on_key_down, load_local_banner_bytes,
+    load_local_banner_map, normalize_ptt_hotkey_label, remove_local_banner_file,
+    save_local_banner_file, save_local_banner_map, unix_ms_to_utc_ymdhms,
     validate_custom_banner_bytes,
 };
 use crate::ui::profile_modal::{ProfileModalState, render_profile_modal};
@@ -395,6 +403,9 @@ pub(crate) struct LiveWorkspaceState {
     // --- Stage 8 Native VSync Procedural D3D11 Wallpapers ---
     pub(crate) wallpaper_anim_phase_secs: f64,
     pub(crate) wallpaper_anim_last_tick: Instant,
+    // --- Stage 9 Liquid Glass Emoji / Stickers / GIF Picker ---
+    pub(crate) media_picker: MediaPickerState,
+    pub(crate) picker_preview_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl Drop for LiveWorkspaceState {
@@ -512,6 +523,8 @@ impl LiveWorkspaceState {
             poll_modal: None,
             wallpaper_anim_phase_secs: 0.0,
             wallpaper_anim_last_tick: Instant::now(),
+            media_picker: MediaPickerState::default(),
+            picker_preview_semaphore: Arc::new(tokio::sync::Semaphore::new(6)),
         }
     }
 
@@ -965,6 +978,7 @@ impl AstraWorkspaceView {
 
         // Forward `AstraSessionEngine` UI events into `TokioBridge` -> GPUI
         let mut engine_rx = engine.subscribe_ui();
+        let eng_ev = engine.clone();
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
             loop {
@@ -1007,6 +1021,11 @@ impl AstraWorkspaceView {
                     }
                     Ok(SessionUiEvent::VoiceKicked { channel_id }) => {
                         let _ = tx.send(DesktopCoreEvent::VoiceKicked(channel_id)).await;
+                    }
+                    Ok(SessionUiEvent::StickersInvalidated) => {
+                        if let Ok(packs) = eng_ev.fetch_stickers().await {
+                            let _ = tx.send(DesktopCoreEvent::StickersLoaded(Ok(packs))).await;
+                        }
                     }
                     Ok(SessionUiEvent::Notice(msg)) => {
                         let _ = tx.send(DesktopCoreEvent::StatusNotice(msg)).await;
@@ -1080,6 +1099,9 @@ impl AstraWorkspaceView {
         ws.profile_overrides = profile_overrides;
         ws.local_banner_files = load_local_banner_map(&self.store);
         ws.feedback = FeedbackUiState::from_tickets(feedback_tickets);
+        ws.media_picker.recent_emojis =
+            DesktopPrefsStore::load_json::<Vec<String>>(&self.store, KEY_RECENT_EMOJIS)
+                .unwrap_or_default();
         if ws.snapshot.realtime_connected {
             ws.last_realtime_connected_ms = Some(unix_now_ms());
             ws.last_realtime_transport = ws.snapshot.realtime_transport.clone();
@@ -2684,6 +2706,147 @@ impl AstraWorkspaceView {
                     );
                 }
             },
+            DesktopCoreEvent::StickersLoaded(res) => {
+                let mut err_toast: Option<String> = None;
+                let mut schedule = false;
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.media_picker.stickers_loading = false;
+                    match res {
+                        Ok(packs) => {
+                            ws.media_picker.stickers_loaded_once = true;
+                            ws.media_picker.stickers_error = None;
+                            let prev_valid = !ws.media_picker.active_pack_id.is_empty()
+                                && packs.iter().any(|p| p.id == ws.media_picker.active_pack_id);
+                            if !prev_valid {
+                                ws.media_picker.active_pack_id = packs
+                                    .iter()
+                                    .find(|p| p.id == "astra_neon")
+                                    .or_else(|| packs.first())
+                                    .map(|p| p.id.clone())
+                                    .unwrap_or_default();
+                            }
+                            ws.media_picker.sticker_packs = packs;
+                            schedule = ws.media_picker.open
+                                && ws.media_picker.tab == MediaPickerTab::Stickers;
+                        }
+                        Err(err) => {
+                            ws.media_picker.stickers_error = Some(err.clone());
+                            err_toast = Some(format!("Не удалось загрузить стикеры: {err}"));
+                        }
+                    }
+                }
+                if schedule {
+                    self.schedule_media_picker_previews(cx);
+                }
+                if let Some(msg) = err_toast {
+                    self.set_status_banner_with_level(msg, ToastLevel::Error, cx);
+                }
+            }
+            DesktopCoreEvent::CustomEmojisLoaded(res) => {
+                let mut err_toast: Option<String> = None;
+                let mut schedule = false;
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    match res {
+                        Ok(list) => {
+                            ws.media_picker.custom_emojis = list;
+                            schedule = ws.media_picker.open
+                                && ws.media_picker.tab == MediaPickerTab::Emoji
+                                && ws.media_picker.active_emoji_category == EmojiCategoryId::Server;
+                        }
+                        Err(err) => {
+                            if ws.media_picker.open {
+                                err_toast =
+                                    Some(format!("Не удалось загрузить серверные эмодзи: {err}"));
+                            }
+                        }
+                    }
+                }
+                if schedule {
+                    self.schedule_media_picker_previews(cx);
+                }
+                if let Some(msg) = err_toast {
+                    self.set_status_banner_with_level(msg, ToastLevel::Error, cx);
+                }
+            }
+            DesktopCoreEvent::GifsLoaded {
+                seq,
+                is_trending,
+                res,
+            } => {
+                let mut err_toast: Option<String> = None;
+                let mut schedule = false;
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    if seq != ws.media_picker.gif_search_seq {
+                        return;
+                    }
+                    ws.media_picker.gifs_loading = false;
+                    match res {
+                        Ok(gifs) => {
+                            ws.media_picker.gifs_error = None;
+                            if is_trending {
+                                ws.media_picker.trending_gifs = gifs;
+                            } else {
+                                ws.media_picker.gif_results = gifs;
+                            }
+                            schedule =
+                                ws.media_picker.open && ws.media_picker.tab == MediaPickerTab::Gif;
+                        }
+                        Err(err) => {
+                            ws.media_picker.gifs_error = Some(err.clone());
+                            err_toast = Some(format!("Ошибка загрузки GIF: {err}"));
+                        }
+                    }
+                }
+                if schedule {
+                    self.schedule_media_picker_previews(cx);
+                }
+                if let Some(msg) = err_toast {
+                    self.set_status_banner_with_level(msg, ToastLevel::Error, cx);
+                }
+            }
+            DesktopCoreEvent::PickerPreviewReady { cache_key, image } => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    if ws.media_picker.open {
+                        ws.media_picker.insert_preview(cache_key, image, cx);
+                    } else {
+                        cx.drop_image(image, None);
+                    }
+                } else {
+                    cx.drop_image(image, None);
+                }
+            }
+            DesktopCoreEvent::PickerPreviewFailed { cache_key } => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.media_picker.preview_loading.remove(&cache_key);
+                    if ws.media_picker.preview_failed.len() >= 240 {
+                        ws.media_picker.preview_failed.clear();
+                    }
+                    ws.media_picker.preview_failed.insert(cache_key);
+                }
+            }
+            DesktopCoreEvent::PickerMediaSendFinished(res) => {
+                let mut err_toast: Option<String> = None;
+                let mut should_load_previews = false;
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.media_picker.sending_media = false;
+                    match res {
+                        Ok(()) => {
+                            ws.stick_to_bottom = true;
+                            ws.timeline_scroll.scroll_to_bottom();
+                            should_load_previews = true;
+                        }
+                        Err(err) => {
+                            err_toast = Some(format!("Не удалось отправить стикер или GIF: {err}"));
+                        }
+                    }
+                }
+                if should_load_previews {
+                    self.schedule_image_previews(cx);
+                }
+                if let Some(msg) = err_toast {
+                    self.set_status_banner_with_level(msg, ToastLevel::Error, cx);
+                }
+            }
             DesktopCoreEvent::LoggedOut => {
                 self.clear_workspace_gpu_assets(cx);
                 self.screen = AppScreen::Login(Box::new(LoginScreenState {
@@ -2809,6 +2972,7 @@ impl AstraWorkspaceView {
             ws.avatars_loading.clear();
             ws.avatars_failed.clear();
             ws.clear_all_banner_images(cx);
+            ws.media_picker.drop_all_previews(cx);
             ws.voice_ui.clear_all_video_frames(cx);
             ws.media_notes.clear_gpu_and_streams(cx);
         }
@@ -4968,6 +5132,463 @@ impl AstraWorkspaceView {
         .detach();
     }
 
+    pub(crate) fn toggle_media_picker(&mut self, cx: &mut Context<Self>) {
+        enum OpenAction {
+            Close,
+            Opened {
+                fetch_stickers: bool,
+                fetch_emojis: bool,
+                fetch_trending_gifs: bool,
+            },
+        }
+        let action = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            if ws.media_picker.open {
+                OpenAction::Close
+            } else {
+                ws.composer_plus_menu_open = false;
+                ws.composer_games_submenu_open = false;
+                ws.media_picker.open = true;
+                ws.media_picker.search_focused = false;
+                let fetch_stickers =
+                    !ws.media_picker.stickers_loaded_once && !ws.media_picker.stickers_loading;
+                let fetch_emojis = ws.media_picker.custom_emojis.is_empty();
+                let fetch_trending_gifs = ws.media_picker.tab == MediaPickerTab::Gif
+                    && ws.media_picker.gif_query.trim().is_empty()
+                    && ws.media_picker.trending_gifs.is_empty()
+                    && !ws.media_picker.gifs_loading;
+                OpenAction::Opened {
+                    fetch_stickers,
+                    fetch_emojis,
+                    fetch_trending_gifs,
+                }
+            }
+        };
+
+        match action {
+            OpenAction::Close => self.close_media_picker(cx),
+            OpenAction::Opened {
+                fetch_stickers,
+                fetch_emojis,
+                fetch_trending_gifs,
+            } => {
+                if fetch_stickers {
+                    self.refresh_picker_stickers(cx);
+                }
+                if fetch_emojis {
+                    self.refresh_custom_emojis_for_picker(cx);
+                }
+                if fetch_trending_gifs {
+                    self.trigger_gif_search(String::new(), true, cx);
+                }
+                self.schedule_media_picker_previews(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn close_media_picker(&mut self, cx: &mut Context<Self>) {
+        let closed = if let AppScreen::Workspace(ref mut ws) = self.screen {
+            if ws.media_picker.open {
+                ws.media_picker.open = false;
+                ws.media_picker.search_focused = false;
+                ws.media_picker.drop_all_previews(cx);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if closed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn switch_media_picker_tab(&mut self, tab: MediaPickerTab, cx: &mut Context<Self>) {
+        let (fetch_stickers, fetch_trending_gifs, gif_query) = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            ws.media_picker.tab = tab;
+            ws.media_picker.search_focused = false;
+            let fetch_stickers = tab == MediaPickerTab::Stickers
+                && !ws.media_picker.stickers_loaded_once
+                && !ws.media_picker.stickers_loading;
+            let fetch_trending_gifs = tab == MediaPickerTab::Gif
+                && ws.media_picker.gif_query.trim().is_empty()
+                && ws.media_picker.trending_gifs.is_empty()
+                && !ws.media_picker.gifs_loading;
+            (
+                fetch_stickers,
+                fetch_trending_gifs,
+                ws.media_picker.gif_query.clone(),
+            )
+        };
+        if fetch_stickers {
+            self.refresh_picker_stickers(cx);
+        }
+        if fetch_trending_gifs {
+            self.trigger_gif_search(gif_query, true, cx);
+        }
+        self.schedule_media_picker_previews(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_picker_stickers(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.media_picker.stickers_loading {
+            return;
+        }
+        ws.media_picker.stickers_loading = true;
+        ws.media_picker.stickers_error = None;
+        let eng = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = eng
+                .fetch_stickers()
+                .await
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::StickersLoaded(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_custom_emojis_for_picker(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref ws) = self.screen else {
+            return;
+        };
+        let eng = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = eng
+                .fetch_custom_emojis()
+                .await
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::CustomEmojisLoaded(res)).await;
+        });
+    }
+
+    pub(crate) fn select_sticker_pack(&mut self, pack_id: String, cx: &mut Context<Self>) {
+        let changed = if let AppScreen::Workspace(ref mut ws) = self.screen {
+            if ws.media_picker.active_pack_id != pack_id {
+                ws.media_picker.active_pack_id = pack_id;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.schedule_media_picker_previews(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_media_picker_search(&mut self, cx: &mut Context<Self>) {
+        let trigger_gif = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            match ws.media_picker.tab {
+                MediaPickerTab::Emoji => {
+                    ws.media_picker.emoji_query.clear();
+                    false
+                }
+                MediaPickerTab::Gif => {
+                    ws.media_picker.gif_query.clear();
+                    true
+                }
+                MediaPickerTab::Stickers => false,
+            }
+        };
+        if trigger_gif {
+            self.trigger_gif_search(String::new(), true, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn trigger_gif_search(
+        &mut self,
+        query: String,
+        immediate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        ws.media_picker.gif_search_seq = ws.media_picker.gif_search_seq.wrapping_add(1);
+        let seq = ws.media_picker.gif_search_seq;
+        let trimmed = query.trim().to_string();
+        let is_trending = trimmed.is_empty();
+        ws.media_picker.gifs_loading = true;
+        ws.media_picker.gifs_error = None;
+        let eng = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            if !immediate {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let res = if is_trending {
+                eng.fetch_trending_gifs()
+                    .await
+                    .map_err(|e| e.api_error_message())
+            } else {
+                eng.search_gifs(&trimmed)
+                    .await
+                    .map_err(|e| e.api_error_message())
+            };
+            let _ = tx
+                .send(DesktopCoreEvent::GifsLoaded {
+                    seq,
+                    is_trending,
+                    res,
+                })
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn insert_emoji_into_composer(&mut self, glyph: &str, cx: &mut Context<Self>) {
+        let recents_opt = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            ws.composer.insert_str(glyph);
+            ws.composer.focus();
+            ws.media_picker.search_focused = false;
+            ws.media_picker.record_recent(glyph);
+            Some(ws.media_picker.recent_emojis.clone())
+        };
+        if let Some(recents) = recents_opt {
+            let _ = DesktopPrefsStore::save_json(&self.store, KEY_RECENT_EMOJIS, &recents);
+        }
+        self.ensure_composer_blink_loop(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn insert_custom_emoji_shortcode(&mut self, name: &str, cx: &mut Context<Self>) {
+        let clean = name.trim().trim_matches(':');
+        if clean.is_empty() {
+            return;
+        }
+        {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            ws.composer.insert_str(&format!(":{clean}: "));
+            ws.composer.focus();
+            ws.media_picker.search_focused = false;
+        }
+        self.ensure_composer_blink_loop(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn send_picker_sticker(&mut self, stk: StickerItem, cx: &mut Context<Self>) {
+        let url = stk.url.trim().to_string();
+        if url.is_empty() {
+            self.set_status_banner_with_level(
+                "Стикер не содержит URL вложения",
+                ToastLevel::Error,
+                cx,
+            );
+            return;
+        }
+        let clean_id: String = stk
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let file_name = if clean_id.is_empty() {
+            "sticker_item.webp".to_string()
+        } else {
+            format!("sticker_{clean_id}.webp")
+        };
+        let att = NexusAttachment {
+            url,
+            file_name: Some(file_name),
+            file_type: Some("image/webp".to_string()),
+            width: Some(stk.width.unwrap_or(512)),
+            height: Some(stk.height.unwrap_or(512)),
+            ..Default::default()
+        };
+        self.send_picker_remote_attachment(att, cx);
+    }
+
+    pub(crate) fn send_picker_gif(&mut self, gif: GifItem, cx: &mut Context<Self>) {
+        let canonical = canonicalize_gif_url(&gif.url);
+        if canonical.is_empty() {
+            self.set_status_banner_with_level(
+                "GIF не содержит URL вложения",
+                ToastLevel::Error,
+                cx,
+            );
+            return;
+        }
+        let thumb_url = gif
+            .preview_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                canonical
+                    .starts_with("/uploads/")
+                    .then(|| format!("{canonical}?preview=1"))
+            });
+        let mp4_url = gif
+            .mp4_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let att = NexusAttachment {
+            url: canonical,
+            thumb_url,
+            mp4_url,
+            file_name: Some(make_safe_gif_filename(&gif.id)),
+            file_type: Some("image/gif".to_string()),
+            width: gif.width,
+            height: gif.height,
+            ..Default::default()
+        };
+        self.send_picker_remote_attachment(att, cx);
+    }
+
+    fn send_picker_remote_attachment(&mut self, att: NexusAttachment, cx: &mut Context<Self>) {
+        let (eng, channel_id, reply_to) = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            if ws.media_picker.sending_media {
+                return;
+            }
+            let Some(channel_id) = ws.snapshot.active_channel_id.clone() else {
+                self.set_status_banner_with_level(
+                    "Сначала выберите канал",
+                    ToastLevel::Warning,
+                    cx,
+                );
+                return;
+            };
+            ws.media_picker.sending_media = true;
+            ws.stick_to_bottom = true;
+            ws.timeline_scroll.scroll_to_bottom();
+            let reply_to = ws.replying_to.take();
+            (ws.engine.clone(), channel_id, reply_to)
+        };
+        self.close_media_picker(cx);
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = eng
+                .send_remote_media_message_with_reply(&channel_id, att, reply_to)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.api_error_message());
+            let _ = tx
+                .send(DesktopCoreEvent::PickerMediaSendFinished(res))
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn schedule_media_picker_previews(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if !ws.media_picker.open {
+            return;
+        }
+        let mut candidates: Vec<(String, String, u32, usize, usize)> = Vec::new();
+        match ws.media_picker.tab {
+            MediaPickerTab::Emoji => {
+                if ws.media_picker.active_emoji_category == EmojiCategoryId::Server {
+                    for ce in &ws.media_picker.custom_emojis {
+                        candidates.push((
+                            picker_custom_emoji_cache_key(ce),
+                            ce.url.clone(),
+                            64,
+                            PICKER_STICKER_MAX_FRAMES,
+                            1024 * 1024,
+                        ));
+                    }
+                }
+            }
+            MediaPickerTab::Stickers => {
+                if let Some(pack) = ws.media_picker.active_sticker_pack() {
+                    for stk in &pack.stickers {
+                        candidates.push((
+                            picker_sticker_cache_key(stk),
+                            stk.url.clone(),
+                            PICKER_STICKER_MAX_DIM,
+                            PICKER_STICKER_MAX_FRAMES,
+                            PICKER_STICKER_MAX_BYTES,
+                        ));
+                    }
+                }
+            }
+            MediaPickerTab::Gif => {
+                for gif in ws.media_picker.visible_gifs().iter().take(36) {
+                    let target = gif
+                        .preview_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(gif.url.trim())
+                        .to_string();
+                    candidates.push((
+                        picker_gif_cache_key(gif),
+                        target,
+                        PICKER_GIF_MAX_DIM,
+                        PICKER_GIF_MAX_FRAMES,
+                        PICKER_GIF_MAX_BYTES,
+                    ));
+                }
+            }
+        }
+
+        let mut jobs: Vec<(String, String, u32, usize, usize)> = Vec::new();
+        for (key, raw_url, max_dim, max_frames, max_bytes) in candidates {
+            let raw_trim = raw_url.trim();
+            if raw_trim.is_empty()
+                || ws.media_picker.preview_cache.contains_key(&key)
+                || ws.media_picker.preview_loading.contains(&key)
+                || ws.media_picker.preview_failed.contains(&key)
+            {
+                continue;
+            }
+            ws.media_picker.preview_loading.insert(key.clone());
+            jobs.push((key, raw_trim.to_string(), max_dim, max_frames, max_bytes));
+        }
+
+        if jobs.is_empty() {
+            return;
+        }
+        let eng = ws.engine.clone();
+        let disk_cache = ws.disk_cache.clone();
+        let sem = ws.picker_preview_semaphore.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        for (cache_key, raw_url, max_dim, max_frames, max_bytes) in jobs {
+            cx.global::<TokioBridge>().spawn(spawn_picker_preview_fetch(
+                eng.clone(),
+                disk_cache.clone(),
+                sem.clone(),
+                tx.clone(),
+                cache_key,
+                raw_url,
+                max_dim,
+                max_frames,
+                max_bytes,
+            ));
+        }
+    }
+
     pub(crate) fn ensure_call_timer_loop(&mut self, cx: &mut Context<Self>) {
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
@@ -6255,6 +6876,10 @@ impl AstraWorkspaceView {
                     return;
                 }
                 if event.keystroke.key == "escape" {
+                    if ws.media_picker.open {
+                        self.close_media_picker(cx);
+                        return;
+                    }
                     if ws.composer_plus_menu_open {
                         ws.composer_plus_menu_open = false;
                         ws.composer_games_submenu_open = false;
@@ -6297,6 +6922,38 @@ impl AstraWorkspaceView {
                         self.run_local_fts_search(cx);
                         cx.notify();
                         return;
+                    }
+                    return;
+                }
+                if ws.media_picker.open && ws.media_picker.search_focused {
+                    match ws.media_picker.tab {
+                        MediaPickerTab::Emoji => {
+                            if edit_text_on_key_down(
+                                &mut ws.media_picker.emoji_query,
+                                event,
+                                64,
+                                false,
+                                cx,
+                            ) {
+                                cx.notify();
+                            }
+                        }
+                        MediaPickerTab::Gif => {
+                            if event.keystroke.key == "enter" {
+                                let q = ws.media_picker.gif_query.clone();
+                                self.trigger_gif_search(q, true, cx);
+                            } else if edit_text_on_key_down(
+                                &mut ws.media_picker.gif_query,
+                                event,
+                                80,
+                                false,
+                                cx,
+                            ) {
+                                let q = ws.media_picker.gif_query.clone();
+                                self.trigger_gif_search(q, false, cx);
+                            }
+                        }
+                        MediaPickerTab::Stickers => {}
                     }
                     return;
                 }
@@ -7089,9 +7746,12 @@ impl AstraWorkspaceView {
         let composer_hit_layout = ws.composer.hit_layout.clone();
         let composer_plus_open = ws.composer_plus_menu_open;
         let composer_games_open = ws.composer_games_submenu_open;
+        let media_picker_open = ws.media_picker.open;
+        let picker_btn_bounds_capture = ws.media_picker.anchor_btn_bounds.clone();
         let plus_btn_bounds_capture = ws.plus_btn_bounds.clone();
         let plus_btn_bounds_snapshot = *ws.plus_btn_bounds.borrow();
         let has_poll_modal = ws.poll_modal.is_some();
+        let viewport_width = window.viewport_size().width;
         let viewport_height = window.viewport_size().height;
         let pending_att_info = ws
             .pending_attachment
@@ -7526,10 +8186,25 @@ impl AstraWorkspaceView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if let AppScreen::Workspace(ref mut w) = this.screen
-                        && (w.composer.focused || w.composer.dragging)
-                    {
-                        w.composer.blur();
+                    let mut changed = false;
+                    let mut close_picker = false;
+                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                        if w.composer.focused || w.composer.dragging {
+                            w.composer.blur();
+                            changed = true;
+                        }
+                        if w.composer_plus_menu_open || w.composer_games_submenu_open {
+                            w.composer_plus_menu_open = false;
+                            w.composer_games_submenu_open = false;
+                            changed = true;
+                        }
+                        if w.media_picker.open {
+                            close_picker = true;
+                        }
+                    }
+                    if close_picker {
+                        this.close_media_picker(cx);
+                    } else if changed {
                         cx.notify();
                     }
                 }),
@@ -8207,6 +8882,9 @@ impl AstraWorkspaceView {
                                     poll_opt.as_ref(),
                                     game_opt.is_some(),
                                 )
+                                && !att_pair.as_ref().is_some_and(|(a, m)| {
+                                    is_sticker_filename_caption(&body_text, a, m.as_ref())
+                                })
                             {
                                 main_col = main_col.child(
                                     div()
@@ -8276,9 +8954,15 @@ impl AstraWorkspaceView {
                                     && !is_video_note
                                     && !att.url.is_empty()
                                     && is_voice_note_attachment(&att, meta.as_ref());
+                                let is_sticker_msg = !is_vo
+                                    && !is_video_note
+                                    && !is_voice_note
+                                    && !att.url.is_empty()
+                                    && is_sticker_attachment(&att, meta.as_ref());
                                 let is_previewable_media = !is_vo
                                     && !is_video_note
                                     && !is_voice_note
+                                    && !is_sticker_msg
                                     && !att.url.is_empty()
                                     && image_format_from_mime_or_name(
                                         effective_mime_att,
@@ -8323,13 +9007,116 @@ impl AstraWorkspaceView {
                                         is_enc,
                                         cx,
                                     ));
+                                } else if is_sticker_msg {
+                                    let sticker_slot: gpui::AnyElement =
+                                        if let Some(arc_img) = cached_img {
+                                            let img_id = SharedString::from(format!(
+                                                "chat-sticker-{idx}-{}-{}",
+                                                msg.id,
+                                                arc_img.id()
+                                            ));
+                                            img(ImageSource::Image(arc_img))
+                                                .id(img_id)
+                                                .size(px(156.0))
+                                                .object_fit(ObjectFit::Contain)
+                                                .into_any_element()
+                                        } else if is_img_loading {
+                                            div()
+                                                .size(px(156.0))
+                                                .rounded(px(18.0))
+                                                .bg(rgba(0xffffff08))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(AstraTheme::text_muted())
+                                                .child("⏳ Стикер...")
+                                                .into_any_element()
+                                        } else if is_img_failed {
+                                            div()
+                                                .size(px(156.0))
+                                                .rounded(px(18.0))
+                                                .bg(AstraTheme::danger_soft_bg())
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(AstraTheme::danger_text())
+                                                        .child("⚠️ Стикер"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(retry_id)
+                                                        .px_3()
+                                                        .py(px(4.0))
+                                                        .rounded(px(8.0))
+                                                        .cursor_pointer()
+                                                        .bg(AstraTheme::pill_idle())
+                                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(AstraTheme::text_primary())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.retry_image_preview(
+                                                                    retry_key.clone(),
+                                                                    retry_att.clone(),
+                                                                    retry_meta.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("↻ Повторить"),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .size(px(156.0))
+                                                .rounded(px(18.0))
+                                                .bg(rgba(0xffffff06))
+                                                .into_any_element()
+                                        };
+                                    main_col = main_col.child(
+                                        div()
+                                            .relative()
+                                            .size(px(156.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(sticker_slot)
+                                            .when(is_enc, |card| {
+                                                card.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(4.0))
+                                                        .left(px(4.0))
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded_full()
+                                                        .bg(rgba(0x0b0916b8))
+                                                        .text_size(px(10.0))
+                                                        .text_color(AstraTheme::emerald_text())
+                                                        .child("🔐"),
+                                                )
+                                            }),
+                                    );
                                 } else if is_previewable_media {
                                     let media_group =
                                         SharedString::from(format!("media-grp-{idx}-{}", msg.id));
                                     let dl_att = att.clone();
                                     let dl_meta = meta.clone();
                                     let slot: gpui::AnyElement = if let Some(arc_img) = cached_img {
+                                        let img_id = SharedString::from(format!(
+                                            "chat-media-{idx}-{}-{}",
+                                            msg.id,
+                                            arc_img.id()
+                                        ));
                                         img(ImageSource::Image(arc_img))
+                                            .id(img_id)
                                             .w(px(box_w))
                                             .h(px(box_h))
                                             .object_fit(if known_dims {
@@ -8943,7 +9730,7 @@ impl AstraWorkspaceView {
                                                 cx.stop_propagation();
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                if let AppScreen::Workspace(ref mut w) =
+                                                let opened = if let AppScreen::Workspace(ref mut w) =
                                                     this.screen
                                                 {
                                                     w.composer_plus_menu_open =
@@ -8951,8 +9738,14 @@ impl AstraWorkspaceView {
                                                     if !w.composer_plus_menu_open {
                                                         w.composer_games_submenu_open = false;
                                                     }
-                                                    cx.notify();
+                                                    w.composer_plus_menu_open
+                                                } else {
+                                                    false
+                                                };
+                                                if opened {
+                                                    this.close_media_picker(cx);
                                                 }
+                                                cx.notify();
                                             }))
                                             .child(
                                                 gpui::canvas(
@@ -8993,6 +9786,7 @@ impl AstraWorkspaceView {
                                                     {
                                                         w.composer_plus_menu_open = false;
                                                         w.composer_games_submenu_open = false;
+                                                        w.media_picker.search_focused = false;
                                                         w.composer.focus();
                                                         w.composer.dragging = true;
                                                         w.composer.set_cursor_from_window_x(
@@ -9023,6 +9817,52 @@ impl AstraWorkspaceView {
                                                 )
                                             }),
                                     )
+                                    .child({
+                                        let capture_picker_bounds =
+                                            picker_btn_bounds_capture.clone();
+                                        div()
+                                            .id("btn-composer-media-picker")
+                                            .relative()
+                                            .size(px(32.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(if media_picker_open {
+                                                AstraTheme::active_channel_bg()
+                                            } else {
+                                                AstraTheme::pill_idle()
+                                            })
+                                            .border_1()
+                                            .border_color(if media_picker_open {
+                                                AstraTheme::accent_primary()
+                                            } else {
+                                                AstraTheme::divider()
+                                            })
+                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_media_picker(cx);
+                                            }))
+                                            .child(
+                                                gpui::canvas(
+                                                    move |bounds, _window, _cx| {
+                                                        *capture_picker_bounds.borrow_mut() =
+                                                            Some(bounds);
+                                                    },
+                                                    |_, _, _, _| {},
+                                                )
+                                                .absolute()
+                                                .inset_0(),
+                                            )
+                                            .child(render_media_picker_trigger_icon(
+                                                media_picker_open,
+                                            ))
+                                    })
                                     .child(
                                         div()
                                             .id("btn-send-msg")
@@ -9254,6 +10094,7 @@ impl AstraWorkspaceView {
                     || has_admin_modal
                     || media_notes_snap.video_note_modal_open
                     || composer_plus_open
+                    || media_picker_open
                     || has_poll_modal,
                 |el| {
                     let mut res = el;
@@ -9268,6 +10109,14 @@ impl AstraWorkspaceView {
                         ));
                     }
                     if let AppScreen::Workspace(ref ws_ref) = self.screen {
+                        if ws_ref.media_picker.open {
+                            res = res.child(render_media_picker_popover(
+                                ws_ref,
+                                viewport_width,
+                                viewport_height,
+                                cx,
+                            ));
+                        }
                         if let Some(ref pm) = ws_ref.poll_modal {
                             res = res.child(render_poll_create_modal(pm, cx));
                         }
@@ -12111,12 +12960,34 @@ fn extract_upload_path_and_preview_flag(raw: &str) -> (String, bool) {
     (clean_path, had_preview_query)
 }
 
+pub(crate) fn is_sticker_filename_caption(
+    body: &str,
+    att: &NexusAttachment,
+    meta: Option<&E2eeAttachmentMetaItem>,
+) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || !is_sticker_attachment(att, meta) {
+        return false;
+    }
+    let att_name = att.file_name.as_deref().map(str::trim).unwrap_or("");
+    let meta_name = meta.map(|m| m.name.trim()).unwrap_or("");
+    if (!att_name.is_empty() && (trimmed == att_name || trimmed == format!("📎 {att_name}")))
+        || (!meta_name.is_empty() && (trimmed == meta_name || trimmed == format!("📎 {meta_name}")))
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.contains(char::is_whitespace)
+        && lower.starts_with("sticker_")
+        && (lower.ends_with(".webp") || lower.ends_with(".png") || lower.ends_with(".gif"))
+}
+
 pub(crate) fn normalize_media_preview_target(
     att: &NexusAttachment,
     is_gif: bool,
     is_e2ee: bool,
 ) -> (String, bool) {
-    if is_e2ee {
+    if is_e2ee || is_sticker_attachment(att, None) {
         let (clean, _) = extract_upload_path_and_preview_flag(&att.url);
         return (clean, false);
     }
@@ -12132,6 +13003,189 @@ pub(crate) fn normalize_media_preview_target(
         || att.size.is_none()
         || att.size.is_some_and(|sz| sz > 2 * 1024 * 1024);
     (clean_path, use_preview)
+}
+
+async fn try_pooled_direct_upload_get(
+    eng: &AstraSessionEngine,
+    rel_path: &str,
+    use_preview: bool,
+) -> Option<(Vec<u8>, u64, u64)> {
+    let origin = eng.http().active_origin();
+    let base = origin.trim_end_matches('/');
+    let req_url = if use_preview {
+        format!("{base}{rel_path}?preview=1")
+    } else {
+        format!("{base}{rel_path}")
+    };
+    let mut req = eng
+        .http()
+        .pooled_client()
+        .get(&req_url)
+        .timeout(Duration::from_secs(12));
+    if let Some(tok) = eng.http().bearer_token() {
+        req = req.bearer_auth(tok);
+    }
+    let t_req = Instant::now();
+    let resp = req.send().await.ok()?;
+    let ttfb_ms = t_req.elapsed().as_millis() as u64;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let t_body = Instant::now();
+    let bytes = resp.bytes().await.ok()?;
+    let download_ms = t_body.elapsed().as_millis() as u64;
+    if bytes.is_empty() || detect_image_format_from_bytes(&bytes).is_none() {
+        return None;
+    }
+    Some((bytes.to_vec(), ttfb_ms, download_ms))
+}
+
+async fn fetch_public_media_bytes_cached(
+    eng: &AstraSessionEngine,
+    disk_cache: &Arc<DiskMediaCache>,
+    raw_url: &str,
+) -> Option<Vec<u8>> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let active_host = url::Url::parse(&eng.http().active_origin())
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
+    let is_same_origin_upload = if trimmed.starts_with('/') {
+        true
+    } else if let Ok(parsed) = url::Url::parse(trimmed) {
+        let host_matches = active_host.as_deref().is_some_and(|h| {
+            parsed
+                .host_str()
+                .is_some_and(|ph| ph.eq_ignore_ascii_case(h))
+        });
+        host_matches && parsed.path().starts_with("/uploads/")
+    } else {
+        false
+    };
+
+    if is_same_origin_upload {
+        let (rel_path, want_preview) = extract_upload_path_and_preview_flag(trimmed);
+        if rel_path.is_empty() {
+            return None;
+        }
+        {
+            let dc = disk_cache.clone();
+            let rp = rel_path.clone();
+            if let Ok(Some(cached)) =
+                tokio::task::spawn_blocking(move || dc.get(&rp, want_preview)).await
+                && !cached.is_empty()
+                && detect_image_format_from_bytes(&cached).is_some()
+            {
+                return Some(cached);
+            }
+        }
+        let mut bytes_opt: Option<Vec<u8>> = None;
+        if rel_path.starts_with("/uploads/")
+            && !eng.http().is_route_16k_capped()
+            && let Some((bytes, _, _)) =
+                try_pooled_direct_upload_get(eng, &rel_path, want_preview).await
+        {
+            bytes_opt = Some(bytes);
+        }
+        if bytes_opt.is_none()
+            && let Ok(Ok(media)) = tokio::time::timeout(
+                Duration::from_secs(15),
+                eng.http().download_media(&rel_path, want_preview),
+            )
+            .await
+            && !media.bytes.is_empty()
+            && detect_image_format_from_bytes(&media.bytes).is_some()
+        {
+            bytes_opt = Some(media.bytes);
+        }
+        if let Some(ref bytes) = bytes_opt {
+            let dc = disk_cache.clone();
+            let rp = rel_path;
+            let copy = bytes.clone();
+            tokio::task::spawn_blocking(move || dc.put(&rp, want_preview, &copy));
+        }
+        return bytes_opt;
+    }
+
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return None;
+    }
+    {
+        let dc = disk_cache.clone();
+        let key = trimmed.to_string();
+        if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || dc.get(&key, false)).await
+            && !cached.is_empty()
+            && detect_image_format_from_bytes(&cached).is_some()
+        {
+            return Some(cached);
+        }
+    }
+    let resp = eng
+        .http()
+        .pooled_client()
+        .get(trimmed)
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?.to_vec();
+    if bytes.is_empty() || detect_image_format_from_bytes(&bytes).is_none() {
+        return None;
+    }
+    let dc = disk_cache.clone();
+    let key = trimmed.to_string();
+    let copy = bytes.clone();
+    tokio::task::spawn_blocking(move || dc.put(&key, false, &copy));
+    Some(bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_picker_preview_fetch(
+    eng: AstraSessionEngine,
+    disk_cache: Arc<DiskMediaCache>,
+    sem: Arc<tokio::sync::Semaphore>,
+    tx_c: async_channel::Sender<DesktopCoreEvent>,
+    cache_key: String,
+    raw_url: String,
+    max_dim: u32,
+    max_frames: usize,
+    max_bytes: usize,
+) {
+    let Ok(_permit) = sem.acquire_owned().await else {
+        let _ = tx_c
+            .send(DesktopCoreEvent::PickerPreviewFailed { cache_key })
+            .await;
+        return;
+    };
+    let Some(bytes) = fetch_public_media_bytes_cached(&eng, &disk_cache, &raw_url).await else {
+        let _ = tx_c
+            .send(DesktopCoreEvent::PickerPreviewFailed { cache_key })
+            .await;
+        return;
+    };
+    let decoded = tokio::task::spawn_blocking(move || {
+        decode_picker_render_image(&bytes, max_dim, max_frames, max_bytes)
+    })
+    .await
+    .ok()
+    .flatten();
+    match decoded {
+        Some(image) => {
+            let _ = tx_c
+                .send(DesktopCoreEvent::PickerPreviewReady { cache_key, image })
+                .await;
+        }
+        None => {
+            let _ = tx_c
+                .send(DesktopCoreEvent::PickerPreviewFailed { cache_key })
+                .await;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12189,39 +13243,17 @@ async fn spawn_image_preview_fetch(
         && !rel_path.is_empty()
         && rel_path.starts_with("/uploads/")
         && !capped
+        && let Some((bytes, t_ttfb, t_dl)) =
+            try_pooled_direct_upload_get(&eng, &rel_path, use_preview).await
     {
-        let base = origin.trim_end_matches('/');
-        let req_url = if use_preview {
-            format!("{base}{rel_path}?preview=1")
+        ttfb_ms = t_ttfb;
+        download_ms = t_dl;
+        mode = if use_preview {
+            "direct_keepalive_preview"
         } else {
-            format!("{base}{rel_path}")
+            "direct_keepalive_full"
         };
-        let mut req = eng
-            .http()
-            .pooled_client()
-            .get(&req_url)
-            .timeout(Duration::from_secs(12));
-        if let Some(tok) = eng.http().bearer_token() {
-            req = req.bearer_auth(tok);
-        }
-        let t_req = Instant::now();
-        if let Ok(resp) = req.send().await {
-            ttfb_ms = t_req.elapsed().as_millis() as u64;
-            if resp.status().is_success() {
-                let t_body = Instant::now();
-                if let Ok(bytes) = resp.bytes().await {
-                    download_ms = t_body.elapsed().as_millis() as u64;
-                    if !bytes.is_empty() && detect_image_format_from_bytes(&bytes).is_some() {
-                        mode = if use_preview {
-                            "direct_keepalive_preview"
-                        } else {
-                            "direct_keepalive_full"
-                        };
-                        downloaded_bytes = Some(bytes.to_vec());
-                    }
-                }
-            }
-        }
+        downloaded_bytes = Some(bytes);
     }
 
     // 2. Chunked preview fallback (handles anti-TSPU routes or failed direct request)
@@ -12935,6 +13967,30 @@ mod tests {
                 true
             )
         );
+        // Stickers always skip ?preview=1 to preserve transparent WebP / animation
+        let stk = NexusAttachment {
+            url: "/uploads/stickers/stk_voice.webp?v=2".into(),
+            thumb_url: Some("/uploads/stickers/stk_voice.webp?preview=1".into()),
+            file_name: Some("sticker_stk_voice.webp".into()),
+            file_type: Some("image/webp".into()),
+            size: Some(88_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            normalize_media_preview_target(&stk, false, false),
+            ("/uploads/stickers/stk_voice.webp".to_string(), false)
+        );
+        assert!(is_sticker_filename_caption(
+            "sticker_stk_voice.webp",
+            &stk,
+            None
+        ));
+        assert!(is_sticker_filename_caption(
+            "📎 sticker_stk_voice.webp",
+            &stk,
+            None
+        ));
+        assert!(!is_sticker_filename_caption("классный стикер!", &stk, None));
     }
 
     #[test]

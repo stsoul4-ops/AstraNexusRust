@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use crate::models::{
     BackgroundSyncPayload, DeliveryState, DmCallBanner, InitialDataResponse, NexusChannel,
     NexusMessage, NexusPoll, NexusUser, OutboxItem, OutboxState, PinnedMessageRecord, ReplyToInfo,
-    TicTacToeGame, UserCustomMeta, VoicePeerState, canonicalize_channel_id, make_dm_channel_id,
-    make_saved_channel_id, split_dm_pair,
+    SendMessageRequest, TicTacToeGame, UserCustomMeta, VoicePeerState, canonicalize_channel_id,
+    make_dm_channel_id, make_saved_channel_id, split_dm_pair,
 };
 
 pub const TYPING_TTL_MS: i64 = 5_000;
@@ -920,6 +920,14 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                 })
                 .unwrap_or_else(|| ("Вы".to_string(), "🚀".to_string(), "user".to_string()));
 
+            let (optimistic_attachment, optimistic_attachments) = if !is_e2ee
+                && let Ok(wire_req) = serde_json::from_str::<SendMessageRequest>(&payload_json)
+            {
+                (wire_req.attachment, wire_req.attachments)
+            } else {
+                (None, None)
+            };
+
             let optimistic = NexusMessage {
                 id: client_temp_id.clone(),
                 channel_id: canon.clone(),
@@ -933,6 +941,8 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                     text.clone()
                 },
                 decrypted_text: if is_e2ee { Some(text.clone()) } else { None },
+                attachment: optimistic_attachment,
+                attachments: optimistic_attachments,
                 timestamp: timestamp_ms,
                 client_temp_id: Some(client_temp_id.clone()),
                 reply_to,

@@ -23,6 +23,8 @@ pub const KEY_VOICE_DSP: &str = "desktop.voice_dsp.v1";
 pub const KEY_PROFILE_DRAFT: &str = "desktop.profile_draft.v1";
 pub const KEY_FEEDBACK_LOCAL: &str = "desktop.feedback_local.v1";
 pub const KEY_LOCAL_BANNERS: &str = "desktop.custom_banners.v1";
+pub const KEY_RECENT_EMOJIS: &str = "desktop.recent_emojis.v1";
+pub const MAX_RECENT_EMOJIS: usize = 24;
 pub const MAX_CUSTOM_BANNER_BYTES: usize = 5 * 1024 * 1024;
 pub const CUSTOM_BANNER_HINT: &str = "Рекомендуем 1200×360 px (3.3:1), PNG/JPG/WebP/GIF, до 5 МБ";
 pub const MAX_STATIC_BANNER_DIM: u32 = 1600;
@@ -340,6 +342,17 @@ fn default_cursor_glow_preset() -> GlowColorPreset {
 
 fn default_wallpaper_animated() -> bool {
     true
+}
+
+/// Prepends `emoji` to `list`, deduplicates exact glyphs, and caps at 24 entries.
+pub fn record_recent_emoji(list: &mut Vec<String>, emoji: &str) {
+    let trimmed = emoji.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    list.retain(|e| e != trimmed);
+    list.insert(0, trimmed.to_string());
+    list.truncate(MAX_RECENT_EMOJIS);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2136,5 +2149,23 @@ mod tests {
                 "preset {preset} must parse cleanly in astra_win32"
             );
         }
+    }
+
+    #[test]
+    fn record_recent_emoji_deduplicates_moves_front_and_caps_at_24() {
+        let mut recent = Vec::new();
+        record_recent_emoji(&mut recent, "   ");
+        assert!(recent.is_empty());
+
+        for i in 0..30 {
+            record_recent_emoji(&mut recent, &format!("e{i}"));
+        }
+        assert_eq!(recent.len(), MAX_RECENT_EMOJIS);
+        assert_eq!(recent[0], "e29");
+
+        record_recent_emoji(&mut recent, "e10");
+        assert_eq!(recent.len(), MAX_RECENT_EMOJIS);
+        assert_eq!(recent[0], "e10");
+        assert_eq!(recent.iter().filter(|x| x.as_str() == "e10").count(), 1);
     }
 }

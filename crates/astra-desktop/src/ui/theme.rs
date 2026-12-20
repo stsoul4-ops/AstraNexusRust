@@ -631,6 +631,18 @@ impl AstraTheme {
         glass_params_for_zone(&prefs, GlassZoneProfile::Modal)
     }
 
+    /// Floating Liquid Glass popover optics for the Emoji / Stickers / GIF picker above the composer.
+    pub fn picker_glass_params() -> gpui::LiquidGlassParams {
+        let prefs = appearance_lock().read();
+        let mut p = glass_params_for_zone(&prefs, GlassZoneProfile::Modal);
+        if p.blur_strength > 0.001 {
+            p.refraction *= 1.28;
+            p.dispersion *= 1.30;
+            p.rim_strength *= 1.08;
+        }
+        p
+    }
+
     /// Full center chat canvas glass optics (with `cursor_glow_intensity = 0.0` so no flashlight spotlight covers the chat).
     pub fn chat_canvas_glass_params() -> gpui::LiquidGlassParams {
         let prefs = appearance_lock().read();

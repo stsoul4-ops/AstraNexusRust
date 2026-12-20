@@ -12,8 +12,9 @@ use astra_core::auth::{
     BootstrapBundle, PasswordLoginOutcome, QrApprovalOutcome, QrCancelGuard, SessionRestoreOutcome,
 };
 use astra_core::models::{
-    ActiveSessionRecord, AdminUserRecord, DmCallBanner, NexusMessage, NexusUser, QrInitResponse,
-    ServerBackupItem, ServerHealthReport, TwoFactorSetupPayload, TwoFactorStatus,
+    ActiveSessionRecord, AdminUserRecord, CustomEmojiItem, DmCallBanner, GifItem, NexusMessage,
+    NexusUser, QrInitResponse, ServerBackupItem, ServerHealthReport, StickerPack,
+    TwoFactorSetupPayload, TwoFactorStatus,
 };
 use astra_core::net::MirrorDiscoveryResult;
 use astra_core::updater::{UpdateCheckOutcome, UpdateDownloadProgress, VerifiedUpdateFile};
@@ -179,6 +180,21 @@ pub enum DesktopCoreEvent {
     TwoFaDisabled(Result<String, String>),
     PollCreateFinished(Result<(), String>),
     TicTacToeCreateFinished(Result<(), String>),
+    StickersLoaded(Result<Vec<StickerPack>, String>),
+    CustomEmojisLoaded(Result<Vec<CustomEmojiItem>, String>),
+    GifsLoaded {
+        seq: u64,
+        is_trending: bool,
+        res: Result<Vec<GifItem>, String>,
+    },
+    PickerPreviewReady {
+        cache_key: String,
+        image: Arc<RenderImage>,
+    },
+    PickerPreviewFailed {
+        cache_key: String,
+    },
+    PickerMediaSendFinished(Result<(), String>),
     LoggedOut,
     StatusNotice(String),
 }

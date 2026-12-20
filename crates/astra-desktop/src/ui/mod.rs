@@ -6,6 +6,7 @@ pub mod game_card;
 pub mod login;
 pub mod media_cache;
 pub mod media_notes;
+pub mod media_picker;
 pub mod prefs;
 pub mod profile_modal;
 pub mod settings_modal;
