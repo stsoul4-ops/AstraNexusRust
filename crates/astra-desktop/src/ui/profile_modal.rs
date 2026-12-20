@@ -1,4 +1,7 @@
-use gpui::{Context, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{
+    BoxShadow, Context, FontWeight, SharedString, div, linear_color_stop, linear_gradient, point,
+    prelude::*, px, rgba,
+};
 
 use astra_core::models::{NexusUser, make_dm_channel_id};
 
@@ -7,7 +10,7 @@ use crate::ui::avatar::{
     RoleBadgeVariant, render_custom_title_badge, render_nexus_avatar, render_role_badge,
     resolve_avatar_url,
 };
-use crate::ui::prefs::{banner_gradient, format_last_seen_label, format_registration_date};
+use crate::ui::prefs::{banner_inlaid_gradient, format_last_seen_label, format_registration_date};
 use crate::ui::settings_modal::SettingsTab;
 use crate::ui::theme::AstraTheme;
 use crate::ui::workspace::{AppScreen, AstraWorkspaceView, LiveWorkspaceState};
@@ -27,6 +30,80 @@ impl ProfileModalState {
             loading: false,
         }
     }
+}
+
+fn render_inlaid_banner_surface(
+    height_px: f32,
+    outer_radius: f32,
+    preset_id: Option<&str>,
+    role: &str,
+) -> gpui::Div {
+    let inner_r = (outer_radius - 1.0).max(0.0);
+
+    div()
+        .relative()
+        .h(px(height_px))
+        .w_full()
+        .rounded(px(outer_radius))
+        .overflow_hidden()
+        .bg(banner_inlaid_gradient(preset_id, role))
+        .border_1()
+        .border_color(rgba(0xffffff30))
+        .shadow(vec![BoxShadow {
+            offset: point(px(0.0), px(4.0)),
+            blur_radius: px(12.0),
+            spread_radius: px(-2.0),
+            color: rgba(0x00000052).into(),
+            inset: false,
+        }])
+        // Diagonal crystal facet cut (subtle prism sheen)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(inner_r))
+                .bg(linear_gradient(
+                    122.0,
+                    linear_color_stop(rgba(0xffffff16), 0.44),
+                    linear_color_stop(rgba(0xffffff00), 0.49),
+                )),
+        )
+        // Smooth upper-left diagonal corner catchlight wrapping continuously around the arc
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(inner_r))
+                .bg(linear_gradient(
+                    135.0,
+                    linear_color_stop(rgba(0xffffff2c), 0.0),
+                    linear_color_stop(rgba(0xffffff00), 0.42),
+                )),
+        )
+        // Soft continuous top edge catchlight across the full width
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(inner_r))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgba(0xffffff1a), 0.0),
+                    linear_color_stop(rgba(0xffffff00), 0.15),
+                )),
+        )
+        // Smooth lower recessed depth shadow
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(inner_r))
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(rgba(0x00000000), 0.64),
+                    linear_color_stop(rgba(0x04030c88), 1.0),
+                )),
+        )
 }
 
 pub fn render_profile_modal(
@@ -109,24 +186,25 @@ pub fn render_profile_modal(
                     gpui::Corners::all(px(24.0)),
                     AstraTheme::modal_glass_params(),
                 ))
-                // Banner 112px
+                // Inlaid faceted gemstone banner (inset 11px inside r=24px glass card for concentric r=13px arcs)
                 .child(
-                    div()
-                        .relative()
-                        .h(px(112.0))
-                        .w_full()
-                        .rounded_t(px(24.0))
-                        .bg(banner_gradient(user.banner_preset_id.as_deref(), &user.role))
+                    div().w_full().pt(px(11.0)).px(px(11.0)).child(
+                        render_inlaid_banner_surface(
+                            108.0,
+                            13.0,
+                            user.banner_preset_id.as_deref(),
+                            &user.role,
+                        )
                         .when(state.loading, |banner| {
                             banner.child(
                                 div()
                                     .absolute()
-                                    .top_3()
-                                    .left_3()
+                                    .top(px(10.0))
+                                    .left(px(10.0))
                                     .px_2()
                                     .py(px(3.0))
                                     .rounded_full()
-                                    .bg(gpui::rgba(0x00000070))
+                                    .bg(rgba(0x0807148c))
                                     .text_size(px(10.0))
                                     .text_color(AstraTheme::text_secondary())
                                     .child("Обновление профиля..."),
@@ -136,13 +214,15 @@ pub fn render_profile_modal(
                             div()
                                 .id("btn-close-profile-modal")
                                 .absolute()
-                                .top_3()
-                                .right_3()
+                                .top(px(10.0))
+                                .right(px(10.0))
                                 .size(px(28.0))
                                 .rounded_full()
                                 .cursor_pointer()
-                                .bg(gpui::rgba(0x00000070))
-                                .hover(|s| s.bg(gpui::rgba(0x000000a6)))
+                                .bg(rgba(0x080714a6))
+                                .hover(|s| s.bg(rgba(0x080714d6)))
+                                .border_1()
+                                .border_color(rgba(0xffffff36))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -156,6 +236,7 @@ pub fn render_profile_modal(
                                 }))
                                 .child("✕"),
                         ),
+                    ),
                 )
                 // Body
                 .child(
@@ -166,7 +247,7 @@ pub fn render_profile_modal(
                         .flex_col()
                         .child(
                             div()
-                                .mt(px(-38.0))
+                                .mt(px(-36.0))
                                 .mb_3()
                                 .flex()
                                 .items_end()
@@ -175,10 +256,19 @@ pub fn render_profile_modal(
                                 .child(
                                     div()
                                         .id("btn-zoom-profile-avatar")
-                                        .p_1()
+                                        .p(px(3.5))
                                         .rounded_full()
                                         .cursor_pointer()
-                                        .bg(AstraTheme::bg_void())
+                                        .bg(rgba(0x0d0b1ae8))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff32))
+                                        .shadow(vec![BoxShadow {
+                                            offset: point(px(0.0), px(4.0)),
+                                            blur_radius: px(12.0),
+                                            spread_radius: px(0.0),
+                                            color: rgba(0x00000066).into(),
+                                            inset: false,
+                                        }])
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let AppScreen::Workspace(ref mut w) = this.screen
                                                 && let Some(ref mut pm) = w.profile_modal

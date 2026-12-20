@@ -1,4 +1,4 @@
-use gpui::{Background, Context, KeyDownEvent, linear_color_stop, linear_gradient, rgb};
+use gpui::{Background, Context, KeyDownEvent, linear_color_stop, linear_gradient, rgb, rgba};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -746,34 +746,50 @@ pub const PROFILE_BANNERS: &[BannerPreset] = &[
     },
 ];
 
-pub fn banner_gradient(preset_id: Option<&str>, role: &str) -> Background {
+pub fn banner_gradient_colors(preset_id: Option<&str>, role: &str) -> (u32, u32) {
     if let Some(id) = preset_id {
         if id == "sunset" {
-            return linear_gradient(
-                135.0,
-                linear_color_stop(rgb(0xd97706), 0.0),
-                linear_color_stop(rgb(0x2e1065), 1.0),
-            );
+            return (0xd97706, 0x2e1065);
         }
         if let Some(found) = PROFILE_BANNERS.iter().find(|b| b.id == id) {
-            return linear_gradient(
-                135.0,
-                linear_color_stop(rgb(found.from_hex), 0.0),
-                linear_color_stop(rgb(found.to_hex), 1.0),
-            );
+            return (found.from_hex, found.to_hex);
         }
     }
     if is_staff_role(role) {
-        return linear_gradient(
-            135.0,
-            linear_color_stop(rgb(0x7c3aed), 0.0),
-            linear_color_stop(rgb(0x1e1b4b), 1.0),
-        );
+        return (0x7c3aed, 0x1e1b4b);
     }
+    (PROFILE_BANNERS[0].from_hex, PROFILE_BANNERS[0].to_hex)
+}
+
+pub fn banner_gradient(preset_id: Option<&str>, role: &str) -> Background {
+    let (from_hex, to_hex) = banner_gradient_colors(preset_id, role);
     linear_gradient(
         135.0,
-        linear_color_stop(rgb(PROFILE_BANNERS[0].from_hex), 0.0),
-        linear_color_stop(rgb(PROFILE_BANNERS[0].to_hex), 1.0),
+        linear_color_stop(rgb(from_hex), 0.0),
+        linear_color_stop(rgb(to_hex), 1.0),
+    )
+}
+
+fn scale_rgb_alpha(hex: u32, factor: f32, alpha: u8) -> u32 {
+    let r = (((hex >> 16) & 0xFF) as f32 * factor)
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    let g = (((hex >> 8) & 0xFF) as f32 * factor)
+        .round()
+        .clamp(0.0, 255.0) as u32;
+    let b = ((hex & 0xFF) as f32 * factor).round().clamp(0.0, 255.0) as u32;
+    (r << 24) | (g << 16) | (b << 8) | u32::from(alpha)
+}
+
+/// Deeper translucent gradient for inlaid faceted profile banner inserts so glass texture shows through.
+pub fn banner_inlaid_gradient(preset_id: Option<&str>, role: &str) -> Background {
+    let (from_hex, to_hex) = banner_gradient_colors(preset_id, role);
+    let from_rgba = scale_rgb_alpha(from_hex, 0.78, 0xB8);
+    let to_rgba = scale_rgb_alpha(to_hex, 0.72, 0xCC);
+    linear_gradient(
+        135.0,
+        linear_color_stop(rgba(from_rgba), 0.0),
+        linear_color_stop(rgba(to_rgba), 1.0),
     )
 }
 
@@ -1103,6 +1119,23 @@ mod tests {
         assert_eq!(
             local.status.to_core(),
             astra_core::models::FeedbackStatus::Answered
+        );
+    }
+
+    #[test]
+    fn banner_gradient_colors_resolves_presets_and_staff_fallback() {
+        assert_eq!(
+            banner_gradient_colors(Some("aurora"), "member"),
+            (0x14b8a6, 0x1e1b4b)
+        );
+        assert_eq!(
+            banner_gradient_colors(Some("sunset"), "member"),
+            (0xd97706, 0x2e1065)
+        );
+        assert_eq!(banner_gradient_colors(None, "admin"), (0x7c3aed, 0x1e1b4b));
+        assert_eq!(
+            banner_gradient_colors(Some("unknown"), "member"),
+            (PROFILE_BANNERS[0].from_hex, PROFILE_BANNERS[0].to_hex)
         );
     }
 }
