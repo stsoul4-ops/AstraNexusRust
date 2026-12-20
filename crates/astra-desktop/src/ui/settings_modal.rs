@@ -540,7 +540,7 @@ pub fn i32_to_slider_ratio(value: i32, min: i32, max: i32) -> f32 {
     ((value - min) as f32 / (max - min) as f32).clamp(0.0, 1.0)
 }
 
-fn slider_is_appearance(id: SettingsSliderId) -> bool {
+pub(crate) fn slider_is_appearance(id: SettingsSliderId) -> bool {
     matches!(
         id,
         SettingsSliderId::GlassClarity
@@ -677,7 +677,9 @@ pub fn finish_active_slider_drag(
     if slider_is_appearance(drag.id) {
         let _ = DesktopPrefsStore::save_json(&this.store, KEY_APPEARANCE, &w.appearance);
     } else {
+        let cfg = w.voice_dsp.to_rtc_dsp_config();
         let _ = DesktopPrefsStore::save_json(&this.store, KEY_VOICE_DSP, &w.voice_dsp);
+        this.voice.set_dsp_config(cfg);
     }
     cx.notify();
 }
@@ -777,7 +779,12 @@ fn render_slider_row(
                             });
                             let initial_ratio =
                                 ((f32::from(ev.position.x) - left) / safe_w).clamp(0.0, 1.0);
-                            apply_slider_ratio(w, slider_id, initial_ratio);
+                            if apply_slider_ratio(w, slider_id, initial_ratio)
+                                && !slider_is_appearance(slider_id)
+                            {
+                                let cfg = w.voice_dsp.to_rtc_dsp_config();
+                                this.voice.set_dsp_config(cfg);
+                            }
                             cx.notify();
                         }
                     }),
@@ -1384,9 +1391,11 @@ fn render_voice_tab(
                         )
                         .children(devices.inputs.iter().take(6).enumerate().map(|(idx, dev)| {
                             let dev_id = dev.id.clone();
-                            let selected = devices.selected_input.as_deref()
-                                == Some(dev.id.as_str())
-                                || dsp.selected_input_id.as_deref() == Some(dev.id.as_str());
+                            let selected = devices
+                                .selected_input
+                                .as_deref()
+                                .or(dsp.selected_input_id.as_deref())
+                                == Some(dev.id.as_str());
                             div()
                                 .id(SharedString::from(format!("set-mic-{idx}")))
                                 .px_3()
@@ -1407,14 +1416,6 @@ fn render_voice_tab(
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.select_audio_input(dev_id.clone(), cx);
-                                    if let AppScreen::Workspace(ref mut w) = this.screen {
-                                        w.voice_dsp.selected_input_id = Some(dev_id.clone());
-                                        let _ = DesktopPrefsStore::save_json(
-                                            &this.store,
-                                            KEY_VOICE_DSP,
-                                            &w.voice_dsp,
-                                        );
-                                    }
                                     cx.notify();
                                 }))
                                 .child(if selected {
@@ -1483,20 +1484,10 @@ fn render_voice_tab(
             render_section_card("🛡️ Шумоподавление и эхоподавление")
                 .child(render_toggle_pill(
                     "set-rnnoise-toggle",
-                    "✨ Шумоподавление RNNoise (nnnoiseless • активен)",
+                    "✨ Шумоподавление RNNoise (nnnoiseless)",
                     rnnoise_live,
                     |this, _, _, cx| {
                         this.toggle_noise_suppression(cx);
-                        let now_on = this.voice.is_noise_suppression_enabled();
-                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                            w.voice_dsp.noise_suppression = now_on;
-                            let _ = DesktopPrefsStore::save_json(
-                                &this.store,
-                                KEY_VOICE_DSP,
-                                &w.voice_dsp,
-                            );
-                        }
-                        cx.notify();
                     },
                     cx,
                 ))
@@ -1529,13 +1520,18 @@ fn render_voice_tab(
                     "🔇 Аппаратное эхоподавление (AEC3)",
                     dsp.echo_cancellation,
                     |this, _, _, cx| {
+                        let mut live_cfg = None;
                         if let AppScreen::Workspace(ref mut w) = this.screen {
                             w.voice_dsp.echo_cancellation = !w.voice_dsp.echo_cancellation;
+                            live_cfg = Some(w.voice_dsp.to_rtc_dsp_config());
                             let _ = DesktopPrefsStore::save_json(
                                 &this.store,
                                 KEY_VOICE_DSP,
                                 &w.voice_dsp,
                             );
+                        }
+                        if let Some(cfg) = live_cfg {
+                            this.voice.set_dsp_config(cfg);
                             cx.notify();
                         }
                     },
@@ -1546,20 +1542,22 @@ fn render_voice_tab(
                     "📈 Автовыравнивание громкости (AGC)",
                     dsp.auto_gain_control,
                     |this, _, _, cx| {
+                        let mut live_cfg = None;
                         if let AppScreen::Workspace(ref mut w) = this.screen {
                             w.voice_dsp.auto_gain_control = !w.voice_dsp.auto_gain_control;
+                            live_cfg = Some(w.voice_dsp.to_rtc_dsp_config());
                             let _ = DesktopPrefsStore::save_json(
                                 &this.store,
                                 KEY_VOICE_DSP,
                                 &w.voice_dsp,
                             );
+                        }
+                        if let Some(cfg) = live_cfg {
+                            this.voice.set_dsp_config(cfg);
                             cx.notify();
                         }
                     },
                     cx,
-                ))
-                .child(render_todo_badge(
-                    "TODO(rtc): вкл/выкл RNNoise работает в live-потоке; порог Voice Gate, интенсивность NS, AEC3 и AGC сохраняются в SQLite и ждут интеграции DSP-фильтра в rtc/audio.rs.",
                 )),
         )
         .child(
@@ -1589,13 +1587,18 @@ fn render_voice_tab(
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(AstraTheme::text_primary())
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut live_cfg = None;
                                     if let AppScreen::Workspace(ref mut w) = this.screen {
                                         w.voice_dsp.apply_eq_preset(p);
+                                        live_cfg = Some(w.voice_dsp.to_rtc_dsp_config());
                                         let _ = DesktopPrefsStore::save_json(
                                             &this.store,
                                             KEY_VOICE_DSP,
                                             &w.voice_dsp,
                                         );
+                                    }
+                                    if let Some(cfg) = live_cfg {
+                                        this.voice.set_dsp_config(cfg);
                                         cx.notify();
                                     }
                                 }))
@@ -1637,9 +1640,6 @@ fn render_voice_tab(
                         == Some(SettingsSliderId::VoiceEqHigh),
                     ws.settings_modal.slider_bounds.clone(),
                     cx,
-                ))
-                .child(render_todo_badge(
-                    "TODO(rtc): параметры 3-полосного EQ сохраняются локально, biquad DSP в cpal capture ещё не подключён.",
                 )),
         )
         .child({

@@ -1,8 +1,9 @@
 #![cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
 
 use std::collections::{HashMap, VecDeque};
+use std::f64::consts::TAU;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -11,6 +12,387 @@ use parking_lot::Mutex;
 
 pub const VOICE_SAMPLE_RATE: u32 = 48_000;
 const MAX_MIXER_BUFFER_SAMPLES: usize = (VOICE_SAMPLE_RATE as usize) / 4; // 250 ms jitter ceiling
+const VOICE_GATE_HOLD_SAMPLES: usize = (VOICE_SAMPLE_RATE as usize * 140) / 1000; // 140 ms hold
+
+/// Live microphone & WebRTC DSP configuration mapped from user preferences (`VoiceDspPrefs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceDspConfig {
+    pub noise_suppression: bool,
+    pub ns_strength_pct: u8,
+    pub voice_gate_pct: u8,
+    pub echo_cancellation: bool,
+    pub auto_gain_control: bool,
+    pub eq_low_db: i8,
+    pub eq_mid_db: i8,
+    pub eq_high_db: i8,
+}
+
+impl Default for VoiceDspConfig {
+    fn default() -> Self {
+        Self {
+            noise_suppression: true,
+            ns_strength_pct: 85,
+            voice_gate_pct: 22,
+            echo_cancellation: true,
+            auto_gain_control: true,
+            eq_low_db: 0,
+            eq_mid_db: 0,
+            eq_high_db: 0,
+        }
+    }
+}
+
+impl VoiceDspConfig {
+    /// Clamps every field to valid DSP bounds so out-of-range persisted JSON stays safe.
+    pub fn sanitized(self) -> Self {
+        Self {
+            noise_suppression: self.noise_suppression,
+            ns_strength_pct: self.ns_strength_pct.min(100),
+            voice_gate_pct: self.voice_gate_pct.min(80),
+            echo_cancellation: self.echo_cancellation,
+            auto_gain_control: self.auto_gain_control,
+            eq_low_db: self.eq_low_db.clamp(-12, 12),
+            eq_mid_db: self.eq_mid_db.clamp(-12, 12),
+            eq_high_db: self.eq_high_db.clamp(-12, 12),
+        }
+    }
+}
+
+/// Lock-free atomic store for [`VoiceDspConfig`] read on every 10 ms `cpal` capture frame.
+pub struct VoiceDspAtomic(AtomicU64);
+
+impl VoiceDspAtomic {
+    pub fn new(config: VoiceDspConfig) -> Self {
+        Self(AtomicU64::new(Self::pack(config.sanitized())))
+    }
+
+    pub fn load(&self) -> VoiceDspConfig {
+        Self::unpack(self.0.load(Ordering::Acquire)).sanitized()
+    }
+
+    pub fn store(&self, config: VoiceDspConfig) {
+        self.0
+            .store(Self::pack(config.sanitized()), Ordering::Release);
+    }
+
+    fn pack(cfg: VoiceDspConfig) -> u64 {
+        let mut bits = 0u64;
+        if cfg.noise_suppression {
+            bits |= 1 << 0;
+        }
+        if cfg.echo_cancellation {
+            bits |= 1 << 1;
+        }
+        if cfg.auto_gain_control {
+            bits |= 1 << 2;
+        }
+        bits |= u64::from(cfg.ns_strength_pct) << 8;
+        bits |= u64::from(cfg.voice_gate_pct) << 16;
+        bits |= u64::from(cfg.eq_low_db as u8) << 24;
+        bits |= u64::from(cfg.eq_mid_db as u8) << 32;
+        bits |= u64::from(cfg.eq_high_db as u8) << 40;
+        bits
+    }
+
+    fn unpack(bits: u64) -> VoiceDspConfig {
+        VoiceDspConfig {
+            noise_suppression: (bits & (1 << 0)) != 0,
+            echo_cancellation: (bits & (1 << 1)) != 0,
+            auto_gain_control: (bits & (1 << 2)) != 0,
+            ns_strength_pct: ((bits >> 8) & 0xff) as u8,
+            voice_gate_pct: ((bits >> 16) & 0xff) as u8,
+            eq_low_db: (((bits >> 24) & 0xff) as u8) as i8,
+            eq_mid_db: (((bits >> 32) & 0xff) as u8) as i8,
+            eq_high_db: (((bits >> 40) & 0xff) as u8) as i8,
+        }
+    }
+}
+
+/// Converts the 0..=80% Voice Gate UI slider value into an RMS open threshold (`-60 dBFS..=-12 dBFS`).
+pub fn voice_gate_threshold_rms(gate_pct: u8) -> f32 {
+    if gate_pct == 0 {
+        return 0.0;
+    }
+    let norm = f32::from(gate_pct.clamp(1, 80)) / 80.0;
+    let db = -60.0 + norm * 48.0;
+    10.0_f32.powf(db / 20.0)
+}
+
+/// Smooth Voice Gate with open/close hysteresis (~2.5 dB), 5 ms attack, 140 ms hold, and 180 ms release
+/// so trailing word endings decay naturally without abrupt cutoff.
+pub struct VoiceGateFilter {
+    gain: f32,
+    is_open: bool,
+    hold_samples_left: usize,
+    attack_coeff: f32,
+    release_coeff: f32,
+}
+
+impl VoiceGateFilter {
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = (sample_rate.max(8_000)) as f32;
+        Self {
+            gain: 0.0,
+            is_open: false,
+            hold_samples_left: 0,
+            attack_coeff: 1.0 - (-1.0 / (0.005 * sr)).exp(),
+            release_coeff: 1.0 - (-1.0 / (0.180 * sr)).exp(),
+        }
+    }
+
+    pub fn process_frame(&mut self, frame: &mut [f32], frame_rms: f32, gate_pct: u8) {
+        if gate_pct == 0 {
+            self.gain = 1.0;
+            self.is_open = true;
+            self.hold_samples_left = 0;
+            return;
+        }
+
+        let open_thresh = voice_gate_threshold_rms(gate_pct);
+        let close_thresh = open_thresh * 0.75;
+        if frame_rms.is_finite() && frame_rms >= open_thresh {
+            self.is_open = true;
+            self.hold_samples_left = VOICE_GATE_HOLD_SAMPLES;
+        } else if self.is_open {
+            if frame_rms.is_finite() && frame_rms >= close_thresh {
+                self.hold_samples_left = VOICE_GATE_HOLD_SAMPLES;
+            } else if self.hold_samples_left >= frame.len() {
+                self.hold_samples_left -= frame.len();
+            } else {
+                self.hold_samples_left = 0;
+                self.is_open = false;
+            }
+        }
+
+        let target = if self.is_open { 1.0 } else { 0.0 };
+        let coeff = if target > self.gain {
+            self.attack_coeff
+        } else {
+            self.release_coeff
+        };
+        for sample in frame.iter_mut() {
+            self.gain += (target - self.gain) * coeff;
+            if self.gain < 1e-5 && !self.is_open {
+                self.gain = 0.0;
+            }
+            *sample *= self.gain;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BiquadSection {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl BiquadSection {
+    fn identity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    fn set_normalized(&mut self, b: [f64; 3], a: [f64; 3]) {
+        let a0 = a[0];
+        if a0.abs() < 1e-12 || !a0.is_finite() {
+            *self = Self::identity();
+            return;
+        }
+        let inv_a0 = 1.0 / a0;
+        self.b0 = b[0] * inv_a0;
+        self.b1 = b[1] * inv_a0;
+        self.b2 = b[2] * inv_a0;
+        self.a1 = a[1] * inv_a0;
+        self.a2 = a[2] * inv_a0;
+    }
+
+    fn set_low_shelf(&mut self, sample_rate: f64, freq_hz: f64, gain_db: f64, slope: f64) {
+        if gain_db.abs() < 1e-6 {
+            *self = Self::identity();
+            return;
+        }
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = TAU * freq_hz / sample_rate;
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = (sin_w0 * 0.5)
+            * (((a + 1.0 / a) * (1.0 / slope - 1.0)) + 2.0)
+                .max(0.0)
+                .sqrt();
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        self.set_normalized([b0, b1, b2], [a0, a1, a2]);
+    }
+
+    fn set_peaking(&mut self, sample_rate: f64, freq_hz: f64, gain_db: f64, q: f64) {
+        if gain_db.abs() < 1e-6 {
+            *self = Self::identity();
+            return;
+        }
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = TAU * freq_hz / sample_rate;
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / (2.0 * q);
+
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+        self.set_normalized([b0, b1, b2], [a0, a1, a2]);
+    }
+
+    fn set_high_shelf(&mut self, sample_rate: f64, freq_hz: f64, gain_db: f64, slope: f64) {
+        if gain_db.abs() < 1e-6 {
+            *self = Self::identity();
+            return;
+        }
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = TAU * freq_hz / sample_rate;
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = (sin_w0 * 0.5)
+            * (((a + 1.0 / a) * (1.0 / slope - 1.0)) + 2.0)
+                .max(0.0)
+                .sqrt();
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        self.set_normalized([b0, b1, b2], [a0, a1, a2]);
+    }
+
+    fn process_sample(&mut self, raw_x: f64) -> f64 {
+        let x = if raw_x.is_finite() { raw_x } else { 0.0 };
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        if self.z1.abs() < 1e-24 {
+            self.z1 = 0.0;
+        }
+        if self.z2.abs() < 1e-24 {
+            self.z2 = 0.0;
+        }
+        if !y.is_finite() || !self.z1.is_finite() || !self.z2.is_finite() {
+            self.reset();
+            return 0.0;
+        }
+        y
+    }
+}
+
+/// 3-band voice tone equalizer (Bass 150 Hz low-shelf, Mid 1 kHz peaking Q=1.0, Treble 5.5 kHz high-shelf)
+/// with `f64` DF2T internal state and fast bypass at `0 dB`.
+pub struct ThreeBandEq {
+    sample_rate: f64,
+    low_db: i8,
+    mid_db: i8,
+    high_db: i8,
+    low: BiquadSection,
+    mid: BiquadSection,
+    high: BiquadSection,
+}
+
+impl ThreeBandEq {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate: f64::from(sample_rate.max(8_000)),
+            low_db: 0,
+            mid_db: 0,
+            high_db: 0,
+            low: BiquadSection::identity(),
+            mid: BiquadSection::identity(),
+            high: BiquadSection::identity(),
+        }
+    }
+
+    pub fn process_frame(&mut self, frame: &mut [f32], low_db: i8, mid_db: i8, high_db: i8) {
+        let low_db = low_db.clamp(-12, 12);
+        let mid_db = mid_db.clamp(-12, 12);
+        let high_db = high_db.clamp(-12, 12);
+
+        if low_db == 0 && mid_db == 0 && high_db == 0 {
+            if self.low_db != 0 || self.mid_db != 0 || self.high_db != 0 {
+                self.low = BiquadSection::identity();
+                self.mid = BiquadSection::identity();
+                self.high = BiquadSection::identity();
+                self.low_db = 0;
+                self.mid_db = 0;
+                self.high_db = 0;
+            }
+            return;
+        }
+
+        if self.low_db != low_db {
+            self.low_db = low_db;
+            self.low
+                .set_low_shelf(self.sample_rate, 150.0, f64::from(low_db), 0.707);
+        }
+        if self.mid_db != mid_db {
+            self.mid_db = mid_db;
+            self.mid
+                .set_peaking(self.sample_rate, 1000.0, f64::from(mid_db), 1.0);
+        }
+        if self.high_db != high_db {
+            self.high_db = high_db;
+            self.high
+                .set_high_shelf(self.sample_rate, 5500.0, f64::from(high_db), 0.707);
+        }
+
+        for sample in frame.iter_mut() {
+            let mut y = if sample.is_finite() {
+                f64::from(*sample)
+            } else {
+                0.0
+            };
+            if low_db != 0 {
+                y = self.low.process_sample(y);
+            }
+            if mid_db != 0 {
+                y = self.mid.process_sample(y);
+            }
+            if high_db != 0 {
+                y = self.high.process_sample(y);
+            }
+            let y_f32 = y as f32;
+            let limited = if !y_f32.is_finite() {
+                0.0
+            } else if y_f32.abs() > 0.98 {
+                let excess = y_f32.abs() - 0.98;
+                y_f32.signum() * (0.98 + 0.02 * (excess / 0.02).tanh())
+            } else {
+                y_f32
+            };
+            *sample = limited.clamp(-1.0, 1.0);
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioDeviceInfo {
@@ -78,10 +460,14 @@ pub fn enumerate_audio_devices(
     }
 }
 
-/// Pure-Rust 48 kHz RNNoise denoiser + neural VAD processor (`nnnoiseless`, 480-sample 10 ms frames).
+/// Pure-Rust 48 kHz RNNoise denoiser, Voice Gate, 3-band biquad EQ, and neural VAD processor
+/// (`nnnoiseless`, 480-sample 10 ms frames).
 pub struct RnnoiseVadProcessor {
     state: Box<DenoiseState<'static>>,
     input_accum: Vec<f32>,
+    prev_dry_frame: [f32; RNNOISE_FRAME_SIZE],
+    gate: VoiceGateFilter,
+    eq: ThreeBandEq,
     speaking: bool,
     last_voice_at: Option<Instant>,
 }
@@ -91,38 +477,107 @@ impl RnnoiseVadProcessor {
         Self {
             state: DenoiseState::new(),
             input_accum: Vec::with_capacity(RNNOISE_FRAME_SIZE * 2),
+            prev_dry_frame: [0.0; RNNOISE_FRAME_SIZE],
+            gate: VoiceGateFilter::new(VOICE_SAMPLE_RATE),
+            eq: ThreeBandEq::new(VOICE_SAMPLE_RATE),
             speaking: false,
             last_voice_at: None,
         }
     }
 
-    /// Feeds 48 kHz mono normalized `f32` (`-1.0..=1.0`) samples and returns:
-    /// - Complete 480-sample `i16` frames (denoised if `denoise_enabled == true`, otherwise raw PCM).
-    /// - Current VAD `is_speaking` state (with 280 ms hang-over hysteresis to prevent rapid flickering).
+    /// Feeds 48 kHz mono normalized `f32` (`-1.0..=1.0`) samples with default gate/EQ bypass
+    /// and 100% NS when `denoise_enabled == true`.
+    #[allow(dead_code)]
     pub fn process_samples(
         &mut self,
         mono_f32: &[f32],
         denoise_enabled: bool,
     ) -> (Vec<[i16; RNNOISE_FRAME_SIZE]>, bool) {
+        self.process_samples_with_dsp(
+            mono_f32,
+            VoiceDspConfig {
+                noise_suppression: denoise_enabled,
+                ns_strength_pct: if denoise_enabled { 100 } else { 0 },
+                voice_gate_pct: 0,
+                ..VoiceDspConfig::default()
+            },
+        )
+    }
+
+    /// Feeds 48 kHz mono normalized `f32` (`-1.0..=1.0`) samples through:
+    /// RNNoise (phase-aligned wet/dry blend) -> smooth Voice Gate -> 3-band RBJ biquad EQ -> `i16`.
+    pub fn process_samples_with_dsp(
+        &mut self,
+        mono_f32: &[f32],
+        cfg: VoiceDspConfig,
+    ) -> (Vec<[i16; RNNOISE_FRAME_SIZE]>, bool) {
+        let cfg = cfg.sanitized();
         self.input_accum.extend_from_slice(mono_f32);
         let mut out_frames = Vec::new();
 
         while self.input_accum.len() >= RNNOISE_FRAME_SIZE {
             let chunk: Vec<f32> = self.input_accum.drain(..RNNOISE_FRAME_SIZE).collect();
+            let mut curr_dry = [0.0f32; RNNOISE_FRAME_SIZE];
             let mut in_scaled = [0.0f32; RNNOISE_FRAME_SIZE];
             let mut rms_acc = 0.0f32;
-            for (dst, &s) in in_scaled.iter_mut().zip(chunk.iter()) {
-                let clamped = s.clamp(-1.0, 1.0);
-                rms_acc += clamped * clamped;
-                *dst = clamped * 32_767.0;
+            for (i, &s) in chunk.iter().enumerate() {
+                let clean = if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                curr_dry[i] = clean;
+                rms_acc += clean * clean;
+                in_scaled[i] = clean * 32_767.0;
             }
-            let rms = (rms_acc / RNNOISE_FRAME_SIZE as f32).sqrt();
+            let raw_rms = (rms_acc / RNNOISE_FRAME_SIZE as f32).sqrt();
 
-            let mut denoised = [0.0f32; RNNOISE_FRAME_SIZE];
-            let vad_prob = self.state.process_frame(&mut denoised, &in_scaled);
+            let mut denoised_scaled = [0.0f32; RNNOISE_FRAME_SIZE];
+            let vad_prob = self.state.process_frame(&mut denoised_scaled, &in_scaled);
 
-            // Speech detected when RNNoise neural VAD > 0.55 AND signal above noise floor
-            let frame_has_speech = (vad_prob >= 0.55 && rms >= 0.008) || rms >= 0.045;
+            // `nnnoiseless::DenoiseState::process_frame` outputs overlap-add aligned with `prev_dry_frame`
+            // (1 frame = 10 ms delay), so partial wet/dry mixes must align with `prev_dry_frame`.
+            let mut work = [0.0f32; RNNOISE_FRAME_SIZE];
+            if !cfg.noise_suppression || cfg.ns_strength_pct == 0 {
+                work = curr_dry;
+            } else if cfg.ns_strength_pct >= 100 {
+                for (dst, &s) in work.iter_mut().zip(denoised_scaled.iter()) {
+                    *dst = if s.is_finite() {
+                        (s / 32_767.0).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+            } else {
+                let wet_mix = f32::from(cfg.ns_strength_pct) / 100.0;
+                let dry_mix = 1.0 - wet_mix;
+                for (i, &s) in denoised_scaled.iter().enumerate() {
+                    let wet = if s.is_finite() {
+                        (s / 32_767.0).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    work[i] = (self.prev_dry_frame[i] * dry_mix + wet * wet_mix).clamp(-1.0, 1.0);
+                }
+            }
+            self.prev_dry_frame = curr_dry;
+
+            let mut post_ns_rms_acc = 0.0f32;
+            for &s in &work {
+                post_ns_rms_acc += s * s;
+            }
+            let post_ns_rms = (post_ns_rms_acc / RNNOISE_FRAME_SIZE as f32).sqrt();
+
+            self.gate
+                .process_frame(&mut work, post_ns_rms, cfg.voice_gate_pct);
+            self.eq
+                .process_frame(&mut work, cfg.eq_low_db, cfg.eq_mid_db, cfg.eq_high_db);
+
+            // Speech detected when RNNoise neural VAD > 0.55 AND signal above noise floor,
+            // suppressed while Voice Gate is actively closed.
+            let gate_blocks = cfg.voice_gate_pct > 0 && !self.gate.is_open && self.gate.gain < 0.05;
+            let frame_has_speech =
+                !gate_blocks && ((vad_prob >= 0.55 && raw_rms >= 0.008) || raw_rms >= 0.045);
             let now = Instant::now();
             if frame_has_speech {
                 self.speaking = true;
@@ -135,14 +590,14 @@ impl RnnoiseVadProcessor {
                 self.speaking = false;
             }
 
-            let src = if denoise_enabled {
-                &denoised
-            } else {
-                &in_scaled
-            };
             let mut frame_i16 = [0i16; RNNOISE_FRAME_SIZE];
-            for (dst, &sample) in frame_i16.iter_mut().zip(src.iter()) {
-                *dst = sample.round().clamp(-32_768.0, 32_767.0) as i16;
+            for (dst, &sample) in frame_i16.iter_mut().zip(work.iter()) {
+                let clamped = if sample.is_finite() {
+                    sample.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                *dst = (clamped * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
             }
             out_frames.push(frame_i16);
         }
@@ -368,27 +823,47 @@ pub fn spawn_cpal_output_stream(
     Ok(build_res)
 }
 
-/// Manages active `cpal` microphone capture stream piping 48 kHz denoised/VAD frames to `on_frame`.
+fn resolve_input_device(
+    host: &cpal::Host,
+    device_name: Option<&str>,
+    allow_default_fallback: bool,
+) -> Result<cpal::Device, String> {
+    let target = device_name.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(target_name) = target {
+        if let Ok(mut devs) = host.input_devices()
+            && let Some(matched) = devs.find(|d| {
+                d.description()
+                    .ok()
+                    .is_some_and(|desc| desc.name() == target_name)
+            })
+        {
+            return Ok(matched);
+        }
+        if !allow_default_fallback {
+            return Err(format!("Микрофон «{target_name}» не найден"));
+        }
+        tracing::warn!(
+            requested_mic = target_name,
+            "Saved microphone not found; falling back to default input device"
+        );
+    }
+    host.default_input_device()
+        .ok_or_else(|| "no audio input device available".to_string())
+}
+
+/// Manages active `cpal` microphone capture stream piping 48 kHz DSP-processed/VAD frames to `on_frame`.
 pub fn spawn_cpal_input_stream<F>(
     device_name: Option<&str>,
     muted: Arc<AtomicBool>,
-    denoise_enabled: Arc<AtomicBool>,
+    dsp_config: Arc<VoiceDspAtomic>,
+    allow_default_fallback: bool,
     mut on_frame: F,
 ) -> Result<cpal::Stream, String>
 where
     F: FnMut([i16; RNNOISE_FRAME_SIZE], bool) + Send + 'static,
 {
     let host = cpal::default_host();
-    let device = device_name
-        .and_then(|target| {
-            host.input_devices().ok()?.find(|d| {
-                d.description()
-                    .ok()
-                    .is_some_and(|desc| desc.name() == target)
-            })
-        })
-        .or_else(|| host.default_input_device())
-        .ok_or_else(|| "no audio input device available".to_string())?;
+    let device = resolve_input_device(&host, device_name, allow_default_fallback)?;
 
     let default_cfg = device
         .default_input_config()
@@ -403,9 +878,9 @@ where
             stream_cfg,
             move |data: &[f32], _| {
                 let mono = resample_interleaved_to_48k_mono(data, channels, src_rate);
-                let use_denoise = denoise_enabled.load(Ordering::Relaxed);
+                let cfg = dsp_config.load();
                 let is_muted = muted.load(Ordering::Relaxed);
-                let (frames, speaking) = processor.process_samples(&mono, use_denoise);
+                let (frames, speaking) = processor.process_samples_with_dsp(&mono, cfg);
                 for frame in frames {
                     if is_muted {
                         on_frame([0i16; RNNOISE_FRAME_SIZE], false);
@@ -505,5 +980,312 @@ mod tests {
         let mut after_leave = [1.0f32; 4];
         mixer.mix_into_interleaved(&mut after_leave, 2);
         assert_eq!(after_leave, [0.0; 4]);
+    }
+
+    fn sine_wave(freq_hz: f32, amp: f32, len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| amp * ((i as f32) * freq_hz * std::f32::consts::TAU / 48_000.0).sin())
+            .collect()
+    }
+
+    fn rms_i16(samples: &[i16]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum: f64 = samples
+            .iter()
+            .map(|&s| {
+                let f = f64::from(s) / 32_767.0;
+                f * f
+            })
+            .sum();
+        (sum / (samples.len() as f64)).sqrt() as f32
+    }
+
+    #[test]
+    fn voice_dsp_atomic_roundtrips_all_fields_and_clamps_bounds() {
+        let atomic = VoiceDspAtomic::new(VoiceDspConfig {
+            noise_suppression: false,
+            ns_strength_pct: 250,
+            voice_gate_pct: 120,
+            echo_cancellation: true,
+            auto_gain_control: false,
+            eq_low_db: -40,
+            eq_mid_db: 7,
+            eq_high_db: 35,
+        });
+        assert_eq!(
+            atomic.load(),
+            VoiceDspConfig {
+                noise_suppression: false,
+                ns_strength_pct: 100,
+                voice_gate_pct: 80,
+                echo_cancellation: true,
+                auto_gain_control: false,
+                eq_low_db: -12,
+                eq_mid_db: 7,
+                eq_high_db: 12,
+            }
+        );
+
+        let updated = VoiceDspConfig {
+            noise_suppression: true,
+            ns_strength_pct: 65,
+            voice_gate_pct: 15,
+            echo_cancellation: false,
+            auto_gain_control: true,
+            eq_low_db: -3,
+            eq_mid_db: 4,
+            eq_high_db: -12,
+        };
+        atomic.store(updated);
+        assert_eq!(atomic.load(), updated);
+    }
+
+    #[test]
+    fn dsp_bypass_is_bit_transparent_when_ns_off_gate_zero_and_eq_flat() {
+        let mut proc = RnnoiseVadProcessor::new();
+        let input = sine_wave(440.0, 0.5, RNNOISE_FRAME_SIZE * 4);
+        let cfg = VoiceDspConfig {
+            noise_suppression: false,
+            ns_strength_pct: 85,
+            voice_gate_pct: 0,
+            echo_cancellation: false,
+            auto_gain_control: false,
+            eq_low_db: 0,
+            eq_mid_db: 0,
+            eq_high_db: 0,
+        };
+        let (frames, _) = proc.process_samples_with_dsp(&input, cfg);
+        assert_eq!(frames.len(), 4);
+        let flattened: Vec<i16> = frames.into_iter().flatten().collect();
+        for (idx, (&actual, &orig)) in flattened.iter().zip(input.iter()).enumerate() {
+            let expected = (orig * 32_767.0).round() as i16;
+            assert_eq!(actual, expected, "mismatch at sample {idx}");
+        }
+    }
+
+    #[test]
+    fn voice_gate_suppresses_quiet_noise_and_holds_word_endings() {
+        let mut proc = RnnoiseVadProcessor::new();
+        let gate_cfg = VoiceDspConfig {
+            noise_suppression: false,
+            ns_strength_pct: 0,
+            voice_gate_pct: 50, // thresh ~ -30 dBFS (~0.0316 RMS)
+            echo_cancellation: false,
+            auto_gain_control: false,
+            eq_low_db: 0,
+            eq_mid_db: 0,
+            eq_high_db: 0,
+        };
+
+        // Quiet background hum (amp 0.01 -> RMS 0.00707 << 0.0316) stays suppressed
+        let quiet = sine_wave(180.0, 0.01, RNNOISE_FRAME_SIZE * 4);
+        let (quiet_frames, speaking_quiet) = proc.process_samples_with_dsp(&quiet, gate_cfg);
+        assert!(!speaking_quiet);
+        let quiet_flat: Vec<i16> = quiet_frames.into_iter().flatten().collect();
+        assert!(
+            rms_i16(&quiet_flat) < 1e-4,
+            "expected gated quiet noise ~0, got {}",
+            rms_i16(&quiet_flat)
+        );
+
+        // Loud speech (amp 0.4 -> RMS 0.283) opens quickly
+        let loud = sine_wave(440.0, 0.4, RNNOISE_FRAME_SIZE * 3);
+        let (loud_frames, speaking_loud) = proc.process_samples_with_dsp(&loud, gate_cfg);
+        assert!(speaking_loud);
+        let loud_tail_rms = rms_i16(&loud_frames[2]);
+        assert!(
+            loud_tail_rms > 0.22,
+            "expected open gate on speech frame, got RMS {loud_tail_rms}"
+        );
+
+        // Trailing quiet word ending within 140 ms hold (< 14 frames) stays audible at full level
+        let quiet_tail = sine_wave(440.0, 0.01, RNNOISE_FRAME_SIZE * 8); // 80 ms < 140 ms
+        let (hold_frames, _) = proc.process_samples_with_dsp(&quiet_tail, gate_cfg);
+        let held_rms = rms_i16(&hold_frames[7]);
+        assert!(
+            held_rms > 0.005,
+            "expected trailing word ending held open at 80 ms, got RMS {held_rms}"
+        );
+
+        // After exhausting the rest of hold (>60 ms) + release (~700 ms total silence), gate closes smoothly
+        let long_silence = sine_wave(440.0, 0.01, RNNOISE_FRAME_SIZE * 80);
+        let (closed_frames, _) = proc.process_samples_with_dsp(&long_silence, gate_cfg);
+        let closed_tail_rms = rms_i16(closed_frames.last().unwrap());
+        assert!(
+            closed_tail_rms < 5e-4,
+            "expected gate smoothly closed after hold+release, got RMS {closed_tail_rms}"
+        );
+    }
+
+    #[test]
+    fn ns_strength_zero_bypasses_and_scales_wet_dry_blend() {
+        let speech = sine_wave(300.0, 0.3, RNNOISE_FRAME_SIZE * 6);
+        // Add deterministic high-frequency hiss
+        let noisy: Vec<f32> = speech
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| s + 0.04 * if (i * 13) % 5 < 2 { 1.0 } else { -1.0 })
+            .collect();
+
+        let mut proc_off = RnnoiseVadProcessor::new();
+        let (frames_off, _) = proc_off.process_samples_with_dsp(
+            &noisy,
+            VoiceDspConfig {
+                noise_suppression: false,
+                ns_strength_pct: 85,
+                voice_gate_pct: 0,
+                ..VoiceDspConfig::default()
+            },
+        );
+
+        let mut proc_zero = RnnoiseVadProcessor::new();
+        let (frames_zero, _) = proc_zero.process_samples_with_dsp(
+            &noisy,
+            VoiceDspConfig {
+                noise_suppression: true,
+                ns_strength_pct: 0,
+                voice_gate_pct: 0,
+                ..VoiceDspConfig::default()
+            },
+        );
+        assert_eq!(
+            frames_off, frames_zero,
+            "ns_strength_pct == 0 must behave identically to noise_suppression == false"
+        );
+
+        let mut proc_half = RnnoiseVadProcessor::new();
+        let (frames_half, _) = proc_half.process_samples_with_dsp(
+            &noisy,
+            VoiceDspConfig {
+                noise_suppression: true,
+                ns_strength_pct: 50,
+                voice_gate_pct: 0,
+                ..VoiceDspConfig::default()
+            },
+        );
+
+        let mut proc_full = RnnoiseVadProcessor::new();
+        let (frames_full, _) = proc_full.process_samples_with_dsp(
+            &noisy,
+            VoiceDspConfig {
+                noise_suppression: true,
+                ns_strength_pct: 100,
+                voice_gate_pct: 0,
+                ..VoiceDspConfig::default()
+            },
+        );
+
+        assert_ne!(frames_half[4], frames_off[3]);
+        assert_ne!(frames_half[4], frames_full[4]);
+    }
+
+    #[test]
+    fn three_band_eq_boosts_and_cuts_target_bands_and_bypasses_at_zero() {
+        let len = RNNOISE_FRAME_SIZE * 20; // 200 ms to reach steady state
+
+        let measure = |freq: f32, low: i8, mid: i8, high: i8| -> (Vec<i16>, f32) {
+            let mut proc = RnnoiseVadProcessor::new();
+            let input = sine_wave(freq, 0.2, len);
+            let cfg = VoiceDspConfig {
+                noise_suppression: false,
+                ns_strength_pct: 0,
+                voice_gate_pct: 0,
+                echo_cancellation: false,
+                auto_gain_control: false,
+                eq_low_db: low,
+                eq_mid_db: mid,
+                eq_high_db: high,
+            };
+            let (frames, _) = proc.process_samples_with_dsp(&input, cfg);
+            let steady: Vec<i16> = frames[10..].iter().flatten().copied().collect();
+            let rms = rms_i16(&steady);
+            (steady, rms)
+        };
+
+        // Low band (100 Hz)
+        let (_, bass_flat) = measure(100.0, 0, 0, 0);
+        let (_, bass_boost) = measure(100.0, 12, 0, 0);
+        let (_, bass_cut) = measure(100.0, -12, 0, 0);
+        assert!(
+            bass_boost > bass_flat * 2.5,
+            "bass boost={bass_boost} flat={bass_flat}"
+        );
+        assert!(
+            bass_cut < bass_flat * 0.45,
+            "bass cut={bass_cut} flat={bass_flat}"
+        );
+
+        // Mid band (1000 Hz)
+        let (_, mid_flat) = measure(1000.0, 0, 0, 0);
+        let (_, mid_boost) = measure(1000.0, 0, 12, 0);
+        let (_, mid_cut) = measure(1000.0, 0, -12, 0);
+        assert!(
+            mid_boost > mid_flat * 3.5,
+            "mid boost={mid_boost} flat={mid_flat}"
+        );
+        assert!(
+            mid_cut < mid_flat * 0.30,
+            "mid cut={mid_cut} flat={mid_flat}"
+        );
+
+        // High band (8000 Hz)
+        let (_, high_flat) = measure(8000.0, 0, 0, 0);
+        let (_, high_boost) = measure(8000.0, 0, 0, 12);
+        let (_, high_cut) = measure(8000.0, 0, 0, -12);
+        assert!(
+            high_boost > high_flat * 2.5,
+            "high boost={high_boost} flat={high_flat}"
+        );
+        assert!(
+            high_cut < high_flat * 0.45,
+            "high cut={high_cut} flat={high_flat}"
+        );
+    }
+
+    #[test]
+    fn dsp_pipeline_is_stable_with_nan_inf_and_extreme_bounds() {
+        let mut proc = RnnoiseVadProcessor::new();
+        let mut bad = vec![0.2f32; RNNOISE_FRAME_SIZE * 2];
+        bad[10] = f32::NAN;
+        bad[42] = f32::INFINITY;
+        bad[100] = f32::NEG_INFINITY;
+        bad[500] = 999.0;
+        bad[600] = -999.0;
+
+        let extreme_cfg = VoiceDspConfig {
+            noise_suppression: true,
+            ns_strength_pct: 255,
+            voice_gate_pct: 200,
+            echo_cancellation: true,
+            auto_gain_control: true,
+            eq_low_db: 99,
+            eq_mid_db: -99,
+            eq_high_db: 99,
+        };
+        let (frames_bad, _) = proc.process_samples_with_dsp(&bad, extreme_cfg);
+        assert_eq!(frames_bad.len(), 2);
+
+        // Subsequent normal speech frames with gate open and ±12 dB EQ must recover
+        // cleanly without NaN-poisoned biquad or envelope state.
+        let clean = sine_wave(150.0, 0.4, RNNOISE_FRAME_SIZE * 4);
+        let recovery_cfg = VoiceDspConfig {
+            noise_suppression: false,
+            ns_strength_pct: 100,
+            voice_gate_pct: 20, // ~-48 dBFS (< 0.28 RMS), verifies envelope + EQ recovery
+            echo_cancellation: true,
+            auto_gain_control: true,
+            eq_low_db: 12,
+            eq_mid_db: -12,
+            eq_high_db: 12,
+        };
+        let (frames_clean, _) = proc.process_samples_with_dsp(&clean, recovery_cfg);
+        assert_eq!(frames_clean.len(), 4);
+        let recovery_rms = rms_i16(&frames_clean[3]);
+        assert!(
+            recovery_rms > 0.05 && recovery_rms <= 1.0,
+            "recovery RMS={recovery_rms}"
+        );
     }
 }

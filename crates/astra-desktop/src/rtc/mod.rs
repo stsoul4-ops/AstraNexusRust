@@ -14,6 +14,7 @@ use tokio::sync::broadcast;
 
 use astra_core::models::LivekitTokenResponse;
 
+pub use crate::rtc::audio::VoiceDspConfig;
 use crate::rtc::audio::{AudioDevicesSnapshot, ParticipantAudioMixer, enumerate_audio_devices};
 
 #[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
@@ -148,6 +149,8 @@ pub trait VoiceEngine: Send + Sync {
 
     fn is_noise_suppression_enabled(&self) -> bool;
     fn set_noise_suppression_enabled(&self, enabled: bool);
+    fn dsp_config(&self) -> VoiceDspConfig;
+    fn set_dsp_config(&self, config: VoiceDspConfig);
 
     async fn join_room(&self, config: VoiceJoinConfig) -> Result<(), String>;
     async fn leave_room(&self) -> Result<(), String>;
@@ -166,7 +169,7 @@ pub trait VoiceEngine: Send + Sync {
 pub struct StubVoiceEngine {
     state: RwLock<VoiceConnectionState>,
     mixer: ParticipantAudioMixer,
-    noise_suppression: RwLock<bool>,
+    dsp_config: RwLock<VoiceDspConfig>,
     events_tx: broadcast::Sender<VoiceEngineEvent>,
 }
 
@@ -177,7 +180,7 @@ impl StubVoiceEngine {
         Self {
             state: RwLock::new(VoiceConnectionState::Disconnected),
             mixer: ParticipantAudioMixer::new(),
-            noise_suppression: RwLock::new(true),
+            dsp_config: RwLock::new(VoiceDspConfig::default()),
             events_tx,
         }
     }
@@ -228,11 +231,39 @@ impl VoiceEngine for StubVoiceEngine {
     }
 
     fn is_noise_suppression_enabled(&self) -> bool {
-        *self.noise_suppression.read()
+        self.dsp_config.read().noise_suppression
     }
 
     fn set_noise_suppression_enabled(&self, enabled: bool) {
-        *self.noise_suppression.write() = enabled;
+        let mut cfg = self.dsp_config();
+        cfg.noise_suppression = enabled;
+        self.set_dsp_config(cfg);
+    }
+
+    fn dsp_config(&self) -> VoiceDspConfig {
+        *self.dsp_config.read()
+    }
+
+    fn set_dsp_config(&self, config: VoiceDspConfig) {
+        let cfg = config.sanitized();
+        *self.dsp_config.write() = cfg;
+        let mut changed = false;
+        {
+            let mut st = self.state.write();
+            if let VoiceConnectionState::Connected {
+                noise_suppression, ..
+            } = &mut *st
+                && *noise_suppression != cfg.noise_suppression
+            {
+                *noise_suppression = cfg.noise_suppression;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self
+                .events_tx
+                .send(VoiceEngineEvent::StateChanged(self.state()));
+        }
     }
 
     async fn join_room(&self, config: VoiceJoinConfig) -> Result<(), String> {
@@ -242,7 +273,7 @@ impl VoiceEngine for StubVoiceEngine {
             deafened: false,
             camera_on: false,
             screen_share_on: false,
-            noise_suppression: *self.noise_suppression.read(),
+            noise_suppression: self.dsp_config.read().noise_suppression,
             ping_ms: 24,
         };
         *self.state.write() = next.clone();
@@ -345,12 +376,27 @@ mod tests {
         engine.set_participant_volume("peer_1", 1.5);
         assert!((engine.participant_volume("peer_1") - 1.5).abs() < 0.001);
 
+        let custom_dsp = VoiceDspConfig {
+            noise_suppression: false,
+            ns_strength_pct: 40,
+            voice_gate_pct: 35,
+            echo_cancellation: false,
+            auto_gain_control: true,
+            eq_low_db: 4,
+            eq_mid_db: -2,
+            eq_high_db: 6,
+        };
+        engine.set_dsp_config(custom_dsp);
+        assert_eq!(engine.dsp_config(), custom_dsp);
+        assert!(!engine.is_noise_suppression_enabled());
+
         assert!(matches!(
             engine.state(),
             VoiceConnectionState::Connected {
                 muted: true,
                 deafened: true,
                 screen_share_on: true,
+                noise_suppression: false,
                 ..
             }
         ));

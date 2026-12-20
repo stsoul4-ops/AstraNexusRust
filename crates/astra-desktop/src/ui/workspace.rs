@@ -78,7 +78,7 @@ use crate::ui::prefs::{
 use crate::ui::profile_modal::{ProfileModalState, render_profile_modal};
 use crate::ui::settings_modal::{
     SettingsModalState, SettingsTab, finish_active_slider_drag, render_settings_modal,
-    update_active_slider_from_x,
+    slider_is_appearance, update_active_slider_from_x,
 };
 use crate::ui::theme::AstraTheme;
 use crate::ui::voice::VoiceUiState;
@@ -796,8 +796,7 @@ impl AstraWorkspaceView {
         .unwrap_or_default();
 
         AstraTheme::apply_appearance(&appearance);
-        self.voice
-            .set_noise_suppression_enabled(voice_dsp.noise_suppression);
+        self.voice.set_dsp_config(voice_dsp.to_rtc_dsp_config());
         if voice_dsp.selected_input_id.is_some() || voice_dsp.selected_output_id.is_some() {
             let voice = self.voice.clone();
             let mic_id = voice_dsp.selected_input_id.clone();
@@ -1245,6 +1244,13 @@ impl AstraWorkspaceView {
             DesktopCoreEvent::VoiceAudioDevicesLoaded(snap) => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.voice_ui.audio_devices = snap;
+                }
+            }
+            DesktopCoreEvent::VoiceInputApplied { device_id, snap } => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.voice_ui.audio_devices = snap;
+                    ws.voice_dsp.selected_input_id = device_id;
+                    let _ = DesktopPrefsStore::save_json(&self.store, KEY_VOICE_DSP, &ws.voice_dsp);
                 }
             }
             DesktopCoreEvent::IncomingCallReceived(banner) => {
@@ -2672,8 +2678,15 @@ impl AstraWorkspaceView {
     }
 
     pub(crate) fn toggle_noise_suppression(&mut self, cx: &mut Context<Self>) {
-        let next = !self.voice.is_noise_suppression_enabled();
-        self.voice.set_noise_suppression_enabled(next);
+        let mut cfg = self.voice.dsp_config();
+        let next = !cfg.noise_suppression;
+        cfg.noise_suppression = next;
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.voice_dsp.noise_suppression = next;
+            cfg = ws.voice_dsp.to_rtc_dsp_config();
+            let _ = DesktopPrefsStore::save_json(&self.store, KEY_VOICE_DSP, &ws.voice_dsp);
+        }
+        self.voice.set_dsp_config(cfg);
         if next {
             self.set_status_banner_with_level(
                 "✨ Шумоподавление RNNoise включено",
@@ -3086,7 +3099,10 @@ impl AstraWorkspaceView {
                 Ok(()) => {
                     let snap = voice.list_audio_devices();
                     let _ = tx
-                        .send(DesktopCoreEvent::VoiceAudioDevicesLoaded(snap))
+                        .send(DesktopCoreEvent::VoiceInputApplied {
+                            device_id: Some(device_id.clone()),
+                            snap,
+                        })
                         .await;
                     let _ = tx
                         .send(DesktopCoreEvent::StatusNotice(format!(
@@ -3095,6 +3111,10 @@ impl AstraWorkspaceView {
                         .await;
                 }
                 Err(err) => {
+                    let snap = voice.list_audio_devices();
+                    let _ = tx
+                        .send(DesktopCoreEvent::VoiceAudioDevicesLoaded(snap))
+                        .await;
                     let _ = tx
                         .send(DesktopCoreEvent::StatusNotice(format!(
                             "Ошибка выбора микрофона: {err}"
@@ -6174,10 +6194,17 @@ impl AstraWorkspaceView {
     ) {
         let mut slider_released_outside = false;
         let mut drag_changed = false;
+        let mut live_voice_dsp = None;
         if let AppScreen::Workspace(ref mut w) = self.screen {
-            if w.settings_modal.open && w.settings_modal.active_slider.is_some() {
+            if let Some(drag) = w.settings_modal.active_slider
+                && w.settings_modal.open
+            {
                 if ev.pressed_button == Some(MouseButton::Left) {
-                    drag_changed |= update_active_slider_from_x(w, f32::from(ev.position.x));
+                    let changed = update_active_slider_from_x(w, f32::from(ev.position.x));
+                    drag_changed |= changed;
+                    if changed && !slider_is_appearance(drag.id) {
+                        live_voice_dsp = Some(w.voice_dsp.to_rtc_dsp_config());
+                    }
                 } else {
                     slider_released_outside = true;
                 }
@@ -6206,6 +6233,9 @@ impl AstraWorkspaceView {
             if moved || drag_changed {
                 cx.notify();
             }
+        }
+        if let Some(cfg) = live_voice_dsp {
+            self.voice.set_dsp_config(cfg);
         }
         if slider_released_outside {
             finish_active_slider_drag(self, false, cx);

@@ -649,6 +649,20 @@ impl VoiceDspPrefs {
         self.eq_mid_db = mid;
         self.eq_high_db = high;
     }
+
+    pub fn to_rtc_dsp_config(&self) -> crate::rtc::VoiceDspConfig {
+        crate::rtc::VoiceDspConfig {
+            noise_suppression: self.noise_suppression,
+            ns_strength_pct: self.ns_strength_pct,
+            voice_gate_pct: self.voice_gate_pct,
+            echo_cancellation: self.echo_cancellation,
+            auto_gain_control: self.auto_gain_control,
+            eq_low_db: self.eq_low_db,
+            eq_mid_db: self.eq_mid_db,
+            eq_high_db: self.eq_high_db,
+        }
+        .sanitized()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

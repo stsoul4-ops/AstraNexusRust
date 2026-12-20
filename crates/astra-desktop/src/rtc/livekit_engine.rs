@@ -26,8 +26,8 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::rtc::audio::{
-    AudioDevicesSnapshot, ParticipantAudioMixer, VOICE_SAMPLE_RATE, enumerate_audio_devices,
-    spawn_cpal_input_stream, spawn_cpal_output_stream,
+    AudioDevicesSnapshot, ParticipantAudioMixer, VOICE_SAMPLE_RATE, VoiceDspAtomic, VoiceDspConfig,
+    enumerate_audio_devices, spawn_cpal_input_stream, spawn_cpal_output_stream,
 };
 use crate::rtc::{
     ScreenShareTarget, VideoTrackKind, VoiceConnectionState, VoiceEngine, VoiceEngineEvent,
@@ -53,6 +53,7 @@ struct ActiveSession {
     input_stream_handle: Option<SendStreamGuard>,
     #[allow(dead_code)]
     output_stream_handle: Option<SendStreamGuard>,
+    input_pcm_tx: Option<mpsc::Sender<([i16; RNNOISE_FRAME_SIZE], bool)>>,
     stop_signal: Arc<AtomicBool>,
 }
 
@@ -85,6 +86,15 @@ impl Drop for SendStreamGuard {
     }
 }
 
+fn audio_source_options_for(cfg: VoiceDspConfig) -> AudioSourceOptions {
+    let cfg = cfg.sanitized();
+    AudioSourceOptions {
+        echo_cancellation: cfg.echo_cancellation,
+        noise_suppression: cfg.noise_suppression && cfg.ns_strength_pct > 0,
+        auto_gain_control: cfg.auto_gain_control,
+    }
+}
+
 /// Production LiveKit Rust SDK (`livekit 0.13` + `webrtc-sys` + `cpal` + `nnnoiseless` RNNoise/VAD)
 /// voice and video/screen engine.
 pub struct LiveKitVoiceEngine {
@@ -92,7 +102,8 @@ pub struct LiveKitVoiceEngine {
     participants: Arc<RwLock<HashMap<String, VoiceParticipantView>>>,
     mixer: ParticipantAudioMixer,
     muted: Arc<AtomicBool>,
-    denoise_enabled: Arc<AtomicBool>,
+    dsp_config: Arc<VoiceDspAtomic>,
+    active_audio_source: Arc<RwLock<Option<NativeAudioSource>>>,
     selected_input: RwLock<Option<String>>,
     selected_output: RwLock<Option<String>>,
     session: Arc<tokio::sync::Mutex<Option<ActiveSession>>>,
@@ -111,7 +122,8 @@ impl LiveKitVoiceEngine {
             participants: Arc::new(RwLock::new(HashMap::new())),
             mixer: ParticipantAudioMixer::new(),
             muted: Arc::new(AtomicBool::new(false)),
-            denoise_enabled: Arc::new(AtomicBool::new(true)),
+            dsp_config: Arc::new(VoiceDspAtomic::new(VoiceDspConfig::default())),
+            active_audio_source: Arc::new(RwLock::new(None)),
             selected_input: RwLock::new(None),
             selected_output: RwLock::new(None),
             session: Arc::new(tokio::sync::Mutex::new(None)),
@@ -278,13 +290,9 @@ impl LiveKitVoiceEngine {
             }
         }
 
-        // Publish local microphone track backed by NativeAudioSource + cpal + nnnoiseless RNNoise/VAD
+        // Publish local microphone track backed by NativeAudioSource + cpal + nnnoiseless/DSP
         let audio_source = NativeAudioSource::new(
-            AudioSourceOptions {
-                echo_cancellation: true,
-                noise_suppression: true,
-                auto_gain_control: true,
-            },
+            audio_source_options_for(self.dsp_config.load()),
             VOICE_SAMPLE_RATE,
             1,
             100,
@@ -330,10 +338,11 @@ impl LiveKitVoiceEngine {
         }
 
         let (pcm_tx, mut pcm_rx) = mpsc::channel::<([i16; RNNOISE_FRAME_SIZE], bool)>(32);
-        let input_guard = self.start_input_device_thread(pcm_tx);
+        let input_guard = self.start_input_device_thread(pcm_tx.clone(), true);
         let output_guard = self.start_output_device_thread();
+        let session_audio_source = audio_source.clone();
 
-        // Pump captured 10 ms 48 kHz RNNoise frames into LiveKit NativeAudioSource + emit VAD speaking events
+        // Pump captured 10 ms 48 kHz DSP frames into LiveKit NativeAudioSource + emit VAD speaking events
         let stop_mic = stop_signal.clone();
         let ev_tx_mic = self.events_tx.clone();
         tokio::spawn(async move {
@@ -364,6 +373,8 @@ impl LiveKitVoiceEngine {
             initial_ping_ms,
             input_guard,
             output_guard,
+            Some(session_audio_source),
+            Some(pcm_tx),
             stop_signal,
         )
         .await
@@ -380,12 +391,16 @@ impl LiveKitVoiceEngine {
     }
 
     async fn teardown_active_session(&self) {
+        *self.active_audio_source.write() = None;
         if let Some(mut sess) = self.session.lock().await.take() {
             if let Some(flag) = sess.screen_capture_stop.take() {
                 flag.store(true, Ordering::SeqCst);
             }
             sess.screen_wgc_guard = None;
             sess.screen_audio_guard = None;
+            sess.input_stream_handle = None;
+            sess.output_stream_handle = None;
+            sess.input_pcm_tx = None;
             sess.stop_signal.store(true, Ordering::SeqCst);
             if let Some(room) = sess.room.take() {
                 let _ = room.close().await;
@@ -433,10 +448,11 @@ impl LiveKitVoiceEngine {
     fn start_input_device_thread(
         &self,
         pcm_tx: mpsc::Sender<([i16; RNNOISE_FRAME_SIZE], bool)>,
+        allow_default_fallback: bool,
     ) -> Option<SendStreamGuard> {
         let in_name = self.selected_input.read().clone();
         let muted = self.muted.clone();
-        let denoise = self.denoise_enabled.clone();
+        let dsp_config = self.dsp_config.clone();
         let (stop_tx, stop_rx) = std::sync::mpsc::channel();
 
         let spawned = std::thread::Builder::new()
@@ -445,7 +461,8 @@ impl LiveKitVoiceEngine {
                 match spawn_cpal_input_stream(
                     in_name.as_deref(),
                     muted,
-                    denoise,
+                    dsp_config,
+                    allow_default_fallback,
                     move |frame, speaking| {
                         let _ = pcm_tx.try_send((frame, speaking));
                     },
@@ -467,6 +484,64 @@ impl LiveKitVoiceEngine {
         }
     }
 
+    async fn start_input_device_thread_checked(
+        &self,
+        pcm_tx: mpsc::Sender<([i16; RNNOISE_FRAME_SIZE], bool)>,
+        allow_default_fallback: bool,
+    ) -> Result<SendStreamGuard, String> {
+        let in_name = self.selected_input.read().clone();
+        let muted = self.muted.clone();
+        let dsp_config = self.dsp_config.clone();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let (init_tx, init_rx) = tokio::sync::oneshot::channel();
+
+        let spawned = std::thread::Builder::new()
+            .name("astra-cpal-in".into())
+            .spawn(move || {
+                match spawn_cpal_input_stream(
+                    in_name.as_deref(),
+                    muted,
+                    dsp_config,
+                    allow_default_fallback,
+                    move |frame, speaking| {
+                        let _ = pcm_tx.try_send((frame, speaking));
+                    },
+                ) {
+                    Ok(_stream) => {
+                        let _ = init_tx.send(Ok(()));
+                        let _ = stop_rx.recv();
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "cpal microphone stream unavailable");
+                        let _ = init_tx.send(Err(err));
+                    }
+                }
+            });
+        let handle = spawned.map_err(|e| format!("failed to spawn microphone thread: {e}"))?;
+        let mut guard = SendStreamGuard {
+            stop_tx: Some(stop_tx),
+            join_handle: Some(handle),
+        };
+        match tokio::time::timeout(Duration::from_secs(3), init_rx).await {
+            Ok(Ok(Ok(()))) => Ok(guard),
+            Ok(Ok(Err(err))) => {
+                drop(guard);
+                Err(err)
+            }
+            Ok(Err(_)) => {
+                drop(guard);
+                Err("Поток захвата микрофона завершился неожиданно".into())
+            }
+            Err(_) => {
+                if let Some(tx) = guard.stop_tx.take() {
+                    let _ = tx.send(());
+                }
+                guard.join_handle = None;
+                Err("Таймаут инициализации микрофона (3 с)".into())
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn activate_session_and_spawn_events(
         &self,
@@ -477,6 +552,8 @@ impl LiveKitVoiceEngine {
         initial_ping_ms: u32,
         input_guard: Option<SendStreamGuard>,
         output_guard: Option<SendStreamGuard>,
+        audio_source: Option<NativeAudioSource>,
+        input_pcm_tx: Option<mpsc::Sender<([i16; RNNOISE_FRAME_SIZE], bool)>>,
         stop_signal: Arc<AtomicBool>,
     ) -> Result<(), String> {
         let connected_state = VoiceConnectionState::Connected {
@@ -485,7 +562,7 @@ impl LiveKitVoiceEngine {
             deafened: self.mixer.is_deafened(),
             camera_on: false,
             screen_share_on: false,
-            noise_suppression: self.denoise_enabled.load(Ordering::Relaxed),
+            noise_suppression: self.dsp_config.load().noise_suppression,
             ping_ms: initial_ping_ms,
         };
 
@@ -512,6 +589,7 @@ impl LiveKitVoiceEngine {
                 old.stop_signal.store(true, Ordering::SeqCst);
                 old.room.take()
             });
+            *self.active_audio_source.write() = audio_source;
             *self.state.write() = connected_state.clone();
             *guard = Some(ActiveSession {
                 room,
@@ -523,6 +601,7 @@ impl LiveKitVoiceEngine {
                 screen_audio_guard: None,
                 input_stream_handle: input_guard,
                 output_stream_handle: output_guard,
+                input_pcm_tx,
                 stop_signal: stop_signal.clone(),
             });
             prev
@@ -541,6 +620,7 @@ impl LiveKitVoiceEngine {
         let parts_ref = self.participants.clone();
         let mixer_ref = self.mixer.clone();
         let state_ref = self.state.clone();
+        let active_audio_source_ref = self.active_audio_source.clone();
         let session_ref = self.session.clone();
         let ev_tx = self.events_tx.clone();
         type ActiveVideoStoppers = Arc<Mutex<HashMap<(String, VideoTrackKind), Arc<AtomicBool>>>>;
@@ -786,6 +866,8 @@ impl LiveKitVoiceEngine {
                     sess.screen_audio_guard = None;
                     sess.input_stream_handle = None;
                     sess.output_stream_handle = None;
+                    sess.input_pcm_tx = None;
+                    *active_audio_source_ref.write() = None;
                     if let Some(room) = sess.room.take() {
                         let _ = room.close().await;
                     }
@@ -835,7 +917,37 @@ impl VoiceEngine for LiveKitVoiceEngine {
     }
 
     async fn select_input_device(&self, device_id: Option<String>) -> Result<(), String> {
-        *self.selected_input.write() = device_id;
+        let normalized = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let prev_input = self.selected_input.read().clone();
+        *self.selected_input.write() = normalized.clone();
+
+        let mut guard = self.session.lock().await;
+        if let Some(ref mut sess) = *guard
+            && let Some(pcm_tx) = sess.input_pcm_tx.clone()
+        {
+            // Release current WASAPI input stream before opening the replacement microphone.
+            sess.input_stream_handle = None;
+            let allow_fallback = normalized.is_none();
+            match self
+                .start_input_device_thread_checked(pcm_tx.clone(), allow_fallback)
+                .await
+            {
+                Ok(new_guard) => {
+                    sess.input_stream_handle = Some(new_guard);
+                    tracing::info!(
+                        device = ?normalized,
+                        "Hot-swapped active microphone input stream"
+                    );
+                }
+                Err(err) => {
+                    *self.selected_input.write() = prev_input;
+                    sess.input_stream_handle = self.start_input_device_thread(pcm_tx, true);
+                    return Err(err);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -864,12 +976,40 @@ impl VoiceEngine for LiveKitVoiceEngine {
     }
 
     fn is_noise_suppression_enabled(&self) -> bool {
-        self.denoise_enabled.load(Ordering::Relaxed)
+        self.dsp_config.load().noise_suppression
     }
 
     fn set_noise_suppression_enabled(&self, enabled: bool) {
-        self.denoise_enabled.store(enabled, Ordering::SeqCst);
-        self.emit_event(VoiceEngineEvent::StateChanged(self.state()));
+        let mut cfg = self.dsp_config();
+        cfg.noise_suppression = enabled;
+        self.set_dsp_config(cfg);
+    }
+
+    fn dsp_config(&self) -> VoiceDspConfig {
+        self.dsp_config.load()
+    }
+
+    fn set_dsp_config(&self, config: VoiceDspConfig) {
+        let cfg = config.sanitized();
+        self.dsp_config.store(cfg);
+        if let Some(src) = self.active_audio_source.read().clone() {
+            src.set_audio_options(audio_source_options_for(cfg));
+        }
+        let mut state_changed = false;
+        {
+            let mut st = self.state.write();
+            if let VoiceConnectionState::Connected {
+                noise_suppression, ..
+            } = &mut *st
+                && *noise_suppression != cfg.noise_suppression
+            {
+                *noise_suppression = cfg.noise_suppression;
+                state_changed = true;
+            }
+        }
+        if state_changed {
+            self.emit_event(VoiceEngineEvent::StateChanged(self.state()));
+        }
     }
 
     async fn join_room(&self, config: VoiceJoinConfig) -> Result<(), String> {
@@ -1534,6 +1674,8 @@ mod tests {
                 25,
                 None,
                 None,
+                None,
+                None,
                 Arc::new(AtomicBool::new(false)),
             )
             .await
@@ -1612,5 +1754,88 @@ mod tests {
         }
         assert!(saw_failed_event, "expected StateChanged(Failed) event");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn audio_source_options_reflect_dsp_prefs_and_update_live_on_native_source() {
+        let initial = audio_source_options_for(VoiceDspConfig {
+            noise_suppression: true,
+            ns_strength_pct: 0,
+            voice_gate_pct: 10,
+            echo_cancellation: true,
+            auto_gain_control: false,
+            eq_low_db: 0,
+            eq_mid_db: 0,
+            eq_high_db: 0,
+        });
+        assert!(initial.echo_cancellation);
+        assert!(
+            !initial.noise_suppression,
+            "ns_strength_pct == 0 must disable WebRTC NS"
+        );
+        assert!(!initial.auto_gain_control);
+
+        let engine = LiveKitVoiceEngine::new();
+        let src = NativeAudioSource::new(initial, VOICE_SAMPLE_RATE, 1, 100);
+        *engine.active_audio_source.write() = Some(src.clone());
+
+        let updated = VoiceDspConfig {
+            noise_suppression: true,
+            ns_strength_pct: 75,
+            voice_gate_pct: 25,
+            echo_cancellation: false,
+            auto_gain_control: true,
+            eq_low_db: 3,
+            eq_mid_db: 0,
+            eq_high_db: 2,
+        };
+        engine.set_dsp_config(updated);
+        assert_eq!(engine.dsp_config(), updated);
+
+        let live_opts = src.audio_options();
+        assert!(!live_opts.echo_cancellation);
+        assert!(live_opts.noise_suppression);
+        assert!(live_opts.auto_gain_control);
+    }
+
+    #[tokio::test]
+    async fn select_input_device_rolls_back_on_missing_device_during_active_session() {
+        let engine = LiveKitVoiceEngine::new();
+        *engine.selected_input.write() = Some("Initial Mic".to_string());
+
+        let (pcm_tx, _pcm_rx) = mpsc::channel::<([i16; RNNOISE_FRAME_SIZE], bool)>(4);
+        let (_ev_tx, ev_rx) = mpsc::unbounded_channel::<RoomEvent>();
+        engine
+            .activate_session_and_spawn_events(
+                None,
+                None,
+                ev_rx,
+                "voice-hotswap-test".into(),
+                15,
+                None,
+                None,
+                None,
+                Some(pcm_tx),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .unwrap();
+
+        let err = engine
+            .select_input_device(Some("__nonexistent_test_mic__".to_string()))
+            .await
+            .expect_err("selecting missing device during active session must fail");
+        assert!(err.contains("не найден"), "unexpected error: {err}");
+        assert_eq!(
+            engine.selected_input.read().as_deref(),
+            Some("Initial Mic"),
+            "failed hot-swap must roll back selected_input"
+        );
+        {
+            let guard = engine.session.lock().await;
+            let sess = guard.as_ref().expect("active session must stay alive");
+            assert!(sess.input_pcm_tx.is_some());
+        }
+        engine.teardown_active_session().await;
     }
 }

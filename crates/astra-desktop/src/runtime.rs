@@ -80,6 +80,10 @@ pub enum DesktopCoreEvent {
         kind: VideoTrackKind,
     },
     VoiceAudioDevicesLoaded(AudioDevicesSnapshot),
+    VoiceInputApplied {
+        device_id: Option<String>,
+        snap: AudioDevicesSnapshot,
+    },
     IncomingCallReceived(Box<DmCallBanner>),
     CallAccepted {
         channel_id: String,
