@@ -59,7 +59,7 @@ pub enum DesktopCoreEvent {
     QrBootstrapFinished(Result<Box<BootstrapBundle>, String>),
     EngineStateChanged,
     SessionRevoked(String),
-    AttachmentPicked(Option<PickedAttachmentFile>),
+    AttachmentPicked(Option<Result<PickedAttachmentFile, String>>),
     AttachmentUploadFinished(Result<(), String>),
     ImagePreviewReady {
         cache_key: String,
@@ -164,7 +164,7 @@ pub enum DesktopCoreEvent {
         cache_key: String,
         error: String,
     },
-    VideoNoteFilePicked(Option<(PickedAttachmentFile, Option<u32>)>),
+    VideoNoteFilePicked(Option<Result<(PickedAttachmentFile, Option<u32>), String>>),
     // --- Account Profile, Admin Telemetry, Feedback & Security ---
     UserProfileFetched(Result<NexusUser, String>),
     FriendActionFinished(Result<String, String>),

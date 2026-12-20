@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use astra_core::auth::{
     AuthManager, BootstrapBundle, PasswordLoginOutcome, QrApprovalOutcome, SessionRestoreOutcome,
 };
-use astra_core::config::ALT_TLS_ORIGINS;
+use astra_core::config::{ALT_TLS_ORIGINS, MAX_UPLOAD_BYTES};
 use astra_core::models::{
     CreateFeedbackRequest, DeliveryState, DmCallBanner, E2eeAttachmentMetaItem, GifItem,
     NexusAttachment, NexusChannel, NexusMessage, NexusPoll, NexusUser, PinnedMessageRecord,
@@ -51,8 +51,9 @@ use crate::runtime::{
 };
 use crate::ui::admin_modal::{AdminModalState, AdminTab, render_admin_modal};
 use crate::ui::avatar::{
-    RoleBadgeVariant, extract_trusted_upload_path, is_staff_role, render_custom_title_badge,
-    render_nexus_avatar, render_role_badge, resolve_avatar_url, resolve_cached_avatar_key,
+    RoleBadgeVariant, extract_trusted_upload_path, is_moderator_role, is_staff_role,
+    render_custom_title_badge, render_nexus_avatar, render_role_badge, resolve_avatar_url,
+    resolve_cached_avatar_key,
 };
 use crate::ui::composer::{
     ComposerBuffer, ComposerKeyOutcome, PollCreateModalState, PollModalKeyOutcome,
@@ -1822,23 +1823,23 @@ impl AstraWorkspaceView {
                     ..Default::default()
                 }));
             }
-            DesktopCoreEvent::AttachmentPicked(maybe_file) => {
-                let attached_msg = maybe_file.as_ref().map(|file| {
-                    format!(
+            DesktopCoreEvent::AttachmentPicked(maybe_res) => match maybe_res {
+                Some(Ok(file)) => {
+                    let attached_msg = format!(
                         "Прикреплён файл: {} ({})",
                         file.file_name,
                         format_bytes(file.bytes.len() as u64)
-                    )
-                });
-                if let AppScreen::Workspace(ref mut ws) = self.screen
-                    && let Some(file) = maybe_file
-                {
-                    ws.pending_attachment = Some(file);
+                    );
+                    if let AppScreen::Workspace(ref mut ws) = self.screen {
+                        ws.pending_attachment = Some(file);
+                    }
+                    self.set_status_banner_with_level(attached_msg, ToastLevel::Success, cx);
                 }
-                if let Some(msg) = attached_msg {
-                    self.set_status_banner_with_level(msg, ToastLevel::Success, cx);
+                Some(Err(err)) => {
+                    self.set_status_banner_with_level(err, ToastLevel::Error, cx);
                 }
-            }
+                None => {}
+            },
             DesktopCoreEvent::AttachmentUploadFinished(res) => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.uploading_attachment = false;
@@ -3107,56 +3108,68 @@ impl AstraWorkspaceView {
                 }
             }
             DesktopCoreEvent::VideoNoteFilePicked(maybe_picked) => {
+                let mut picked_err: Option<String> = None;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.media_notes.video_note_picking = false;
-                    if let Some((file, dur_opt)) = maybe_picked
-                        && let Some(channel_id) = ws.snapshot.active_channel_id.clone()
-                    {
-                        ws.media_notes.video_note_session_gen =
-                            ws.media_notes.video_note_session_gen.wrapping_add(1);
-                        if let Some(stop_tx) = ws.media_notes.video_record_tick_stop.take() {
-                            let _ = stop_tx.send(());
+                    match maybe_picked {
+                        Some(Ok((file, dur_opt))) => {
+                            if let Some(channel_id) = ws.snapshot.active_channel_id.clone() {
+                                ws.media_notes.video_note_session_gen =
+                                    ws.media_notes.video_note_session_gen.wrapping_add(1);
+                                if let Some(stop_tx) = ws.media_notes.video_record_tick_stop.take()
+                                {
+                                    let _ = stop_tx.send(());
+                                }
+                                ws.media_notes.video_note_initializing = false;
+                                ws.media_notes.video_note_error = None;
+                                ws.media_notes.set_video_note_preview_frame(None, cx);
+                                if let Some(rec) = ws.media_notes.video_recorder.take() {
+                                    cx.global::<TokioBridge>().spawn(async move {
+                                        let _ =
+                                            tokio::task::spawn_blocking(move || rec.cancel()).await;
+                                    });
+                                }
+                                let dur = dur_opt.unwrap_or(5).clamp(1, 60);
+                                let file_name = format!("videonote_{dur}s_{}.mp4", unix_now_ms());
+                                ws.media_notes.video_note_sending = true;
+                                ws.media_notes.video_note_modal_open = false;
+                                ws.stick_to_bottom = true;
+                                ws.timeline_scroll.scroll_to_bottom();
+                                let reply_to = ws.replying_to.take();
+                                let engine = ws.engine.clone();
+                                let tx = cx.global::<TokioBridge>().sender();
+                                self.set_status_banner_with_level(
+                                    format!("Отправка видеокружка {file_name}..."),
+                                    ToastLevel::Info,
+                                    cx,
+                                );
+                                cx.global::<TokioBridge>().spawn(async move {
+                                    let res = engine
+                                        .send_attachment_message_with_reply(
+                                            &channel_id,
+                                            String::new(),
+                                            file_name,
+                                            "video/mp4".to_string(),
+                                            file.bytes,
+                                            reply_to,
+                                        )
+                                        .await
+                                        .map(|_| ())
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx
+                                        .send(DesktopCoreEvent::AttachmentUploadFinished(res))
+                                        .await;
+                                });
+                            }
                         }
-                        ws.media_notes.video_note_initializing = false;
-                        ws.media_notes.video_note_error = None;
-                        ws.media_notes.set_video_note_preview_frame(None, cx);
-                        if let Some(rec) = ws.media_notes.video_recorder.take() {
-                            cx.global::<TokioBridge>().spawn(async move {
-                                let _ = tokio::task::spawn_blocking(move || rec.cancel()).await;
-                            });
+                        Some(Err(err)) => {
+                            picked_err = Some(err);
                         }
-                        let dur = dur_opt.unwrap_or(5).clamp(1, 60);
-                        let file_name = format!("videonote_{dur}s_{}.mp4", unix_now_ms());
-                        ws.media_notes.video_note_sending = true;
-                        ws.media_notes.video_note_modal_open = false;
-                        ws.stick_to_bottom = true;
-                        ws.timeline_scroll.scroll_to_bottom();
-                        let reply_to = ws.replying_to.take();
-                        let engine = ws.engine.clone();
-                        let tx = cx.global::<TokioBridge>().sender();
-                        self.set_status_banner_with_level(
-                            format!("Отправка видеокружка {file_name}..."),
-                            ToastLevel::Info,
-                            cx,
-                        );
-                        cx.global::<TokioBridge>().spawn(async move {
-                            let res = engine
-                                .send_attachment_message_with_reply(
-                                    &channel_id,
-                                    String::new(),
-                                    file_name,
-                                    "video/mp4".to_string(),
-                                    file.bytes,
-                                    reply_to,
-                                )
-                                .await
-                                .map(|_| ())
-                                .map_err(|e| e.to_string());
-                            let _ = tx
-                                .send(DesktopCoreEvent::AttachmentUploadFinished(res))
-                                .await;
-                        });
+                        None => {}
                     }
+                }
+                if let Some(err) = picked_err {
+                    self.set_status_banner_with_level(err, ToastLevel::Error, cx);
                 }
             }
             DesktopCoreEvent::PollCreateFinished(res) => {
@@ -4887,18 +4900,26 @@ impl AstraWorkspaceView {
                 .pick_file()
                 .await;
             let payload = if let Some(handle) = picked {
-                let file_name = handle.file_name();
-                let bytes = handle.read().await;
-                if bytes.is_empty() {
-                    None
-                } else {
+                let path = handle.path().to_path_buf();
+                let fallback_name = handle.file_name();
+                let file_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or(fallback_name);
+                let res = tokio::task::spawn_blocking(move || {
+                    let bytes = read_file_within_limit(&path, MAX_UPLOAD_BYTES, "файл")?;
                     let mime_type = guess_mime_from_filename(&file_name).to_string();
-                    Some(PickedAttachmentFile {
+                    Ok(PickedAttachmentFile {
                         file_name,
                         mime_type,
                         bytes,
                     })
-                }
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Ошибка чтения файла: {e}")));
+                Some(res)
             } else {
                 None
             };
@@ -4947,13 +4968,16 @@ impl AstraWorkspaceView {
                         .and_then(|s| s.to_str())
                         .unwrap_or("avatar.png")
                         .to_string();
-                    let prepared =
-                        tokio::task::spawn_blocking(move || match std::fs::read(&path) {
-                            Ok(bytes) => prepare_picked_profile_avatar(file_name, bytes),
-                            Err(err) => Err(format!("Не удалось прочитать файл: {err}")),
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(format!("Ошибка обработки изображения: {e}")));
+                    let prepared = tokio::task::spawn_blocking(move || {
+                        let bytes = read_file_within_limit(
+                            &path,
+                            MAX_PROFILE_AVATAR_BYTES,
+                            "файл аватара",
+                        )?;
+                        prepare_picked_profile_avatar(file_name, bytes)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Ошибка обработки изображения: {e}")));
                     Some(prepared)
                 }
                 None => None,
@@ -6084,10 +6108,15 @@ impl AstraWorkspaceView {
         if caption.is_empty() {
             return;
         }
+        let outgoing_text = if is_channel_e2ee(&ws.snapshot, &channel_id) {
+            evaluate_e2ee_slash_command(&caption, random_entropy_u64()).unwrap_or(caption)
+        } else {
+            caption
+        };
         let engine = ws.engine.clone();
         cx.global::<TokioBridge>().spawn(async move {
             let _ = engine
-                .send_text_message_with_reply(&channel_id, caption, reply_to)
+                .send_text_message_with_reply(&channel_id, outgoing_text, reply_to)
                 .await;
         });
         cx.notify();
@@ -6841,12 +6870,7 @@ impl AstraWorkspaceView {
             cx.notify();
             return;
         };
-        let is_e2ee_dm = ws.active_channel().is_some_and(NexusChannel::is_dm)
-            && ws
-                .snapshot
-                .dm_peer_for_channel(&channel_id)
-                .and_then(|u| u.e2ee_public_key.as_deref())
-                .is_some_and(|k| !k.trim().is_empty());
+        let is_e2ee_dm = is_channel_e2ee(&ws.snapshot, &channel_id);
         if is_e2ee_dm {
             self.set_status_banner_with_level(
                 "Мини-игры недоступны в секретных E2EE-чатах",
@@ -6889,6 +6913,13 @@ impl AstraWorkspaceView {
             cx.notify();
             return;
         };
+        let is_e2ee = is_channel_e2ee(&ws.snapshot, &channel_id);
+        let outgoing = if is_e2ee {
+            evaluate_e2ee_slash_command(command, random_entropy_u64())
+                .unwrap_or_else(|| command.to_string())
+        } else {
+            command.to_string()
+        };
         let reply_to = ws.replying_to.take();
         ws.stick_to_bottom = true;
         ws.timeline_scroll.scroll_to_bottom();
@@ -6896,7 +6927,7 @@ impl AstraWorkspaceView {
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
             if let Err(err) = eng
-                .send_text_message_with_reply(&channel_id, command.to_string(), reply_to)
+                .send_text_message_with_reply(&channel_id, outgoing, reply_to)
                 .await
             {
                 let _ = tx
@@ -7168,45 +7199,53 @@ impl AstraWorkspaceView {
             if msg.is_view_once() {
                 continue;
             }
-            let Some((att, meta)) = primary_attachment_and_meta(msg) else {
-                continue;
-            };
-            if att.url.is_empty() {
+            let msg_atts = message_attachments_with_meta(msg);
+            if msg_atts.is_empty() {
                 continue;
             }
-            if is_video_note_attachment(&att, meta.as_ref()) {
-                if video_seen < MAX_SCHEDULED_VIDEONOTES_PER_CHANNEL {
-                    video_seen += 1;
-                    let cache_key = attachment_cache_key(&msg.id, &att.url);
-                    if !ws.media_notes.video_cache.contains_key(&cache_key)
-                        && !ws.media_notes.video_loading.contains(&cache_key)
-                        && !ws.media_notes.video_failed.contains_key(&cache_key)
-                    {
-                        ws.media_notes.video_loading.insert(cache_key.clone());
-                        video_to_fetch.push((cache_key, att, meta));
-                    }
+            for (att, meta) in msg_atts {
+                if eligible_seen >= MAX_SCHEDULED_IMAGES_PER_CHANNEL
+                    && video_seen >= MAX_SCHEDULED_VIDEONOTES_PER_CHANNEL
+                {
+                    break;
                 }
-                continue;
+                if att.url.is_empty() {
+                    continue;
+                }
+                if is_video_note_attachment(&att, meta.as_ref()) {
+                    if video_seen < MAX_SCHEDULED_VIDEONOTES_PER_CHANNEL {
+                        video_seen += 1;
+                        let cache_key = attachment_cache_key(&msg.id, &att.url);
+                        if !ws.media_notes.video_cache.contains_key(&cache_key)
+                            && !ws.media_notes.video_loading.contains(&cache_key)
+                            && !ws.media_notes.video_failed.contains_key(&cache_key)
+                        {
+                            ws.media_notes.video_loading.insert(cache_key.clone());
+                            video_to_fetch.push((cache_key, att, meta));
+                        }
+                    }
+                    continue;
+                }
+                if is_voice_note_attachment(&att, meta.as_ref()) {
+                    continue;
+                }
+                if eligible_seen >= MAX_SCHEDULED_IMAGES_PER_CHANNEL {
+                    continue;
+                }
+                let Some(img_fmt) = detect_attachment_image_format(&att, meta.as_ref()) else {
+                    continue;
+                };
+                eligible_seen += 1;
+                let cache_key = attachment_cache_key(&msg.id, &att.url);
+                if ws.image_cache.contains_key(&cache_key)
+                    || ws.images_loading.contains(&cache_key)
+                    || ws.images_failed.contains_key(&cache_key)
+                {
+                    continue;
+                }
+                ws.images_loading.insert(cache_key.clone());
+                to_fetch.push((cache_key, att, meta, img_fmt));
             }
-            if is_voice_note_attachment(&att, meta.as_ref()) {
-                continue;
-            }
-            if eligible_seen >= MAX_SCHEDULED_IMAGES_PER_CHANNEL {
-                continue;
-            }
-            let Some(img_fmt) = detect_attachment_image_format(&att, meta.as_ref()) else {
-                continue;
-            };
-            eligible_seen += 1;
-            let cache_key = attachment_cache_key(&msg.id, &att.url);
-            if ws.image_cache.contains_key(&cache_key)
-                || ws.images_loading.contains(&cache_key)
-                || ws.images_failed.contains_key(&cache_key)
-            {
-                continue;
-            }
-            ws.images_loading.insert(cache_key.clone());
-            to_fetch.push((cache_key, att, meta, img_fmt));
         }
 
         let engine = ws.engine.clone();
@@ -7857,18 +7896,21 @@ impl AstraWorkspaceView {
                         .and_then(|s| s.to_str())
                         .unwrap_or("videonote.mp4")
                         .to_string();
-                    let bytes = tokio::fs::read(&path).await.ok();
-                    bytes.map(|b| {
+                    let res = tokio::task::spawn_blocking(move || {
+                        let b = read_file_within_limit(&path, MAX_UPLOAD_BYTES, "видеофайл")?;
                         let dur = probe_video_duration_secs(&b, &file_name, Some("video/mp4"));
-                        (
+                        Ok((
                             PickedAttachmentFile {
                                 file_name,
                                 mime_type: "video/mp4".to_string(),
                                 bytes: b,
                             },
                             dur,
-                        )
+                        ))
                     })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Ошибка чтения видеофайла: {e}")));
+                    Some(res)
                 }
                 None => None,
             };
@@ -9050,9 +9092,11 @@ impl AstraWorkspaceView {
             ws.snapshot.server_name.clone()
         };
         let current_user_opt = ws.snapshot.current_user.clone();
-        let me_is_staff = current_user_opt
+        let me_role = current_user_opt
             .as_ref()
-            .is_some_and(|u| is_staff_role(&u.role));
+            .map(|u| u.role.clone())
+            .unwrap_or_default();
+        let me_is_staff = is_staff_role(&me_role);
         let fb_user_unread = ws.feedback.unread_for_user(&me_user_id);
         let fb_dev_unread = ws.feedback.unread_for_developer();
         let me_display_name = current_user_opt
@@ -9804,7 +9848,7 @@ impl AstraWorkspaceView {
                             let author_online = online_ids_snapshot.contains(&msg.user_id)
                                 || msg.user_id == me_user_id;
 
-                            let att_pair = primary_attachment_and_meta(msg);
+                            let msg_attachments = message_attachments_with_meta(msg);
                             let is_highlighted =
                                 highlighted_message_id.as_deref() == Some(msg.id.as_str());
                             let is_pinned = pinned_id_set.contains(&msg.id);
@@ -9875,19 +9919,22 @@ impl AstraWorkspaceView {
                                 format_failed_delivery_tooltip(msg.delivery_error.as_deref());
                             let failed_short =
                                 format_failed_delivery_short(msg.delivery_error.as_deref());
+                            let is_single_sticker_caption = msg_attachments.len() == 1
+                                && msg_attachments.first().is_some_and(|(a, m)| {
+                                    is_sticker_filename_caption(&body_text, a, m.as_ref())
+                                });
                             let is_body_suppressed = should_suppress_structured_body_text(
                                 &body_text,
                                 poll_opt.as_ref(),
                                 game_opt.is_some(),
-                            ) || att_pair.as_ref().is_some_and(|(a, m)| {
-                                is_sticker_filename_caption(&body_text, a, m.as_ref())
-                            });
-                            let is_media_only_sticker = att_pair.as_ref().is_some_and(|(a, m)| {
-                                is_sticker_attachment(a, m.as_ref())
-                                    || is_voice_note_attachment(a, m.as_ref())
-                                    || is_video_note_attachment(a, m.as_ref())
-                            }) && (body_text.trim().is_empty()
-                                || is_body_suppressed);
+                            ) || is_single_sticker_caption;
+                            let is_media_only_sticker = !msg_attachments.is_empty()
+                                && msg_attachments.iter().all(|(a, m)| {
+                                    is_sticker_attachment(a, m.as_ref())
+                                        || is_voice_note_attachment(a, m.as_ref())
+                                        || is_video_note_attachment(a, m.as_ref())
+                                })
+                                && (body_text.trim().is_empty() || is_body_suppressed);
                             let allow_edit = can_edit_workspace_message(
                                 msg,
                                 &me_user_id,
@@ -9943,6 +9990,12 @@ impl AstraWorkspaceView {
                                             let ch_c = msg_ch_for_actions.clone();
                                             let mid_c = msg_id_for_actions.clone();
                                             let em_str = emoji.to_string();
+                                            let next_added = should_add_reaction(
+                                                &reactions_map,
+                                                emoji,
+                                                &me_user_id,
+                                            );
+                                            let already_reacted = !next_added;
                                             let qid = SharedString::from(format!(
                                                 "qreact-{idx}-{}-{q_idx}",
                                                 msg_id_for_actions
@@ -9953,6 +10006,9 @@ impl AstraWorkspaceView {
                                                 .py(px(2.0))
                                                 .rounded(px(6.0))
                                                 .cursor_pointer()
+                                                .when(already_reacted, |btn| {
+                                                    btn.bg(AstraTheme::reaction_mine_bg())
+                                                })
                                                 .hover(|s| s.bg(AstraTheme::pill_hover()))
                                                 .text_xs()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -9965,8 +10021,10 @@ impl AstraWorkspaceView {
                                                         let e = em_str.clone();
                                                         cx.global::<TokioBridge>().spawn(
                                                             async move {
-                                                                eng.toggle_reaction(&c, &m, &e, true)
-                                                                    .await;
+                                                                eng.toggle_reaction(
+                                                                    &c, &m, &e, next_added,
+                                                                )
+                                                                .await;
                                                             },
                                                         );
                                                     }
@@ -10437,16 +10495,7 @@ impl AstraWorkspaceView {
                                                 ),
                                         ),
                                 );
-                            } else if !body_text.is_empty()
-                                && !should_suppress_structured_body_text(
-                                    &body_text,
-                                    poll_opt.as_ref(),
-                                    game_opt.is_some(),
-                                )
-                                && !att_pair.as_ref().is_some_and(|(a, m)| {
-                                    is_sticker_filename_caption(&body_text, a, m.as_ref())
-                                })
-                            {
+                            } else if !body_text.is_empty() && !is_body_suppressed {
                                 main_col = main_col.child(
                                     div()
                                         .text_size(AstraTheme::scaled_px(14.5))
@@ -10498,486 +10547,565 @@ impl AstraWorkspaceView {
                                 );
                             }
 
-                            if let Some((att, meta)) = att_pair {
-                                let cache_key = attachment_cache_key(&msg.id, &att.url);
-                                let cached_img = image_cache_snapshot.get(&cache_key).cloned();
-                                let is_img_loading = images_loading_snapshot.contains(&cache_key);
-                                let img_fail_error = images_failed_snapshot.get(&cache_key).cloned();
-                                let display_name = meta
-                                    .as_ref()
-                                    .map(|m| m.name.clone())
-                                    .or_else(|| att.file_name.clone())
-                                    .unwrap_or_else(|| "Вложение".into());
-                                let size_str = att.size.map(format_bytes).unwrap_or_default();
-                                let is_enc = meta.is_some() || att.encrypted.unwrap_or(false);
-                                let dl_id = SharedString::from(format!("dl-{idx}-{}", msg.id));
-                                let retry_id =
-                                    SharedString::from(format!("img-retry-{idx}-{}", msg.id));
-                                let load_id =
-                                    SharedString::from(format!("img-load-{idx}-{}", msg.id));
-                                let retry_key = cache_key.clone();
-                                let retry_att = att.clone();
-                                let retry_meta = meta.clone();
-                                let load_key = cache_key.clone();
-                                let load_att = att.clone();
-                                let load_meta = meta.clone();
-                                let is_video_note = !is_vo
-                                    && !att.url.is_empty()
-                                    && is_video_note_attachment(&att, meta.as_ref());
-                                let is_voice_note = !is_vo
-                                    && !is_video_note
-                                    && !att.url.is_empty()
-                                    && is_voice_note_attachment(&att, meta.as_ref());
-                                let is_sticker_msg = !is_vo
-                                    && !is_video_note
-                                    && !is_voice_note
-                                    && !att.url.is_empty()
-                                    && is_sticker_attachment(&att, meta.as_ref());
-                                let detected_img_fmt = if !is_vo
-                                    && !is_video_note
-                                    && !is_voice_note
-                                    && !is_sticker_msg
-                                    && !att.url.is_empty()
-                                {
-                                    detect_attachment_image_format(&att, meta.as_ref())
-                                } else {
-                                    None
-                                };
-                                let is_previewable_media = detected_img_fmt.is_some();
-                                let is_gif_msg = detected_img_fmt
-                                    .is_some_and(|fmt| is_gif_attachment(&att, meta.as_ref(), fmt));
-                                let known_dims = meta
-                                    .as_ref()
-                                    .and_then(|m| m.w)
-                                    .or(att.width)
-                                    .is_some_and(|w| w > 0)
-                                    && meta
-                                        .as_ref()
-                                        .and_then(|m| m.h)
-                                        .or(att.height)
-                                        .is_some_and(|h| h > 0);
-                                let (box_w, box_h) = compute_media_preview_box(
-                                    meta.as_ref().and_then(|m| m.w).or(att.width),
-                                    meta.as_ref().and_then(|m| m.h).or(att.height),
-                                );
+                            if !msg_attachments.is_empty() {
+                                let preview_media_count = msg_attachments
+                                    .iter()
+                                    .filter(|(att, meta)| {
+                                        !is_vo
+                                            && !att.url.is_empty()
+                                            && !is_video_note_attachment(att, meta.as_ref())
+                                            && !is_voice_note_attachment(att, meta.as_ref())
+                                            && !is_sticker_attachment(att, meta.as_ref())
+                                            && detect_attachment_image_format(att, meta.as_ref())
+                                                .is_some()
+                                    })
+                                    .count();
+                                let mut media_preview_nodes: Vec<gpui::AnyElement> = Vec::new();
+                                let mut other_att_nodes: Vec<gpui::AnyElement> = Vec::new();
 
-                                if is_video_note {
-                                    main_col = main_col.child(render_video_note_player(
-                                        &media_notes_snap,
-                                        &cache_key,
-                                        idx,
-                                        &msg.id,
-                                        &att,
-                                        meta.as_ref(),
-                                        is_enc,
-                                        cx,
+                                for (att_idx, (att, meta)) in
+                                    msg_attachments.into_iter().enumerate()
+                                {
+                                    let cache_key = attachment_cache_key(&msg.id, &att.url);
+                                    let cached_img = image_cache_snapshot.get(&cache_key).cloned();
+                                    let is_img_loading =
+                                        images_loading_snapshot.contains(&cache_key);
+                                    let img_fail_error =
+                                        images_failed_snapshot.get(&cache_key).cloned();
+                                    let display_name = meta
+                                        .as_ref()
+                                        .map(|m| m.name.clone())
+                                        .or_else(|| att.file_name.clone())
+                                        .unwrap_or_else(|| "Вложение".into());
+                                    let size_str = att.size.map(format_bytes).unwrap_or_default();
+                                    let is_enc = meta.is_some() || att.encrypted.unwrap_or(false);
+                                    let dl_id = SharedString::from(format!(
+                                        "dl-{idx}-{}-{att_idx}",
+                                        msg.id
                                     ));
-                                } else if is_voice_note {
-                                    main_col = main_col.child(render_voice_note_player(
-                                        &media_notes_snap,
-                                        &cache_key,
-                                        idx,
-                                        &msg.id,
-                                        &att,
-                                        meta.as_ref(),
-                                        transcript_opt.as_deref(),
-                                        is_enc,
-                                        cx,
+                                    let retry_id = SharedString::from(format!(
+                                        "img-retry-{idx}-{}-{att_idx}",
+                                        msg.id
                                     ));
-                                } else if is_sticker_msg {
-                                    let sticker_slot: gpui::AnyElement =
-                                        if let Some(render_img) = cached_img {
-                                            let img_id = SharedString::from(format!(
-                                                "chat-sticker-{}-{}",
-                                                msg.id,
-                                                render_img.id.0
-                                            ));
-                                            img(ImageSource::Render(render_img))
-                                                .id(img_id)
-                                                .size(px(156.0))
-                                                .object_fit(ObjectFit::Contain)
-                                                .into_any_element()
-                                        } else if is_img_loading {
-                                            div()
-                                                .size(px(156.0))
-                                                .rounded(px(18.0))
-                                                .bg(rgba(0xffffff08))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_xs()
-                                                .text_color(AstraTheme::text_muted())
-                                                .child("⏳ Стикер...")
-                                                .into_any_element()
-                                        } else if let Some(err_msg) = img_fail_error {
-                                            div()
-                                                .size(px(156.0))
-                                                .p_2()
-                                                .rounded(px(18.0))
-                                                .bg(AstraTheme::danger_soft_bg())
-                                                .flex()
-                                                .flex_col()
-                                                .items_center()
-                                                .justify_center()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(AstraTheme::danger_text())
-                                                        .child("⚠️ Ошибка стикера"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .truncate()
-                                                        .text_size(px(10.0))
-                                                        .text_color(AstraTheme::text_muted())
-                                                        .child(err_msg),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(retry_id)
-                                                        .px_3()
-                                                        .py(px(4.0))
-                                                        .rounded(px(8.0))
-                                                        .cursor_pointer()
-                                                        .bg(AstraTheme::pill_idle())
-                                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
-                                                        .text_size(px(11.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(AstraTheme::text_primary())
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.retry_image_preview(
-                                                                    retry_key.clone(),
-                                                                    retry_att.clone(),
-                                                                    retry_meta.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child("↻ Повторить"),
-                                                )
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .id(load_id)
-                                                .size(px(156.0))
-                                                .rounded(px(18.0))
-                                                .cursor_pointer()
-                                                .bg(rgba(0xffffff08))
-                                                .hover(|s| s.bg(AstraTheme::pill_hover()))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_xs()
-                                                .text_color(AstraTheme::text_secondary())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.retry_image_preview(
-                                                        load_key.clone(),
-                                                        load_att.clone(),
-                                                        load_meta.clone(),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child("✨ Загрузить стикер")
-                                                .into_any_element()
-                                        };
-                                    main_col = main_col.child(
-                                        div()
-                                            .relative()
-                                            .size(px(156.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(sticker_slot)
-                                            .when(is_enc, |card| {
-                                                card.child(
-                                                    div()
-                                                        .absolute()
-                                                        .top(px(4.0))
-                                                        .left(px(4.0))
-                                                        .px(px(6.0))
-                                                        .py(px(2.0))
-                                                        .rounded_full()
-                                                        .bg(rgba(0x0b0916b8))
-                                                        .text_size(px(10.0))
-                                                        .text_color(AstraTheme::emerald_text())
-                                                        .child("🔐"),
-                                                )
-                                            }),
+                                    let load_id = SharedString::from(format!(
+                                        "img-load-{idx}-{}-{att_idx}",
+                                        msg.id
+                                    ));
+                                    let slot_msg_id = if att_idx == 0 {
+                                        msg.id.clone()
+                                    } else {
+                                        format!("{}-a{att_idx}", msg.id)
+                                    };
+                                    let retry_key = cache_key.clone();
+                                    let retry_att = att.clone();
+                                    let retry_meta = meta.clone();
+                                    let load_key = cache_key.clone();
+                                    let load_att = att.clone();
+                                    let load_meta = meta.clone();
+                                    let is_video_note = !is_vo
+                                        && !att.url.is_empty()
+                                        && is_video_note_attachment(&att, meta.as_ref());
+                                    let is_voice_note = !is_vo
+                                        && !is_video_note
+                                        && !att.url.is_empty()
+                                        && is_voice_note_attachment(&att, meta.as_ref());
+                                    let is_sticker_msg = !is_vo
+                                        && !is_video_note
+                                        && !is_voice_note
+                                        && !att.url.is_empty()
+                                        && is_sticker_attachment(&att, meta.as_ref());
+                                    let detected_img_fmt = if !is_vo
+                                        && !is_video_note
+                                        && !is_voice_note
+                                        && !is_sticker_msg
+                                        && !att.url.is_empty()
+                                    {
+                                        detect_attachment_image_format(&att, meta.as_ref())
+                                    } else {
+                                        None
+                                    };
+                                    let is_previewable_media = detected_img_fmt.is_some();
+                                    let is_gif_msg = detected_img_fmt.is_some_and(|fmt| {
+                                        is_gif_attachment(&att, meta.as_ref(), fmt)
+                                    });
+                                    let known_dims = meta
+                                        .as_ref()
+                                        .and_then(|m| m.w)
+                                        .or(att.width)
+                                        .is_some_and(|w| w > 0)
+                                        && meta
+                                            .as_ref()
+                                            .and_then(|m| m.h)
+                                            .or(att.height)
+                                            .is_some_and(|h| h > 0);
+                                    let (box_w, box_h) = compute_media_preview_box_for_count(
+                                        meta.as_ref().and_then(|m| m.w).or(att.width),
+                                        meta.as_ref().and_then(|m| m.h).or(att.height),
+                                        preview_media_count,
                                     );
-                                } else if is_previewable_media {
-                                    let media_group =
-                                        SharedString::from(format!("media-grp-{idx}-{}", msg.id));
-                                    let dl_att = att.clone();
-                                    let dl_meta = meta.clone();
-                                    let slot: gpui::AnyElement =
-                                        if let Some(render_img) = cached_img {
-                                            let img_id = SharedString::from(format!(
-                                                "chat-media-{}-{}",
-                                                msg.id, render_img.id.0
-                                            ));
-                                            img(ImageSource::Render(render_img))
-                                                .id(img_id)
-                                                .w(px(box_w))
-                                                .h(px(box_h))
-                                                .object_fit(if known_dims {
-                                                    ObjectFit::Cover
-                                                } else {
-                                                    ObjectFit::Contain
-                                                })
-                                                .rounded(px(14.0))
-                                                .into_any_element()
-                                        } else if is_img_loading {
+
+                                    if is_video_note {
+                                        other_att_nodes.push(
+                                            render_video_note_player(
+                                                &media_notes_snap,
+                                                &cache_key,
+                                                idx,
+                                                &slot_msg_id,
+                                                &att,
+                                                meta.as_ref(),
+                                                is_enc,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                        );
+                                    } else if is_voice_note {
+                                        let tr_slice = if att_idx == 0 {
+                                            transcript_opt.as_deref()
+                                        } else {
+                                            None
+                                        };
+                                        other_att_nodes.push(
+                                            render_voice_note_player(
+                                                &media_notes_snap,
+                                                &cache_key,
+                                                idx,
+                                                &slot_msg_id,
+                                                &att,
+                                                meta.as_ref(),
+                                                tr_slice,
+                                                is_enc,
+                                                cx,
+                                            )
+                                            .into_any_element(),
+                                        );
+                                    } else if is_sticker_msg {
+                                        let sticker_slot: gpui::AnyElement =
+                                            if let Some(render_img) = cached_img {
+                                                let img_id = SharedString::from(format!(
+                                                    "chat-sticker-{}-{att_idx}-{}",
+                                                    msg.id, render_img.id.0
+                                                ));
+                                                img(ImageSource::Render(render_img))
+                                                    .id(img_id)
+                                                    .size(px(156.0))
+                                                    .object_fit(ObjectFit::Contain)
+                                                    .into_any_element()
+                                            } else if is_img_loading {
+                                                div()
+                                                    .size(px(156.0))
+                                                    .rounded(px(18.0))
+                                                    .bg(rgba(0xffffff08))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .text_color(AstraTheme::text_muted())
+                                                    .child("⏳ Стикер...")
+                                                    .into_any_element()
+                                            } else if let Some(err_msg) = img_fail_error {
+                                                div()
+                                                    .size(px(156.0))
+                                                    .p_2()
+                                                    .rounded(px(18.0))
+                                                    .bg(AstraTheme::danger_soft_bg())
+                                                    .flex()
+                                                    .flex_col()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(AstraTheme::danger_text())
+                                                            .child("⚠️ Ошибка стикера"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .truncate()
+                                                            .text_size(px(10.0))
+                                                            .text_color(AstraTheme::text_muted())
+                                                            .child(err_msg),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(retry_id)
+                                                            .px_3()
+                                                            .py(px(4.0))
+                                                            .rounded(px(8.0))
+                                                            .cursor_pointer()
+                                                            .bg(AstraTheme::pill_idle())
+                                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(AstraTheme::text_primary())
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.retry_image_preview(
+                                                                        retry_key.clone(),
+                                                                        retry_att.clone(),
+                                                                        retry_meta.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("↻ Повторить"),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .id(load_id)
+                                                    .size(px(156.0))
+                                                    .rounded(px(18.0))
+                                                    .cursor_pointer()
+                                                    .bg(rgba(0xffffff08))
+                                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .text_color(AstraTheme::text_secondary())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.retry_image_preview(
+                                                            load_key.clone(),
+                                                            load_att.clone(),
+                                                            load_meta.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("✨ Загрузить стикер")
+                                                    .into_any_element()
+                                            };
+                                        other_att_nodes.push(
                                             div()
+                                                .relative()
+                                                .size(px(156.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(sticker_slot)
+                                                .when(is_enc, |card| {
+                                                    card.child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(4.0))
+                                                            .left(px(4.0))
+                                                            .px(px(6.0))
+                                                            .py(px(2.0))
+                                                            .rounded_full()
+                                                            .bg(rgba(0x0b0916b8))
+                                                            .text_size(px(10.0))
+                                                            .text_color(AstraTheme::emerald_text())
+                                                            .child("🔐"),
+                                                    )
+                                                })
+                                                .into_any_element(),
+                                        );
+                                    } else if is_previewable_media {
+                                        let media_group = SharedString::from(format!(
+                                            "media-grp-{idx}-{}-{att_idx}",
+                                            msg.id
+                                        ));
+                                        let dl_att = att.clone();
+                                        let dl_meta = meta.clone();
+                                        let slot: gpui::AnyElement =
+                                            if let Some(render_img) = cached_img {
+                                                let img_id = SharedString::from(format!(
+                                                    "chat-media-{}-{att_idx}-{}",
+                                                    msg.id, render_img.id.0
+                                                ));
+                                                img(ImageSource::Render(render_img))
+                                                    .id(img_id)
+                                                    .w(px(box_w))
+                                                    .h(px(box_h))
+                                                    .object_fit(if known_dims {
+                                                        ObjectFit::Cover
+                                                    } else {
+                                                        ObjectFit::Contain
+                                                    })
+                                                    .rounded(px(14.0))
+                                                    .into_any_element()
+                                            } else if is_img_loading {
+                                                div()
+                                                    .w(px(box_w))
+                                                    .h(px(box_h))
+                                                    .rounded(px(14.0))
+                                                    .bg(AstraTheme::input_recessed())
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .text_color(AstraTheme::text_muted())
+                                                    .child(if is_gif_msg {
+                                                        "⏳ Загрузка GIF..."
+                                                    } else {
+                                                        "⏳ Загрузка фото..."
+                                                    })
+                                                    .into_any_element()
+                                            } else if let Some(err_msg) = img_fail_error {
+                                                div()
+                                                    .w(px(box_w))
+                                                    .h(px(box_h))
+                                                    .p_3()
+                                                    .rounded(px(14.0))
+                                                    .bg(AstraTheme::danger_soft_bg())
+                                                    .flex()
+                                                    .flex_col()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(AstraTheme::danger_text())
+                                                            .child(if is_gif_msg {
+                                                                "⚠️ Не удалось загрузить GIF"
+                                                            } else {
+                                                                "⚠️ Превью не загрузилось"
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .max_w_full()
+                                                            .truncate()
+                                                            .text_size(px(10.5))
+                                                            .text_color(
+                                                                AstraTheme::text_secondary(),
+                                                            )
+                                                            .child(err_msg),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(retry_id)
+                                                            .px_3()
+                                                            .py(px(4.0))
+                                                            .rounded(px(8.0))
+                                                            .cursor_pointer()
+                                                            .bg(AstraTheme::pill_idle())
+                                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(AstraTheme::text_primary())
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.retry_image_preview(
+                                                                        retry_key.clone(),
+                                                                        retry_att.clone(),
+                                                                        retry_meta.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("↻ Повторить"),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .id(load_id)
+                                                    .w(px(box_w))
+                                                    .h(px(box_h))
+                                                    .rounded(px(14.0))
+                                                    .cursor_pointer()
+                                                    .bg(AstraTheme::input_recessed())
+                                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .text_color(AstraTheme::text_secondary())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.retry_image_preview(
+                                                            load_key.clone(),
+                                                            load_att.clone(),
+                                                            load_meta.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(if is_gif_msg {
+                                                        "▶ Загрузить GIF"
+                                                    } else {
+                                                        "🖼️ Загрузить превью"
+                                                    })
+                                                    .into_any_element()
+                                            };
+
+                                        media_preview_nodes.push(
+                                            div()
+                                                .relative()
+                                                .group(media_group.clone())
                                                 .w(px(box_w))
                                                 .h(px(box_h))
                                                 .rounded(px(14.0))
+                                                .overflow_hidden()
                                                 .bg(AstraTheme::input_recessed())
+                                                .border_1()
+                                                .border_color(AstraTheme::divider())
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .text_xs()
-                                                .text_color(AstraTheme::text_muted())
-                                                .child(if is_gif_msg {
-                                                    "⏳ Загрузка GIF..."
-                                                } else {
-                                                    "⏳ Загрузка фото..."
+                                                .child(slot)
+                                                .when(is_enc, |card| {
+                                                    card.child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(px(8.0))
+                                                            .left(px(8.0))
+                                                            .px(px(6.0))
+                                                            .py(px(2.0))
+                                                            .rounded_full()
+                                                            .bg(rgba(0x0b0916b8))
+                                                            .text_size(px(10.0))
+                                                            .text_color(AstraTheme::emerald_text())
+                                                            .child("🔐"),
+                                                    )
                                                 })
-                                                .into_any_element()
-                                        } else if let Some(err_msg) = img_fail_error {
+                                                .when(!att.url.is_empty() && !is_gif_msg, |card| {
+                                                    card.child(
+                                                        div()
+                                                            .id(dl_id)
+                                                            .absolute()
+                                                            .top(px(8.0))
+                                                            .right(px(8.0))
+                                                            .size(px(28.0))
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .bg(rgba(0x0b0916b8))
+                                                            .border_1()
+                                                            .border_color(rgba(0xffffff2e))
+                                                            .hover(|s| {
+                                                                s.bg(AstraTheme::accent_primary())
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_xs()
+                                                            .text_color(AstraTheme::text_primary())
+                                                            .opacity(0.0)
+                                                            .group_hover(media_group, |s| {
+                                                                s.opacity(1.0)
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.trigger_download_attachment(
+                                                                        dl_att.clone(),
+                                                                        dl_meta.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("⬇"),
+                                                    )
+                                                })
+                                                .into_any_element(),
+                                        );
+                                    } else {
+                                        other_att_nodes.push(
                                             div()
-                                                .w(px(box_w))
-                                                .h(px(box_h))
-                                                .p_3()
-                                                .rounded(px(14.0))
-                                                .bg(AstraTheme::danger_soft_bg())
+                                                .max_w(px(364.0))
+                                                .p(px(8.0))
+                                                .rounded(px(12.0))
+                                                .bg(AstraTheme::glass_side_bg())
+                                                .border_1()
+                                                .border_color(AstraTheme::card_border())
                                                 .flex()
-                                                .flex_col()
                                                 .items_center()
-                                                .justify_center()
+                                                .justify_between()
                                                 .gap_2()
                                                 .child(
                                                     div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(AstraTheme::danger_text())
-                                                        .child(if is_gif_msg {
-                                                            "⚠️ Не удалось загрузить GIF"
-                                                        } else {
-                                                            "⚠️ Превью не загрузилось"
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .max_w_full()
-                                                        .truncate()
-                                                        .text_size(px(10.5))
-                                                        .text_color(AstraTheme::text_secondary())
-                                                        .child(err_msg),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(retry_id)
-                                                        .px_3()
-                                                        .py(px(4.0))
-                                                        .rounded(px(8.0))
-                                                        .cursor_pointer()
-                                                        .bg(AstraTheme::pill_idle())
-                                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
-                                                        .text_size(px(11.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(AstraTheme::text_primary())
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.retry_image_preview(
-                                                                    retry_key.clone(),
-                                                                    retry_att.clone(),
-                                                                    retry_meta.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child("↻ Повторить"),
-                                                )
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .id(load_id)
-                                                .w(px(box_w))
-                                                .h(px(box_h))
-                                                .rounded(px(14.0))
-                                                .cursor_pointer()
-                                                .bg(AstraTheme::input_recessed())
-                                                .hover(|s| s.bg(AstraTheme::pill_hover()))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_xs()
-                                                .text_color(AstraTheme::text_secondary())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.retry_image_preview(
-                                                        load_key.clone(),
-                                                        load_att.clone(),
-                                                        load_meta.clone(),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(if is_gif_msg {
-                                                    "▶ Загрузить GIF"
-                                                } else {
-                                                    "🖼️ Загрузить превью"
-                                                })
-                                                .into_any_element()
-                                        };
-
-                                    main_col = main_col.child(
-                                        div()
-                                            .relative()
-                                            .group(media_group.clone())
-                                            .w(px(box_w))
-                                            .h(px(box_h))
-                                            .rounded(px(14.0))
-                                            .overflow_hidden()
-                                            .bg(AstraTheme::input_recessed())
-                                            .border_1()
-                                            .border_color(AstraTheme::divider())
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(slot)
-                                            .when(is_enc, |card| {
-                                                card.child(
-                                                    div()
-                                                        .absolute()
-                                                        .top(px(8.0))
-                                                        .left(px(8.0))
-                                                        .px(px(6.0))
-                                                        .py(px(2.0))
-                                                        .rounded_full()
-                                                        .bg(rgba(0x0b0916b8))
-                                                        .text_size(px(10.0))
-                                                        .text_color(AstraTheme::emerald_text())
-                                                        .child("🔐"),
-                                                )
-                                            })
-                                            .when(!att.url.is_empty() && !is_gif_msg, |card| {
-                                                card.child(
-                                                    div()
-                                                        .id(dl_id)
-                                                        .absolute()
-                                                        .top(px(8.0))
-                                                        .right(px(8.0))
-                                                        .size(px(28.0))
-                                                        .rounded_full()
-                                                        .cursor_pointer()
-                                                        .bg(rgba(0x0b0916b8))
-                                                        .border_1()
-                                                        .border_color(rgba(0xffffff2e))
-                                                        .hover(|s| s.bg(AstraTheme::accent_primary()))
+                                                        .min_w_0()
+                                                        .flex_1()
                                                         .flex()
                                                         .items_center()
-                                                        .justify_center()
+                                                        .gap(px(5.0))
                                                         .text_xs()
-                                                        .text_color(AstraTheme::text_primary())
-                                                        .opacity(0.0)
-                                                        .group_hover(media_group, |s| {
-                                                            s.opacity(1.0)
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.trigger_download_attachment(
-                                                                    dl_att.clone(),
-                                                                    dl_meta.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
+                                                        .text_color(AstraTheme::text_secondary())
+                                                        .child(div().flex_shrink_0().child(
+                                                            if is_enc { "🔐" } else { "📎" },
                                                         ))
-                                                        .child("⬇"),
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .child(display_name),
+                                                        )
+                                                        .when(!size_str.is_empty(), |x| {
+                                                            x.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .text_color(
+                                                                        AstraTheme::text_muted(),
+                                                                    )
+                                                                    .child(format!("({size_str})")),
+                                                            )
+                                                        }),
                                                 )
-                                            }),
-                                    );
-                                } else {
+                                                .when(!att.url.is_empty() && !is_vo, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .id(dl_id)
+                                                            .flex_shrink_0()
+                                                            .px_2()
+                                                            .py(px(3.0))
+                                                            .rounded(px(7.0))
+                                                            .cursor_pointer()
+                                                            .bg(AstraTheme::pill_idle())
+                                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(AstraTheme::text_primary())
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.trigger_download_attachment(
+                                                                        att.clone(),
+                                                                        meta.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("⬇ Скачать"),
+                                                    )
+                                                })
+                                                .into_any_element(),
+                                        );
+                                    }
+                                }
+
+                                if media_preview_nodes.len() == 1 {
+                                    if let Some(single_media) = media_preview_nodes.pop() {
+                                        main_col = main_col.child(single_media);
+                                    }
+                                } else if !media_preview_nodes.is_empty() {
                                     main_col = main_col.child(
                                         div()
-                                            .max_w(px(364.0))
-                                            .p(px(8.0))
-                                            .rounded(px(12.0))
-                                            .bg(AstraTheme::glass_side_bg())
-                                            .border_1()
-                                            .border_color(AstraTheme::card_border())
+                                            .max_w(px(460.0))
                                             .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(5.0))
-                                                    .text_xs()
-                                                    .text_color(AstraTheme::text_secondary())
-                                                    .child(div().flex_shrink_0().child(if is_enc {
-                                                        "🔐"
-                                                    } else {
-                                                        "📎"
-                                                    }))
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .child(display_name),
-                                                    )
-                                                    .when(!size_str.is_empty(), |x| {
-                                                        x.child(
-                                                            div()
-                                                                .flex_shrink_0()
-                                                                .text_color(
-                                                                    AstraTheme::text_muted(),
-                                                                )
-                                                                .child(format!("({size_str})")),
-                                                        )
-                                                    }),
-                                            )
-                                            .when(!att.url.is_empty() && !is_vo, |row| {
-                                                row.child(
-                                                    div()
-                                                        .id(dl_id)
-                                                        .flex_shrink_0()
-                                                        .px_2()
-                                                        .py(px(3.0))
-                                                        .rounded(px(7.0))
-                                                        .cursor_pointer()
-                                                        .bg(AstraTheme::pill_idle())
-                                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
-                                                        .text_size(px(11.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(AstraTheme::text_primary())
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.trigger_download_attachment(
-                                                                    att.clone(),
-                                                                    meta.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child("⬇ Скачать"),
-                                                )
-                                            }),
+                                            .flex_wrap()
+                                            .gap(px(8.0))
+                                            .children(media_preview_nodes),
                                     );
+                                }
+                                for other_node in other_att_nodes {
+                                    main_col = main_col.child(other_node);
                                 }
                             }
 
                             if let Some(poll) = poll_opt {
-                                main_col = main_col.child(self.render_poll_card(
-                                    &msg_ch_for_actions,
-                                    &msg_id_for_actions,
+                                let allow_close_poll = can_close_poll(
                                     &poll,
+                                    &msg.user_id,
                                     &me_user_id,
+                                    &me_role,
+                                );
+                                main_col = main_col.child(self.render_poll_card(
+                                    PollCardProps {
+                                        channel_id: &msg_ch_for_actions,
+                                        message_id: &msg_id_for_actions,
+                                        poll: &poll,
+                                        me_user_id: &me_user_id,
+                                        can_close: allow_close_poll,
+                                    },
                                     cx,
                                 ));
                             }
@@ -14189,18 +14317,28 @@ impl AstraWorkspaceView {
             })
     }
 
-    fn render_poll_card(
-        &self,
-        channel_id: &str,
-        message_id: &str,
-        poll: &NexusPoll,
-        me_user_id: &str,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    fn render_poll_card(&self, props: PollCardProps<'_>, cx: &mut Context<Self>) -> gpui::Div {
+        let poll = props.poll;
+        let channel_id = props.channel_id;
+        let message_id = props.message_id;
+        let me_user_id = props.me_user_id;
+        let can_close = props.can_close;
         let total_votes = poll
             .total_votes
             .max(poll.options.iter().map(|o| o.count).sum());
         let is_closed = poll.closed;
+        let ch_close = channel_id.to_string();
+        let mid_close = message_id.to_string();
+        let pid_close = if poll.id.is_empty() {
+            None
+        } else {
+            Some(poll.id.clone())
+        };
+        let footer_label = if poll.anonymous {
+            format!("Голосов: {total_votes} • Анонимный")
+        } else {
+            format!("Голосов: {total_votes}")
+        };
 
         div()
             .max_w(px(380.0))
@@ -14368,6 +14506,67 @@ impl AstraWorkspaceView {
                             ),
                     )
             }))
+            .child(
+                div()
+                    .pt_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(AstraTheme::text_muted())
+                            .child(footer_label),
+                    )
+                    .when(can_close, |row| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("poll-close-{message_id}")))
+                                .flex_shrink_0()
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded(px(7.0))
+                                .cursor_pointer()
+                                .bg(AstraTheme::danger_soft_bg())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(AstraTheme::danger_text())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref w) = this.screen {
+                                        let eng = w.engine.clone();
+                                        let c = ch_close.clone();
+                                        let m = mid_close.clone();
+                                        let p = pid_close.clone();
+                                        let tx = cx.global::<TokioBridge>().sender();
+                                        cx.global::<TokioBridge>().spawn(async move {
+                                            match eng.close_poll(&c, &m, p.as_deref()).await {
+                                                Ok(_) => {
+                                                    let _ = tx
+                                                        .send(DesktopCoreEvent::StatusNotice(
+                                                            "Опрос завершён".to_string(),
+                                                        ))
+                                                        .await;
+                                                }
+                                                Err(err) => {
+                                                    let _ = tx
+                                                        .send(DesktopCoreEvent::StatusNotice(
+                                                            format!(
+                                                                "Ошибка закрытия опроса: {}",
+                                                                err.api_error_message()
+                                                            ),
+                                                        ))
+                                                        .await;
+                                                }
+                                            }
+                                        });
+                                    }
+                                }))
+                                .child("Завершить опрос"),
+                        )
+                    }),
+            )
     }
 
     fn render_safety_number_modal(&self, info: &DmSafetyInfo, cx: &mut Context<Self>) -> gpui::Div {
@@ -14713,15 +14912,169 @@ fn render_delete_message_confirm_modal(
         .into_any_element()
 }
 
+struct PollCardProps<'a> {
+    channel_id: &'a str,
+    message_id: &'a str,
+    poll: &'a NexusPoll,
+    me_user_id: &'a str,
+    can_close: bool,
+}
+
+fn should_add_reaction(
+    reactions: &HashMap<String, Vec<String>>,
+    emoji: &str,
+    me_user_id: &str,
+) -> bool {
+    !reactions
+        .get(emoji)
+        .is_some_and(|users| users.iter().any(|u| u == me_user_id))
+}
+
+fn can_close_poll(poll: &NexusPoll, msg_author_id: &str, me_user_id: &str, me_role: &str) -> bool {
+    !poll.closed
+        && !me_user_id.is_empty()
+        && (msg_author_id == me_user_id
+            || poll.created_by.as_deref() == Some(me_user_id)
+            || is_staff_role(me_role)
+            || is_moderator_role(me_role))
+}
+
+fn random_entropy_u64() -> u64 {
+    let b = uuid::Uuid::new_v4().into_bytes();
+    let lo = u64::from_le_bytes(b[0..8].try_into().unwrap_or([0; 8]));
+    let hi = u64::from_le_bytes(b[8..16].try_into().unwrap_or([0; 8]));
+    lo ^ hi
+}
+
+fn evaluate_e2ee_slash_command(input: &str, entropy_u64: u64) -> Option<String> {
+    const MAGIC_8BALL_ANSWERS: [&str; 20] = [
+        "Бесспорно",
+        "Предрешено",
+        "Никаких сомнений",
+        "Определённо да",
+        "Можешь быть уверен в этом",
+        "Мне кажется — да",
+        "Вероятнее всего",
+        "Хорошие перспективы",
+        "Знаки говорят — да",
+        "Да",
+        "Пока не ясно, попробуй снова",
+        "Спроси позже",
+        "Лучше не рассказывать",
+        "Сейчас нельзя предсказать",
+        "Сконцентрируйся и спроси опять",
+        "Даже не думай",
+        "Мой ответ — нет",
+        "По моим данным — нет",
+        "Перспективы не очень хорошие",
+        "Весьма сомнительно",
+    ];
+
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut split = trimmed.splitn(2, char::is_whitespace);
+    let cmd = split.next()?.trim();
+    let rest = split.next().map(str::trim).unwrap_or("");
+
+    if cmd.eq_ignore_ascii_case("/coin") {
+        let side = if entropy_u64 & 1 == 0 {
+            "Орёл"
+        } else {
+            "Решка"
+        };
+        return Some(format!("🪙 Бросок монетки: **{side}**"));
+    }
+
+    if cmd.eq_ignore_ascii_case("/roll") {
+        let requested = rest
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n >= 2);
+        let max_n = requested.map_or(100, |n| n.clamp(2, 1_000_000));
+        let roll = (entropy_u64 % max_n) + 1;
+        return Some(format!("🎲 Случайное число (1–{max_n}): **{roll}**"));
+    }
+
+    if cmd.eq_ignore_ascii_case("/8ball") {
+        let idx = (entropy_u64 as usize) % MAGIC_8BALL_ANSWERS.len();
+        let ans = MAGIC_8BALL_ANSWERS[idx];
+        return if rest.is_empty() {
+            Some(format!("🔮 Магический шар: **{ans}**"))
+        } else {
+            Some(format!("🔮 Магический шар («{rest}»): **{ans}**"))
+        };
+    }
+
+    None
+}
+
+fn read_file_within_limit(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("Не удалось проверить размер файла: {e}"))?;
+    let len = meta.len();
+    if len == 0 {
+        return Err(format!("Выбранный {label} пуст."));
+    }
+    if len > max_bytes as u64 {
+        return Err(format!(
+            "Файл слишком большой ({}, максимум {}).",
+            format_bytes(len),
+            format_bytes(max_bytes as u64)
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+    if bytes.is_empty() {
+        return Err(format!("Выбранный {label} пуст."));
+    }
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "Файл слишком большой ({}, максимум {}).",
+            format_bytes(bytes.len() as u64),
+            format_bytes(max_bytes as u64)
+        ));
+    }
+    Ok(bytes)
+}
+
+fn message_attachments_with_meta(
+    msg: &NexusMessage,
+) -> Vec<(NexusAttachment, Option<E2eeAttachmentMetaItem>)> {
+    let mut raw_atts: Vec<NexusAttachment> = Vec::new();
+    if let Some(ref single) = msg.attachment {
+        raw_atts.push(single.clone());
+    }
+    if let Some(ref list) = msg.attachments {
+        for att in list {
+            let dup = raw_atts.iter().any(|existing| {
+                if !att.url.is_empty() && !existing.url.is_empty() {
+                    existing.url == att.url
+                } else {
+                    existing.url == att.url
+                        && existing.file_name == att.file_name
+                        && existing.size == att.size
+                }
+            });
+            if !dup {
+                raw_atts.push(att.clone());
+            }
+        }
+    }
+    let metas = msg.e2ee_att_meta.as_deref().unwrap_or(&[]);
+    raw_atts
+        .into_iter()
+        .enumerate()
+        .map(|(i, att)| (att, metas.get(i).cloned()))
+        .collect()
+}
+
+#[cfg(test)]
 fn primary_attachment_and_meta(
     msg: &NexusMessage,
 ) -> Option<(NexusAttachment, Option<E2eeAttachmentMetaItem>)> {
-    let att = msg
-        .attachment
-        .clone()
-        .or_else(|| msg.attachments.as_ref().and_then(|v| v.first().cloned()))?;
-    let meta = msg.e2ee_att_meta.as_ref().and_then(|v| v.first().cloned());
-    Some((att, meta))
+    message_attachments_with_meta(msg).into_iter().next()
 }
 
 fn attachment_cache_key(msg_id: &str, url: &str) -> String {
@@ -15715,6 +16068,32 @@ fn compute_media_preview_box(width: Option<u32>, height: Option<u32>) -> (f32, f
     }
 }
 
+fn compute_media_preview_box_for_count(
+    width: Option<u32>,
+    height: Option<u32>,
+    preview_count: usize,
+) -> (f32, f32) {
+    if preview_count <= 1 {
+        return compute_media_preview_box(width, height);
+    }
+    const MAX_W: f32 = 216.0;
+    const MAX_H: f32 = 180.0;
+    const MIN_W: f32 = 116.0;
+    const MIN_H: f32 = 92.0;
+    match (width.filter(|&w| w > 0), height.filter(|&h| h > 0)) {
+        (Some(w), Some(h)) => {
+            let fw = w as f32;
+            let fh = h as f32;
+            let scale = (MAX_W / fw).min(MAX_H / fh).min(1.0);
+            (
+                (fw * scale).clamp(MIN_W, MAX_W),
+                (fh * scale).clamp(MIN_H, MAX_H),
+            )
+        }
+        _ => (200.0, 156.0),
+    }
+}
+
 fn is_near_timeline_bottom(offset_y: f32, max_offset_y: f32, threshold_px: f32) -> bool {
     max_offset_y <= 1.0 || (max_offset_y + offset_y) <= threshold_px
 }
@@ -16628,5 +17007,158 @@ mod tests {
             resolve_search_channel_label("dm:u2:u1", &chs, &users, "u1"),
             "@Боб"
         );
+    }
+
+    #[test]
+    fn hover_reaction_toggle_and_poll_close_permissions() {
+        let mut reactions: HashMap<String, Vec<String>> = HashMap::new();
+        reactions.insert("👍".into(), vec!["u_other".into(), "u_me".into()]);
+        reactions.insert("❤️".into(), vec!["u_other".into()]);
+
+        assert!(!should_add_reaction(&reactions, "👍", "u_me"));
+        assert!(should_add_reaction(&reactions, "❤️", "u_me"));
+        assert!(should_add_reaction(&reactions, "🔥", "u_me"));
+
+        let open_poll = NexusPoll {
+            id: "p1".into(),
+            closed: false,
+            created_by: Some("u_creator".into()),
+            ..Default::default()
+        };
+        assert!(can_close_poll(&open_poll, "u_me", "u_me", "user"));
+        assert!(can_close_poll(&open_poll, "u_other", "u_creator", "user"));
+        assert!(can_close_poll(&open_poll, "u_other", "u_admin", "admin"));
+        assert!(can_close_poll(&open_poll, "u_other", "u_dev", "developer"));
+        assert!(can_close_poll(&open_poll, "u_other", "u_mod", "moderator"));
+        assert!(!can_close_poll(&open_poll, "u_other", "u_bob", "user"));
+        assert!(!can_close_poll(&open_poll, "u_me", "", "admin"));
+
+        let closed_poll = NexusPoll {
+            closed: true,
+            ..open_poll
+        };
+        assert!(!can_close_poll(&closed_poll, "u_me", "u_me", "admin"));
+    }
+
+    #[test]
+    fn e2ee_slash_commands_evaluate_coin_roll_8ball_and_ignore_plain() {
+        assert_eq!(
+            evaluate_e2ee_slash_command("/coin", 0).as_deref(),
+            Some("🪙 Бросок монетки: **Орёл**")
+        );
+        assert_eq!(
+            evaluate_e2ee_slash_command(" /COIN ", 1).as_deref(),
+            Some("🪙 Бросок монетки: **Решка**")
+        );
+        assert_eq!(
+            evaluate_e2ee_slash_command("/roll", 41).as_deref(),
+            Some("🎲 Случайное число (1–100): **42**")
+        );
+        assert_eq!(
+            evaluate_e2ee_slash_command("/roll 20", 25).as_deref(),
+            Some("🎲 Случайное число (1–20): **6**")
+        );
+        assert_eq!(
+            evaluate_e2ee_slash_command("/roll 1", 9).as_deref(),
+            Some("🎲 Случайное число (1–100): **10**")
+        );
+
+        let b_with_q = evaluate_e2ee_slash_command("/8ball Будет ли дождь?", 0).unwrap();
+        assert!(b_with_q.starts_with("🔮 Магический шар («Будет ли дождь?»): **"));
+        let b_no_q = evaluate_e2ee_slash_command("/8ball", 19).unwrap();
+        assert_eq!(b_no_q, "🔮 Магический шар: **Весьма сомнительно**");
+
+        assert!(evaluate_e2ee_slash_command("обычный текст", 0).is_none());
+        assert!(evaluate_e2ee_slash_command("/coin_extra", 0).is_none());
+    }
+
+    #[test]
+    fn multi_attachment_extraction_dedups_and_pairs_e2ee_meta() {
+        let att_a = NexusAttachment {
+            url: "/uploads/a.png".into(),
+            file_name: Some("a.png".into()),
+            size: Some(100),
+            ..Default::default()
+        };
+        let att_b = NexusAttachment {
+            url: "/uploads/b.png".into(),
+            file_name: Some("b.png".into()),
+            size: Some(200),
+            ..Default::default()
+        };
+        let att_c = NexusAttachment {
+            url: "/uploads/doc.pdf".into(),
+            file_name: Some("doc.pdf".into()),
+            size: Some(300),
+            ..Default::default()
+        };
+        let msg = NexusMessage {
+            id: "m_multi".into(),
+            attachment: Some(att_a.clone()),
+            attachments: Some(vec![att_a.clone(), att_b.clone(), att_c.clone()]),
+            e2ee_att_meta: Some(vec![
+                E2eeAttachmentMetaItem {
+                    k: "k0".into(),
+                    iv: "iv0".into(),
+                    mime: "image/png".into(),
+                    name: "secret_a.png".into(),
+                    w: None,
+                    h: None,
+                    blur: None,
+                    spoiler: None,
+                },
+                E2eeAttachmentMetaItem {
+                    k: "k1".into(),
+                    iv: "iv1".into(),
+                    mime: "image/png".into(),
+                    name: "secret_b.png".into(),
+                    w: None,
+                    h: None,
+                    blur: None,
+                    spoiler: None,
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let paired = message_attachments_with_meta(&msg);
+        assert_eq!(paired.len(), 3);
+        assert_eq!(paired[0].0.url, "/uploads/a.png");
+        assert_eq!(paired[0].1.as_ref().unwrap().name, "secret_a.png");
+        assert_eq!(paired[1].0.url, "/uploads/b.png");
+        assert_eq!(paired[1].1.as_ref().unwrap().name, "secret_b.png");
+        assert_eq!(paired[2].0.url, "/uploads/doc.pdf");
+        assert!(paired[2].1.is_none());
+
+        assert_eq!(
+            primary_attachment_and_meta(&msg).unwrap().0.url,
+            "/uploads/a.png"
+        );
+    }
+
+    #[test]
+    fn read_file_within_limit_checks_metadata_before_reading() {
+        let dir = std::env::temp_dir().join(format!(
+            "astra_limit_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let empty_p = dir.join("empty.bin");
+        std::fs::write(&empty_p, b"").unwrap();
+        let empty_err = read_file_within_limit(&empty_p, 16, "файл").unwrap_err();
+        assert!(empty_err.contains("пуст"));
+
+        let ok_p = dir.join("ok.bin");
+        std::fs::write(&ok_p, b"hello world").unwrap();
+        let read_ok = read_file_within_limit(&ok_p, 16, "файл").unwrap();
+        assert_eq!(read_ok, b"hello world");
+
+        let big_p = dir.join("big.bin");
+        std::fs::write(&big_p, vec![1u8; 32]).unwrap();
+        let big_err = read_file_within_limit(&big_p, 16, "файл").unwrap_err();
+        assert!(big_err.contains("слишком большой"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

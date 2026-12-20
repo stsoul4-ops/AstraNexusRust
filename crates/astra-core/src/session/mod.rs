@@ -1411,7 +1411,26 @@ impl AstraSessionEngine {
     ) -> CoreResult<Option<NexusPoll>> {
         let canon = canonicalize_channel_id(channel_id);
         let updated = self.http.close_poll(&canon, message_id, poll_id).await?;
-        if let Some(ref poll) = updated {
+        let poll_to_apply = updated.or_else(|| {
+            let st = self.state.read();
+            let find_in = |list: &[NexusMessage]| {
+                list.iter()
+                    .find(|m| m.id == message_id)
+                    .and_then(|m| m.poll.clone())
+            };
+            let mut fallback = st
+                .messages_by_channel
+                .get(&canon)
+                .and_then(|list| find_in(list))
+                .or_else(|| {
+                    st.messages_by_channel
+                        .values()
+                        .find_map(|list| find_in(list))
+                })?;
+            fallback.closed = true;
+            Some(fallback)
+        });
+        if let Some(ref poll) = poll_to_apply {
             let effs = {
                 let mut st = self.state.write();
                 reduce(
@@ -1426,7 +1445,7 @@ impl AstraSessionEngine {
             self.apply_effects(effs).await;
             self.notify_ui();
         }
-        Ok(updated)
+        Ok(poll_to_apply)
     }
 
     async fn apply_received_message(&self, msg: NexusMessage) {
@@ -6908,5 +6927,148 @@ mod tests {
         assert_eq!(plain_srv.len(), 1);
         assert_eq!(plain_srv[0].id, "srv_old");
         assert_eq!(server_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn close_poll_updates_state_from_response_and_ok_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let call_c = call_num.clone();
+        let origin = spawn_session_mock(move |method, path, _body| {
+            let c = call_c.clone();
+            async move {
+                if method == "POST" && path == "/api/polls/close" {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    let body = if n == 0 {
+                        json!({
+                            "poll": {
+                                "id": "poll_1",
+                                "question": "Куда идём?",
+                                "options": [{"id": "o1", "text": "Да", "count": 2, "voterIds": []}],
+                                "multiple": false,
+                                "anonymous": false,
+                                "closed": true,
+                                "totalVotes": 2,
+                                "myOptionIds": []
+                            }
+                        })
+                    } else {
+                        json!({ "ok": true })
+                    };
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&body).unwrap(),
+                    );
+                }
+                (404, vec![], b"{}".to_vec())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_poll".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let me = NexusUser {
+            id: "usr_me".into(),
+            username: "me".into(),
+            display_name: "Me".into(),
+            role: "user".into(),
+            ..Default::default()
+        };
+        let poll1 = crate::models::NexusPoll {
+            id: "poll_1".into(),
+            question: "Куда идём?".into(),
+            options: vec![crate::models::PollOption {
+                id: "o1".into(),
+                text: "Да".into(),
+                count: 2,
+                voter_ids: vec![],
+            }],
+            closed: false,
+            total_votes: 2,
+            ..Default::default()
+        };
+        let poll2 = crate::models::NexusPoll {
+            id: "poll_2".into(),
+            question: "Второй опрос?".into(),
+            closed: false,
+            ..poll1.clone()
+        };
+        let m1 = NexusMessage {
+            id: "m_poll_1".into(),
+            channel_id: "general".into(),
+            user_id: "usr_me".into(),
+            poll: Some(poll1),
+            timestamp: 10,
+            ..Default::default()
+        };
+        let m2 = NexusMessage {
+            id: "m_poll_2".into(),
+            channel_id: "general".into(),
+            user_id: "usr_me".into(),
+            poll: Some(poll2),
+            timestamp: 20,
+            ..Default::default()
+        };
+
+        let engine = AstraSessionEngine::from_bootstrap(
+            http,
+            store,
+            BootstrapBundle {
+                token: "tok_poll".into(),
+                user: me.clone(),
+                e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me),
+                    channels: vec![NexusChannel {
+                        id: "general".into(),
+                        name: "Общий".into(),
+                        kind: "text".into(),
+                        ..Default::default()
+                    }],
+                    messages: vec![m1, m2],
+                    ..Default::default()
+                },
+                contacts: vec![],
+                offline_cached: false,
+            },
+        );
+
+        let closed1 = engine
+            .close_poll("general", "m_poll_1", Some("poll_1"))
+            .await
+            .unwrap()
+            .expect("poll_1 closed");
+        assert!(closed1.closed);
+
+        let closed2 = engine
+            .close_poll("general", "m_poll_2", Some("poll_2"))
+            .await
+            .unwrap()
+            .expect("poll_2 closed via ok fallback");
+        assert!(closed2.closed);
+
+        let st = engine.snapshot_state();
+        let list = st.messages_by_channel.get("general").unwrap();
+        assert!(
+            list.iter()
+                .find(|m| m.id == "m_poll_1")
+                .unwrap()
+                .poll
+                .as_ref()
+                .unwrap()
+                .closed
+        );
+        assert!(
+            list.iter()
+                .find(|m| m.id == "m_poll_2")
+                .unwrap()
+                .poll
+                .as_ref()
+                .unwrap()
+                .closed
+        );
     }
 }
