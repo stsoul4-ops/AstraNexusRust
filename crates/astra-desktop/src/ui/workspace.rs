@@ -1050,14 +1050,15 @@ impl AstraWorkspaceView {
             }
         });
 
-        // Trigger initial page load for active channel
+        // Trigger initial page load for active channel & sync friends list
         let initial_ch = engine.snapshot_state().active_channel_id.clone();
-        if let Some(ch_id) = initial_ch {
-            let eng = engine.clone();
-            cx.global::<TokioBridge>().spawn(async move {
-                eng.select_channel(&ch_id).await;
-            });
-        }
+        let eng_friends = engine.clone();
+        cx.global::<TokioBridge>().spawn(async move {
+            let _ = eng_friends.refresh_friends().await;
+            if let Some(ch_id) = initial_ch {
+                eng_friends.select_channel(&ch_id).await;
+            }
+        });
 
         let appearance =
             DesktopPrefsStore::load_json::<AppearancePrefs>(&self.store, KEY_APPEARANCE)
@@ -1974,6 +1975,19 @@ impl AstraWorkspaceView {
                     self.schedule_avatar_loads(cx);
                     self.schedule_user_banner_load(u, cx);
                 }
+            }
+            DesktopCoreEvent::FriendActionFinished(res) => {
+                let toast = match res {
+                    Ok(msg) => (msg, ToastLevel::Success),
+                    Err(err) => (err, ToastLevel::Error),
+                };
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.snapshot = ws.engine.snapshot_state();
+                    if let Some(ref mut pm) = ws.profile_modal {
+                        pm.friend_busy = false;
+                    }
+                }
+                self.set_status_banner_with_level(toast.0, toast.1, cx);
             }
             DesktopCoreEvent::ProfileSaved {
                 uploaded_avatar,
@@ -4258,13 +4272,76 @@ impl AstraWorkspaceView {
         let tx = cx.global::<TokioBridge>().sender();
         self.schedule_user_banner_load(&banner_seed, cx);
         cx.global::<TokioBridge>().spawn(async move {
-            let res = engine
-                .fetch_user_info(&uid)
-                .await
-                .map_err(|e| e.api_error_message());
-            let _ = tx.send(DesktopCoreEvent::UserProfileFetched(res)).await;
+            let (res, _) = tokio::join!(engine.fetch_user_info(&uid), engine.refresh_friends());
+            let mapped = res.map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::UserProfileFetched(mapped)).await;
         });
         cx.notify();
+    }
+
+    fn run_profile_friend_action<F, Fut>(&mut self, cx: &mut Context<Self>, op: F)
+    where
+        F: FnOnce(AstraSessionEngine) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = astra_core::error::CoreResult<String>> + Send + 'static,
+    {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if let Some(ref mut pm) = ws.profile_modal {
+            if pm.friend_busy {
+                return;
+            }
+            pm.friend_busy = true;
+        }
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = op(engine).await.map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::FriendActionFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_send_friend_request(
+        &mut self,
+        username_or_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_profile_friend_action(cx, move |eng| async move {
+            eng.send_friend_request(&username_or_id).await
+        });
+    }
+
+    pub(crate) fn trigger_accept_friend_request(
+        &mut self,
+        request_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_profile_friend_action(cx, move |eng| async move {
+            eng.accept_friend_request(&request_id).await
+        });
+    }
+
+    pub(crate) fn trigger_decline_friend_request(
+        &mut self,
+        request_id: String,
+        is_cancel: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_profile_friend_action(cx, move |eng| async move {
+            let msg = eng.decline_friend_request(&request_id).await?;
+            if is_cancel && msg == "Заявка в друзья отклонена" {
+                Ok("Запрос в друзья отменён".to_string())
+            } else {
+                Ok(msg)
+            }
+        });
+    }
+
+    pub(crate) fn trigger_remove_friend(&mut self, friend_id: String, cx: &mut Context<Self>) {
+        self.run_profile_friend_action(cx, move |eng| async move {
+            eng.remove_friend(&friend_id).await
+        });
     }
 
     pub(crate) fn save_profile_from_settings(&mut self, cx: &mut Context<Self>) {

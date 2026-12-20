@@ -311,11 +311,11 @@ impl From<ActiveSessionRecordWire> for ActiveSessionRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "FriendRequestItemWire")]
 pub struct FriendRequestItem {
     pub id: String,
-    pub from_user: NexusUser,
+    pub from_user: Option<NexusUser>,
     pub to_user: Option<NexusUser>,
     pub created_at: i64,
 }
@@ -325,7 +325,8 @@ pub struct FriendRequestItem {
 struct FriendRequestItemWire {
     #[serde(default, deserialize_with = "de_null_default")]
     id: String,
-    from_user: NexusUser,
+    #[serde(default)]
+    from_user: Option<NexusUser>,
     #[serde(default)]
     to_user: Option<NexusUser>,
     #[serde(default)]
@@ -345,6 +346,28 @@ impl From<FriendRequestItemWire> for FriendRequestItem {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FriendshipStatus {
+    #[default]
+    None,
+    Friend,
+    IncomingRequest {
+        request_id: String,
+    },
+    OutgoingRequest {
+        request_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FriendActionResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub success: bool,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FriendsState {
@@ -354,4 +377,48 @@ pub struct FriendsState {
     pub incoming_requests: Vec<FriendRequestItem>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub outgoing_requests: Vec<FriendRequestItem>,
+}
+
+impl FriendsState {
+    pub fn is_friend(&self, user_id: &str) -> bool {
+        let clean = user_id.trim();
+        !clean.is_empty() && self.friends.iter().any(|u| u.id == clean)
+    }
+
+    pub fn incoming_request_from(&self, user_id: &str) -> Option<&FriendRequestItem> {
+        let clean = user_id.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        self.incoming_requests
+            .iter()
+            .find(|r| r.from_user.as_ref().is_some_and(|u| u.id == clean))
+    }
+
+    pub fn outgoing_request_to(&self, user_id: &str) -> Option<&FriendRequestItem> {
+        let clean = user_id.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        self.outgoing_requests
+            .iter()
+            .find(|r| r.to_user.as_ref().is_some_and(|u| u.id == clean))
+    }
+
+    pub fn relation_for(&self, user_id: &str) -> FriendshipStatus {
+        if self.is_friend(user_id) {
+            return FriendshipStatus::Friend;
+        }
+        if let Some(req) = self.incoming_request_from(user_id) {
+            return FriendshipStatus::IncomingRequest {
+                request_id: req.id.clone(),
+            };
+        }
+        if let Some(req) = self.outgoing_request_to(user_id) {
+            return FriendshipStatus::OutgoingRequest {
+                request_id: req.id.clone(),
+            };
+        }
+        FriendshipStatus::None
+    }
 }

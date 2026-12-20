@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::models::{
-    BackgroundSyncPayload, DeliveryState, DmCallBanner, InitialDataResponse, NexusChannel,
-    NexusMessage, NexusPoll, NexusUser, OutboxItem, OutboxState, PinnedMessageRecord, ReplyToInfo,
-    SendMessageRequest, TicTacToeGame, UserCustomMeta, VoicePeerState, canonicalize_channel_id,
-    make_dm_channel_id, make_saved_channel_id, split_dm_pair,
+    BackgroundSyncPayload, DeliveryState, DmCallBanner, FriendRequestItem, FriendsState,
+    FriendshipStatus, InitialDataResponse, NexusChannel, NexusMessage, NexusPoll, NexusUser,
+    OutboxItem, OutboxState, PinnedMessageRecord, ReplyToInfo, SendMessageRequest, TicTacToeGame,
+    UserCustomMeta, VoicePeerState, canonicalize_channel_id, make_dm_channel_id,
+    make_saved_channel_id, split_dm_pair,
 };
 
 pub const TYPING_TTL_MS: i64 = 5_000;
@@ -44,6 +45,7 @@ pub struct AppState {
     pub active_voice_channel_id: Option<String>,
     pub incoming_call: Option<DmCallBanner>,
     pub outgoing_call: Option<DmCallBanner>,
+    pub friends_state: FriendsState,
     pub outbox: Vec<OutboxItem>,
     pub last_sync_ms: i64,
 }
@@ -100,6 +102,10 @@ impl AppState {
     pub fn dm_peer_for_channel(&self, channel_id: &str) -> Option<&NexusUser> {
         let peer_id = self.dm_peer_id_for_channel(channel_id)?;
         self.users.get(&peer_id)
+    }
+
+    pub fn friendship_status(&self, user_id: &str) -> FriendshipStatus {
+        self.friends_state.relation_for(user_id)
     }
 
     pub fn oldest_timestamp_for_channel(&self, channel_id: &str) -> Option<i64> {
@@ -309,6 +315,8 @@ pub enum CoreAction {
         user_id: String,
         is_banned: bool,
     },
+    ApplyFriendsState(FriendsState),
+    ApplyIncomingFriendRequest(FriendRequestItem),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,6 +470,9 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                 && let Some(first) = state.channels.first()
             {
                 state.active_channel_id = Some(first.id.clone());
+            }
+            if let Some(friends_state) = init.friends_state {
+                apply_friends_state_to_app(state, friends_state);
             }
         }
 
@@ -1126,22 +1137,7 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             state.users.insert(user.id.clone(), user);
         }
         CoreAction::MergePartialUser(incoming) => {
-            let merged = if let Some(existing) = state.users.get(&incoming.id).or_else(|| {
-                (state.current_user_id.as_deref() == Some(incoming.id.as_str()))
-                    .then_some(state.current_user.as_ref())
-                    .flatten()
-            }) {
-                merge_partial_user(existing, incoming)
-            } else {
-                incoming
-            };
-            if state.current_user_id.as_deref() == Some(merged.id.as_str()) {
-                state.current_user = Some(merged.clone());
-            }
-            if merged.is_banned {
-                state.online_user_ids.remove(&merged.id);
-            }
-            state.users.insert(merged.id.clone(), merged);
+            merge_user_into_state(state, incoming);
         }
         CoreAction::SetUserBanned { user_id, is_banned } => {
             if let Some(u) = state.users.get_mut(&user_id) {
@@ -1153,6 +1149,12 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             if is_banned {
                 state.online_user_ids.remove(&user_id);
             }
+        }
+        CoreAction::ApplyFriendsState(friends_state) => {
+            apply_friends_state_to_app(state, friends_state);
+        }
+        CoreAction::ApplyIncomingFriendRequest(req) => {
+            apply_incoming_friend_request_to_app(state, req);
         }
 
         CoreAction::ApplyTypingEvent {
@@ -1297,6 +1299,16 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                 let canon = canonicalize_channel_id(&msg.channel_id);
                 ensure_dm_channel_exists(state, &canon);
                 merge_message_into_state(state, msg, &mut effects, true);
+            }
+            if let Some(incoming_reqs) = sync.incoming_requests {
+                for req in &incoming_reqs {
+                    if let Some(ref u) = req.from_user
+                        && !u.id.is_empty()
+                    {
+                        merge_user_into_state(state, u.clone());
+                    }
+                }
+                state.friends_state.incoming_requests = incoming_reqs;
             }
         }
 
@@ -1507,6 +1519,70 @@ fn apply_user_meta_to_map(
             activity: meta.activity.clone(),
             ..Default::default()
         });
+}
+
+fn merge_user_into_state(state: &mut AppState, incoming: NexusUser) {
+    let merged = if let Some(existing) = state.users.get(&incoming.id).or_else(|| {
+        (state.current_user_id.as_deref() == Some(incoming.id.as_str()))
+            .then_some(state.current_user.as_ref())
+            .flatten()
+    }) {
+        merge_partial_user(existing, incoming)
+    } else {
+        incoming
+    };
+    if state.current_user_id.as_deref() == Some(merged.id.as_str()) {
+        state.current_user = Some(merged.clone());
+    }
+    if merged.is_banned {
+        state.online_user_ids.remove(&merged.id);
+    }
+    state.users.insert(merged.id.clone(), merged);
+}
+
+fn apply_friends_state_to_app(state: &mut AppState, friends_state: FriendsState) {
+    for u in &friends_state.friends {
+        if !u.id.is_empty() {
+            merge_user_into_state(state, u.clone());
+        }
+    }
+    for req in &friends_state.incoming_requests {
+        if let Some(ref u) = req.from_user
+            && !u.id.is_empty()
+        {
+            merge_user_into_state(state, u.clone());
+        }
+    }
+    for req in &friends_state.outgoing_requests {
+        if let Some(ref u) = req.to_user
+            && !u.id.is_empty()
+        {
+            merge_user_into_state(state, u.clone());
+        }
+    }
+    state.friends_state = friends_state;
+}
+
+fn apply_incoming_friend_request_to_app(state: &mut AppState, req: FriendRequestItem) {
+    let from_id = req
+        .from_user
+        .as_ref()
+        .map(|u| u.id.clone())
+        .unwrap_or_default();
+    if !from_id.is_empty() && state.friends_state.is_friend(&from_id) {
+        return;
+    }
+    if let Some(ref u) = req.from_user
+        && !u.id.is_empty()
+    {
+        merge_user_into_state(state, u.clone());
+    }
+    state.friends_state.incoming_requests.retain(|existing| {
+        existing.id != req.id
+            && (from_id.is_empty()
+                || existing.from_user.as_ref().map(|u| u.id.as_str()) != Some(from_id.as_str()))
+    });
+    state.friends_state.incoming_requests.push(req);
 }
 
 fn merge_partial_user(existing: &NexusUser, mut incoming: NexusUser) -> NexusUser {
@@ -2342,5 +2418,113 @@ mod tests {
         );
         assert_eq!(state.unread_counts.get("dm:usr_alice_usr_me"), Some(&0));
         assert!(!state.unread_mentions.contains_key("dm:usr_alice_usr_me"));
+    }
+
+    #[test]
+    fn friends_state_dedup_sync_and_status_transitions() {
+        let mut state = AppState::default();
+        reduce(
+            &mut state,
+            CoreAction::Bootstrap(Box::new(InitialDataResponse {
+                user: Some(NexusUser {
+                    id: "usr_me".into(),
+                    username: "me".into(),
+                    display_name: "Me".into(),
+                    ..Default::default()
+                }),
+                friends_state: Some(FriendsState {
+                    friends: vec![NexusUser {
+                        id: "usr_bob".into(),
+                        username: "bob".into(),
+                        display_name: "Bob".into(),
+                        ..Default::default()
+                    }],
+                    incoming_requests: Vec::new(),
+                    outgoing_requests: vec![FriendRequestItem {
+                        id: "req_out_1".into(),
+                        from_user: None,
+                        to_user: Some(NexusUser {
+                            id: "usr_dan".into(),
+                            username: "dan".into(),
+                            display_name: "Dan".into(),
+                            ..Default::default()
+                        }),
+                        created_at: 100,
+                    }],
+                }),
+                ..Default::default()
+            })),
+        );
+        assert_eq!(state.friendship_status("usr_bob"), FriendshipStatus::Friend);
+        assert_eq!(
+            state.friendship_status("usr_dan"),
+            FriendshipStatus::OutgoingRequest {
+                request_id: "req_out_1".into()
+            }
+        );
+
+        // Incoming friend request deduplicates by request ID and sender ID
+        reduce(
+            &mut state,
+            CoreAction::ApplyIncomingFriendRequest(FriendRequestItem {
+                id: "req_in_1".into(),
+                from_user: Some(NexusUser {
+                    id: "usr_eva".into(),
+                    username: "eva".into(),
+                    display_name: "Eva".into(),
+                    ..Default::default()
+                }),
+                to_user: None,
+                created_at: 200,
+            }),
+        );
+        reduce(
+            &mut state,
+            CoreAction::ApplyIncomingFriendRequest(FriendRequestItem {
+                id: "req_in_2".into(),
+                from_user: Some(NexusUser {
+                    id: "usr_eva".into(),
+                    username: "eva".into(),
+                    display_name: "Eva Updated".into(),
+                    ..Default::default()
+                }),
+                to_user: None,
+                created_at: 300,
+            }),
+        );
+        assert_eq!(state.friends_state.incoming_requests.len(), 1);
+        assert_eq!(
+            state.friendship_status("usr_eva"),
+            FriendshipStatus::IncomingRequest {
+                request_id: "req_in_2".into()
+            }
+        );
+        // Existing friend incoming request is ignored
+        reduce(
+            &mut state,
+            CoreAction::ApplyIncomingFriendRequest(FriendRequestItem {
+                id: "req_dup_friend".into(),
+                from_user: Some(NexusUser {
+                    id: "usr_bob".into(),
+                    username: "bob".into(),
+                    ..Default::default()
+                }),
+                to_user: None,
+                created_at: 400,
+            }),
+        );
+        assert_eq!(state.friends_state.incoming_requests.len(), 1);
+
+        // Background sync updates incoming_requests while preserving existing friends
+        reduce(
+            &mut state,
+            CoreAction::ApplyBackgroundSync(BackgroundSyncPayload {
+                server_time: 500,
+                incoming_requests: Some(Vec::new()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(state.friendship_status("usr_eva"), FriendshipStatus::None);
+        assert_eq!(state.friendship_status("usr_bob"), FriendshipStatus::Friend);
     }
 }

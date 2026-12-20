@@ -158,6 +158,7 @@ pub enum DesktopCoreEvent {
     VideoNoteFilePicked(Option<(PickedAttachmentFile, Option<u32>)>),
     // --- Account Profile, Admin Telemetry, Feedback & Security ---
     UserProfileFetched(Result<NexusUser, String>),
+    FriendActionFinished(Result<String, String>),
     ProfileSaved {
         uploaded_avatar: bool,
         res: Result<NexusUser, String>,

@@ -1811,6 +1811,84 @@ impl AstraHttpClient {
         Ok(resp.emojis)
     }
 
+    /// Fetches friends and pending incoming/outgoing friend requests (`GET /api/friends`).
+    pub async fn fetch_friends(&self) -> CoreResult<crate::models::FriendsState> {
+        self.request_json(Method::GET, "/api/friends", Option::<&()>::None)
+            .await
+    }
+
+    /// Sends a friend request by `@username`, `username`, or `userId` (`POST /api/friends/request`).
+    pub async fn send_friend_request(
+        &self,
+        username_or_id: &str,
+    ) -> CoreResult<crate::models::FriendActionResponse> {
+        let clean = username_or_id.trim();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Укажите никнейм или ID пользователя".into(),
+            ));
+        }
+        self.request_json(
+            Method::POST,
+            "/api/friends/request",
+            Some(&serde_json::json!({ "username": clean })),
+        )
+        .await
+    }
+
+    /// Accepts an incoming friend request (`POST /api/friends/accept`).
+    pub async fn accept_friend_request(
+        &self,
+        request_id: &str,
+    ) -> CoreResult<crate::models::FriendActionResponse> {
+        let clean = request_id.trim();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID заявки".into()));
+        }
+        self.request_json(
+            Method::POST,
+            "/api/friends/accept",
+            Some(&serde_json::json!({ "requestId": clean })),
+        )
+        .await
+    }
+
+    /// Declines an incoming friend request or cancels an outgoing request (`POST /api/friends/decline`).
+    pub async fn decline_friend_request(
+        &self,
+        request_id: &str,
+    ) -> CoreResult<crate::models::FriendActionResponse> {
+        let clean = request_id.trim();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID заявки".into()));
+        }
+        self.request_json(
+            Method::POST,
+            "/api/friends/decline",
+            Some(&serde_json::json!({ "requestId": clean })),
+        )
+        .await
+    }
+
+    /// Removes a user from the friends list (`POST /api/friends/remove`).
+    pub async fn remove_friend(
+        &self,
+        friend_id: &str,
+    ) -> CoreResult<crate::models::FriendActionResponse> {
+        let clean = friend_id.trim();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Не указан ID пользователя".into(),
+            ));
+        }
+        self.request_json(
+            Method::POST,
+            "/api/friends/remove",
+            Some(&serde_json::json!({ "friendId": clean })),
+        )
+        .await
+    }
+
     pub async fn download_media(
         &self,
         upload_rel_path: &str,
@@ -3562,5 +3640,146 @@ mod tests {
         fail_status.store(401, Ordering::Release);
         let err401 = client.search_gifs("cat").await.unwrap_err();
         assert!(matches!(err401, CoreError::Unauthorized));
+    }
+
+    #[tokio::test]
+    async fn friends_endpoints_serialize_parse_wire_and_handle_errors() {
+        let seen_requests = Arc::new(parking_lot::Mutex::new(
+            Vec::<(String, String, Value)>::new(),
+        ));
+        let force_err = Arc::new(AtomicUsize::new(0));
+        let seen_srv = seen_requests.clone();
+        let err_srv = force_err.clone();
+
+        let origin = spawn_mock_server(move |method, path, _headers, body| {
+            let parsed_body: Value =
+                serde_json::from_slice(&body).unwrap_or_else(|_| Value::Null);
+            seen_srv
+                .lock()
+                .push((method.clone(), path.clone(), parsed_body));
+            let err_code = err_srv.load(Ordering::Acquire);
+            async move {
+                if err_code == 400 {
+                    return (
+                        400,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        r#"{"error":"Заявка уже отправлена"}"#.as_bytes().to_vec(),
+                    );
+                }
+                if err_code == 404 {
+                    return (
+                        404,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        r#"{"error":"Заявка не найдена"}"#.as_bytes().to_vec(),
+                    );
+                }
+                match path.as_str() {
+                    "/api/friends" => (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        r#"{
+                            "friends":[{"id":"usr_bob","username":"bob","displayName":"Bob","isOnline":true}],
+                            "incomingRequests":[{"id":"freq_in","fromUser":{"id":"usr_eva","username":"eva","displayName":"Eva"},"createdAt":1700}],
+                            "outgoingRequests":[{"id":"freq_out","toUser":{"id":"usr_dan","username":"dan","displayName":"Dan"},"createdAt":1800}]
+                        }"#
+                        .as_bytes()
+                        .to_vec(),
+                    ),
+                    "/api/friends/request" => (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        r#"{"success":true,"message":"Заявка в друзья отправлена пользователю @dan!"}"#
+                            .as_bytes()
+                            .to_vec(),
+                    ),
+                    "/api/friends/accept" | "/api/friends/decline" => (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"success":true}"#.to_vec(),
+                    ),
+                    "/api/friends/remove" => (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        r#"{"success":true,"message":"Удален из друзей"}"#
+                            .as_bytes()
+                            .to_vec(),
+                    ),
+                    _ => (404, vec![], br#"{"error":"unknown"}"#.to_vec()),
+                }
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(origin).expect("client");
+        client.set_bearer_token(Some("tok_test".into()));
+
+        assert!(client.send_friend_request("   ").await.is_err());
+        assert!(client.accept_friend_request("").await.is_err());
+        assert!(client.decline_friend_request("").await.is_err());
+        assert!(client.remove_friend("").await.is_err());
+
+        let state = client.fetch_friends().await.expect("fetch friends");
+        assert!(state.is_friend("usr_bob"));
+        assert_eq!(
+            state.relation_for("usr_bob"),
+            crate::models::FriendshipStatus::Friend
+        );
+        assert_eq!(
+            state.relation_for("usr_eva"),
+            crate::models::FriendshipStatus::IncomingRequest {
+                request_id: "freq_in".into()
+            }
+        );
+        assert_eq!(
+            state.relation_for("usr_dan"),
+            crate::models::FriendshipStatus::OutgoingRequest {
+                request_id: "freq_out".into()
+            }
+        );
+        assert_eq!(
+            state.relation_for("usr_other"),
+            crate::models::FriendshipStatus::None
+        );
+        assert!(state.outgoing_requests[0].from_user.is_none());
+
+        let req_resp = client.send_friend_request("dan").await.expect("send req");
+        assert!(req_resp.success);
+        assert!(
+            client
+                .accept_friend_request("freq_in")
+                .await
+                .expect("accept")
+                .success
+        );
+        assert!(
+            client
+                .decline_friend_request("freq_out")
+                .await
+                .expect("decline")
+                .success
+        );
+        let rem_resp = client.remove_friend("usr_bob").await.expect("remove");
+        assert!(rem_resp.success);
+        assert_eq!(rem_resp.message.as_deref(), Some("Удален из друзей"));
+
+        {
+            let recorded = seen_requests.lock();
+            assert_eq!(recorded[1].1, "/api/friends/request");
+            assert_eq!(recorded[1].2["username"], "dan");
+            assert_eq!(recorded[2].1, "/api/friends/accept");
+            assert_eq!(recorded[2].2["requestId"], "freq_in");
+            assert_eq!(recorded[3].1, "/api/friends/decline");
+            assert_eq!(recorded[3].2["requestId"], "freq_out");
+            assert_eq!(recorded[4].1, "/api/friends/remove");
+            assert_eq!(recorded[4].2["friendId"], "usr_bob");
+        }
+
+        force_err.store(400, Ordering::Release);
+        let err400 = client.send_friend_request("dan").await.unwrap_err();
+        assert_eq!(err400.api_error_message(), "Заявка уже отправлена");
+
+        force_err.store(404, Ordering::Release);
+        let err404 = client.accept_friend_request("missing").await.unwrap_err();
+        assert_eq!(err404.api_error_message(), "Заявка не найдена");
     }
 }

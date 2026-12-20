@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::channel::{ChannelSettingsRecord, CloudDraftRecord, NexusChannel, PinnedMessageRecord};
 use super::message::{E2eeEnvelope, NexusAttachment, NexusMessage, ReplyToInfo};
-use super::user::{FriendsState, NexusUser, UserCustomMeta};
+use super::user::{FriendRequestItem, FriendsState, NexusUser, UserCustomMeta};
 use super::{de_null_default, first_non_empty, pick_non_empty_vec};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +268,7 @@ pub struct BackgroundSyncPayload {
     pub read_receipts: HashMap<String, HashMap<String, i64>>,
     pub channel_settings: HashMap<String, ChannelSettingsRecord>,
     pub drafts: HashMap<String, CloudDraftRecord>,
+    pub incoming_requests: Option<Vec<FriendRequestItem>>,
     pub incoming_call: Option<Value>,
 }
 
@@ -297,6 +298,8 @@ struct BackgroundSyncPayloadWire {
     #[serde(default, deserialize_with = "de_null_default")]
     drafts: HashMap<String, CloudDraftRecord>,
     #[serde(default)]
+    incoming_requests: Option<Vec<FriendRequestItem>>,
+    #[serde(default)]
     incoming_call: Option<Value>,
 }
 
@@ -313,6 +316,7 @@ impl From<BackgroundSyncPayloadWire> for BackgroundSyncPayload {
             read_receipts: w.read_receipts,
             channel_settings: w.channel_settings,
             drafts: w.drafts,
+            incoming_requests: w.incoming_requests,
             incoming_call: w.incoming_call,
         }
     }

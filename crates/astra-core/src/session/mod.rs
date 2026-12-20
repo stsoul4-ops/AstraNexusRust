@@ -16,10 +16,10 @@ use crate::crypto::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    CustomEmojiItem, DmCallBanner, E2eeAttachmentMetaItem, GifItem, LivekitTokenResponse,
-    NexusAttachment, NexusChannel, NexusMessage, NexusPoll, NexusUser, OutboxState,
-    PinnedMessageRecord, ReplyToInfo, SendMessageRequest, StickerPack, TicTacToeGame,
-    UserCustomMeta, VoicePeerState, canonicalize_channel_id,
+    CustomEmojiItem, DmCallBanner, E2eeAttachmentMetaItem, FriendActionResponse, FriendRequestItem,
+    FriendsState, GifItem, LivekitTokenResponse, NexusAttachment, NexusChannel, NexusMessage,
+    NexusPoll, NexusUser, OutboxState, PinnedMessageRecord, ReplyToInfo, SendMessageRequest,
+    StickerPack, TicTacToeGame, UserCustomMeta, VoicePeerState, canonicalize_channel_id,
 };
 use crate::net::{AstraHttpClient, ChunkedUploadRequest};
 use crate::realtime::{
@@ -2397,6 +2397,46 @@ impl AstraSessionEngine {
             ServerEvent::StickersUpdated(_) | ServerEvent::StickersPackAdded(_) => {
                 let _ = self.ui_tx.send(SessionUiEvent::StickersInvalidated);
             }
+            ServerEvent::FriendsUpdated(_) => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let eng = self.clone();
+                    handle.spawn(async move {
+                        let _ = eng.refresh_friends().await;
+                    });
+                }
+            }
+            ServerEvent::FriendsRequestReceived(val) => {
+                if let Ok(req) = serde_json::from_value::<FriendRequestItem>(val)
+                    && (!req.id.trim().is_empty() || req.from_user.is_some())
+                {
+                    let sender_label = req
+                        .from_user
+                        .as_ref()
+                        .map(|u| {
+                            let disp = u.effective_display_name();
+                            if u.username.trim().is_empty() {
+                                disp.to_string()
+                            } else {
+                                format!("{disp} (@{})", u.username.trim())
+                            }
+                        })
+                        .unwrap_or_else(|| "Пользователь".to_string());
+                    {
+                        let mut st = self.state.write();
+                        reduce(&mut st, CoreAction::ApplyIncomingFriendRequest(req));
+                    }
+                    let _ = self.ui_tx.send(SessionUiEvent::Notice(format!(
+                        "👥 Новая заявка в друзья от {sender_label}"
+                    )));
+                    self.notify_ui();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let eng = self.clone();
+                        handle.spawn(async move {
+                            let _ = eng.refresh_friends().await;
+                        });
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -3061,6 +3101,54 @@ impl AstraSessionEngine {
 
     pub async fn fetch_custom_emojis(&self) -> CoreResult<Vec<CustomEmojiItem>> {
         self.http.fetch_custom_emojis().await
+    }
+
+    pub async fn refresh_friends(&self) -> CoreResult<FriendsState> {
+        let state = self.http.fetch_friends().await?;
+        {
+            let mut guard = self.state.write();
+            reduce(&mut guard, CoreAction::ApplyFriendsState(state.clone()));
+        }
+        self.notify_ui();
+        Ok(state)
+    }
+
+    async fn finish_friend_action(
+        &self,
+        resp: FriendActionResponse,
+        default_message: &str,
+    ) -> CoreResult<String> {
+        let _ = self.refresh_friends().await;
+        Ok(resp
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_message)
+            .to_string())
+    }
+
+    pub async fn send_friend_request(&self, username_or_id: &str) -> CoreResult<String> {
+        let resp = self.http.send_friend_request(username_or_id).await?;
+        self.finish_friend_action(resp, "Запрос в друзья отправлен")
+            .await
+    }
+
+    pub async fn accept_friend_request(&self, request_id: &str) -> CoreResult<String> {
+        let resp = self.http.accept_friend_request(request_id).await?;
+        self.finish_friend_action(resp, "Заявка в друзья принята!")
+            .await
+    }
+
+    pub async fn decline_friend_request(&self, request_id: &str) -> CoreResult<String> {
+        let resp = self.http.decline_friend_request(request_id).await?;
+        self.finish_friend_action(resp, "Заявка в друзья отклонена")
+            .await
+    }
+
+    pub async fn remove_friend(&self, friend_id: &str) -> CoreResult<String> {
+        let resp = self.http.remove_friend(friend_id).await?;
+        self.finish_friend_action(resp, "Удалён из друзей").await
     }
 
     fn notify_ui(&self) {
@@ -5408,5 +5496,170 @@ mod tests {
         assert_eq!(atts[0].mime, "image/webp");
         assert_eq!(atts[0].w, Some(512));
         assert_eq!(atts[0].h, Some(512));
+    }
+
+    #[tokio::test]
+    async fn friends_actions_and_realtime_events_update_session_state() {
+        let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let phase_srv = phase.clone();
+
+        let origin = spawn_session_mock(move |method, path, _body| {
+            let phase_c = phase_srv.clone();
+            let ph = phase_c.load(Ordering::SeqCst);
+            async move {
+                if method == "GET" && path == "/api/friends" {
+                    let payload = match ph {
+                        0 => json!({
+                            "friends": [],
+                            "incomingRequests": [{
+                                "id": "freq_eva",
+                                "fromUser": { "id": "usr_eva", "username": "eva", "displayName": "Eva" },
+                                "createdAt": 100
+                            }],
+                            "outgoingRequests": []
+                        }),
+                        1 => json!({
+                            "friends": [],
+                            "incomingRequests": [{
+                                "id": "freq_eva",
+                                "fromUser": { "id": "usr_eva", "username": "eva", "displayName": "Eva" },
+                                "createdAt": 100
+                            }],
+                            "outgoingRequests": [{
+                                "id": "freq_dan",
+                                "toUser": { "id": "usr_dan", "username": "dan", "displayName": "Dan" },
+                                "createdAt": 200
+                            }]
+                        }),
+                        2 => json!({
+                            "friends": [{ "id": "usr_eva", "username": "eva", "displayName": "Eva" }],
+                            "incomingRequests": [],
+                            "outgoingRequests": [{
+                                "id": "freq_dan",
+                                "toUser": { "id": "usr_dan", "username": "dan", "displayName": "Dan" },
+                                "createdAt": 200
+                            }]
+                        }),
+                        _ => json!({
+                            "friends": [],
+                            "incomingRequests": [],
+                            "outgoingRequests": []
+                        }),
+                    };
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&payload).unwrap(),
+                    );
+                }
+                if method == "POST" && path == "/api/friends/request" {
+                    phase_c.store(1, Ordering::SeqCst);
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        r#"{"success":true,"message":"Заявка отправлена"}"#
+                            .as_bytes()
+                            .to_vec(),
+                    );
+                }
+                if method == "POST" && path == "/api/friends/accept" {
+                    phase_c.store(2, Ordering::SeqCst);
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"success":true}"#.to_vec(),
+                    );
+                }
+                if method == "POST" && (path == "/api/friends/decline" || path == "/api/friends/remove") {
+                    phase_c.store(3, Ordering::SeqCst);
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"success":true}"#.to_vec(),
+                    );
+                }
+                (404, vec![], b"{}".to_vec())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_test".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let alice = Arc::new(E2eeIdentity::generate().unwrap());
+        let bundle = BootstrapBundle {
+            token: "tok_test".into(),
+            user: NexusUser {
+                id: "usr_alice".into(),
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            },
+            e2ee_identity: alice,
+            initial_data: crate::models::InitialDataResponse::default(),
+            contacts: Vec::new(),
+            offline_cached: false,
+        };
+        let engine = AstraSessionEngine::from_bootstrap(http, store, bundle);
+        let mut ui_rx = engine.subscribe_ui();
+
+        engine.refresh_friends().await.expect("initial refresh");
+        assert_eq!(
+            engine.snapshot_state().friendship_status("usr_eva"),
+            crate::models::FriendshipStatus::IncomingRequest {
+                request_id: "freq_eva".into()
+            }
+        );
+
+        let sent_msg = engine.send_friend_request("dan").await.expect("send req");
+        assert_eq!(sent_msg, "Заявка отправлена");
+        assert_eq!(
+            engine.snapshot_state().friendship_status("usr_dan"),
+            crate::models::FriendshipStatus::OutgoingRequest {
+                request_id: "freq_dan".into()
+            }
+        );
+
+        engine
+            .accept_friend_request("freq_eva")
+            .await
+            .expect("accept");
+        assert_eq!(
+            engine.snapshot_state().friendship_status("usr_eva"),
+            crate::models::FriendshipStatus::Friend
+        );
+
+        engine.remove_friend("usr_eva").await.expect("remove");
+        assert_eq!(
+            engine.snapshot_state().friendship_status("usr_eva"),
+            crate::models::FriendshipStatus::None
+        );
+
+        engine
+            .handle_server_event(ServerEvent::FriendsRequestReceived(json!({
+                "id": "freq_rt",
+                "fromUser": { "id": "usr_zoe", "username": "zoe", "displayName": "Zoe" }
+            })))
+            .await;
+        assert_eq!(
+            engine.snapshot_state().friendship_status("usr_zoe"),
+            crate::models::FriendshipStatus::IncomingRequest {
+                request_id: "freq_rt".into()
+            }
+        );
+
+        let mut saw_notice = false;
+        while let Ok(ev) = ui_rx.try_recv() {
+            if let SessionUiEvent::Notice(text) = ev
+                && text.contains("Zoe")
+            {
+                saw_notice = true;
+            }
+        }
+        assert!(saw_notice);
+
+        engine
+            .handle_server_event(ServerEvent::FriendsUpdated(json!({})))
+            .await;
     }
 }
