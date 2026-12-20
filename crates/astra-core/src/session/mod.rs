@@ -68,6 +68,9 @@ pub enum SessionUiEvent {
         channel_id: String,
     },
     StickersInvalidated,
+    FeedbackUpdated(Box<crate::models::FeedbackTicket>),
+    FeedbackDeleted(String),
+    FeedbackRefreshRequested,
     Notice(String),
 }
 
@@ -3767,6 +3770,22 @@ impl AstraSessionEngine {
                     });
                 }
             }
+            ServerEvent::FeedbackUpdated(val) => {
+                if let Some(ticket) = parse_feedback_updated_payload(val) {
+                    let _ = self
+                        .ui_tx
+                        .send(SessionUiEvent::FeedbackUpdated(Box::new(ticket)));
+                } else {
+                    let _ = self.ui_tx.send(SessionUiEvent::FeedbackRefreshRequested);
+                }
+            }
+            ServerEvent::FeedbackDeleted(val) => {
+                if let Some(ticket_id) = parse_feedback_deleted_id(val) {
+                    let _ = self.ui_tx.send(SessionUiEvent::FeedbackDeleted(ticket_id));
+                } else {
+                    let _ = self.ui_tx.send(SessionUiEvent::FeedbackRefreshRequested);
+                }
+            }
             ServerEvent::FriendsRequestReceived(val) => {
                 if let Ok(req) = serde_json::from_value::<FriendRequestItem>(val)
                     && (!req.id.trim().is_empty() || req.from_user.is_some())
@@ -4376,6 +4395,35 @@ impl AstraSessionEngine {
         self.http.trigger_server_backup_now().await
     }
 
+    /// Uploads an attachment file via chunked upload (`POST /api/media/upload`) for reuse
+    /// outside encrypted channels (e.g. feedback tickets and replies).
+    pub async fn upload_media_attachment(
+        &self,
+        file_name: &str,
+        mime_type: &str,
+        data: &[u8],
+    ) -> CoreResult<NexusAttachment> {
+        let mut att = self
+            .http
+            .upload_attachment(ChunkedUploadRequest {
+                file_name,
+                mime_type,
+                data,
+                view_once: false,
+            })
+            .await?;
+        if att.file_name.is_none() {
+            att.file_name = Some(file_name.to_string());
+        }
+        if att.file_type.is_none() {
+            att.file_type = Some(mime_type.to_string());
+        }
+        if att.size.is_none() {
+            att.size = Some(data.len() as u64);
+        }
+        Ok(att)
+    }
+
     /// Fetches feedback / bug tickets (`GET /api/feedback`).
     pub async fn fetch_feedback(&self) -> CoreResult<crate::models::FeedbackListResponse> {
         self.http.fetch_feedback().await
@@ -4636,6 +4684,68 @@ fn classify_attachment_hint(msg: &NexusMessage) -> Option<String> {
         return Some("🖼️ Изображение".to_string());
     }
     Some("📎 Вложение".to_string())
+}
+
+fn unwrap_single_event_arg(val: Value) -> Value {
+    match val {
+        Value::Array(mut items) if !items.is_empty() => items.remove(0),
+        other => other,
+    }
+}
+
+fn parse_feedback_updated_payload(val: Value) -> Option<crate::models::FeedbackTicket> {
+    let val = unwrap_single_event_arg(val);
+    let ticket_val = match val {
+        Value::Object(mut map) => {
+            if let Some(inner) = map.remove("ticket")
+                && !inner.is_null()
+            {
+                inner
+            } else {
+                Value::Object(map)
+            }
+        }
+        _ => return None,
+    };
+    let ticket: crate::models::FeedbackTicket = serde_json::from_value(ticket_val).ok()?;
+    if ticket.id.trim().is_empty() {
+        return None;
+    }
+    let is_stub = ticket.text.is_empty()
+        && ticket.attachments.is_empty()
+        && ticket.user_id.is_empty()
+        && ticket.created_at == 0
+        && ticket.updated_at == 0
+        && ticket.replies.is_empty();
+    if is_stub {
+        return None;
+    }
+    Some(ticket)
+}
+
+fn parse_feedback_deleted_id(val: Value) -> Option<String> {
+    let val = unwrap_single_event_arg(val);
+    let raw = match val {
+        Value::String(s) => Some(s),
+        Value::Object(mut map) => map
+            .remove("id")
+            .or_else(|| map.remove("ticketId"))
+            .or_else(|| map.remove("ticket_id"))
+            .or_else(|| {
+                map.remove("ticket").and_then(|v| match v {
+                    Value::Object(mut t) => t.remove("id"),
+                    _ => None,
+                })
+            })
+            .and_then(|v| v.as_str().map(ToOwned::to_owned)),
+        _ => None,
+    }?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 fn build_incoming_message_notice(
@@ -7272,6 +7382,91 @@ mod tests {
         engine
             .handle_server_event(ServerEvent::FriendsUpdated(json!({})))
             .await;
+
+        // Real-time feedback:updated (both wrapped and unwrapped payloads, plus attachments)
+        engine
+            .handle_server_event(ServerEvent::FeedbackUpdated(json!({
+                "ticket": {
+                    "id": "fb_rt_1",
+                    "userId": "usr_alice",
+                    "username": "alice",
+                    "displayName": "Alice",
+                    "category": "bug",
+                    "status": "answered",
+                    "text": "Скриншот проблемы",
+                    "attachments": [{
+                        "url": "/uploads/shot.png",
+                        "fileName": "shot.png",
+                        "fileType": "image/png",
+                        "size": 1024
+                    }],
+                    "replies": [{
+                        "id": "rep_1",
+                        "authorId": "usr_dev",
+                        "isDeveloper": true,
+                        "text": "Проверьте патч",
+                        "attachments": [],
+                        "timestamp": 200
+                    }],
+                    "createdAt": 100,
+                    "updatedAt": 200,
+                    "unreadByUser": true
+                }
+            })))
+            .await;
+
+        match ui_rx.try_recv() {
+            Ok(SessionUiEvent::FeedbackUpdated(t)) => {
+                assert_eq!(t.id, "fb_rt_1");
+                assert_eq!(t.status, crate::models::FeedbackStatus::Answered);
+                assert_eq!(t.attachments.len(), 1);
+                assert_eq!(t.replies.len(), 1);
+            }
+            other => panic!("expected FeedbackUpdated, got {other:?}"),
+        }
+
+        engine
+            .handle_server_event(ServerEvent::FeedbackUpdated(json!({
+                "id": "fb_rt_2",
+                "userId": "usr_alice",
+                "status": "resolved",
+                "text": "Готово",
+                "updatedAt": 300
+            })))
+            .await;
+        match ui_rx.try_recv() {
+            Ok(SessionUiEvent::FeedbackUpdated(t)) => {
+                assert_eq!(t.id, "fb_rt_2");
+                assert_eq!(t.status, crate::models::FeedbackStatus::Resolved);
+            }
+            other => panic!("expected direct FeedbackUpdated, got {other:?}"),
+        }
+
+        // Empty or stub payloads trigger full refresh instead of overwriting ticket state
+        for stub in [json!({}), json!({"id": "fb_stub"})] {
+            engine
+                .handle_server_event(ServerEvent::FeedbackUpdated(stub))
+                .await;
+            assert!(matches!(
+                ui_rx.try_recv(),
+                Ok(SessionUiEvent::FeedbackRefreshRequested)
+            ));
+        }
+
+        // Real-time feedback:deleted handles multiple payload shapes
+        for (payload, expected_id) in [
+            (json!({"ticketId": "fb_del_1"}), "fb_del_1"),
+            (json!({"id": "fb_del_2"}), "fb_del_2"),
+            (json!("fb_del_3"), "fb_del_3"),
+        ] {
+            engine
+                .handle_server_event(ServerEvent::FeedbackDeleted(payload))
+                .await;
+            match ui_rx.try_recv() {
+                Ok(SessionUiEvent::FeedbackDeleted(id)) => assert_eq!(id, expected_id),
+                other => panic!("expected FeedbackDeleted, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

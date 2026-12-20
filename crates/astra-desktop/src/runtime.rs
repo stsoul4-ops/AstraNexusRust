@@ -48,6 +48,21 @@ pub struct PickedProfileBanner {
     pub image: Arc<RenderImage>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedbackAttachmentTarget {
+    NewTicket,
+    Reply(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct FeedbackMutationResult {
+    pub ticket: LocalFeedbackTicket,
+    pub notice: &'static str,
+    pub clear_new_draft_ids: Vec<String>,
+    pub clear_reply_draft_ids: Vec<String>,
+    pub close_reply_box: bool,
+}
+
 pub type SharedQrCancelGuard = Arc<Mutex<Option<QrCancelGuard>>>;
 
 /// Events pushed asynchronously from the `tokio` background runtime back to the GPUI UI thread.
@@ -204,8 +219,15 @@ pub enum DesktopCoreEvent {
     ServerHealthLoaded(Result<ServerHealthReport, String>),
     ServerBackupFinished(Result<Vec<ServerBackupItem>, String>),
     FeedbackListLoaded(Result<Vec<LocalFeedbackTicket>, String>),
-    FeedbackMutationFinished(Result<(LocalFeedbackTicket, &'static str), String>),
+    FeedbackMutationFinished(Result<FeedbackMutationResult, String>),
     FeedbackDeleteFinished(Result<(String, String), String>),
+    FeedbackRealtimeUpdated(Box<LocalFeedbackTicket>),
+    FeedbackRealtimeDeleted(String),
+    FeedbackRealtimeRefreshRequested,
+    FeedbackAttachmentsPicked {
+        target: FeedbackAttachmentTarget,
+        res: Option<Result<Vec<PickedAttachmentFile>, String>>,
+    },
     PasswordChanged(Result<String, String>),
     UserSessionsLoaded(Result<Vec<ActiveSessionRecord>, String>),
     UserSessionRevoked(Result<Vec<ActiveSessionRecord>, String>),

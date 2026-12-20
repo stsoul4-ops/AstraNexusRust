@@ -3443,27 +3443,41 @@ mod tests {
                         .to_string()
                         .into_bytes(),
                 ),
-                ("POST", "/api/feedback") => (
-                    200,
-                    vec![],
-                    serde_json::json!({"ticket": ticket})
+                ("POST", "/api/feedback") => {
+                    assert_eq!(body_json["attachments"][0]["fileName"], "bug.png");
+                    let mut created = ticket.clone();
+                    created["attachments"] = body_json["attachments"].clone();
+                    (
+                        200,
+                        vec![],
+                        serde_json::json!({"ticket": created})
+                            .to_string()
+                            .into_bytes(),
+                    )
+                }
+                ("POST", "/api/feedback/fb_1/reply") => {
+                    assert_eq!(body_json["attachments"][0]["fileName"], "fix.png");
+                    (
+                        200,
+                        vec![],
+                        serde_json::json!({
+                            "ticket": {
+                                "id": "fb_1",
+                                "status": "answered",
+                                "text": "Dark mode",
+                                "replies": [{
+                                    "id": "rep_1",
+                                    "text": "Done",
+                                    "isDeveloper": true,
+                                    "attachments": body_json["attachments"],
+                                    "timestamp": 250
+                                }]
+                            }
+                        })
                         .to_string()
                         .into_bytes(),
-                ),
-                ("POST", "/api/feedback/fb_1/reply") => (
-                    200,
-                    vec![],
-                    serde_json::json!({
-                        "ticket": {
-                            "id": "fb_1",
-                            "status": "answered",
-                            "text": "Dark mode",
-                            "replies": [{"id": "rep_1", "text": "Done", "isDeveloper": true, "timestamp": 250}]
-                        }
-                    })
-                    .to_string()
-                    .into_bytes(),
-                ),
+                    )
+                }
                 ("POST", "/api/feedback/fb_1/status") => {
                     assert_eq!(body_json["status"], "resolved");
                     (
@@ -3552,24 +3566,43 @@ mod tests {
             .create_feedback(&CreateFeedbackRequest {
                 text: "Dark mode".to_string(),
                 category: FeedbackCategory::Idea,
-                attachments: Vec::new(),
+                attachments: vec![crate::models::NexusAttachment {
+                    url: "/uploads/bug.png".to_string(),
+                    file_name: Some("bug.png".to_string()),
+                    file_type: Some("image/png".to_string()),
+                    size: Some(512),
+                    ..Default::default()
+                }],
             })
             .await
             .unwrap();
         assert_eq!(created.id, "fb_1");
+        assert_eq!(created.attachments.len(), 1);
+        assert_eq!(created.attachments[0].file_name.as_deref(), Some("bug.png"));
 
         let replied = client
             .reply_feedback(
                 "fb_1",
                 &ReplyFeedbackRequest {
                     text: "Done".to_string(),
-                    attachments: Vec::new(),
+                    attachments: vec![crate::models::NexusAttachment {
+                        url: "/uploads/fix.png".to_string(),
+                        file_name: Some("fix.png".to_string()),
+                        file_type: Some("image/png".to_string()),
+                        size: Some(256),
+                        ..Default::default()
+                    }],
                     status: Some(FeedbackStatus::Answered),
                 },
             )
             .await
             .unwrap();
         assert_eq!(replied.status, FeedbackStatus::Answered);
+        assert_eq!(replied.replies[0].attachments.len(), 1);
+        assert_eq!(
+            replied.replies[0].attachments[0].file_name.as_deref(),
+            Some("fix.png")
+        );
 
         let resolved = client
             .set_feedback_status("fb_1", FeedbackStatus::Resolved)

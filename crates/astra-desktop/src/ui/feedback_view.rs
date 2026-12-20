@@ -1,7 +1,11 @@
-use gpui::{Context, FontWeight, KeyDownEvent, SharedString, div, prelude::*, px, rgba};
+use gpui::{
+    Context, FontWeight, ImageSource, KeyDownEvent, ObjectFit, SharedString, div, img, prelude::*,
+    px, rgba,
+};
 
-use astra_core::models::NexusUser;
+use astra_core::models::{NexusAttachment, NexusUser};
 
+use crate::runtime::{FeedbackAttachmentTarget, PickedAttachmentFile};
 use crate::ui::avatar::{is_staff_role, render_nexus_avatar};
 use crate::ui::prefs::{
     FeedbackCategory, FeedbackStatus, LocalFeedbackReply, LocalFeedbackTicket,
@@ -9,8 +13,17 @@ use crate::ui::prefs::{
 };
 use crate::ui::theme::AstraTheme;
 use crate::ui::workspace::{
-    AppScreen, AstraWorkspaceView, LiveWorkspaceState, lookup_cached_avatar,
+    AppScreen, AstraWorkspaceView, LiveWorkspaceState, detect_attachment_image_format,
+    feedback_attachment_cache_key, feedback_reply_owner_id, format_bytes, lookup_cached_avatar,
 };
+
+pub const MAX_FEEDBACK_ATTACHMENTS_PER_POST: usize = 10;
+
+#[derive(Debug, Clone)]
+pub struct FeedbackDraftAttachment {
+    pub id: String,
+    pub file: PickedAttachmentFile,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedbackMode {
@@ -68,16 +81,19 @@ pub struct FeedbackUiState {
     pub tickets: Vec<LocalFeedbackTicket>,
     pub category: FeedbackCategory,
     pub new_text: String,
+    pub draft_attachments: Vec<FeedbackDraftAttachment>,
     pub error: Option<String>,
     pub filter: FeedbackFilter,
     pub search: String,
     pub reply_target_id: Option<String>,
     pub reply_text: String,
+    pub reply_attachments: Vec<FeedbackDraftAttachment>,
     pub delete_confirm_id: Option<String>,
     pub active_input: Option<FeedbackInputTarget>,
     pub sync_notice: Option<String>,
     pub sync_error: Option<String>,
     pub loading: bool,
+    pub picking_attachment: bool,
     pub submitting: bool,
     pub busy_ticket_id: Option<String>,
 }
@@ -161,7 +177,64 @@ impl FeedbackUiState {
         if self.reply_target_id.as_deref() == Some(ticket_id) {
             self.reply_target_id = None;
             self.reply_text.clear();
+            self.reply_attachments.clear();
         }
+    }
+
+    pub fn add_draft_attachments(
+        &mut self,
+        target: &FeedbackAttachmentTarget,
+        files: Vec<PickedAttachmentFile>,
+        now_ms: i64,
+    ) -> Result<usize, String> {
+        let dst = match target {
+            FeedbackAttachmentTarget::NewTicket => &mut self.draft_attachments,
+            FeedbackAttachmentTarget::Reply(tid) => {
+                if self.reply_target_id.as_deref() != Some(tid.as_str()) {
+                    return Ok(0);
+                }
+                &mut self.reply_attachments
+            }
+        };
+        if dst.len() + files.len() > MAX_FEEDBACK_ATTACHMENTS_PER_POST {
+            return Err(format!(
+                "Можно прикрепить не более {MAX_FEEDBACK_ATTACHMENTS_PER_POST} файлов к одному сообщению."
+            ));
+        }
+        let added_count = files.len();
+        for (idx, file) in files.into_iter().enumerate() {
+            let mut salt = 0usize;
+            let draft_id = loop {
+                let candidate = format!("fbd_{now_ms}_{idx}_{salt}");
+                if !dst.iter().any(|d| d.id == candidate) {
+                    break candidate;
+                }
+                salt += 1;
+            };
+            dst.push(FeedbackDraftAttachment { id: draft_id, file });
+        }
+        Ok(added_count)
+    }
+
+    pub fn remove_draft_attachment(&mut self, for_reply: bool, draft_id: &str) {
+        let list = if for_reply {
+            &mut self.reply_attachments
+        } else {
+            &mut self.draft_attachments
+        };
+        list.retain(|d| d.id != draft_id);
+    }
+
+    pub fn remove_submitted_drafts(&mut self, for_reply: bool, submitted_ids: &[String]) {
+        if submitted_ids.is_empty() {
+            return;
+        }
+        let list = if for_reply {
+            &mut self.reply_attachments
+        } else {
+            &mut self.draft_attachments
+        };
+        list.retain(|d| !submitted_ids.iter().any(|sid| sid == &d.id));
     }
 
     #[allow(dead_code)]
@@ -381,6 +454,378 @@ fn format_feedback_time(ms: i64) -> String {
     }
     let (y, m, d, hh, mm, _) = unix_ms_to_utc_ymdhms(ms);
     format!("{d:02}.{m:02}.{y} {hh:02}:{mm:02} UTC")
+}
+
+fn is_feedback_image_file(file: &PickedAttachmentFile) -> bool {
+    if file.mime_type.to_ascii_lowercase().starts_with("image/") {
+        return true;
+    }
+    let lower = file.file_name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn is_feedback_video_file(file: &PickedAttachmentFile) -> bool {
+    if file.mime_type.to_ascii_lowercase().starts_with("video/") {
+        return true;
+    }
+    let lower = file.file_name.to_ascii_lowercase();
+    [".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".ogv"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn is_feedback_video_attachment(att: &NexusAttachment) -> bool {
+    if att
+        .file_type
+        .as_deref()
+        .is_some_and(|ft| ft.to_ascii_lowercase().starts_with("video/"))
+    {
+        return true;
+    }
+    let name_clean = att
+        .file_name
+        .as_deref()
+        .unwrap_or("")
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let url_clean = att
+        .url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&att.url)
+        .to_ascii_lowercase();
+    [".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".ogv"]
+        .iter()
+        .any(|ext| name_clean.ends_with(ext) || url_clean.ends_with(ext))
+}
+
+fn render_feedback_draft_chips(
+    drafts: &[FeedbackDraftAttachment],
+    chip_prefix: &str,
+    for_reply: bool,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .children(drafts.iter().enumerate().map(|(di, draft)| {
+            let icon = if is_feedback_image_file(&draft.file) {
+                "🖼️"
+            } else if is_feedback_video_file(&draft.file) {
+                "🎬"
+            } else {
+                "📎"
+            };
+            let size_label = format_bytes(draft.file.bytes.len() as u64);
+            let rm_id = SharedString::from(format!("{chip_prefix}-rm-{di}"));
+            let draft_id = draft.id.clone();
+            div()
+                .px_2()
+                .py(px(4.0))
+                .rounded(px(9.0))
+                .bg(AstraTheme::input_recessed())
+                .border_1()
+                .border_color(AstraTheme::divider())
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(11.0))
+                .text_color(AstraTheme::text_light())
+                .child(div().flex_shrink_0().child(icon))
+                .child(
+                    div()
+                        .max_w(px(150.0))
+                        .truncate()
+                        .child(draft.file.file_name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.0))
+                        .text_color(AstraTheme::text_muted())
+                        .child(size_label),
+                )
+                .child(
+                    div()
+                        .id(rm_id)
+                        .flex_shrink_0()
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(AstraTheme::danger_soft_bg()))
+                        .text_size(px(10.5))
+                        .text_color(AstraTheme::danger_text())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let AppScreen::Workspace(ref mut w) = this.screen {
+                                w.feedback.remove_draft_attachment(for_reply, &draft_id);
+                                cx.notify();
+                            }
+                        }))
+                        .child("✕"),
+                )
+        }))
+}
+
+fn render_feedback_attachments_gallery(
+    ws: &LiveWorkspaceState,
+    owner_id: &str,
+    attachments: &[NexusAttachment],
+    id_prefix: &str,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::Div {
+    let single = attachments.len() == 1;
+    let img_w = if single { 280.0 } else { 192.0 };
+    let img_h = if single { 176.0 } else { 132.0 };
+
+    div()
+        .mt_1()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .children(attachments.iter().enumerate().map(|(ai, att)| {
+            let cache_key = feedback_attachment_cache_key(owner_id, &att.url);
+            let att_dl = att.clone();
+            let dl_id = SharedString::from(format!("{id_prefix}-dl-{ai}"));
+            let size_label = att
+                .size
+                .filter(|&s| s > 0)
+                .map(format_bytes)
+                .unwrap_or_default();
+
+            if !att.url.is_empty() && detect_attachment_image_format(att, None).is_some() {
+                let retry_key = cache_key.clone();
+                let retry_att = att.clone();
+                let load_key = cache_key.clone();
+                let load_att = att.clone();
+                let retry_id = SharedString::from(format!("{id_prefix}-retry-{ai}"));
+                let load_id = SharedString::from(format!("{id_prefix}-load-{ai}"));
+                let file_label = att
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Скриншот")
+                    .to_string();
+
+                let preview_slot: gpui::AnyElement = if let Some(render_img) =
+                    ws.image_cache.get(&cache_key).cloned()
+                {
+                    let img_el_id =
+                        SharedString::from(format!("{id_prefix}-img-{ai}-{}", render_img.id.0));
+                    img(ImageSource::Render(render_img))
+                        .id(img_el_id)
+                        .w_full()
+                        .h_full()
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element()
+                } else if ws.images_loading.contains(&cache_key) {
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(AstraTheme::text_secondary())
+                        .child("⏳ Загрузка превью...")
+                        .into_any_element()
+                } else if let Some(err) = ws.images_failed.get(&cache_key).cloned() {
+                    div()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_1()
+                        .text_center()
+                        .child(
+                            div()
+                                .max_w(px(img_w - 16.0))
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(AstraTheme::text_muted())
+                                .child(err),
+                        )
+                        .child(
+                            div()
+                                .id(retry_id)
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded(px(7.0))
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.retry_image_preview(
+                                        retry_key.clone(),
+                                        retry_att.clone(),
+                                        None,
+                                        cx,
+                                    );
+                                }))
+                                .child("↻ Повторить"),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .id(load_id)
+                        .w_full()
+                        .h_full()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .text_color(AstraTheme::text_secondary())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.retry_image_preview(load_key.clone(), load_att.clone(), None, cx);
+                        }))
+                        .child("🖼️ Загрузить превью")
+                        .into_any_element()
+                };
+
+                div()
+                    .w(px(img_w))
+                    .rounded(px(12.0))
+                    .overflow_hidden()
+                    .bg(AstraTheme::input_recessed())
+                    .border_1()
+                    .border_color(AstraTheme::divider())
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(img_h))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(preview_slot),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(4.0))
+                            .border_t_1()
+                            .border_color(AstraTheme::divider())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(10.5))
+                                    .text_color(AstraTheme::text_secondary())
+                                    .child(div().min_w_0().truncate().child(file_label))
+                                    .when(!size_label.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(AstraTheme::text_muted())
+                                                .child(format!("({size_label})")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(dl_id)
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(AstraTheme::pill_idle())
+                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                    .text_size(px(10.5))
+                                    .text_color(AstraTheme::text_primary())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.trigger_download_attachment(att_dl.clone(), None, cx);
+                                    }))
+                                    .child("⬇"),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                let icon = if is_feedback_video_attachment(att) {
+                    "🎬"
+                } else {
+                    "📎"
+                };
+                let file_label = att
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!att.url.trim().is_empty()).then_some(att.url.as_str()))
+                    .unwrap_or("Файл")
+                    .to_string();
+
+                div()
+                    .max_w(px(360.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(AstraTheme::input_recessed())
+                    .border_1()
+                    .border_color(AstraTheme::divider())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_xs()
+                            .text_color(AstraTheme::text_secondary())
+                            .child(div().flex_shrink_0().child(icon))
+                            .child(div().min_w_0().truncate().child(file_label))
+                            .when(!size_label.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .text_color(AstraTheme::text_muted())
+                                        .child(format!("({size_label})")),
+                                )
+                            }),
+                    )
+                    .when(!att.url.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .id(dl_id)
+                                .flex_shrink_0()
+                                .px_2()
+                                .py(px(3.0))
+                                .rounded(px(7.0))
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.trigger_download_attachment(att_dl.clone(), None, cx);
+                                }))
+                                .child("⬇ Скачать"),
+                        )
+                    })
+                    .into_any_element()
+            }
+        }))
 }
 
 fn status_badge_style(status: FeedbackStatus) -> (gpui::Rgba, gpui::Rgba) {
@@ -672,6 +1117,14 @@ pub fn render_feedback_hub(
                             fb.new_text.clone()
                         }),
                 )
+                .when(!fb.draft_attachments.is_empty(), |box_el| {
+                    box_el.child(render_feedback_draft_chips(
+                        &fb.draft_attachments,
+                        "fb-new",
+                        false,
+                        cx,
+                    ))
+                })
                 .when_some(fb.error.clone(), |box_el, err| {
                     box_el.child(
                         div()
@@ -683,13 +1136,70 @@ pub fn render_feedback_hub(
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .text_color(AstraTheme::text_muted())
-                                .child(format!("{}/2000 символов", fb.new_text.chars().count())),
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(AstraTheme::text_muted())
+                                        .child(format!(
+                                            "{}/2000 символов",
+                                            fb.new_text.chars().count()
+                                        )),
+                                )
+                                .child({
+                                    let disable_pick = fb.submitting || fb.picking_attachment;
+                                    let mut btn = div()
+                                        .id("btn-fb-attach-new")
+                                        .px_3()
+                                        .py(px(5.0))
+                                        .rounded_full()
+                                        .bg(AstraTheme::pill_idle())
+                                        .border_1()
+                                        .border_color(AstraTheme::divider())
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if disable_pick {
+                                            AstraTheme::text_muted()
+                                        } else {
+                                            AstraTheme::text_primary()
+                                        });
+                                    if !disable_pick {
+                                        btn = btn
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.trigger_pick_feedback_attachments(
+                                                    FeedbackAttachmentTarget::NewTicket,
+                                                    cx,
+                                                );
+                                            }));
+                                    }
+                                    btn.child(if fb.picking_attachment {
+                                        "⏳ Выбор..."
+                                    } else {
+                                        "📎 Скриншот / файл"
+                                    })
+                                })
+                                .when(!fb.draft_attachments.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(AstraTheme::accent_primary_light())
+                                            .child(format!(
+                                                "{}/{MAX_FEEDBACK_ATTACHMENTS_PER_POST} файлов",
+                                                fb.draft_attachments.len()
+                                            )),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -889,7 +1399,9 @@ pub fn render_feedback_hub(
         let ticket_id_del = ticket.id.clone();
         let ticket_id_reply_toggle = ticket.id.clone();
         let ticket_id_reply_input = ticket.id.clone();
+        let ticket_id_reply_attach = ticket.id.clone();
         let ticket_id_reply_send = ticket.id.clone();
+        let reply_busy = fb.busy_ticket_id.as_deref() == Some(ticket.id.as_str());
         let confirm_delete = fb.delete_confirm_id.as_deref() == Some(ticket.id.as_str());
         let reply_open = fb.reply_target_id.as_deref() == Some(ticket.id.as_str());
         let reply_input_active =
@@ -1039,7 +1551,16 @@ pub fn render_feedback_hub(
                     .text_xs()
                     .text_color(AstraTheme::text_primary())
                     .child(ticket.text.clone()),
-            );
+            )
+            .when(!ticket.attachments.is_empty(), |card_el| {
+                card_el.child(render_feedback_attachments_gallery(
+                    ws,
+                    &ticket.id,
+                    &ticket.attachments,
+                    &format!("fb-att-{idx}"),
+                    cx,
+                ))
+            });
 
         // Replies thread
         if !ticket.replies.is_empty() {
@@ -1051,7 +1572,8 @@ pub fn render_feedback_hub(
                 .flex()
                 .flex_col()
                 .gap(px(6.0));
-            for r in &ticket.replies {
+            for (ri, r) in ticket.replies.iter().enumerate() {
+                let reply_owner = feedback_reply_owner_id(&ticket.id, ri, &r.id);
                 thread = thread.child(
                     div()
                         .p_2()
@@ -1093,7 +1615,16 @@ pub fn render_feedback_hub(
                                 .text_xs()
                                 .text_color(AstraTheme::text_secondary())
                                 .child(r.text.clone()),
-                        ),
+                        )
+                        .when(!r.attachments.is_empty(), |reply_el| {
+                            reply_el.child(render_feedback_attachments_gallery(
+                                ws,
+                                &reply_owner,
+                                &r.attachments,
+                                &format!("fb-ratt-{idx}-{ri}"),
+                                cx,
+                            ))
+                        }),
                 );
             }
             card = card.child(thread);
@@ -1159,10 +1690,12 @@ pub fn render_feedback_hub(
                             == Some(ticket_id_reply_toggle.as_str())
                         {
                             w.feedback.reply_target_id = None;
+                            w.feedback.reply_attachments.clear();
                             w.feedback.active_input = None;
                         } else {
                             w.feedback.reply_target_id = Some(ticket_id_reply_toggle.clone());
                             w.feedback.reply_text.clear();
+                            w.feedback.reply_attachments.clear();
                             w.feedback.active_input = Some(FeedbackInputTarget::ReplyText(
                                 ticket_id_reply_toggle.clone(),
                             ));
@@ -1222,24 +1755,110 @@ pub fn render_feedback_hub(
                                 fb.reply_text.clone()
                             }),
                     )
+                    .when(!fb.reply_attachments.is_empty(), |box_el| {
+                        box_el.child(render_feedback_draft_chips(
+                            &fb.reply_attachments,
+                            &format!("fb-rep-{idx}"),
+                            true,
+                            cx,
+                        ))
+                    })
                     .child(
-                        div().flex().justify_end().child(
-                            div()
-                                .id(SharedString::from(format!("fb-reply-send-{idx}")))
-                                .px_3()
-                                .py(px(5.0))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(AstraTheme::accent_primary())
-                                .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(AstraTheme::text_primary())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.trigger_reply_feedback(ticket_id_reply_send.clone(), cx);
-                                }))
-                                .child("Отправить ответ"),
-                        ),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child({
+                                        let disable_pick = reply_busy || fb.picking_attachment;
+                                        let mut btn = div()
+                                            .id(SharedString::from(format!(
+                                                "fb-reply-attach-{idx}"
+                                            )))
+                                            .px_3()
+                                            .py(px(5.0))
+                                            .rounded_full()
+                                            .bg(AstraTheme::pill_idle())
+                                            .border_1()
+                                            .border_color(AstraTheme::divider())
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if disable_pick {
+                                                AstraTheme::text_muted()
+                                            } else {
+                                                AstraTheme::text_primary()
+                                            });
+                                        if !disable_pick {
+                                            btn = btn
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.trigger_pick_feedback_attachments(
+                                                        FeedbackAttachmentTarget::Reply(
+                                                            ticket_id_reply_attach.clone(),
+                                                        ),
+                                                        cx,
+                                                    );
+                                                }));
+                                        }
+                                        btn.child(if fb.picking_attachment {
+                                            "⏳ Выбор..."
+                                        } else {
+                                            "📎 Файл / скриншот"
+                                        })
+                                    })
+                                    .when(!fb.reply_attachments.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(AstraTheme::accent_primary_light())
+                                                .child(format!(
+                                                    "{}/{MAX_FEEDBACK_ATTACHMENTS_PER_POST}",
+                                                    fb.reply_attachments.len()
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("fb-reply-send-{idx}")))
+                                    .px_3()
+                                    .py(px(5.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(if reply_busy {
+                                        AstraTheme::pill_idle()
+                                    } else {
+                                        AstraTheme::accent_primary()
+                                    })
+                                    .hover(|s| {
+                                        s.bg(if reply_busy {
+                                            AstraTheme::pill_idle()
+                                        } else {
+                                            AstraTheme::accent_primary_hover()
+                                        })
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(AstraTheme::text_primary())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.trigger_reply_feedback(
+                                            ticket_id_reply_send.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(if reply_busy {
+                                        "⏳ Отправка..."
+                                    } else {
+                                        "Отправить ответ"
+                                    }),
+                            ),
                     ),
             );
         }
@@ -1300,5 +1919,128 @@ mod tests {
         assert_eq!(st.tickets.len(), 1);
         assert!(st.toggle_or_confirm_delete(&ticket.id));
         assert!(st.tickets.is_empty());
+    }
+
+    fn sample_picked_file(name: &str, size: usize) -> PickedAttachmentFile {
+        PickedAttachmentFile {
+            file_name: name.to_string(),
+            mime_type: "image/png".to_string(),
+            bytes: vec![0x89; size],
+        }
+    }
+
+    #[test]
+    fn draft_attachments_enforce_limit_and_clean_up_on_submit_or_ticket_removal() {
+        let mut st = FeedbackUiState::default();
+        let initial: Vec<_> = (0..MAX_FEEDBACK_ATTACHMENTS_PER_POST)
+            .map(|i| sample_picked_file(&format!("shot_{i}.png"), 128))
+            .collect();
+        let added = st
+            .add_draft_attachments(&FeedbackAttachmentTarget::NewTicket, initial, 1_000)
+            .expect("up to 10 attachments must succeed");
+        assert_eq!(added, MAX_FEEDBACK_ATTACHMENTS_PER_POST);
+        assert_eq!(
+            st.draft_attachments.len(),
+            MAX_FEEDBACK_ATTACHMENTS_PER_POST
+        );
+
+        // Adding 11th must fail cleanly
+        let err = st
+            .add_draft_attachments(
+                &FeedbackAttachmentTarget::NewTicket,
+                vec![sample_picked_file("extra.png", 64)],
+                1_001,
+            )
+            .unwrap_err();
+        assert!(err.contains("10"));
+
+        // Removing one allows another and submit removal keeps newly added drafts intact
+        let first_id = st.draft_attachments[0].id.clone();
+        st.remove_draft_attachment(false, &first_id);
+        assert_eq!(st.draft_attachments.len(), 9);
+        let submitted_ids: Vec<String> =
+            st.draft_attachments.iter().map(|d| d.id.clone()).collect();
+        st.add_draft_attachments(
+            &FeedbackAttachmentTarget::NewTicket,
+            vec![sample_picked_file("late_add.png", 64)],
+            2_000,
+        )
+        .unwrap();
+        st.remove_submitted_drafts(false, &submitted_ids);
+        assert_eq!(st.draft_attachments.len(), 1);
+        assert_eq!(st.draft_attachments[0].file.file_name, "late_add.png");
+
+        // Reply drafts are cleared if the target ticket is removed
+        st.reply_target_id = Some("fb_9".into());
+        st.add_draft_attachments(
+            &FeedbackAttachmentTarget::Reply("fb_9".into()),
+            vec![sample_picked_file("reply.png", 64)],
+            3_000,
+        )
+        .unwrap();
+        assert_eq!(st.reply_attachments.len(), 1);
+        st.remove_ticket("fb_9");
+        assert!(st.reply_target_id.is_none());
+        assert!(st.reply_attachments.is_empty());
+    }
+
+    #[test]
+    fn upsert_ticket_updates_status_replies_and_attachments_live() {
+        let mut st = FeedbackUiState::default();
+        let initial = LocalFeedbackTicket {
+            id: "fb_live".into(),
+            user_id: "u_1".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            avatar: "🦊".into(),
+            category: FeedbackCategory::Bug,
+            status: FeedbackStatus::Open,
+            text: "Краш при вложении".into(),
+            attachments: vec![NexusAttachment {
+                url: "/uploads/orig.png".into(),
+                file_name: Some("orig.png".into()),
+                file_type: Some("image/png".into()),
+                size: Some(256),
+                ..Default::default()
+            }],
+            replies: Vec::new(),
+            created_at: 100,
+            updated_at: 100,
+            unread_by_user: false,
+            unread_by_dev: true,
+        };
+        st.upsert_ticket(initial.clone());
+
+        let updated = LocalFeedbackTicket {
+            status: FeedbackStatus::Resolved,
+            updated_at: 500,
+            unread_by_user: true,
+            unread_by_dev: false,
+            replies: vec![LocalFeedbackReply {
+                id: "rep_live".into(),
+                author_id: "u_dev".into(),
+                username: "dev".into(),
+                display_name: "Dev".into(),
+                avatar: "⚡".into(),
+                is_developer: true,
+                text: "Исправлено".into(),
+                attachments: vec![NexusAttachment {
+                    url: "/uploads/fix.png".into(),
+                    file_name: Some("fix.png".into()),
+                    file_type: Some("image/png".into()),
+                    size: Some(512),
+                    ..Default::default()
+                }],
+                timestamp: 500,
+            }],
+            ..initial
+        };
+        st.upsert_ticket(updated);
+
+        assert_eq!(st.tickets.len(), 1);
+        assert_eq!(st.tickets[0].status, FeedbackStatus::Resolved);
+        assert_eq!(st.tickets[0].replies.len(), 1);
+        assert_eq!(st.tickets[0].replies[0].attachments.len(), 1);
+        assert_eq!(st.unread_for_user("u_1"), 1);
     }
 }

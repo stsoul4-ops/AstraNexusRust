@@ -53,7 +53,8 @@ use crate::rtc::{
     create_voice_engine,
 };
 use crate::runtime::{
-    DesktopCoreEvent, PickedAttachmentFile, PickedProfileAvatar, PickedProfileBanner, TokioBridge,
+    DesktopCoreEvent, FeedbackAttachmentTarget, FeedbackMutationResult, PickedAttachmentFile,
+    PickedProfileAvatar, PickedProfileBanner, TokioBridge,
 };
 use crate::ui::admin_modal::{AdminModalState, AdminTab, render_admin_modal};
 use crate::ui::avatar::{
@@ -66,7 +67,9 @@ use crate::ui::composer::{
     UnencryptedDmConfirmView, render_composer_plus_menu, render_composer_text_canvas,
     render_poll_create_modal, render_unencrypted_dm_banner, render_unencrypted_dm_confirm_modal,
 };
-use crate::ui::feedback_view::{FeedbackMode, FeedbackUiState, render_feedback_hub};
+use crate::ui::feedback_view::{
+    FeedbackMode, FeedbackUiState, MAX_FEEDBACK_ATTACHMENTS_PER_POST, render_feedback_hub,
+};
 use crate::ui::game_card::{render_markdown_bold_text, render_tic_tac_toe_card};
 use crate::ui::login::{
     LoginField, LoginKeyOutcome, LoginScreenState, LoginTab, QrMatrixRender,
@@ -164,6 +167,27 @@ pub(crate) struct SettingsTabRefreshPlan {
     pub refresh_camera_devices: bool,
     pub load_security_state: bool,
     pub load_server_health: bool,
+}
+
+pub(crate) fn feedback_attachment_cache_key(owner_id: &str, url: &str) -> String {
+    format!("fb:{owner_id}:{url}")
+}
+
+pub(crate) fn feedback_reply_owner_id(ticket_id: &str, reply_idx: usize, reply_id: &str) -> String {
+    let trimmed = reply_id.trim();
+    if trimmed.is_empty() {
+        format!("{ticket_id}-r{reply_idx}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn should_apply_realtime_feedback_ticket(
+    ticket: &LocalFeedbackTicket,
+    me_id: &str,
+    me_is_staff: bool,
+) -> bool {
+    !ticket.id.trim().is_empty() && (me_is_staff || (!me_id.is_empty() && ticket.user_id == me_id))
 }
 
 pub(crate) fn settings_tab_refresh_plan(
@@ -1844,6 +1868,23 @@ impl AstraWorkspaceView {
                             let _ = tx.send(DesktopCoreEvent::StickersLoaded(Ok(packs))).await;
                         }
                     }
+                    Ok(SessionUiEvent::FeedbackUpdated(ticket)) => {
+                        let _ = tx
+                            .send(DesktopCoreEvent::FeedbackRealtimeUpdated(Box::new(
+                                LocalFeedbackTicket::from(*ticket),
+                            )))
+                            .await;
+                    }
+                    Ok(SessionUiEvent::FeedbackDeleted(ticket_id)) => {
+                        let _ = tx
+                            .send(DesktopCoreEvent::FeedbackRealtimeDeleted(ticket_id))
+                            .await;
+                    }
+                    Ok(SessionUiEvent::FeedbackRefreshRequested) => {
+                        let _ = tx
+                            .send(DesktopCoreEvent::FeedbackRealtimeRefreshRequested)
+                            .await;
+                    }
                     Ok(SessionUiEvent::Notice(msg)) => {
                         let _ = tx.send(DesktopCoreEvent::StatusNotice(msg)).await;
                     }
@@ -1953,6 +1994,7 @@ impl AstraWorkspaceView {
         }
         let start_preview_timer = preview_mode_is_connected(&self.screen);
         self.trigger_load_feedback(cx);
+        self.schedule_feedback_attachment_previews(cx);
         self.schedule_image_previews(cx);
         self.schedule_avatar_loads(cx);
         if let Some(ref cur) = current_user_banner_seed {
@@ -3219,6 +3261,7 @@ impl AstraWorkspaceView {
                 }
             }
             DesktopCoreEvent::FeedbackListLoaded(res) => {
+                let mut should_prefetch_fb = false;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.feedback.loading = false;
                     match res {
@@ -3229,44 +3272,60 @@ impl AstraWorkspaceView {
                                 KEY_FEEDBACK_LOCAL,
                                 &ws.feedback.tickets,
                             );
+                            should_prefetch_fb = true;
                         }
                         Err(err) => {
                             ws.feedback.sync_error = Some(err);
                         }
                     }
                 }
+                if should_prefetch_fb {
+                    self.schedule_feedback_attachment_previews(cx);
+                }
             }
             DesktopCoreEvent::FeedbackMutationFinished(res) => {
+                let mut should_prefetch_fb = false;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.feedback.submitting = false;
                     ws.feedback.busy_ticket_id = None;
                     match res {
-                        Ok((ticket, notice)) => {
+                        Ok(mut_res) => {
                             ws.feedback.sync_error = None;
                             ws.feedback.error = None;
-                            if notice.contains("отправлено") {
+                            let is_create = mut_res.notice.contains("отправлено")
+                                || !mut_res.clear_new_draft_ids.is_empty();
+                            if is_create {
                                 ws.feedback.new_text.clear();
+                                ws.feedback
+                                    .remove_submitted_drafts(false, &mut_res.clear_new_draft_ids);
                                 ws.feedback.active_input = None;
-                            } else if notice.contains("Ответ") {
+                            }
+                            if mut_res.close_reply_box {
                                 ws.feedback.reply_text.clear();
+                                ws.feedback
+                                    .remove_submitted_drafts(true, &mut_res.clear_reply_draft_ids);
                                 ws.feedback.reply_target_id = None;
                                 ws.feedback.active_input = None;
                             }
-                            if !notice.is_empty() {
-                                ws.feedback.sync_notice = Some(notice.to_string());
+                            if !mut_res.notice.is_empty() {
+                                ws.feedback.sync_notice = Some(mut_res.notice.to_string());
                             }
-                            ws.feedback.upsert_ticket(ticket);
+                            ws.feedback.upsert_ticket(mut_res.ticket);
                             let _ = DesktopPrefsStore::save_json(
                                 &self.store,
                                 KEY_FEEDBACK_LOCAL,
                                 &ws.feedback.tickets,
                             );
+                            should_prefetch_fb = true;
                         }
                         Err(err) => {
                             ws.feedback.error = Some(err.clone());
                             ws.feedback.sync_error = Some(err);
                         }
                     }
+                }
+                if should_prefetch_fb {
+                    self.schedule_feedback_attachment_previews(cx);
                 }
             }
             DesktopCoreEvent::FeedbackDeleteFinished(res) => {
@@ -3287,6 +3346,92 @@ impl AstraWorkspaceView {
                             ws.feedback.sync_error = Some(err);
                         }
                     }
+                }
+            }
+            DesktopCoreEvent::FeedbackRealtimeUpdated(ticket) => {
+                let mut applied = false;
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    let me_opt = ws.snapshot.current_user.as_ref();
+                    let me_id = ws
+                        .snapshot
+                        .current_user_id
+                        .as_deref()
+                        .or_else(|| me_opt.map(|u| u.id.as_str()))
+                        .unwrap_or("");
+                    let me_is_staff = me_opt.is_some_and(|u| is_staff_role(u.role.as_str()));
+                    if should_apply_realtime_feedback_ticket(&ticket, me_id, me_is_staff) {
+                        ws.feedback.upsert_ticket(*ticket);
+                        let _ = DesktopPrefsStore::save_json(
+                            &self.store,
+                            KEY_FEEDBACK_LOCAL,
+                            &ws.feedback.tickets,
+                        );
+                        applied = true;
+                    }
+                }
+                if applied {
+                    self.schedule_feedback_attachment_previews(cx);
+                }
+            }
+            DesktopCoreEvent::FeedbackRealtimeDeleted(ticket_id) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.feedback.remove_ticket(&ticket_id);
+                    let _ = DesktopPrefsStore::save_json(
+                        &self.store,
+                        KEY_FEEDBACK_LOCAL,
+                        &ws.feedback.tickets,
+                    );
+                }
+            }
+            DesktopCoreEvent::FeedbackRealtimeRefreshRequested => {
+                self.trigger_load_feedback(cx);
+                return;
+            }
+            DesktopCoreEvent::FeedbackAttachmentsPicked { target, res } => {
+                let mut err_toast: Option<String> = None;
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.feedback.picking_attachment = false;
+                    if let Some(outcome) = res {
+                        match outcome {
+                            Ok(files) => {
+                                match ws.feedback.add_draft_attachments(
+                                    &target,
+                                    files,
+                                    unix_now_ms(),
+                                ) {
+                                    Ok(_) => {
+                                        ws.feedback.error = None;
+                                        ws.feedback.sync_error = None;
+                                    }
+                                    Err(err) => {
+                                        match target {
+                                            FeedbackAttachmentTarget::NewTicket => {
+                                                ws.feedback.error = Some(err.clone());
+                                            }
+                                            FeedbackAttachmentTarget::Reply(_) => {
+                                                ws.feedback.sync_error = Some(err.clone());
+                                            }
+                                        }
+                                        err_toast = Some(err);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                match target {
+                                    FeedbackAttachmentTarget::NewTicket => {
+                                        ws.feedback.error = Some(err.clone());
+                                    }
+                                    FeedbackAttachmentTarget::Reply(_) => {
+                                        ws.feedback.sync_error = Some(err.clone());
+                                    }
+                                }
+                                err_toast = Some(err);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = err_toast {
+                    self.set_status_banner_with_level(err, ToastLevel::Error, cx);
                 }
             }
             DesktopCoreEvent::PasswordChanged(res) => {
@@ -6251,6 +6396,7 @@ impl AstraWorkspaceView {
     }
 
     pub(crate) fn trigger_load_feedback(&mut self, cx: &mut Context<Self>) {
+        self.schedule_feedback_attachment_previews(cx);
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
@@ -6277,6 +6423,99 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
+    pub(crate) fn trigger_pick_feedback_attachments(
+        &mut self,
+        target: FeedbackAttachmentTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let mut limit_err: Option<String> = None;
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            if ws.feedback.picking_attachment {
+                return;
+            }
+            let current_count = match &target {
+                FeedbackAttachmentTarget::NewTicket => {
+                    if ws.feedback.submitting {
+                        return;
+                    }
+                    ws.feedback.draft_attachments.len()
+                }
+                FeedbackAttachmentTarget::Reply(_) => {
+                    if ws.feedback.busy_ticket_id.is_some() {
+                        return;
+                    }
+                    ws.feedback.reply_attachments.len()
+                }
+            };
+            if current_count >= MAX_FEEDBACK_ATTACHMENTS_PER_POST {
+                limit_err = Some(format!(
+                    "Можно прикрепить не более {MAX_FEEDBACK_ATTACHMENTS_PER_POST} файлов к одному сообщению."
+                ));
+            } else {
+                ws.feedback.picking_attachment = true;
+            }
+        } else {
+            return;
+        }
+        if let Some(err) = limit_err {
+            self.set_status_banner_with_level(err, ToastLevel::Warning, cx);
+            cx.notify();
+            return;
+        }
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let picked = rfd::AsyncFileDialog::new()
+                .set_title("Прикрепить скриншот, видео или файл (до 100 МБ)")
+                .add_filter(
+                    "Изображения и видео",
+                    &["png", "jpg", "jpeg", "webp", "gif", "mp4", "webm", "mov"],
+                )
+                .add_filter("Логи и документы", &["txt", "log", "json", "zip", "pdf"])
+                .add_filter("Все файлы", &["*"])
+                .pick_files()
+                .await;
+            let res = if let Some(handles) = picked {
+                let specs: Vec<(std::path::PathBuf, String)> = handles
+                    .into_iter()
+                    .map(|h| {
+                        let path = h.path().to_path_buf();
+                        let fallback = h.file_name();
+                        let name = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or(fallback);
+                        (path, name)
+                    })
+                    .collect();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let mut out = Vec::with_capacity(specs.len());
+                    for (path, file_name) in specs {
+                        let bytes =
+                            read_file_within_limit(&path, MAX_UPLOAD_BYTES, "файл вложения")?;
+                        let mime_type = guess_mime_from_filename(&file_name).to_string();
+                        out.push(PickedAttachmentFile {
+                            file_name,
+                            mime_type,
+                            bytes,
+                        });
+                    }
+                    Ok(out)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Ошибка чтения файла: {e}")));
+                Some(outcome)
+            } else {
+                None
+            };
+            let _ = tx
+                .send(DesktopCoreEvent::FeedbackAttachmentsPicked { target, res })
+                .await;
+        });
+        cx.notify();
+    }
+
     pub(crate) fn trigger_create_feedback(&mut self, cx: &mut Context<Self>) {
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
@@ -6284,12 +6523,20 @@ impl AstraWorkspaceView {
         if ws.feedback.submitting {
             return;
         }
-        let text = ws.feedback.new_text.trim().to_string();
-        if text.is_empty() {
-            ws.feedback.error = Some("Введите текст пожелания или описания бага.".to_string());
+        let raw_text = ws.feedback.new_text.trim().to_string();
+        let drafts = ws.feedback.draft_attachments.clone();
+        if raw_text.is_empty() && drafts.is_empty() {
+            ws.feedback.error =
+                Some("Введите текст пожелания/бага или прикрепите скриншот или файл.".to_string());
             cx.notify();
             return;
         }
+        let text = if raw_text.is_empty() {
+            "📎 Медиа-вложение".to_string()
+        } else {
+            raw_text
+        };
+        let submitted_draft_ids: Vec<String> = drafts.iter().map(|d| d.id.clone()).collect();
         ws.feedback.submitting = true;
         ws.feedback.error = None;
         ws.feedback.sync_error = None;
@@ -6298,19 +6545,41 @@ impl AstraWorkspaceView {
         let engine = ws.engine.clone();
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
+            let mut uploaded = Vec::with_capacity(drafts.len());
+            for draft in drafts {
+                match engine
+                    .upload_media_attachment(
+                        &draft.file.file_name,
+                        &draft.file.mime_type,
+                        &draft.file.bytes,
+                    )
+                    .await
+                {
+                    Ok(att) => uploaded.push(att),
+                    Err(e) => {
+                        let _ = tx
+                            .send(DesktopCoreEvent::FeedbackMutationFinished(Err(
+                                e.api_error_message()
+                            )))
+                            .await;
+                        return;
+                    }
+                }
+            }
             let req = CreateFeedbackRequest {
                 text,
                 category,
-                attachments: Vec::new(),
+                attachments: uploaded,
             };
             let res = engine
                 .create_feedback(req)
                 .await
-                .map(|t| {
-                    (
-                        LocalFeedbackTicket::from(t),
-                        "Обращение отправлено на сервер.",
-                    )
+                .map(|t| FeedbackMutationResult {
+                    ticket: LocalFeedbackTicket::from(t),
+                    notice: "Обращение отправлено на сервер.",
+                    clear_new_draft_ids: submitted_draft_ids,
+                    clear_reply_draft_ids: Vec::new(),
+                    close_reply_box: false,
                 })
                 .map_err(|e| e.api_error_message());
             let _ = tx
@@ -6327,27 +6596,65 @@ impl AstraWorkspaceView {
         if ws.feedback.busy_ticket_id.is_some() {
             return;
         }
-        let text = ws.feedback.reply_text.trim().to_string();
-        if text.is_empty() {
-            ws.feedback.sync_error = Some("Введите текст ответа.".to_string());
+        let raw_text = ws.feedback.reply_text.trim().to_string();
+        let drafts = if ws.feedback.reply_target_id.as_deref() == Some(ticket_id.as_str()) {
+            ws.feedback.reply_attachments.clone()
+        } else {
+            Vec::new()
+        };
+        if raw_text.is_empty() && drafts.is_empty() {
+            ws.feedback.sync_error = Some("Введите текст ответа или прикрепите файл.".to_string());
             cx.notify();
             return;
         }
+        let text = if raw_text.is_empty() {
+            "📎 Вложение".to_string()
+        } else {
+            raw_text
+        };
+        let submitted_draft_ids: Vec<String> = drafts.iter().map(|d| d.id.clone()).collect();
         ws.feedback.busy_ticket_id = Some(ticket_id.clone());
         ws.feedback.sync_error = None;
         ws.feedback.sync_notice = None;
         let engine = ws.engine.clone();
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
+            let mut uploaded = Vec::with_capacity(drafts.len());
+            for draft in drafts {
+                match engine
+                    .upload_media_attachment(
+                        &draft.file.file_name,
+                        &draft.file.mime_type,
+                        &draft.file.bytes,
+                    )
+                    .await
+                {
+                    Ok(att) => uploaded.push(att),
+                    Err(e) => {
+                        let _ = tx
+                            .send(DesktopCoreEvent::FeedbackMutationFinished(Err(
+                                e.api_error_message()
+                            )))
+                            .await;
+                        return;
+                    }
+                }
+            }
             let req = ReplyFeedbackRequest {
                 text,
-                attachments: Vec::new(),
+                attachments: uploaded,
                 status: None,
             };
             let res = engine
                 .reply_feedback(&ticket_id, req)
                 .await
-                .map(|t| (LocalFeedbackTicket::from(t), "Ответ отправлен."))
+                .map(|t| FeedbackMutationResult {
+                    ticket: LocalFeedbackTicket::from(t),
+                    notice: "Ответ отправлен.",
+                    clear_new_draft_ids: Vec::new(),
+                    clear_reply_draft_ids: submitted_draft_ids,
+                    close_reply_box: true,
+                })
                 .map_err(|e| e.api_error_message());
             let _ = tx
                 .send(DesktopCoreEvent::FeedbackMutationFinished(res))
@@ -6376,7 +6683,13 @@ impl AstraWorkspaceView {
             let res = engine
                 .set_feedback_status(&ticket_id, status.to_core())
                 .await
-                .map(|t| (LocalFeedbackTicket::from(t), "Статус обновлён."))
+                .map(|t| FeedbackMutationResult {
+                    ticket: LocalFeedbackTicket::from(t),
+                    notice: "Статус обновлён.",
+                    clear_new_draft_ids: Vec::new(),
+                    clear_reply_draft_ids: Vec::new(),
+                    close_reply_box: false,
+                })
                 .map_err(|e| e.api_error_message());
             let _ = tx
                 .send(DesktopCoreEvent::FeedbackMutationFinished(res))
@@ -6422,10 +6735,15 @@ impl AstraWorkspaceView {
             for tid in ids {
                 if let Ok(updated) = engine.mark_feedback_read(&tid).await {
                     let _ = tx
-                        .send(DesktopCoreEvent::FeedbackMutationFinished(Ok((
-                            LocalFeedbackTicket::from(updated),
-                            "",
-                        ))))
+                        .send(DesktopCoreEvent::FeedbackMutationFinished(Ok(
+                            FeedbackMutationResult {
+                                ticket: LocalFeedbackTicket::from(updated),
+                                notice: "",
+                                clear_new_draft_ids: Vec::new(),
+                                clear_reply_draft_ids: Vec::new(),
+                                close_reply_box: false,
+                            },
+                        )))
                         .await;
                 }
             }
@@ -8516,7 +8834,85 @@ impl AstraWorkspaceView {
         }
     }
 
-    fn retry_image_preview(
+    fn schedule_feedback_attachment_previews(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        const MAX_SCHEDULED_FEEDBACK_IMAGES: usize = 32;
+        let mut to_fetch = Vec::new();
+        for ticket in &ws.feedback.tickets {
+            if to_fetch.len() >= MAX_SCHEDULED_FEEDBACK_IMAGES {
+                break;
+            }
+            for att in &ticket.attachments {
+                if to_fetch.len() >= MAX_SCHEDULED_FEEDBACK_IMAGES {
+                    break;
+                }
+                if att.url.is_empty() {
+                    continue;
+                }
+                let Some(img_fmt) = detect_attachment_image_format(att, None) else {
+                    continue;
+                };
+                let cache_key = feedback_attachment_cache_key(&ticket.id, &att.url);
+                if ws.image_cache.contains_key(&cache_key)
+                    || ws.images_loading.contains(&cache_key)
+                    || ws.images_failed.contains_key(&cache_key)
+                {
+                    continue;
+                }
+                ws.images_loading.insert(cache_key.clone());
+                to_fetch.push((cache_key, att.clone(), img_fmt));
+            }
+            for (ri, reply) in ticket.replies.iter().enumerate() {
+                if to_fetch.len() >= MAX_SCHEDULED_FEEDBACK_IMAGES {
+                    break;
+                }
+                let owner = feedback_reply_owner_id(&ticket.id, ri, &reply.id);
+                for att in &reply.attachments {
+                    if to_fetch.len() >= MAX_SCHEDULED_FEEDBACK_IMAGES {
+                        break;
+                    }
+                    if att.url.is_empty() {
+                        continue;
+                    }
+                    let Some(img_fmt) = detect_attachment_image_format(att, None) else {
+                        continue;
+                    };
+                    let cache_key = feedback_attachment_cache_key(&owner, &att.url);
+                    if ws.image_cache.contains_key(&cache_key)
+                        || ws.images_loading.contains(&cache_key)
+                        || ws.images_failed.contains_key(&cache_key)
+                    {
+                        continue;
+                    }
+                    ws.images_loading.insert(cache_key.clone());
+                    to_fetch.push((cache_key, att.clone(), img_fmt));
+                }
+            }
+        }
+        if to_fetch.is_empty() {
+            return;
+        }
+        let engine = ws.engine.clone();
+        let disk_cache = ws.disk_cache.clone();
+        let sem = ws.preview_semaphore.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        for (cache_key, att, img_fmt) in to_fetch {
+            cx.global::<TokioBridge>().spawn(spawn_image_preview_fetch(
+                engine.clone(),
+                disk_cache.clone(),
+                sem.clone(),
+                tx.clone(),
+                cache_key,
+                att,
+                None,
+                img_fmt,
+            ));
+        }
+    }
+
+    pub(crate) fn retry_image_preview(
         &mut self,
         cache_key: String,
         att: NexusAttachment,
@@ -19821,5 +20217,48 @@ mod tests {
         assert_eq!(non_admin_fallback.effective_tab, SettingsTab::VoiceVideo);
         assert!(non_admin_fallback.refresh_camera_devices);
         assert!(non_admin_fallback.refresh_audio_devices);
+    }
+
+    #[test]
+    fn realtime_feedback_visibility_and_cache_keys_enforce_isolation() {
+        let mut ticket = LocalFeedbackTicket {
+            id: "fb_42".into(),
+            user_id: "usr_alice".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            avatar: "🦊".into(),
+            category: crate::ui::prefs::FeedbackCategory::Idea,
+            status: FeedbackStatus::Open,
+            text: "Test".into(),
+            attachments: Vec::new(),
+            replies: Vec::new(),
+            created_at: 100,
+            updated_at: 100,
+            unread_by_user: false,
+            unread_by_dev: true,
+        };
+        assert!(should_apply_realtime_feedback_ticket(
+            &ticket,
+            "usr_alice",
+            false
+        ));
+        assert!(!should_apply_realtime_feedback_ticket(
+            &ticket, "usr_bob", false
+        ));
+        assert!(should_apply_realtime_feedback_ticket(
+            &ticket, "usr_dev", true
+        ));
+
+        ticket.id = "   ".into();
+        assert!(!should_apply_realtime_feedback_ticket(
+            &ticket, "usr_dev", true
+        ));
+
+        assert_eq!(
+            feedback_attachment_cache_key("fb_42", "/uploads/shot.png"),
+            "fb:fb_42:/uploads/shot.png"
+        );
+        assert_eq!(feedback_reply_owner_id("fb_42", 2, ""), "fb_42-r2");
+        assert_eq!(feedback_reply_owner_id("fb_42", 2, "rep_9"), "rep_9");
     }
 }
