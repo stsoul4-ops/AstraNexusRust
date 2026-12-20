@@ -15,10 +15,12 @@ use sha2::{Digest, Sha256, Sha512};
 use tokio::sync::Semaphore;
 use url::Url;
 
+#[cfg(test)]
+use crate::config::is_loopback_host;
 use crate::config::{
     ALT_TLS_ORIGINS, APP_VERSION_NAME, CLOUDFLARE_ORIGINS, DIRECT_443_ORIGINS, HEADER_TOTAL_SIZE,
-    MEDIA_CHUNK_SIZE_ANTI_TSPU, MEDIA_CHUNK_SIZE_DIRECT, is_loopback_host,
-    is_port_443_or_cloudflare_url, is_trusted_static_backend_host,
+    MEDIA_CHUNK_SIZE_ANTI_TSPU, MEDIA_CHUNK_SIZE_DIRECT, is_port_443_or_cloudflare_url,
+    is_trusted_static_backend_host,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::net::AstraHttpClient;
@@ -87,21 +89,9 @@ pub struct ParsedUpdateManifest {
     pub notes: Option<String>,
 }
 
-/// Validates that an update manifest / hash origin is strictly a trusted static Astra host over HTTPS
-/// (explicitly EXCLUDING `*.trycloudflare.com` per WIN-1 security hardening).
-/// Loopback (`127.0.0.1` / `localhost`) is permitted solely for local automated tests.
-pub fn validate_trusted_static_update_origin(raw_origin: &str) -> CoreResult<String> {
+fn validate_trusted_static_update_origin_production(raw_origin: &str) -> CoreResult<String> {
     let parsed = Url::parse(raw_origin)?;
     let host = parsed.host_str().unwrap_or("");
-    if is_loopback_host(host) {
-        if parsed.scheme() == "http" || parsed.scheme() == "https" {
-            return Ok(raw_origin.trim_end_matches('/').to_string());
-        }
-        return Err(CoreError::UntrustedHost(format!(
-            "invalid loopback update scheme: {}",
-            parsed.scheme()
-        )));
-    }
     if parsed.scheme() != "https" {
         return Err(CoreError::UntrustedHost(format!(
             "update origin must use https: {raw_origin}"
@@ -113,6 +103,27 @@ pub fn validate_trusted_static_update_origin(raw_origin: &str) -> CoreResult<Str
         )));
     }
     Ok(raw_origin.trim_end_matches('/').to_string())
+}
+
+/// Validates that an update manifest / hash origin is strictly a trusted static Astra host over HTTPS
+/// (explicitly EXCLUDING `*.trycloudflare.com` per WIN-1 security hardening).
+/// Loopback (`127.0.0.1` / `localhost`) is permitted solely under `#[cfg(test)]`.
+pub fn validate_trusted_static_update_origin(raw_origin: &str) -> CoreResult<String> {
+    #[cfg(test)]
+    {
+        let parsed = Url::parse(raw_origin)?;
+        let host = parsed.host_str().unwrap_or("");
+        if is_loopback_host(host) {
+            if parsed.scheme() == "http" || parsed.scheme() == "https" {
+                return Ok(raw_origin.trim_end_matches('/').to_string());
+            }
+            return Err(CoreError::UntrustedHost(format!(
+                "invalid loopback update scheme: {}",
+                parsed.scheme()
+            )));
+        }
+    }
+    validate_trusted_static_update_origin_production(raw_origin)
 }
 
 /// Strict allowlist for official Windows Setup / Portable installer paths (matching `electron/main.ts`).
@@ -1148,6 +1159,7 @@ pub fn verify_downloaded_artifact(
 
 fn ensure_trusted_update_response_url(expected_origin: &str, response_url: &Url) -> CoreResult<()> {
     validate_trusted_static_update_origin(response_url.as_str())?;
+    #[cfg(test)]
     if let Ok(expected) = Url::parse(expected_origin)
         && expected.host_str().is_some_and(is_loopback_host)
         && (response_url.scheme() != expected.scheme()
@@ -1158,6 +1170,8 @@ fn ensure_trusted_update_response_url(expected_origin: &str, response_url: &Url)
             "refusing cross-origin update redirect from {expected_origin} to {response_url}"
         )));
     }
+    #[cfg(not(test))]
+    let _ = expected_origin;
     Ok(())
 }
 
@@ -1280,6 +1294,14 @@ mod tests {
             .is_err()
         );
         assert!(validate_trusted_static_update_origin("http://arlekin.com.ru").is_err());
+        assert!(validate_trusted_static_update_origin_production("http://127.0.0.1:8080").is_err());
+        assert!(
+            validate_trusted_static_update_origin_production("https://127.0.0.1:8443").is_err()
+        );
+        assert!(validate_trusted_static_update_origin_production("http://localhost:3000").is_err());
+        assert!(
+            validate_trusted_static_update_origin_production("https://arlekin.com.ru:8443").is_ok()
+        );
 
         assert!(is_allowed_windows_installer_path(
             "/uploads/win/AstraNexus-Setup-1.5.0.exe",

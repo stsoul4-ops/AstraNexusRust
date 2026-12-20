@@ -1,9 +1,23 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(any(
+    target_os = "windows",
+    not(target_os = "macos"),
+    debug_assertions,
+    test
+))]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+#[cfg(any(
+    target_os = "windows",
+    not(target_os = "macos"),
+    debug_assertions,
+    test
+))]
+use parking_lot::Mutex;
 
 use astra_core::auth::{SecretReadResult, SecretStore};
 use astra_core::error::{CoreError, CoreResult};
@@ -131,17 +145,65 @@ impl SecretStore for PlatformSecretStoreAdapter {
     }
 }
 
-/// Shared 0600-permission atomic JSON dev-fallback store used when OS Keychain/DPAPI is unavailable
-/// (for instance unsigned dev builds or headless test environments).
-#[cfg(any(not(target_os = "windows"), test))]
+#[cfg(any(
+    target_os = "windows",
+    not(target_os = "macos"),
+    debug_assertions,
+    test
+))]
+static SECRET_STORE_IO_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(any(
+    target_os = "windows",
+    not(target_os = "macos"),
+    debug_assertions,
+    test
+))]
+static SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(
+    target_os = "windows",
+    not(target_os = "macos"),
+    debug_assertions,
+    test
+))]
+fn unique_secret_tmp_path(path: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let ts_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SECRET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secrets");
+    path.with_file_name(format!("{file_name}.{pid}.{ts_nanos}.{seq}.tmp"))
+}
+
+/// Shared 0600-permission atomic JSON dev-fallback store used only in debug builds or non-Windows/
+/// non-macOS test environments when OS Keychain/DPAPI is unavailable.
+#[cfg(any(
+    not(any(target_os = "windows", target_os = "macos")),
+    all(target_os = "macos", debug_assertions),
+    test
+))]
 pub(crate) fn read_dev_secret_file(path: &Path, key: &str) -> Option<Vec<u8>> {
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = {
+        let _guard = SECRET_STORE_IO_LOCK.lock();
+        std::fs::read_to_string(path).ok()?
+    };
     let map: HashMap<String, String> = serde_json::from_str(&raw).ok()?;
     let b64 = map.get(key)?;
     BASE64.decode(b64.as_bytes()).ok()
 }
 
+#[cfg(any(
+    not(any(target_os = "windows", target_os = "macos")),
+    debug_assertions,
+    test
+))]
 pub(crate) fn write_dev_secret_file(path: &Path, key: &str, value: &[u8]) -> Result<(), String> {
+    let _guard = SECRET_STORE_IO_LOCK.lock();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -153,31 +215,55 @@ pub(crate) fn write_dev_secret_file(path: &Path, key: &str, value: &[u8]) -> Res
     atomic_write_private_json(path, &map)
 }
 
+#[cfg(any(
+    not(any(target_os = "windows", target_os = "macos")),
+    debug_assertions,
+    test
+))]
 pub(crate) fn delete_dev_secret_file(path: &Path, key: &str) -> Result<(), String> {
+    let _guard = SECRET_STORE_IO_LOCK.lock();
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Ok(());
     };
     let mut map: HashMap<String, String> = serde_json::from_str(&raw).unwrap_or_default();
-    map.remove(key);
-    atomic_write_private_json(path, &map)
+    if map.remove(key).is_some() {
+        atomic_write_private_json(path, &map)?;
+    }
+    Ok(())
 }
 
+#[cfg(any(
+    target_os = "windows",
+    not(target_os = "macos"),
+    debug_assertions,
+    test
+))]
 fn atomic_write_private_json(path: &Path, map: &HashMap<String, String>) -> Result<(), String> {
     let serialized = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serialized.as_bytes()).map_err(|e| e.to_string())?;
+    let tmp = unique_secret_tmp_path(path);
+    if let Err(err) = std::fs::write(&tmp, serialized.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
     Ok(())
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(all(target_os = "windows", debug_assertions), test))]
 fn read_dev_secret_file_status(path: &Path, key: &str) -> SecretReadResult {
-    let raw = match std::fs::read_to_string(path) {
+    let raw_res = {
+        let _guard = SECRET_STORE_IO_LOCK.lock();
+        std::fs::read_to_string(path)
+    };
+    let raw = match raw_res {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return SecretReadResult::NotFound;
@@ -210,14 +296,18 @@ fn read_dev_secret_file_status(path: &Path, key: &str) -> SecretReadResult {
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn read_encrypted_secret_map_status<F>(
     store_path: &Path,
-    dev_fallback_path: &Path,
+    dev_fallback_path: Option<&Path>,
     key: &str,
     unprotect: F,
 ) -> SecretReadResult
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
 {
-    match std::fs::read_to_string(store_path) {
+    let raw_res = {
+        let _guard = SECRET_STORE_IO_LOCK.lock();
+        std::fs::read_to_string(store_path)
+    };
+    match raw_res {
         Ok(raw) => {
             let map: HashMap<String, String> = match serde_json::from_str(&raw) {
                 Ok(map) => map,
@@ -251,7 +341,13 @@ where
             ));
         }
     }
-    read_dev_secret_file_status(dev_fallback_path, key)
+    #[cfg(any(all(target_os = "windows", debug_assertions), test))]
+    if let Some(dev_path) = dev_fallback_path {
+        return read_dev_secret_file_status(dev_path, key);
+    }
+    #[cfg(not(any(all(target_os = "windows", debug_assertions), test)))]
+    let _ = dev_fallback_path;
+    SecretReadResult::NotFound
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -265,6 +361,7 @@ where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
 {
     let cipher = protect(value)?;
+    let _guard = SECRET_STORE_IO_LOCK.lock();
     if let Some(parent) = store_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -276,6 +373,72 @@ where
     };
     map.insert(key.to_string(), BASE64.encode(cipher));
     atomic_write_private_json(store_path, &map)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn delete_encrypted_secret_map(store_path: &Path, key: &str) -> Result<(), String> {
+    let _guard = SECRET_STORE_IO_LOCK.lock();
+    let raw = match std::fs::read_to_string(store_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("failed to read DPAPI secret store: {err}")),
+    };
+    let mut map: HashMap<String, String> = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse DPAPI secret store: {e}"))?;
+    if map.remove(key).is_some() {
+        atomic_write_private_json(store_path, &map)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn save_encrypted_secret_map_with_optional_dev_fallback<F>(
+    store_path: &Path,
+    dev_fallback_path: Option<&Path>,
+    key: &str,
+    value: &[u8],
+    protect: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+{
+    match write_encrypted_secret_map(store_path, key, value, protect) {
+        Ok(()) => {
+            #[cfg(any(all(target_os = "windows", debug_assertions), test))]
+            if let Some(dev_path) = dev_fallback_path {
+                let _ = delete_dev_secret_file(dev_path, key);
+            }
+            #[cfg(not(any(all(target_os = "windows", debug_assertions), test)))]
+            let _ = dev_fallback_path;
+            Ok(())
+        }
+        Err(err) => {
+            #[cfg(any(all(target_os = "windows", debug_assertions), test))]
+            {
+                if let Some(dev_path) = dev_fallback_path {
+                    tracing::warn!(
+                        key,
+                        %err,
+                        "DPAPI unavailable in debug build; falling back to local dev secret file"
+                    );
+                    return write_dev_secret_file(dev_path, key, value);
+                }
+                Err(format!(
+                    "DPAPI secret storage failed (plaintext fallback disabled): {err}"
+                ))
+            }
+            #[cfg(not(any(all(target_os = "windows", debug_assertions), test)))]
+            {
+                let _ = dev_fallback_path;
+                tracing::error!(
+                    key,
+                    %err,
+                    "DPAPI secret storage failed in release build; refusing plaintext fallback"
+                );
+                Err(format!("DPAPI secret storage failed: {err}"))
+            }
+        }
+    }
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -551,12 +714,9 @@ mod tests {
 
         // 1. Missing store + missing dev file -> genuine NotFound.
         assert!(matches!(
-            read_encrypted_secret_map_status(
-                &store,
-                &dev,
-                "astra_e2ee_priv_u1",
-                |b| Ok(b.to_vec())
-            ),
+            read_encrypted_secret_map_status(&store, Some(&dev), "astra_e2ee_priv_u1", |b| Ok(
+                b.to_vec()
+            )),
             SecretReadResult::NotFound
         ));
 
@@ -573,19 +733,19 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            read_encrypted_secret_map_status(&store, &dev, "astra_e2ee_priv_u1", |b| Ok(
+            read_encrypted_secret_map_status(&store, Some(&dev), "astra_e2ee_priv_u1", |b| Ok(
                 b.to_vec()
             )),
             SecretReadResult::Found(ref bytes) if bytes == b"priv_key_bytes"
         ));
         assert!(matches!(
-            read_encrypted_secret_map_status(&store, &dev, "missing_key", |b| Ok(b.to_vec())),
+            read_encrypted_secret_map_status(&store, Some(&dev), "missing_key", |b| Ok(b.to_vec())),
             SecretReadResult::NotFound
         ));
 
         // 3. DPAPI unprotect failure MUST return TransientError (never NotFound).
         assert!(matches!(
-            read_encrypted_secret_map_status(&store, &dev, "astra_e2ee_priv_u1", |_| Err(
+            read_encrypted_secret_map_status(&store, Some(&dev), "astra_e2ee_priv_u1", |_| Err(
                 "Win32 CryptUnprotectData failed".to_string()
             )),
             SecretReadResult::TransientError(_)
@@ -595,9 +755,12 @@ mod tests {
         let bad_b64_store = base_dir.join("bad_b64.dpapi");
         std::fs::write(&bad_b64_store, r#"{"astra_e2ee_priv_u1":"%%%not-b64%%%"}"#).unwrap();
         assert!(matches!(
-            read_encrypted_secret_map_status(&bad_b64_store, &dev, "astra_e2ee_priv_u1", |b| Ok(
-                b.to_vec()
-            )),
+            read_encrypted_secret_map_status(
+                &bad_b64_store,
+                Some(&dev),
+                "astra_e2ee_priv_u1",
+                |b| Ok(b.to_vec())
+            ),
             SecretReadResult::TransientError(_)
         ));
 
@@ -605,9 +768,12 @@ mod tests {
         let corrupt_store = base_dir.join("corrupt.dpapi");
         std::fs::write(&corrupt_store, "{corrupt-json").unwrap();
         assert!(matches!(
-            read_encrypted_secret_map_status(&corrupt_store, &dev, "astra_e2ee_priv_u1", |b| Ok(
-                b.to_vec()
-            )),
+            read_encrypted_secret_map_status(
+                &corrupt_store,
+                Some(&dev),
+                "astra_e2ee_priv_u1",
+                |b| Ok(b.to_vec())
+            ),
             SecretReadResult::TransientError(_)
         ));
         assert!(
@@ -626,11 +792,121 @@ mod tests {
         let dir_store = base_dir.join("unreadable_dir.dpapi");
         std::fs::create_dir_all(&dir_store).unwrap();
         assert!(matches!(
-            read_encrypted_secret_map_status(&dir_store, &dev, "astra_e2ee_priv_u1", |b| Ok(
+            read_encrypted_secret_map_status(&dir_store, Some(&dev), "astra_e2ee_priv_u1", |b| Ok(
                 b.to_vec()
             )),
             SecretReadResult::TransientError(_)
         ));
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn release_secret_policy_refuses_plaintext_dev_fallback_on_dpapi_error() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "astra_dpapi_release_policy_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let store = base_dir.join("secrets.dpapi");
+        let dev = base_dir.join(".dev_secrets.json");
+
+        // With plaintext fallback disabled (None -> release policy), DPAPI failure MUST return Err
+        // and MUST NOT write `.dev_secrets.json`.
+        let err = save_encrypted_secret_map_with_optional_dev_fallback(
+            &store,
+            None,
+            "astra_session_token",
+            b"secret_tok",
+            |_| Err("Win32 CryptProtectData unavailable".to_string()),
+        )
+        .unwrap_err();
+        assert!(err.contains("DPAPI"));
+        assert!(!dev.exists());
+
+        // Even if a legacy `.dev_secrets.json` exists on disk, `None` fallback skips reading it.
+        write_dev_secret_file(&dev, "astra_session_token", b"legacy_plain_tok").unwrap();
+        assert!(matches!(
+            read_encrypted_secret_map_status(&store, None, "astra_session_token", |b| Ok(
+                b.to_vec()
+            )),
+            SecretReadResult::NotFound
+        ));
+
+        // Whereas debug policy (Some(&dev)) allows fallback and cleans it up once DPAPI succeeds.
+        save_encrypted_secret_map_with_optional_dev_fallback(
+            &store,
+            Some(&dev),
+            "astra_e2ee_priv_u1",
+            b"debug_key",
+            |_| Err("DPAPI mocked down".to_string()),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_encrypted_secret_map_status(&store, Some(&dev), "astra_e2ee_priv_u1", |b| Ok(
+                b.to_vec()
+            )),
+            SecretReadResult::Found(ref bytes) if bytes == b"debug_key"
+        ));
+
+        save_encrypted_secret_map_with_optional_dev_fallback(
+            &store,
+            Some(&dev),
+            "astra_e2ee_priv_u1",
+            b"dpapi_key",
+            |b| Ok(b.to_vec()),
+        )
+        .unwrap();
+        assert!(read_dev_secret_file(&dev, "astra_e2ee_priv_u1").is_none());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn concurrent_encrypted_secret_writes_preserve_all_keys_without_tmp_leaks() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "astra_dpapi_concurrency_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let store = base_dir.join("secrets.dpapi");
+
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let store_c = store.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..8usize {
+                    let key = format!("k_{t}_{i}");
+                    let val = format!("secret_payload_{t}_{i}");
+                    write_encrypted_secret_map(&store_c, &key, val.as_bytes(), |b| Ok(b.to_vec()))
+                        .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        for t in 0..8usize {
+            for i in 0..8usize {
+                let key = format!("k_{t}_{i}");
+                let expected = format!("secret_payload_{t}_{i}");
+                assert!(matches!(
+                    read_encrypted_secret_map_status(&store, None, &key, |b| Ok(b.to_vec())),
+                    SecretReadResult::Found(ref bytes) if bytes == expected.as_bytes()
+                ));
+            }
+        }
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&base_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "unexpected leftover .tmp files: {leftover_tmps:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&base_dir);
     }

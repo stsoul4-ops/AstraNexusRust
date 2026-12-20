@@ -17,6 +17,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+$PrevEncodedRustflags = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location $RepoRoot
 
 try {
@@ -40,6 +41,23 @@ try {
     }
 
     Write-Host ">>> Building astra-desktop.exe (--release --target $Target)..." -ForegroundColor Yellow
+    $RustFlags = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrEmpty($PrevEncodedRustflags)) {
+        foreach ($f in ($PrevEncodedRustflags -split [string][char]0x1f)) {
+            if (-not [string]::IsNullOrEmpty($f)) { $RustFlags.Add($f) }
+        }
+    } else {
+        $RustFlags.Add("-C")
+        $RustFlags.Add("target-feature=+crt-static")
+    }
+    $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE ".cargo" } else { $null }
+    $RustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } elseif ($env:USERPROFILE) { Join-Path $env:USERPROFILE ".rustup" } else { $null }
+    if ($env:USERPROFILE) { $RustFlags.Add("--remap-path-prefix=$($env:USERPROFILE)=/user") }
+    if ($CargoHome) { $RustFlags.Add("--remap-path-prefix=$CargoHome=/cargo") }
+    if ($RustupHome) { $RustFlags.Add("--remap-path-prefix=$RustupHome=/rustup") }
+    $RustFlags.Add("--remap-path-prefix=$RepoRoot=/astra")
+    $env:CARGO_ENCODED_RUSTFLAGS = ($RustFlags -join [string][char]0x1f)
+
     cargo build --release -p astra-desktop --target $Target
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 
@@ -110,5 +128,10 @@ releaseDate: '$ReleaseDate'
     Write-Host "  SHA-256  : $Sha256"
     Write-Host "  Manifest : $(Join-Path $DistDir 'latest.yml')"
 } finally {
+    if ($null -eq $PrevEncodedRustflags) {
+        Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+    } else {
+        $env:CARGO_ENCODED_RUSTFLAGS = $PrevEncodedRustflags
+    }
     Pop-Location
 }

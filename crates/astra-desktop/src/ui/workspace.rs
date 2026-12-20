@@ -90,6 +90,19 @@ const TOAST_HOLD_MS: u64 = 3_650;
 const TOAST_FADE_MS: u64 = 350;
 const MAX_CACHED_BANNER_IMAGES: usize = 12;
 const TOAST_TOTAL_MS: u64 = TOAST_HOLD_MS + TOAST_FADE_MS;
+const E2EE_PIN_PREVIEW_PLACEHOLDER: &str = "🔒 Зашифрованное сообщение";
+
+fn pin_preview_text_for_message(
+    is_e2ee_channel: bool,
+    msg_is_e2ee: bool,
+    body_text: &str,
+) -> String {
+    if is_e2ee_channel || msg_is_e2ee {
+        E2EE_PIN_PREVIEW_PLACEHOLDER.to_string()
+    } else {
+        body_text.chars().take(90).collect()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToastLevel {
@@ -7387,7 +7400,11 @@ impl AstraWorkspaceView {
                             let pin_ch = msg_ch_for_actions.clone();
                             let pin_mid = msg_id_for_actions.clone();
                             let pin_author = author_for_reply.clone();
-                            let pin_preview = snippet_for_reply.clone();
+                            let pin_preview = pin_preview_text_for_message(
+                                is_dm_active && dm_peer_has_e2ee,
+                                is_e2ee,
+                                &body_text,
+                            );
 
                             let hover_actions_bar = div()
                                 .id(hover_bar_id)
@@ -12398,5 +12415,20 @@ mod tests {
         assert!(mid > 0.45 && mid < 0.55, "mid fade opacity={mid}");
         assert_eq!(toast_opacity_at(TOAST_TOTAL_MS), 0.0);
         assert_eq!(toast_opacity_at(TOAST_TOTAL_MS + 500), 0.0);
+    }
+
+    #[test]
+    fn e2ee_pin_preview_never_exposes_decrypted_plaintext() {
+        assert_eq!(
+            pin_preview_text_for_message(true, false, "секретный ключ 12345"),
+            "🔒 Зашифрованное сообщение"
+        );
+        assert_eq!(
+            pin_preview_text_for_message(false, true, "e2ee сообщение"),
+            "🔒 Зашифрованное сообщение"
+        );
+        let long_plain = "а".repeat(120);
+        let regular = pin_preview_text_for_message(false, false, &long_plain);
+        assert_eq!(regular.chars().count(), 90);
     }
 }

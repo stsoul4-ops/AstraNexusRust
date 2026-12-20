@@ -1727,19 +1727,13 @@ impl AstraHttpClient {
     }
 
     /// Fetches `/api/app-versions` ONLY from a static trusted origin (NEVER `*.trycloudflare.com`,
-    /// preserving WIN-1 security hardening).
+    /// preserving WIN-1 security hardening). Loopback is permitted solely under `#[cfg(test)]`.
     pub async fn fetch_app_versions_authoritative(
         &self,
         static_origin: &str,
     ) -> CoreResult<AppVersionsManifest> {
-        let parsed = url::Url::parse(static_origin)?;
-        let host = parsed.host_str().unwrap_or("");
-        if !is_trusted_static_backend_host(host) && !crate::config::is_loopback_host(host) {
-            return Err(CoreError::UntrustedHost(format!(
-                "refusing authoritative update manifest from non-static host: {host}"
-            )));
-        }
-        let url = format!("{}/api/app-versions", static_origin.trim_end_matches('/'));
+        let clean_origin = validate_authoritative_manifest_origin(static_origin)?;
+        let url = format!("{clean_origin}/api/app-versions");
         self.request_json::<AppVersionsManifest, ()>(Method::GET, &url, None)
             .await
     }
@@ -1785,6 +1779,29 @@ impl AstraHttpClient {
         )
         .await
     }
+}
+
+fn validate_authoritative_manifest_origin_production(static_origin: &str) -> CoreResult<String> {
+    let parsed = url::Url::parse(static_origin)?;
+    let host = parsed.host_str().unwrap_or("");
+    if parsed.scheme() != "https" || !is_trusted_static_backend_host(host) {
+        return Err(CoreError::UntrustedHost(format!(
+            "refusing authoritative update manifest from untrusted origin: {static_origin}"
+        )));
+    }
+    Ok(static_origin.trim_end_matches('/').to_string())
+}
+
+fn validate_authoritative_manifest_origin(static_origin: &str) -> CoreResult<String> {
+    #[cfg(test)]
+    {
+        let parsed = url::Url::parse(static_origin)?;
+        let host = parsed.host_str().unwrap_or("");
+        if is_loopback_host(host) && matches!(parsed.scheme(), "http" | "https") {
+            return Ok(static_origin.trim_end_matches('/').to_string());
+        }
+    }
+    validate_authoritative_manifest_origin_production(static_origin)
 }
 
 fn is_trusted_fallback_tunnel_origin(raw: &str) -> bool {
@@ -3343,6 +3360,28 @@ mod tests {
                 None,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn production_authoritative_manifest_origin_rejects_loopback_and_untrusted_hosts() {
+        assert!(
+            validate_authoritative_manifest_origin_production("http://127.0.0.1:8080").is_err()
+        );
+        assert!(
+            validate_authoritative_manifest_origin_production("https://127.0.0.1:8443").is_err()
+        );
+        assert!(
+            validate_authoritative_manifest_origin_production("http://arlekin.com.ru").is_err()
+        );
+        assert!(
+            validate_authoritative_manifest_origin_production("https://foo.trycloudflare.com")
+                .is_err()
+        );
+        assert_eq!(
+            validate_authoritative_manifest_origin_production("https://arlekin.com.ru:8443/")
+                .unwrap(),
+            "https://arlekin.com.ru:8443"
         );
     }
 }

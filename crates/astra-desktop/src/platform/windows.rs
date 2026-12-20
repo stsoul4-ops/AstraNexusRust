@@ -12,11 +12,13 @@ use astra_win32::{GlobalHotkeyEvent, HotkeyBindings, TrayCommand, parse_virtual_
 use parking_lot::Mutex;
 use tokio::sync::broadcast;
 
+#[cfg(debug_assertions)]
+use crate::platform::delete_dev_secret_file;
 use crate::platform::{
     DesktopPlatformHooks, PlatformEvent, ScreenCaptureCapability, ScreenCaptureSource,
-    WINDOWS_PORTABLE_UPDATE_SCRIPT, build_windows_self_update_raw_arg, delete_dev_secret_file,
-    is_windows_setup_installer, read_encrypted_secret_map_status, verify_windows_pe_executable,
-    write_dev_secret_file, write_encrypted_secret_map,
+    WINDOWS_PORTABLE_UPDATE_SCRIPT, build_windows_self_update_raw_arg, delete_encrypted_secret_map,
+    is_windows_setup_installer, read_encrypted_secret_map_status,
+    save_encrypted_secret_map_with_optional_dev_fallback, verify_windows_pe_executable,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -31,6 +33,7 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 pub struct WindowsPlatformHooks {
     data_dir: PathBuf,
     dpapi_store_path: PathBuf,
+    #[cfg(debug_assertions)]
     dev_fallback_path: PathBuf,
     tray: Mutex<Option<WindowsTrayController>>,
     hotkey_hook: Mutex<Option<WindowsGlobalHotkeyHook>>,
@@ -124,6 +127,7 @@ impl WindowsPlatformHooks {
 
         Self {
             dpapi_store_path: data_dir.join("secrets.dpapi"),
+            #[cfg(debug_assertions)]
             dev_fallback_path: data_dir.join(".dev_secrets.json"),
             data_dir,
             tray: Mutex::new(tray),
@@ -238,30 +242,39 @@ impl DesktopPlatformHooks for WindowsPlatformHooks {
     }
 
     fn get_named_secret_status(&self, key: &str) -> SecretReadResult {
+        #[cfg(debug_assertions)]
+        let dev_fallback = Some(self.dev_fallback_path.as_path());
+        #[cfg(not(debug_assertions))]
+        let dev_fallback = None;
         read_encrypted_secret_map_status(
             &self.dpapi_store_path,
-            &self.dev_fallback_path,
+            dev_fallback,
             key,
             dpapi::unprotect_bytes,
         )
     }
 
     fn set_named_secret(&self, key: &str, value: &[u8]) -> Result<(), String> {
-        match write_encrypted_secret_map(&self.dpapi_store_path, key, value, dpapi::protect_bytes) {
-            Ok(()) => {
-                let _ = delete_dev_secret_file(&self.dev_fallback_path, key);
-                Ok(())
-            }
-            Err(err) => {
-                tracing::warn!(key, %err, "DPAPI unavailable; falling back to local dev secret file");
-                write_dev_secret_file(&self.dev_fallback_path, key, value)
-            }
-        }
+        #[cfg(debug_assertions)]
+        let dev_fallback = Some(self.dev_fallback_path.as_path());
+        #[cfg(not(debug_assertions))]
+        let dev_fallback = None;
+        save_encrypted_secret_map_with_optional_dev_fallback(
+            &self.dpapi_store_path,
+            dev_fallback,
+            key,
+            value,
+            dpapi::protect_bytes,
+        )
     }
 
     fn delete_named_secret(&self, key: &str) -> Result<(), String> {
-        let _ = dpapi::delete_dpapi_map_secret(&self.dpapi_store_path, key);
-        delete_dev_secret_file(&self.dev_fallback_path, key)
+        let store_res = delete_encrypted_secret_map(&self.dpapi_store_path, key);
+        #[cfg(debug_assertions)]
+        {
+            let _ = delete_dev_secret_file(&self.dev_fallback_path, key);
+        }
+        store_res
     }
 
     fn apply_download_security_mark(&self, file_path: &Path) -> Result<(), String> {

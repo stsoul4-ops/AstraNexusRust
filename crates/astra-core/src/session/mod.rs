@@ -721,20 +721,39 @@ impl AstraSessionEngine {
         timestamp: i64,
     ) {
         let canon = canonicalize_channel_id(channel_id);
-        let pin_rec = if pinned {
-            Some(PinnedMessageRecord {
-                id: message_id.to_string(),
-                channel_id: canon.clone(),
-                author_name: author_name.clone(),
-                preview_text: preview_text.clone(),
-                timestamp,
-                pinned_at: Some(unix_now_ms()),
-            })
-        } else {
-            None
-        };
-        {
+        let effective_preview = {
             let mut st = self.state.write();
+            let is_e2ee_channel = st
+                .channels
+                .iter()
+                .find(|c| c.id == canon)
+                .is_some_and(NexusChannel::is_dm)
+                && st
+                    .dm_peer_for_channel(&canon)
+                    .and_then(|u| u.e2ee_public_key.as_deref())
+                    .is_some_and(|k| !k.trim().is_empty());
+            let msg_is_e2ee = st
+                .messages_by_channel
+                .get(&canon)
+                .and_then(|list| list.iter().find(|m| m.id == message_id))
+                .is_some_and(NexusMessage::is_e2ee);
+            let sanitized_preview = if is_e2ee_channel || msg_is_e2ee {
+                "🔒 Зашифрованное сообщение".to_string()
+            } else {
+                preview_text
+            };
+            let pin_rec = if pinned {
+                Some(PinnedMessageRecord {
+                    id: message_id.to_string(),
+                    channel_id: canon.clone(),
+                    author_name: author_name.clone(),
+                    preview_text: sanitized_preview.clone(),
+                    timestamp,
+                    pinned_at: Some(unix_now_ms()),
+                })
+            } else {
+                None
+            };
             reduce(
                 &mut st,
                 CoreAction::ApplyPinMessage {
@@ -744,7 +763,8 @@ impl AstraSessionEngine {
                     pin: pin_rec,
                 },
             );
-        }
+            sanitized_preview
+        };
         self.notify_ui();
 
         let payload = if pinned {
@@ -752,7 +772,7 @@ impl AstraSessionEngine {
                 "channelId": canon,
                 "messageId": message_id,
                 "authorName": author_name,
-                "previewText": preview_text,
+                "previewText": effective_preview,
                 "timestamp": timestamp,
                 "pinned": true,
             })
@@ -4400,5 +4420,153 @@ mod tests {
             "only the new peer message after persisted cursor (ts=4000) must be unread"
         );
         assert_eq!(st3.unread_counts.get("dev"), Some(&0));
+    }
+
+    #[tokio::test]
+    async fn toggle_pin_message_redacts_e2ee_preview_in_state_and_payload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = captured_bodies.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let sink = captured_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some((_, body)) = raw.split_once("\r\n\r\n") {
+                        sink.lock().push(body.to_string());
+                    }
+                    let resp_body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let http = AstraHttpClient::new(format!("http://{addr}")).unwrap();
+        http.set_bearer_token(Some("tok_pin".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let me = NexusUser {
+            id: "usr_me".into(),
+            username: "me".into(),
+            display_name: "Me".into(),
+            ..Default::default()
+        };
+        let bob = NexusUser {
+            id: "usr_bob".into(),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            e2ee_public_key: Some("BPublicKey123".into()),
+            ..Default::default()
+        };
+        let e2ee_dm_id = "dm:usr_bob_usr_me";
+        let channels = vec![
+            NexusChannel {
+                id: "general".into(),
+                name: "Основной".into(),
+                kind: "text".into(),
+                ..Default::default()
+            },
+            NexusChannel {
+                id: e2ee_dm_id.into(),
+                name: "Bob".into(),
+                kind: "dm".into(),
+                member_ids: vec!["usr_me".into(), "usr_bob".into()],
+                ..Default::default()
+            },
+        ];
+        let messages = vec![
+            NexusMessage {
+                id: "m_dm_secret".into(),
+                channel_id: e2ee_dm_id.into(),
+                user_id: "usr_bob".into(),
+                text: "[🔒 Зашифрованное сообщение]".into(),
+                decrypted_text: Some("секретный пароль от сейфа".into()),
+                e2ee: Some(crate::models::E2eeEnvelope {
+                    alg: "P256-AES256GCM".into(),
+                    iv: "iv_test".into(),
+                    ct: "ct_test".into(),
+                    sender_pub: None,
+                    recipient_pub: None,
+                    envelopes: None,
+                }),
+                timestamp: 1000,
+                ..Default::default()
+            },
+            NexusMessage {
+                id: "m_pub_1".into(),
+                channel_id: "general".into(),
+                user_id: "usr_bob".into(),
+                text: "Обычный открытый текст".into(),
+                timestamp: 2000,
+                ..Default::default()
+            },
+        ];
+        let engine = AstraSessionEngine::from_bootstrap(
+            http,
+            store,
+            BootstrapBundle {
+                token: "tok_pin".into(),
+                user: me.clone(),
+                e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me),
+                    channels,
+                    messages,
+                    ..Default::default()
+                },
+                contacts: vec![bob],
+                offline_cached: false,
+            },
+        );
+
+        engine
+            .toggle_pin_message(
+                e2ee_dm_id,
+                "m_dm_secret",
+                true,
+                "Bob".into(),
+                "секретный пароль от сейфа".into(),
+                1000,
+            )
+            .await;
+        engine
+            .toggle_pin_message(
+                "general",
+                "m_pub_1",
+                true,
+                "Bob".into(),
+                "Обычный открытый текст".into(),
+                2000,
+            )
+            .await;
+
+        let st = engine.snapshot_state();
+        let dm_pin = &st.pinned_messages.get(e2ee_dm_id).unwrap()[0];
+        assert_eq!(dm_pin.preview_text, "🔒 Зашифрованное сообщение");
+        let pub_pin = &st.pinned_messages.get("general").unwrap()[0];
+        assert_eq!(pub_pin.preview_text, "Обычный открытый текст");
+
+        let bodies = captured_bodies.lock();
+        let joined = bodies.join("\n");
+        assert!(
+            !joined.contains("секретный пароль от сейфа"),
+            "outbound pin payload leaked E2EE plaintext: {joined}"
+        );
+        assert!(joined.contains("🔒 Зашифрованное сообщение"));
+        assert!(joined.contains("Обычный открытый текст"));
+
+        srv.abort();
     }
 }

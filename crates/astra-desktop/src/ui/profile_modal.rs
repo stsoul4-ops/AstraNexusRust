@@ -442,12 +442,8 @@ pub fn render_profile_modal(
                         )
                         // Name + Badges
                         .child({
-                            let mut row = div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
+                            let mut row =
+                                div().flex().flex_wrap().items_center().gap(px(6.0)).child(
                                     div()
                                         .text_lg()
                                         .font_weight(FontWeight::EXTRA_BOLD)
@@ -601,7 +597,7 @@ pub fn render_profile_modal(
                                 .border_color(gpui::rgba(0xf59e0b55))
                                 .text_size(px(11.0))
                                 .text_color(AstraTheme::warn_text())
-                                .child("TODO(astra-core): добавление в друзья и список друзей (/api/friends/*) пока не реализованы в astra-core.")
+                                .child("Система друзей появится в ближайшем обновлении.")
                                 .into_any_element()
                         }),
                 ),

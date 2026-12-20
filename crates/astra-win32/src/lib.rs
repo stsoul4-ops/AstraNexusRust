@@ -19,6 +19,8 @@ pub mod hotkeys;
 #[cfg(target_os = "windows")]
 pub mod media_decode;
 #[cfg(target_os = "windows")]
+pub mod single_instance;
+#[cfg(target_os = "windows")]
 pub mod toast;
 #[cfg(target_os = "windows")]
 pub mod tray;
@@ -31,6 +33,29 @@ pub mod wgc;
 
 #[cfg(target_os = "windows")]
 pub use video_note_capture::{VideoNoteCaptureSession, list_camera_devices_mf};
+
+pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\AstraNexusRust_SingleInstance";
+
+pub fn window_title_matches_existing_instance(window_title: &str, expected_title: &str) -> bool {
+    let title = window_title.trim();
+    let expected = expected_title.trim();
+    if title.is_empty() || expected.is_empty() {
+        return false;
+    }
+    if title.eq_ignore_ascii_case(expected) {
+        return true;
+    }
+    if title.len() > expected.len()
+        && title.is_char_boundary(expected.len())
+        && title[..expected.len()].eq_ignore_ascii_case(expected)
+    {
+        return matches!(
+            title[expected.len()..].chars().next(),
+            Some(' ' | '-' | '—' | '–' | '(' | '•')
+        );
+    }
+    false
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -1034,5 +1059,30 @@ mod tests {
         let resampled = downmix_and_resample_to_mono_i16(&stereo_16k, 2, 16_000, 48_000);
         assert_eq!(resampled.len(), 480);
         assert!(resampled.iter().all(|&s| (s - 16_384).abs() <= 2));
+    }
+
+    #[test]
+    fn single_instance_window_title_matcher_avoids_substring_false_positives() {
+        assert!(window_title_matches_existing_instance(
+            "Astra Nexus",
+            "Astra Nexus"
+        ));
+        assert!(window_title_matches_existing_instance(
+            "  astra nexus — Чат  ",
+            "Astra Nexus"
+        ));
+        assert!(window_title_matches_existing_instance(
+            "Astra Nexus (Dev)",
+            "Astra Nexus"
+        ));
+        assert!(!window_title_matches_existing_instance(
+            "Astra NexusPro",
+            "Astra Nexus"
+        ));
+        assert!(!window_title_matches_existing_instance("", "Astra Nexus"));
+        assert!(!window_title_matches_existing_instance(
+            "Notepad",
+            "Astra Nexus"
+        ));
     }
 }

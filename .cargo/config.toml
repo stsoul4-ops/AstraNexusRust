@@ -1,5 +1,8 @@
 # Static MSVC CRT (/MT) for Windows builds:
 # 1. Matches LiveKit's prebuilt Windows `webrtc.lib` (compiled with MT_StaticRelease).
 # 2. Produces a self-contained portable `astra-desktop.exe` with zero external VCRUNTIME140.dll dependency.
+# Note: machine-specific `--remap-path-prefix` flags for release builds are injected dynamically by
+# `scripts/build-windows.ps1` via `CARGO_ENCODED_RUSTFLAGS` so local profile paths are neither
+# hardcoded in git nor leaked into distributed `.exe` binaries.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
