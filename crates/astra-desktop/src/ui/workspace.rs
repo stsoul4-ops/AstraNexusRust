@@ -6540,18 +6540,23 @@ impl AstraWorkspaceView {
                     .when(!is_feedback_section && !show_voice_stage, |el| {
                         el.child(div().px_4().pb_3().pt_1().child(
                             if let Some(ref rec_snap) = media_notes_snap.recording_bar {
-                                render_voice_recording_bar(rec_snap, cx)
+                                render_voice_recording_bar(rec_snap, cx).into_any_element()
                             } else {
                                 div()
+                                    .id("composer-glass-capsule")
+                                    .relative()
+                                    .overflow_hidden()
                                     .rounded(px(22.0))
-                                    .bg(AstraTheme::glass_bar_bg())
-                                    .border_1()
-                                    .border_color(AstraTheme::glass_bar_contour())
+                                    .shadow(AstraTheme::island_shadows())
                                     .px_3()
                                     .py_2()
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .child(AstraTheme::glass_backdrop_layer(
+                                        gpui::Corners::all(px(22.0)),
+                                        AstraTheme::composer_glass_params(),
+                                    ))
                                     .child(
                                         div()
                                             .id("btn-attach-file")
@@ -6681,6 +6686,7 @@ impl AstraWorkspaceView {
                                             }))
                                             .child("🎥"),
                                     )
+                                    .into_any_element()
                             },
                         ))
                     })
@@ -7001,17 +7007,19 @@ impl AstraWorkspaceView {
             };
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_shrink_0()
             .w(px(266.0))
             .h_full()
             .rounded(px(22.0))
-            .bg(AstraTheme::glass_side_bg())
-            .border_1()
-            .border_color(AstraTheme::glass_contour())
             .shadow(AstraTheme::island_shadows())
             .overflow_hidden()
+            .child(AstraTheme::glass_backdrop_layer(
+                gpui::Corners::all(px(22.0)),
+                AstraTheme::side_island_glass_params(),
+            ))
             // Top Sidebar Header
             .child(
                 div()
@@ -8133,15 +8141,20 @@ impl AstraWorkspaceView {
             .unwrap_or_default();
 
         div()
+            .relative()
+            .overflow_hidden()
             .px_4()
             .py_3()
-            .bg(rgba(0x0b08178c))
             .border_b_1()
             .border_color(AstraTheme::divider())
             .flex()
             .items_center()
             .justify_between()
             .gap_2()
+            .child(AstraTheme::glass_backdrop_layer(
+                gpui::Corners::all(px(0.0)),
+                AstraTheme::chat_header_glass_params(),
+            ))
             .child(
                 div()
                     .flex()
@@ -8403,17 +8416,19 @@ impl AstraWorkspaceView {
     ) -> gpui::Div {
         let count = online_members.len();
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_shrink_0()
             .w(px(214.0))
             .h_full()
             .rounded(px(22.0))
-            .bg(AstraTheme::glass_side_bg())
-            .border_1()
-            .border_color(AstraTheme::glass_contour())
             .shadow(AstraTheme::island_shadows())
             .overflow_hidden()
+            .child(AstraTheme::glass_backdrop_layer(
+                gpui::Corners::all(px(22.0)),
+                AstraTheme::side_island_glass_params(),
+            ))
             .child(
                 div()
                     .px_4()

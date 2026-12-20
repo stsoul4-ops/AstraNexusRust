@@ -478,33 +478,26 @@ impl D3D11Renderer {
         // When LiquidGlass layers exist, opaque rectangle quads must only pre-draw per
         // depth segment between glass layers so foreground buttons/badges in front of a
         // glass panel are never captured into its backdrop texture.
-        let mut glass_cutpoints: Vec<usize> = Vec::new();
+        let glass_cutpoints = if has_glass {
+            compute_liquid_glass_quad_cutpoints(scene)
+        } else {
+            Vec::new()
+        };
         let mut next_glass_segment_idx: usize = 0;
         let mut opaque_drawn_up_to: usize = 0;
-        if has_glass {
-            let mut scan_q = 0usize;
-            for b in scene.d3d11_batches() {
-                match b {
-                    D3D11PrimitiveBatch::Quads(r) => scan_q += r.len(),
-                    D3D11PrimitiveBatch::LiquidGlass(_) => glass_cutpoints.push(scan_q),
-                    _ => {}
-                }
+        if let Some(&first_cut) = glass_cutpoints.first() {
+            if first_cut > 0 {
+                let _annotation = annotation.as_ref().map(|annotation| {
+                    Annotation::new(
+                        annotation,
+                        HSTRING::from(format!("opaque quads (0..{first_cut})")),
+                    )
+                });
+                self.set_viewport_depth_range(0.0, 1.0)?;
+                self.draw_opaque_quads_range(0, first_cut)?;
+                opaque_drawn_up_to = first_cut;
             }
-            glass_cutpoints.push(scene.quads.len());
-            if let Some(&first_cut) = glass_cutpoints.first() {
-                if first_cut > 0 {
-                    let _annotation = annotation.as_ref().map(|annotation| {
-                        Annotation::new(
-                            annotation,
-                            HSTRING::from(format!("opaque quads (0..{first_cut})")),
-                        )
-                    });
-                    self.set_viewport_depth_range(0.0, 1.0)?;
-                    self.draw_opaque_quads_range(0, first_cut)?;
-                    opaque_drawn_up_to = first_cut;
-                }
-                next_glass_segment_idx = 1;
-            }
+            next_glass_segment_idx = 1;
         }
 
         let mut quad_cursor: u32 = 0;
@@ -2322,4 +2315,21 @@ pub(crate) mod shader_resources {
         );
         Ok(bytes)
     }
+}
+
+/// Computes `scene.quads` exclusive cutpoint indices immediately preceding each
+/// `LiquidGlass` batch so `OpaqueQuadPipeline` segments draw in lockstep with
+/// non-opaque passes and foreground quads never pollute `backdrop_copy`.
+fn compute_liquid_glass_quad_cutpoints(scene: &Scene) -> Vec<usize> {
+    let mut cutpoints = Vec::with_capacity(scene.glass_quads.len() + 1);
+    let mut scan_q = 0usize;
+    for batch in scene.d3d11_batches() {
+        match batch {
+            D3D11PrimitiveBatch::Quads(range) => scan_q += range.len(),
+            D3D11PrimitiveBatch::LiquidGlass(_) => cutpoints.push(scan_q),
+            _ => {}
+        }
+    }
+    cutpoints.push(scene.quads.len());
+    cutpoints
 }

@@ -561,13 +561,14 @@ pub fn render_settings_modal(
                 .w(px(780.0))
                 .h(px(620.0))
                 .rounded(px(24.0))
-                .bg(AstraTheme::glass_modal_bg())
-                .border_1()
-                .border_color(AstraTheme::glass_contour())
                 .shadow(AstraTheme::center_island_shadows())
                 .overflow_hidden()
                 .flex()
                 .flex_col()
+                .child(AstraTheme::glass_backdrop_layer(
+                    gpui::Corners::all(px(24.0)),
+                    AstraTheme::modal_glass_params(),
+                ))
                 // Header
                 .child(
                     div()

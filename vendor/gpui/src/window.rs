@@ -6085,7 +6085,7 @@ impl Window {
                     rim_strength: (params.rim_strength * opacity).clamp(0.0, 2.0),
                     cursor_pos: [cursor.x.0 * scale, cursor.y.0 * scale],
                     light_count,
-                    light_pad: 0,
+                    scale_factor: scale,
                     lights,
                 });
         }

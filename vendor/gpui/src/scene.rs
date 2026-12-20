@@ -1092,7 +1092,7 @@ pub struct LiquidGlassQuad {
     pub rim_strength: f32,
     pub cursor_pos: [f32; 2],
     pub light_count: u32,
-    pub light_pad: u32,
+    pub scale_factor: f32,
     pub lights: [LiquidGlassLight; MAX_LIQUID_GLASS_LIGHTS],
 }
 
@@ -1734,5 +1734,64 @@ mod tests {
         stacked.finish();
         let stacked_labels: Vec<String> = stacked.d3d11_batches().map(|b| b.label()).collect();
         assert_eq!(stacked_labels, ["liquid glass (1)", "liquid glass (1)"]);
+    }
+
+    #[test]
+    fn multi_island_liquid_glass_coalesces_batches_and_segments_modals() {
+        let mut scene = Scene::default();
+        let make_bounds = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(w), ScaledPixels(h)),
+        };
+        let make_glass = |x: f32, y: f32, w: f32, h: f32| {
+            let b = make_bounds(x, y, w, h);
+            LiquidGlassQuad {
+                order: 0,
+                pad: 0,
+                bounds: b,
+                content_mask: ContentMask { bounds: b },
+                ..Default::default()
+            }
+        };
+        let make_quad = |x: f32, y: f32, w: f32, h: f32| {
+            let b = make_bounds(x, y, w, h);
+            Quad {
+                order: 0,
+                border_style: Default::default(),
+                bounds: b,
+                content_mask: ContentMask { bounds: b },
+                corner_radii: Corners::default(),
+                background: Background::default(),
+                border_color: Hsla::default(),
+                border_widths: Edges::default(),
+            }
+        };
+
+        // Shared full-window wallpaper quad behind 5 disjoint islands:
+        // Sidebar, ChatHeader, Composer, TopNavBar, and MembersList.
+        scene.insert_primitive(make_quad(0.0, 0.0, 1200.0, 800.0));
+        scene.insert_primitive(make_glass(10.0, 10.0, 260.0, 780.0));
+        scene.insert_primitive(make_glass(290.0, 10.0, 680.0, 44.0));
+        scene.insert_primitive(make_glass(290.0, 64.0, 680.0, 48.0));
+        scene.insert_primitive(make_glass(290.0, 730.0, 680.0, 56.0));
+        scene.insert_primitive(make_glass(980.0, 10.0, 210.0, 780.0));
+        // Foreground button inside TopNavBar.
+        scene.insert_primitive(make_quad(310.0, 18.0, 90.0, 28.0));
+        // Overlapping modal glass card + inner form quad in a higher batch.
+        scene.insert_primitive(make_glass(220.0, 90.0, 760.0, 620.0));
+        scene.insert_primitive(make_quad(250.0, 140.0, 700.0, 40.0));
+        scene.finish();
+
+        let batches: Vec<String> = scene.d3d11_batches().map(|b| b.label()).collect();
+        assert_eq!(
+            batches,
+            [
+                "quads (1)",
+                "liquid glass (5)",
+                "quads (1)",
+                "liquid glass (1)",
+                "quads (1)",
+            ]
+        );
     }
 }

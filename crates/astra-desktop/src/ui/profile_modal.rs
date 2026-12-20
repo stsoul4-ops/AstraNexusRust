@@ -95,19 +95,21 @@ pub fn render_profile_modal(
                 .occlude()
                 .w(px(424.0))
                 .rounded(px(24.0))
-                .bg(AstraTheme::glass_modal_bg())
-                .border_1()
-                .border_color(AstraTheme::glass_contour())
                 .shadow(AstraTheme::center_island_shadows())
                 .overflow_hidden()
                 .flex()
                 .flex_col()
+                .child(AstraTheme::glass_backdrop_layer(
+                    gpui::Corners::all(px(24.0)),
+                    AstraTheme::modal_glass_params(),
+                ))
                 // Banner 112px
                 .child(
                     div()
                         .relative()
                         .h(px(112.0))
                         .w_full()
+                        .rounded_t(px(24.0))
                         .bg(banner_gradient(user.banner_preset_id.as_deref(), &user.role))
                         .when(state.loading, |banner| {
                             banner.child(

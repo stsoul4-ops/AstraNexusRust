@@ -1497,7 +1497,7 @@ struct LiquidGlassQuad {
     float rim_strength;
     float2 cursor_pos;
     uint light_count;
-    uint light_pad;
+    float scale_factor;
     LiquidGlassLight lights[6];
 };
 
@@ -1569,8 +1569,8 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
     float3 base_rgb = input.tint.rgb;
     float comp_alpha = outer_aa;
     float min_dim = min(glass.bounds.size.x, glass.bounds.size.y);
-    float dpi_scale = clamp(min_dim / 38.0, 0.85, 2.5);
-    float bezel_px = clamp(min_dim * 0.48, 14.0, 22.0 * dpi_scale);
+    float dpi_scale = clamp(glass.scale_factor > 0.01 ? glass.scale_factor : 1.0, 0.75, 3.0);
+    float bezel_px = clamp(min_dim * 0.46, 10.0 * dpi_scale, 20.0 * dpi_scale);
     float u = saturate(edge_dist / bezel_px);
     float bezel_t = 1.0 - u;
 
@@ -1614,7 +1614,8 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
             float blur_base = pow(saturate(glass.blur_strength), 0.50);
             float frosted = 1.0 - glass.clarity;
             float blur_mix = saturate(blur_base * (0.84 + frosted * 0.16));
-            blur_mix *= (1.0 - 0.18 * pow(bezel_t, 1.6));
+            float rim_clear = 0.18 * glass.clarity * saturate(glass.refraction * 0.6);
+            blur_mix *= (1.0 - rim_clear * pow(bezel_t, 1.6));
             bg_col = lerp(sharp_col, blur_col, blur_mix);
         }
 
@@ -1654,7 +1655,8 @@ float4 liquid_glass_fragment(LiquidGlassFragmentInput input): SV_Target {
         * saturate(glass.rim_strength);
     base_rgb += cursor_light_rgb * surface_spot;
 
-    float edge_band = 1.0 - smoothstep(0.0, max(glass.border_width * 3.0, 3.6 * dpi_scale), edge_dist);
+    float edge_band_raw = 1.0 - smoothstep(0.0, max(glass.border_width * 3.0, 3.6 * dpi_scale), edge_dist);
+    float edge_band = (glass.border_width > 0.01) ? edge_band_raw : (edge_band_raw * 0.30);
     float inner_edge = 1.0 - smoothstep(0.0, 10.0 * dpi_scale, edge_dist);
 
     // Embedded point light glow (internal glass scatter + colored rim bleed).
