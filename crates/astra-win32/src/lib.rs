@@ -32,7 +32,9 @@ pub mod wasapi_loopback;
 pub mod wgc;
 
 #[cfg(target_os = "windows")]
-pub use video_note_capture::{VideoNoteCaptureSession, list_camera_devices_mf};
+pub use video_note_capture::{
+    CameraStreamSession, VideoNoteCaptureSession, list_camera_devices_mf,
+};
 
 pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\AstraNexusRust_SingleInstance";
 
@@ -192,6 +194,31 @@ pub const VIDEO_NOTE_AUDIO_RATE: u32 = 48_000;
 pub const VIDEO_NOTE_MAX_DURATION_SECS: u32 = 60;
 pub const HNS_PER_SEC: i64 = 10_000_000;
 
+pub const CAMERA_STREAM_MAX_WIDTH: u32 = 1280;
+pub const CAMERA_STREAM_MAX_HEIGHT: u32 = 720;
+pub const CAMERA_STREAM_FPS: u32 = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraStreamConfig {
+    pub selected_camera_id: Option<String>,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub fps: u32,
+    pub strict_device_match: bool,
+}
+
+impl Default for CameraStreamConfig {
+    fn default() -> Self {
+        Self {
+            selected_camera_id: None,
+            max_width: CAMERA_STREAM_MAX_WIDTH,
+            max_height: CAMERA_STREAM_MAX_HEIGHT,
+            fps: CAMERA_STREAM_FPS,
+            strict_device_match: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CameraDeviceInfo {
     pub id: String,
@@ -230,6 +257,125 @@ pub struct EncodedVideoNoteMp4 {
     pub frame_count: u32,
 }
 
+fn resolve_rgb32_effective_stride(
+    src_len: usize,
+    src_w: u32,
+    src_h: u32,
+    stride: i32,
+) -> Option<usize> {
+    if src_w == 0 || src_h == 0 || stride == 0 {
+        return None;
+    }
+    let min_row_bytes = (src_w as usize).checked_mul(4)?;
+    let abs_stride = stride.unsigned_abs() as usize;
+    if abs_stride < min_row_bytes {
+        return None;
+    }
+    let padded_needed = abs_stride.checked_mul(src_h as usize)?;
+    if src_len >= padded_needed {
+        return Some(abs_stride);
+    }
+    let tight_needed = min_row_bytes.checked_mul(src_h as usize)?;
+    if src_len >= tight_needed {
+        Some(min_row_bytes)
+    } else {
+        None
+    }
+}
+
+/// Computes largest aspect-preserving even `(dst_w, dst_h)` within `(max_w, max_h)`
+/// without upscaling `src_w × src_h`.
+pub fn compute_camera_stream_dimensions(
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32)> {
+    if src_w < 2 || src_h < 2 || max_w < 2 || max_h < 2 {
+        return None;
+    }
+    let scale = (f64::from(max_w) / f64::from(src_w))
+        .min(f64::from(max_h) / f64::from(src_h))
+        .min(1.0);
+    let mut dst_w = (((f64::from(src_w) * scale).round() as u32) & !1)
+        .max(2)
+        .min(src_w & !1)
+        .min(max_w & !1);
+    let mut dst_h = (((f64::from(src_h) * scale).round() as u32) & !1)
+        .max(2)
+        .min(src_h & !1)
+        .min(max_h & !1);
+    if dst_w < 2 || dst_h < 2 {
+        dst_w = dst_w.max(2);
+        dst_h = dst_h.max(2);
+    }
+    Some((dst_w, dst_h))
+}
+
+/// Normalizes an incoming `RGB32` (`BGRA` / `BGRX`) video frame into tightly-packed top-down `BGRA`
+/// at `dst_w × dst_h` with opaque alpha (`0xFF`). Supports positive and negative `stride`
+/// (bottom-up DIB) and optional horizontal mirroring (`mirror_x`).
+pub fn normalize_rgb32_to_bgra(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: i32,
+    dst_w: u32,
+    dst_h: u32,
+    mirror_x: bool,
+) -> Option<Vec<u8>> {
+    if dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let effective_stride = resolve_rgb32_effective_stride(src.len(), src_w, src_h, stride)?;
+    let dst_w_usize = dst_w as usize;
+    let dst_h_usize = dst_h as usize;
+    let dst_row_bytes = dst_w_usize.checked_mul(4)?;
+    let total_bytes = dst_row_bytes.checked_mul(dst_h_usize)?;
+    let mut dst = vec![0u8; total_bytes];
+
+    if src_w == dst_w && src_h == dst_h && !mirror_x {
+        for dy in 0..dst_h {
+            let mem_row = if stride < 0 {
+                (src_h - 1 - dy) as usize
+            } else {
+                dy as usize
+            };
+            let src_row_off = mem_row * effective_stride;
+            let dst_row_off = (dy as usize) * dst_row_bytes;
+            let src_row = &src[src_row_off..src_row_off + dst_row_bytes];
+            let dst_row = &mut dst[dst_row_off..dst_row_off + dst_row_bytes];
+            dst_row.copy_from_slice(src_row);
+            for px in dst_row.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
+        }
+        return Some(dst);
+    }
+
+    for dy in 0..dst_h {
+        let sy = ((u64::from(dy) * u64::from(src_h)) / u64::from(dst_h)) as u32;
+        let mem_row = if stride < 0 {
+            (src_h - 1 - sy) as usize
+        } else {
+            sy as usize
+        };
+        let src_row_off = mem_row * effective_stride;
+        let dst_row_off = (dy as usize) * dst_row_bytes;
+        for dx in 0..dst_w {
+            let sample_dx = if mirror_x { dst_w - 1 - dx } else { dx };
+            let sx = ((u64::from(sample_dx) * u64::from(src_w)) / u64::from(dst_w)) as u32;
+            let s_off = src_row_off + (sx as usize) * 4;
+            let d_off = dst_row_off + (dx as usize) * 4;
+            dst[d_off] = src[s_off];
+            dst[d_off + 1] = src[s_off + 1];
+            dst[d_off + 2] = src[s_off + 2];
+            dst[d_off + 3] = 0xFF;
+        }
+    }
+    Some(dst)
+}
+
 /// Center-crops an incoming `RGB32` (`BGRA` / `BGRX`) video frame to a centered square and resizes
 /// it to `out_dim × out_dim` top-down `BGRA` with opaque alpha (`0xFF`).
 /// Handles both positive and negative `stride` (bottom-up DIB) and tightly packed contiguous buffers,
@@ -242,26 +388,10 @@ pub fn crop_resize_rgb32_square_bgra(
     out_dim: u32,
     mirror_x: bool,
 ) -> Option<Vec<u8>> {
-    if src_w == 0 || src_h == 0 || out_dim == 0 || stride == 0 {
+    if out_dim == 0 {
         return None;
     }
-    let min_row_bytes = (src_w as usize).checked_mul(4)?;
-    let abs_stride = stride.unsigned_abs() as usize;
-    let effective_stride = if abs_stride >= min_row_bytes {
-        let padded_needed = abs_stride.checked_mul(src_h as usize)?;
-        if src.len() >= padded_needed {
-            abs_stride
-        } else {
-            let tight_needed = min_row_bytes.checked_mul(src_h as usize)?;
-            if src.len() >= tight_needed {
-                min_row_bytes
-            } else {
-                return None;
-            }
-        }
-    } else {
-        return None;
-    };
+    let effective_stride = resolve_rgb32_effective_stride(src.len(), src_w, src_h, stride)?;
 
     let crop = src_w.min(src_h) as u64;
     let x0 = (src_w - crop as u32) / 2;
@@ -465,6 +595,20 @@ pub fn downmix_and_resample_to_mono_i16(
 #[cfg(not(target_os = "windows"))]
 pub fn list_camera_devices_mf() -> Result<Vec<CameraDeviceInfo>, String> {
     Ok(Vec::new())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub struct CameraStreamSession;
+
+#[cfg(not(target_os = "windows"))]
+impl CameraStreamSession {
+    pub fn start(
+        _config: CameraStreamConfig,
+    ) -> Result<(Self, std::sync::mpsc::Receiver<CapturedVideoFrame>), String> {
+        Err("Захват веб-камеры через MediaFoundation поддерживается только на Windows".into())
+    }
+
+    pub fn stop(&mut self) {}
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -957,6 +1101,72 @@ mod tests {
         // Repeated close is idempotent and subsequent sends return false
         close_frame_tx_slot(&slot);
         assert!(!try_send_frame_on_slot(&slot, 99));
+    }
+
+    #[test]
+    fn compute_camera_stream_dimensions_scales_without_upscaling_to_even_dims() {
+        assert_eq!(
+            compute_camera_stream_dimensions(1920, 1080, 1280, 720),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            compute_camera_stream_dimensions(640, 480, 1280, 720),
+            Some((640, 480))
+        );
+        assert_eq!(
+            compute_camera_stream_dimensions(1281, 721, 1280, 720),
+            Some((1278, 720))
+        );
+        assert_eq!(
+            compute_camera_stream_dimensions(1282, 721, 1280, 720),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            compute_camera_stream_dimensions(643, 481, 1280, 720),
+            Some((642, 480))
+        );
+        assert_eq!(compute_camera_stream_dimensions(1, 720, 1280, 720), None);
+        assert_eq!(compute_camera_stream_dimensions(640, 480, 0, 720), None);
+    }
+
+    #[test]
+    fn normalize_rgb32_to_bgra_handles_fast_path_negative_stride_mirror_and_downscale() {
+        // 1. Same-size fast path with padded stride and zeroed alpha -> opaque 0xFF BGRA
+        let src_w = 4u32;
+        let src_h = 2u32;
+        let stride_bytes = 20usize; // > 4 * 4 = 16
+        let mut src = vec![0xAAu8; stride_bytes * (src_h as usize)];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let off = (y as usize) * stride_bytes + (x as usize) * 4;
+                src[off] = (x * 50) as u8;
+                src[off + 1] = (y * 100) as u8;
+                src[off + 2] = 210;
+                src[off + 3] = 0;
+            }
+        }
+        let fast = normalize_rgb32_to_bgra(&src, src_w, src_h, stride_bytes as i32, 4, 2, false)
+            .expect("fast path");
+        assert_eq!(fast.len(), 4 * 2 * 4);
+        assert_eq!(&fast[0..4], &[0, 0, 210, 0xFF]);
+        assert_eq!(&fast[12..16], &[150, 0, 210, 0xFF]);
+        assert_eq!(&fast[16..20], &[0, 100, 210, 0xFF]);
+
+        // 2. Negative stride (bottom-up DIB) + horizontal mirror
+        let mirrored_bottom_up =
+            normalize_rgb32_to_bgra(&src, src_w, src_h, -(stride_bytes as i32), 4, 2, true)
+                .expect("mirrored bottom-up");
+        // Row dy=0 comes from mem_row=1 (y=1 -> G=100), mirror dx=0 reads x=3 (B=150)
+        assert_eq!(&mirrored_bottom_up[0..4], &[150, 100, 210, 0xFF]);
+        // Row dy=1 comes from mem_row=0 (y=0 -> G=0), mirror dx=3 reads x=0 (B=0)
+        assert_eq!(&mirrored_bottom_up[28..32], &[0, 0, 210, 0xFF]);
+
+        // 3. Downscale 4x2 -> 2x2
+        let scaled = normalize_rgb32_to_bgra(&src, src_w, src_h, stride_bytes as i32, 2, 2, false)
+            .expect("downscale");
+        assert_eq!(scaled.len(), 2 * 2 * 4);
+        assert_eq!(&scaled[0..4], &[0, 0, 210, 0xFF]);
+        assert_eq!(&scaled[4..8], &[100, 0, 210, 0xFF]);
     }
 
     #[test]

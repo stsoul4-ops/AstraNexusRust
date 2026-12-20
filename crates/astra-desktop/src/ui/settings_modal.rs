@@ -432,22 +432,6 @@ fn masked_dots(len: usize) -> String {
     "•".repeat(len.min(36))
 }
 
-fn render_todo_badge(text: &str) -> gpui::Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex_shrink_0()
-        .px_3()
-        .py(px(6.0))
-        .rounded(px(8.0))
-        .bg(AstraTheme::warn_soft_bg())
-        .border_1()
-        .border_color(rgba(0xf59e0b55))
-        .text_size(px(11.0))
-        .text_color(AstraTheme::warn_text())
-        .child(text.to_string())
-}
-
 fn render_section_card_shell() -> gpui::Div {
     div()
         .w_full()
@@ -1253,6 +1237,9 @@ fn render_voice_tab(
         VoiceConnectionState::Connected {
             camera_on: true,
             ..
+        } | VoiceConnectionState::Reconnecting {
+            camera_on: true,
+            ..
         }
     );
 
@@ -1933,19 +1920,12 @@ fn render_voice_tab(
                                 })
                                 .text_xs()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let AppScreen::Workspace(ref mut w) = this.screen {
-                                        w.voice_dsp.selected_camera_id = if val_str.is_empty() {
-                                            None
-                                        } else {
-                                            Some(val_str.clone())
-                                        };
-                                        let _ = DesktopPrefsStore::save_json(
-                                            &this.store,
-                                            KEY_VOICE_DSP,
-                                            &w.voice_dsp,
-                                        );
-                                        cx.notify();
-                                    }
+                                    let next_cam = if val_str.is_empty() {
+                                        None
+                                    } else {
+                                        Some(val_str.clone())
+                                    };
+                                    this.select_camera_device(next_cam, cx);
                                 }))
                                 .child(label)
                         }),
@@ -1980,22 +1960,20 @@ fn render_voice_tab(
                 "Камера в текущем голосовом канале",
                 cam_live_on,
                 move |this, _, _, cx| {
-                    let voice = this.voice.clone();
-                    let next = !cam_live_on;
-                    if let AppScreen::Workspace(ref w) = this.screen {
-                        let engine = w.engine.clone();
-                        cx.global::<TokioBridge>().spawn(async move {
-                            if voice.set_camera_enabled(next).await.is_ok() {
-                                engine.emit_voice_video_state("camera", next, false).await;
-                            }
-                        });
-                    }
+                    this.toggle_voice_camera(cx);
                 },
                 cx,
             ))
-            .child(render_todo_badge(
-                "Камера используется для записи видеокружков; передача видео с веб-камеры в звонках появится в ближайшем обновлении.",
-            ))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .text_color(AstraTheme::text_muted())
+                    .child(
+                        "Выбранная камера используется в видеозвонках (до 720p / 30 FPS) и при записи видеокружков. Смена камеры применяется на лету во время звонка.",
+                    ),
+            )
         })
 }
 

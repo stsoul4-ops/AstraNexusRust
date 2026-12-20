@@ -13,7 +13,9 @@ use gpui::{
 use crate::platform::ScreenCaptureSource;
 use crate::rtc::audio::AudioDevicesSnapshot;
 use crate::rtc::voice_notes::CameraDeviceEntry;
-use crate::rtc::{VideoTrackKind, VoiceConnectionState, VoiceParticipantView};
+use crate::rtc::{
+    LOCAL_CAMERA_PREVIEW_IDENTITY, VideoTrackKind, VoiceConnectionState, VoiceParticipantView,
+};
 use crate::ui::avatar::render_nexus_avatar;
 use crate::ui::theme::AstraTheme;
 use crate::ui::workspace::{AppScreen, AstraWorkspaceView, lookup_cached_avatar};
@@ -519,6 +521,7 @@ pub fn render_dm_call_overlay(
 
     if props.minimized {
         let accept_a = banner.clone();
+        let accept_v = banner.clone();
         let decline_b = banner.clone();
         let cancel_b = banner.clone();
 
@@ -679,25 +682,21 @@ pub fn render_dm_call_overlay(
                                 .child(
                                     div()
                                         .id("btn-accept-video-call")
-                                        .h(px(30.0))
-                                        .px_2()
+                                        .size(px(30.0))
                                         .rounded_full()
-                                        .cursor_default()
-                                        .opacity(0.48)
-                                        .bg(AstraTheme::pill_idle())
-                                        .border_1()
-                                        .border_color(AstraTheme::divider())
+                                        .cursor_pointer()
+                                        .bg(AstraTheme::accent_primary())
+                                        .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .gap(px(3.0))
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(AstraTheme::text_muted())
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(AstraTheme::text_primary())
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_voice_camera(cx);
+                                            this.accept_incoming_call(accept_v.clone(), true, cx);
                                         }))
-                                        .child("📹 Скоро"),
+                                        .child("📹"),
                                 )
                                 .child(
                                     div()
@@ -932,6 +931,7 @@ pub fn render_dm_call_overlay(
                         .gap(px(22.0))
                         .when(is_incoming && !with_video, |row| {
                             let accept_audio = accept_a.clone();
+                            let accept_video = accept_a.clone();
                             let decline = decline_b.clone();
                             row.child(render_call_circle_button(
                                 "btn-accept-audio-call",
@@ -947,24 +947,20 @@ pub fn render_dm_call_overlay(
                                     this.accept_incoming_call(accept_audio.clone(), false, cx);
                                 }),
                             ))
-                            .child(
-                                render_call_circle_button(
-                                    "btn-accept-video-call",
-                                    56.0,
-                                    AstraTheme::pill_idle(),
-                                    AstraTheme::pill_idle(),
-                                    Some(AstraTheme::divider()),
-                                    vec![],
-                                    "📹",
-                                    Some("Скоро"),
-                                    AstraTheme::text_muted(),
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.toggle_voice_camera(cx);
-                                    }),
-                                )
-                                .opacity(0.48)
-                                .cursor_default(),
-                            )
+                            .child(render_call_circle_button(
+                                "btn-accept-video-call",
+                                56.0,
+                                AstraTheme::accent_primary(),
+                                AstraTheme::accent_primary_hover(),
+                                None,
+                                glow_shadow(CALL_ACCENT_VIDEO, 0.45, 18.0),
+                                "📹",
+                                Some("С видео"),
+                                AstraTheme::text_primary(),
+                                cx.listener(move |this, _, _, cx| {
+                                    this.accept_incoming_call(accept_video.clone(), true, cx);
+                                }),
+                            ))
                             .child(render_call_circle_button(
                                 "btn-decline-call",
                                 56.0,
@@ -982,6 +978,7 @@ pub fn render_dm_call_overlay(
                         })
                         .when(is_incoming && with_video, |row| {
                             let accept_audio = accept_a.clone();
+                            let accept_video = accept_a.clone();
                             let decline = decline_b.clone();
                             row.child(render_call_circle_button(
                                 "btn-accept-audio-call",
@@ -997,24 +994,20 @@ pub fn render_dm_call_overlay(
                                     this.accept_incoming_call(accept_audio.clone(), false, cx);
                                 }),
                             ))
-                            .child(
-                                render_call_circle_button(
-                                    "btn-accept-video-call",
-                                    56.0,
-                                    AstraTheme::pill_idle(),
-                                    AstraTheme::pill_idle(),
-                                    Some(AstraTheme::divider()),
-                                    vec![],
-                                    "📹",
-                                    Some("Скоро"),
-                                    AstraTheme::text_muted(),
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.toggle_voice_camera(cx);
-                                    }),
-                                )
-                                .opacity(0.48)
-                                .cursor_default(),
-                            )
+                            .child(render_call_circle_button(
+                                "btn-accept-video-call",
+                                56.0,
+                                AstraTheme::accent_primary(),
+                                AstraTheme::accent_primary_hover(),
+                                None,
+                                glow_shadow(CALL_ACCENT_VIDEO, 0.45, 18.0),
+                                "📹",
+                                Some("Принять видео"),
+                                AstraTheme::text_primary(),
+                                cx.listener(move |this, _, _, cx| {
+                                    this.accept_incoming_call(accept_video.clone(), true, cx);
+                                }),
+                            ))
                             .child(render_call_circle_button(
                                 "btn-decline-call",
                                 56.0,
@@ -1236,7 +1229,7 @@ pub fn render_active_call_dock(
         border_col,
         muted,
         deafened,
-        _camera_on,
+        camera_on,
         screen_on,
         rnnoise_on,
     ) = match props.connection {
@@ -1754,31 +1747,16 @@ pub fn render_active_call_dock(
                             this.toggle_voice_deafen(cx);
                         }),
                     ))
-                    .child(
-                        div()
-                            .id("btn-voice-camera")
-                            .h(px(36.0))
-                            .px(px(10.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .cursor_default()
-                            .opacity(0.48)
-                            .bg(AstraTheme::pill_idle())
-                            .border_1()
-                            .border_color(AstraTheme::divider())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(4.0))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(AstraTheme::text_muted())
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_voice_camera(cx);
-                            }))
-                            .child("📹 Скоро"),
-                    )
+                    .child(render_dock_icon_circle(
+                        "btn-voice-camera",
+                        36.0,
+                        "📹",
+                        camera_on,
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_voice_camera(cx);
+                        }),
+                    ))
                     .child(render_dock_icon_circle(
                         "btn-voice-screen",
                         36.0,
@@ -2051,31 +2029,16 @@ pub fn render_active_call_dock(
                                 this.toggle_voice_deafen(cx);
                             }),
                         ))
-                        .child(
-                            div()
-                                .id("btn-voice-camera")
-                                .h(px(32.0))
-                                .px(px(9.0))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .cursor_default()
-                                .opacity(0.48)
-                                .bg(AstraTheme::pill_idle())
-                                .border_1()
-                                .border_color(AstraTheme::divider())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(3.0))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(AstraTheme::text_muted())
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_voice_camera(cx);
-                                }))
-                                .child("📹 Скоро"),
-                        )
+                        .child(render_dock_icon_circle(
+                            "btn-voice-camera",
+                            32.0,
+                            "📹",
+                            camera_on,
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_voice_camera(cx);
+                            }),
+                        ))
                         .child(render_dock_icon_circle(
                             "btn-voice-screen",
                             32.0,
@@ -2225,20 +2188,22 @@ pub fn render_voice_stage_view(
             ),
         };
 
-    let (local_muted, local_deafened, local_screen) = match props.connection {
+    let (local_muted, local_deafened, local_camera, local_screen) = match props.connection {
         VoiceConnectionState::Connected {
             muted,
             deafened,
+            camera_on,
             screen_share_on,
             ..
         }
         | VoiceConnectionState::Reconnecting {
             muted,
             deafened,
+            camera_on,
             screen_share_on,
             ..
-        } => (*muted, *deafened, *screen_share_on),
-        _ => (false, false, false),
+        } => (*muted, *deafened, *camera_on, *screen_share_on),
+        _ => (false, false, false, false),
     };
     let local_is_speaking = props.local_speaking && !local_muted;
     let is_dm_call_stage = props.room_id.is_some_and(|id| id.starts_with("dm:"))
@@ -2952,14 +2917,20 @@ pub fn render_voice_stage_view(
                 el.child(div().flex().flex_wrap().justify_center().gap_4().children(
                     props.video_frames.iter().enumerate().map(
                         |(v_idx, (identity, kind, frame))| {
+                            let is_local_tile = identity == props.me_user_id
+                                || identity == LOCAL_CAMERA_PREVIEW_IDENTITY;
                             let badge = match kind {
                                 VideoTrackKind::ScreenShare => "🖥️ Демонстрация экрана",
+                                VideoTrackKind::Camera if is_local_tile => "📹 Ваша камера",
                                 VideoTrackKind::Camera => "📹 Камера",
                             };
-                            let owner_name =
+                            let owner_name = if is_local_tile {
+                                format!("{} (Вы)", props.me_name)
+                            } else {
                                 resolve_voice_participant_user(identity, "", props.users)
                                     .map(|u| u.effective_display_name().to_string())
-                                    .unwrap_or_else(|| identity.clone());
+                                    .unwrap_or_else(|| identity.clone())
+                            };
                             div()
                                 .id(SharedString::from(format!("voice-video-tile-{v_idx}")))
                                 .relative()
@@ -3094,7 +3065,7 @@ pub fn render_voice_stage_view(
                                         "🎙️ Микрофон вкл.",
                                     )),
                             )
-                            .when(local_deafened || local_screen, |chips| {
+                            .when(local_deafened || local_screen || local_camera, |chips| {
                                 chips.child(
                                     div()
                                         .relative()
@@ -3105,6 +3076,7 @@ pub fn render_voice_stage_view(
                                         .text_xs()
                                         .text_color(AstraTheme::text_secondary())
                                         .when(local_deafened, |x| x.child("🔕 Звук выкл."))
+                                        .when(local_camera, |x| x.child("📹 Камера"))
                                         .when(local_screen, |x| x.child("🖥️ Экран")),
                                 )
                             }),

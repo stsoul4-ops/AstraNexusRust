@@ -18,6 +18,9 @@ pub use crate::rtc::audio::VoiceDspConfig;
 use crate::rtc::audio::{AudioDevicesSnapshot, ParticipantAudioMixer, enumerate_audio_devices};
 
 #[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
+pub const LOCAL_CAMERA_PREVIEW_IDENTITY: &str = "__local__";
+
+#[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VideoTrackKind {
     Camera,
@@ -157,6 +160,7 @@ pub trait VoiceEngine: Send + Sync {
     fn list_audio_devices(&self) -> AudioDevicesSnapshot;
     async fn select_input_device(&self, device_id: Option<String>) -> Result<(), String>;
     async fn select_output_device(&self, device_id: Option<String>) -> Result<(), String>;
+    async fn select_camera_device(&self, device_id: Option<String>) -> Result<(), String>;
 
     fn set_participant_volume(&self, identity: &str, gain: f32);
     fn participant_volume(&self, identity: &str) -> f32;
@@ -187,6 +191,7 @@ pub struct StubVoiceEngine {
     state: RwLock<VoiceConnectionState>,
     mixer: ParticipantAudioMixer,
     dsp_config: RwLock<VoiceDspConfig>,
+    selected_camera: RwLock<Option<String>>,
     events_tx: broadcast::Sender<VoiceEngineEvent>,
 }
 
@@ -198,6 +203,7 @@ impl StubVoiceEngine {
             state: RwLock::new(VoiceConnectionState::Disconnected),
             mixer: ParticipantAudioMixer::new(),
             dsp_config: RwLock::new(VoiceDspConfig::default()),
+            selected_camera: RwLock::new(None),
             events_tx,
         }
     }
@@ -236,6 +242,35 @@ impl VoiceEngine for StubVoiceEngine {
     }
 
     async fn select_output_device(&self, _device_id: Option<String>) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn select_camera_device(&self, device_id: Option<String>) -> Result<(), String> {
+        let normalized = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let is_disabled = normalized
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("none"));
+        *self.selected_camera.write() = normalized;
+        if is_disabled {
+            let mut changed = false;
+            {
+                let mut st = self.state.write();
+                if let VoiceConnectionState::Connected { camera_on, .. }
+                | VoiceConnectionState::Reconnecting { camera_on, .. } = &mut *st
+                    && *camera_on
+                {
+                    *camera_on = false;
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = self
+                    .events_tx
+                    .send(VoiceEngineEvent::StateChanged(self.state()));
+            }
+        }
         Ok(())
     }
 
@@ -359,12 +394,27 @@ impl VoiceEngine for StubVoiceEngine {
     }
 
     async fn set_camera_enabled(&self, enabled: bool) -> Result<(), String> {
-        if enabled {
-            return Err("Передача видео с веб-камеры скоро появится".into());
+        if enabled
+            && self
+                .selected_camera
+                .read()
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("none"))
+        {
+            return Err("Видеокамера отключена в настройках".into());
         }
-        if let VoiceConnectionState::Connected { camera_on, .. } = &mut *self.state.write() {
-            *camera_on = false;
+        if let VoiceConnectionState::Connected { camera_on, .. }
+        | VoiceConnectionState::Reconnecting { camera_on, .. } = &mut *self.state.write()
+        {
+            *camera_on = enabled;
+        } else if enabled {
+            return Err(
+                "Подключитесь к голосовому каналу или звонку, чтобы включить камеру".into(),
+            );
         }
+        let _ = self
+            .events_tx
+            .send(VoiceEngineEvent::StateChanged(self.state()));
         Ok(())
     }
 
@@ -417,6 +467,20 @@ mod tests {
         engine.join_room(cfg).await.unwrap();
         engine.set_microphone_muted(true).await.unwrap();
         engine.set_deafened(true).await.unwrap();
+        engine.set_camera_enabled(true).await.unwrap();
+        engine
+            .select_camera_device(Some("none".into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            engine.state(),
+            VoiceConnectionState::Connected {
+                camera_on: false,
+                ..
+            }
+        ));
+        assert!(engine.set_camera_enabled(true).await.is_err());
+        engine.select_camera_device(None).await.unwrap();
         engine.set_camera_enabled(false).await.unwrap();
         engine.set_screen_share_enabled(true, None).await.unwrap();
         engine.set_participant_volume("peer_1", 1.5);

@@ -42,8 +42,8 @@ use crate::rtc::voice_notes::{
     is_voice_note_attachment, list_camera_devices, probe_video_duration_secs,
 };
 use crate::rtc::{
-    ScreenShareTarget, VideoTrackKind, VoiceConnectionState, VoiceEngine, VoiceEngineEvent,
-    VoiceJoinConfig, bgra_to_render_image, create_voice_engine,
+    LOCAL_CAMERA_PREVIEW_IDENTITY, ScreenShareTarget, VideoTrackKind, VoiceConnectionState,
+    VoiceEngine, VoiceEngineEvent, VoiceJoinConfig, bgra_to_render_image, create_voice_engine,
 };
 use crate::runtime::{
     DesktopCoreEvent, PickedAttachmentFile, PickedProfileAvatar, PickedProfileBanner, TokioBridge,
@@ -1074,16 +1074,23 @@ impl AstraWorkspaceView {
 
         AstraTheme::apply_appearance(&appearance);
         self.voice.set_dsp_config(voice_dsp.to_rtc_dsp_config());
-        if voice_dsp.selected_input_id.is_some() || voice_dsp.selected_output_id.is_some() {
+        if voice_dsp.selected_input_id.is_some()
+            || voice_dsp.selected_output_id.is_some()
+            || voice_dsp.selected_camera_id.is_some()
+        {
             let voice = self.voice.clone();
             let mic_id = voice_dsp.selected_input_id.clone();
             let spk_id = voice_dsp.selected_output_id.clone();
+            let cam_id = voice_dsp.selected_camera_id.clone();
             cx.global::<TokioBridge>().spawn(async move {
                 if let Some(m) = mic_id {
                     let _ = voice.select_input_device(Some(m)).await;
                 }
                 if let Some(s) = spk_id {
                     let _ = voice.select_output_device(Some(s)).await;
+                }
+                if let Some(c) = cam_id {
+                    let _ = voice.select_camera_device(Some(c)).await;
                 }
             });
         }
@@ -1665,6 +1672,23 @@ impl AstraWorkspaceView {
                     let _ = DesktopPrefsStore::save_json(&self.store, KEY_VOICE_DSP, &ws.voice_dsp);
                 }
             }
+            DesktopCoreEvent::VoiceCameraApplied { device_id } => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.voice_dsp.selected_camera_id = device_id;
+                    let _ = DesktopPrefsStore::save_json(&self.store, KEY_VOICE_DSP, &ws.voice_dsp);
+                }
+            }
+            DesktopCoreEvent::VoiceCameraNotice { message, is_error } => {
+                self.set_status_banner_with_level(
+                    message,
+                    if is_error {
+                        ToastLevel::Warning
+                    } else {
+                        ToastLevel::Success
+                    },
+                    cx,
+                );
+            }
             DesktopCoreEvent::IncomingCallReceived(banner) => {
                 let kind_label = if banner.with_video {
                     "Входящий видеозвонок"
@@ -1695,14 +1719,25 @@ impl AstraWorkspaceView {
                     self.ensure_call_timer_loop(cx);
                 }
             }
-            DesktopCoreEvent::CallAccepted { channel_id, .. } => {
-                if let AppScreen::Workspace(ref mut ws) = self.screen {
+            DesktopCoreEvent::CallAccepted {
+                channel_id,
+                with_video,
+            } => {
+                let outgoing_wanted_video = if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    let wanted = ws
+                        .snapshot
+                        .outgoing_call
+                        .as_ref()
+                        .is_some_and(|c| c.with_video);
                     ws.snapshot = ws.engine.snapshot_state();
                     ws.voice_ui.outgoing_call_in_flight = false;
                     ws.voice_ui.ringing_started_at = None;
                     ws.voice_ui.ringing_call_key = None;
-                }
-                self.join_voice_channel(channel_id, false, cx);
+                    wanted
+                } else {
+                    false
+                };
+                self.join_voice_channel(channel_id, with_video || outgoing_wanted_video, cx);
                 return;
             }
             DesktopCoreEvent::CallEnded { channel_id, reason } => {
@@ -3021,7 +3056,7 @@ impl AstraWorkspaceView {
     fn join_voice_channel(
         &mut self,
         channel_id: String,
-        _enable_camera: bool,
+        enable_camera: bool,
         cx: &mut Context<Self>,
     ) {
         let AppScreen::Workspace(ref mut ws) = self.screen else {
@@ -3050,7 +3085,7 @@ impl AstraWorkspaceView {
         ws.engine.clear_active_voice_channel();
         ws.voice_ui.clear_all_video_frames(cx);
         ws.voice_ui.last_room_id = Some(channel_id.clone());
-        ws.voice_ui.last_enable_camera = false;
+        ws.voice_ui.last_enable_camera = enable_camera;
         ws.voice_ui.participants.clear();
         ws.voice_ui.local_speaking = false;
         ws.voice_ui.ping_ms = 0;
@@ -3155,8 +3190,33 @@ impl AstraWorkspaceView {
                                 let _ = voice.leave_room().await;
                                 return;
                             }
+                            let mut camera_started = false;
+                            if enable_camera {
+                                match voice.set_camera_enabled(true).await {
+                                    Ok(()) => {
+                                        camera_started = true;
+                                    }
+                                    Err(err) => {
+                                        let _ = tx
+                                            .send(DesktopCoreEvent::VoiceCameraNotice {
+                                                message: format!(
+                                                    "Не удалось включить камеру ({err}). Звонок продолжен в аудиорежиме."
+                                                ),
+                                                is_error: true,
+                                            })
+                                            .await;
+                                    }
+                                }
+                                if !matches!(
+                                    stop_rx.try_recv(),
+                                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                                ) {
+                                    let _ = voice.leave_room().await;
+                                    return;
+                                }
+                            }
                             engine
-                                .join_voice_signaling(&ch, start_muted, true, false, false)
+                                .join_voice_signaling(&ch, start_muted, true, camera_started, false)
                                 .await;
 
                             // Background 22.5-min LiveKit JWT refresh keep-alive loop
@@ -3360,12 +3420,136 @@ impl AstraWorkspaceView {
         });
     }
 
+    pub(crate) fn select_camera_device(
+        &mut self,
+        device_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let AppScreen::Workspace(ref ws) = self.screen else {
+            return;
+        };
+        let voice = self.voice.clone();
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            match voice.select_camera_device(normalized.clone()).await {
+                Ok(()) => {
+                    let _ = tx
+                        .send(DesktopCoreEvent::VoiceCameraApplied {
+                            device_id: normalized.clone(),
+                        })
+                        .await;
+                    let (cam_on_now, screen_on_now) = match voice.state() {
+                        VoiceConnectionState::Connected {
+                            camera_on,
+                            screen_share_on,
+                            ..
+                        }
+                        | VoiceConnectionState::Reconnecting {
+                            camera_on,
+                            screen_share_on,
+                            ..
+                        } => (camera_on, screen_share_on),
+                        _ => (false, false),
+                    };
+                    if normalized
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("none"))
+                        && !cam_on_now
+                    {
+                        engine
+                            .emit_voice_video_state("camera", false, screen_on_now)
+                            .await;
+                    }
+                    let msg = if normalized
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("none"))
+                    {
+                        "📹 Веб-камера отключена в настройках".to_string()
+                    } else {
+                        "📹 Настройка камеры сохранена".to_string()
+                    };
+                    let _ = tx
+                        .send(DesktopCoreEvent::VoiceCameraNotice {
+                            message: msg,
+                            is_error: false,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(DesktopCoreEvent::VoiceCameraNotice {
+                            message: format!("Ошибка переключения камеры: {err}"),
+                            is_error: true,
+                        })
+                        .await;
+                }
+            }
+        });
+    }
+
     pub(crate) fn toggle_voice_camera(&mut self, cx: &mut Context<Self>) {
-        self.set_status_banner_with_level(
-            "📹 Веб-камера и видеозвонки скоро появятся в Astra",
-            ToastLevel::Info,
-            cx,
-        );
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.voice_ui.preview_mode.is_some() && !ws.voice_ui.is_active() {
+            return;
+        }
+        let (camera_on, screen_share_on) = match ws.voice_ui.connection {
+            VoiceConnectionState::Connected {
+                camera_on,
+                screen_share_on,
+                ..
+            }
+            | VoiceConnectionState::Reconnecting {
+                camera_on,
+                screen_share_on,
+                ..
+            } => (camera_on, screen_share_on),
+            _ => {
+                self.set_status_banner_with_level(
+                    "Подключитесь к голосовому каналу или звонку, чтобы включить камеру",
+                    ToastLevel::Info,
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        };
+        let next = !camera_on;
+        let voice = self.voice.clone();
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            match voice.set_camera_enabled(next).await {
+                Ok(()) => {
+                    engine
+                        .emit_voice_video_state("camera", next, screen_share_on)
+                        .await;
+                    let _ = tx
+                        .send(DesktopCoreEvent::VoiceCameraNotice {
+                            message: if next {
+                                "📹 Камера включена".into()
+                            } else {
+                                "📹 Камера выключена".into()
+                            },
+                            is_error: false,
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(DesktopCoreEvent::VoiceCameraNotice {
+                            message: format!("Не удалось переключить камеру: {err}"),
+                            is_error: true,
+                        })
+                        .await;
+                }
+            }
+        });
         cx.notify();
     }
 
@@ -3874,15 +4058,6 @@ impl AstraWorkspaceView {
         with_video: bool,
         cx: &mut Context<Self>,
     ) {
-        if with_video {
-            self.set_status_banner_with_level(
-                "📹 Видеозвонки скоро появятся — сейчас доступны аудиозвонки",
-                ToastLevel::Info,
-                cx,
-            );
-            cx.notify();
-            return;
-        }
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
@@ -3899,17 +4074,67 @@ impl AstraWorkspaceView {
             cx.notify();
             return;
         }
+        if with_video
+            && ws
+                .voice_dsp
+                .selected_camera_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| s.eq_ignore_ascii_case("none"))
+        {
+            self.set_status_banner_with_level(
+                "📹 Веб-камера отключена в настройках — выберите камеру в Настройках → Голос и видео",
+                ToastLevel::Warning,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         ws.voice_ui.outgoing_call_in_flight = true;
         let engine = ws.engine.clone();
         let tx = cx.global::<TokioBridge>().sender();
         self.set_status_banner_with_level(
-            "📞 Исходящий аудиозвонок (камера выключена)...",
+            if with_video {
+                "📹 Исходящий видеозвонок..."
+            } else {
+                "📞 Исходящий аудиозвонок..."
+            },
             ToastLevel::Info,
             cx,
         );
         cx.global::<TokioBridge>().spawn(async move {
+            if with_video {
+                let cam_check =
+                    tokio::task::spawn_blocking(crate::rtc::voice_notes::list_camera_devices).await;
+                match cam_check {
+                    Ok(Ok(devs)) if !devs.is_empty() => {}
+                    Ok(Ok(_)) => {
+                        let _ = tx
+                            .send(DesktopCoreEvent::DmCallStartFinished(Err(
+                                "Веб-камера не найдена. Подключите камеру и повторите попытку."
+                                    .into(),
+                            )))
+                            .await;
+                        return;
+                    }
+                    Ok(Err(err)) => {
+                        let _ = tx
+                            .send(DesktopCoreEvent::DmCallStartFinished(Err(err)))
+                            .await;
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = tx
+                            .send(DesktopCoreEvent::DmCallStartFinished(Err(format!(
+                                "Ошибка проверки веб-камеры: {err}"
+                            ))))
+                            .await;
+                        return;
+                    }
+                }
+            }
             let res = engine
-                .start_dm_call(&channel_id, &peer_id, false)
+                .start_dm_call(&channel_id, &peer_id, with_video)
                 .await
                 .map(|_| ())
                 .map_err(|err| err.to_string());
@@ -3921,7 +4146,7 @@ impl AstraWorkspaceView {
     pub(crate) fn accept_incoming_call(
         &mut self,
         banner: DmCallBanner,
-        _with_video: bool,
+        with_video: bool,
         cx: &mut Context<Self>,
     ) {
         let AppScreen::Workspace(ref mut ws) = self.screen else {
@@ -3938,6 +4163,22 @@ impl AstraWorkspaceView {
             cx.notify();
             return;
         }
+        if with_video
+            && ws
+                .voice_dsp
+                .selected_camera_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| s.eq_ignore_ascii_case("none"))
+        {
+            self.set_status_banner_with_level(
+                "📹 Веб-камера отключена в настройках — выберите камеру в Настройках → Голос и видео",
+                ToastLevel::Warning,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
         ws.voice_ui.ringing_started_at = None;
         ws.voice_ui.ringing_call_key = None;
         ws.voice_ui.outgoing_call_in_flight = false;
@@ -3945,9 +4186,9 @@ impl AstraWorkspaceView {
         let ch = banner.channel_id.clone();
         let caller = banner.caller_id.clone();
         cx.global::<TokioBridge>().spawn(async move {
-            let _ = engine.accept_dm_call(&ch, &caller, false).await;
+            let _ = engine.accept_dm_call(&ch, &caller, with_video).await;
         });
-        self.join_voice_channel(banner.channel_id, false, cx);
+        self.join_voice_channel(banner.channel_id, with_video, cx);
     }
 
     pub(crate) fn decline_incoming_call(&mut self, banner: DmCallBanner, cx: &mut Context<Self>) {
@@ -7974,12 +8215,25 @@ impl AstraWorkspaceView {
         let selected_capture_source_id = ws.voice_ui.selected_capture_source_id.clone();
         let capture_process_audio = ws.voice_ui.capture_process_audio;
         let audio_devices = ws.voice_ui.audio_devices.clone();
-        let video_frames: Vec<(String, VideoTrackKind, Arc<gpui::RenderImage>)> = ws
+        let mut video_frames: Vec<(String, VideoTrackKind, Arc<gpui::RenderImage>)> = ws
             .voice_ui
             .video_frames
             .iter()
             .map(|((id, kind), frame)| (id.clone(), *kind, frame.clone()))
             .collect();
+        video_frames.sort_by(|a, b| {
+            let a_key = (
+                a.1 != VideoTrackKind::ScreenShare,
+                a.0 == me_user_id || a.0 == LOCAL_CAMERA_PREVIEW_IDENTITY,
+                a.0.as_str(),
+            );
+            let b_key = (
+                b.1 != VideoTrackKind::ScreenShare,
+                b.0 == me_user_id || b.0 == LOCAL_CAMERA_PREVIEW_IDENTITY,
+                b.0.as_str(),
+            );
+            a_key.cmp(&b_key)
+        });
         let voice_dm_peer: Option<NexusUser> = voice_connected_room
             .as_deref()
             .filter(|rid| rid.starts_with("dm:"))
@@ -11743,8 +11997,9 @@ impl AstraWorkspaceView {
                     .gap(px(6.0))
                     .when(is_dm_active, |el| {
                         let ch_audio = active_id.to_string();
+                        let ch_video = active_id.to_string();
                         let peer_audio = dm_peer_id.map(ToOwned::to_owned);
-                        let has_peer_video = dm_peer_id.is_some();
+                        let peer_video = dm_peer_id.map(ToOwned::to_owned);
                         el.when_some(peer_audio, |row, pid| {
                             row.child(
                                 div()
@@ -11771,27 +12026,32 @@ impl AstraWorkspaceView {
                                     .child("📞 Позвонить"),
                             )
                         })
-                        .when(has_peer_video, |row| {
+                        .when_some(peer_video, |row, pid_video| {
                             row.child(
                                 div()
                                     .id("btn-dm-video-call")
                                     .h(px(32.0))
                                     .px_3()
                                     .rounded_full()
-                                    .cursor_default()
-                                    .opacity(0.48)
-                                    .bg(AstraTheme::pill_idle())
+                                    .cursor_pointer()
+                                    .bg(rgba(0x8b5cf62e))
+                                    .hover(|s| s.bg(rgba(0x8b5cf64d)))
                                     .border_1()
-                                    .border_color(AstraTheme::divider())
+                                    .border_color(rgba(0xa78bfa55))
                                     .flex()
                                     .items_center()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(AstraTheme::text_muted())
+                                    .text_color(AstraTheme::accent_primary_light())
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_voice_camera(cx);
+                                        this.start_dm_call(
+                                            ch_video.clone(),
+                                            pid_video.clone(),
+                                            true,
+                                            cx,
+                                        );
                                     }))
-                                    .child("📹 Скоро"),
+                                    .child("📹 Видеозвонок"),
                             )
                         })
                     })

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use livekit::options::{AudioEncoding, TrackPublishOptions, VideoCodec};
+use livekit::options::{AudioEncoding, TrackPublishOptions, VideoCodec, VideoEncoding};
 use livekit::prelude::{
     ConnectionQuality, DisconnectReason, LocalAudioTrack, LocalTrack, LocalTrackPublication,
     RemoteParticipant, RemoteTrack, Room, RoomEvent, RoomOptions, TrackKind, TrackSid, TrackSource,
@@ -30,8 +30,8 @@ use crate::rtc::audio::{
     enumerate_audio_devices, spawn_cpal_input_stream, spawn_cpal_output_stream,
 };
 use crate::rtc::{
-    ScreenShareTarget, VideoTrackKind, VoiceConnectionState, VoiceEngine, VoiceEngineEvent,
-    VoiceJoinConfig, VoiceParticipantView, bgra_to_render_image,
+    LOCAL_CAMERA_PREVIEW_IDENTITY, ScreenShareTarget, VideoTrackKind, VoiceConnectionState,
+    VoiceEngine, VoiceEngineEvent, VoiceJoinConfig, VoiceParticipantView, bgra_to_render_image,
 };
 
 const LIVEKIT_SIGNAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
@@ -39,10 +39,22 @@ const LIVEKIT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(12);
 const LIVEKIT_TOTAL_JOIN_TIMEOUT: Duration = Duration::from_secs(24);
 const LIVEKIT_PUBLISH_MIC_TIMEOUT: Duration = Duration::from_secs(6);
 
+const CAMERA_MAX_WIDTH: u32 = 1280;
+const CAMERA_MAX_HEIGHT: u32 = 720;
+const CAMERA_PREVIEW_MAX_WIDTH: u32 = 640;
+const CAMERA_MAX_FPS: u32 = 30;
+const CAMERA_MAX_BITRATE_BPS: u64 = 1_500_000;
+
 struct ActiveSession {
     room: Option<Room>,
     room_id: String,
+    local_identity: String,
     mic_publication: Option<LocalTrackPublication>,
+    camera_track_sid: Option<TrackSid>,
+    camera_source: Option<NativeVideoSource>,
+    camera_capture_stop: Option<Arc<AtomicBool>>,
+    #[allow(dead_code)]
+    camera_guard: Option<SendStreamGuard>,
     screen_track_sid: Option<TrackSid>,
     screen_audio_track_sid: Option<TrackSid>,
     screen_capture_stop: Option<Arc<AtomicBool>>,
@@ -60,6 +72,9 @@ struct ActiveSession {
 
 impl Drop for ActiveSession {
     fn drop(&mut self) {
+        if let Some(flag) = self.camera_capture_stop.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
         if let Some(flag) = self.screen_capture_stop.take() {
             flag.store(true, Ordering::SeqCst);
         }
@@ -146,6 +161,7 @@ pub struct LiveKitVoiceEngine {
     active_audio_source: Arc<RwLock<Option<NativeAudioSource>>>,
     selected_input: RwLock<Option<String>>,
     selected_output: RwLock<Option<String>>,
+    selected_camera: RwLock<Option<String>>,
     session: Arc<tokio::sync::Mutex<Option<ActiveSession>>>,
     join_gen: Arc<AtomicU64>,
     gen_tx: watch::Sender<u64>,
@@ -166,6 +182,7 @@ impl LiveKitVoiceEngine {
             active_audio_source: Arc::new(RwLock::new(None)),
             selected_input: RwLock::new(None),
             selected_output: RwLock::new(None),
+            selected_camera: RwLock::new(None),
             session: Arc::new(tokio::sync::Mutex::new(None)),
             join_gen: Arc::new(AtomicU64::new(0)),
             gen_tx,
@@ -444,6 +461,7 @@ impl LiveKitVoiceEngine {
         self.muted.store(false, Ordering::SeqCst);
         self.mixer.set_deafened(false);
         if let Some(mut sess) = self.session.lock().await.take() {
+            stop_session_camera_parts(&mut sess, &self.events_tx, false).await;
             if let Some(flag) = sess.screen_capture_stop.take() {
                 flag.store(true, Ordering::SeqCst);
             }
@@ -618,9 +636,15 @@ impl LiveKitVoiceEngine {
             ping_ms: initial_ping_ms,
         };
 
+        let local_identity = room
+            .as_ref()
+            .map(|r| r.local_participant().identity().to_string())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| LOCAL_CAMERA_PREVIEW_IDENTITY.to_string());
+
         // Commit `ActiveSession` and `Connected` state strictly BEFORE spawning the RoomEvent loop
         // so an immediate `RoomEvent::Disconnected` always finds the session and tears it down.
-        let prev_room_to_close = {
+        let prev_session_to_close = {
             let mut guard = self.session.lock().await;
             if let Some(gen_id) = expected_gen
                 && !self.is_generation_current(gen_id)
@@ -634,19 +658,18 @@ impl LiveKitVoiceEngine {
                 }
                 return Err("Подключение отменено".into());
             }
-            let prev = guard.take().and_then(|mut old| {
-                if let Some(flag) = old.screen_capture_stop.take() {
-                    flag.store(true, Ordering::SeqCst);
-                }
-                old.stop_signal.store(true, Ordering::SeqCst);
-                old.room.take()
-            });
+            let prev = guard.take();
             *self.active_audio_source.write() = audio_source;
             *self.state.write() = connected_state.clone();
             *guard = Some(ActiveSession {
                 room,
                 room_id,
+                local_identity,
                 mic_publication,
+                camera_track_sid: None,
+                camera_source: None,
+                camera_capture_stop: None,
+                camera_guard: None,
                 screen_track_sid: None,
                 screen_audio_track_sid: None,
                 screen_capture_stop: None,
@@ -659,8 +682,15 @@ impl LiveKitVoiceEngine {
             });
             prev
         };
-        if let Some(prev_room) = prev_room_to_close {
-            let _ = prev_room.close().await;
+        if let Some(mut old) = prev_session_to_close {
+            stop_session_camera_parts(&mut old, &self.events_tx, false).await;
+            if let Some(flag) = old.screen_capture_stop.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            old.stop_signal.store(true, Ordering::SeqCst);
+            if let Some(prev_room) = old.room.take() {
+                let _ = prev_room.close().await;
+            }
         }
 
         self.emit_event(VoiceEngineEvent::StateChanged(connected_state));
@@ -1023,6 +1053,7 @@ impl LiveKitVoiceEngine {
                     }
                 };
                 if let Some(mut sess) = maybe_sess {
+                    stop_session_camera_parts(&mut sess, &ev_tx, false).await;
                     if let Some(flag) = sess.screen_capture_stop.take() {
                         flag.store(true, Ordering::SeqCst);
                     }
@@ -1130,6 +1161,90 @@ impl VoiceEngine for LiveKitVoiceEngine {
         if let Some(ref mut sess) = *guard {
             sess.output_stream_handle = None;
             sess.output_stream_handle = self.start_output_device_thread();
+        }
+        Ok(())
+    }
+
+    async fn select_camera_device(&self, device_id: Option<String>) -> Result<(), String> {
+        let normalized = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let is_disabled = normalized
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("none"));
+        let prev_cam = self.selected_camera.read().clone();
+        *self.selected_camera.write() = normalized.clone();
+
+        let mut guard = self.session.lock().await;
+        if let Some(ref mut sess) = *guard
+            && sess.camera_source.is_some()
+        {
+            if is_disabled {
+                stop_session_camera_parts(sess, &self.events_tx, true).await;
+                set_state_camera_on(&self.state, &self.events_tx, false);
+                return Ok(());
+            }
+
+            let video_source = sess
+                .camera_source
+                .clone()
+                .expect("checked camera_source.is_some()");
+            let local_identity = sess.local_identity.clone();
+
+            // Stop existing camera capture first so the hardware driver releases it cleanly.
+            if let Some(old_flag) = sess.camera_capture_stop.take() {
+                old_flag.store(true, Ordering::SeqCst);
+            }
+            if let Some(old_guard) = sess.camera_guard.take() {
+                let _ = tokio::task::spawn_blocking(move || drop(old_guard)).await;
+            }
+
+            let cap_stop = Arc::new(AtomicBool::new(false));
+            let strict = normalized.is_some();
+            match spawn_platform_camera_pump(
+                normalized.clone(),
+                strict,
+                video_source.clone(),
+                local_identity.clone(),
+                self.session.clone(),
+                self.state.clone(),
+                self.events_tx.clone(),
+                cap_stop.clone(),
+            )
+            .await
+            {
+                Ok(new_guard) => {
+                    sess.camera_capture_stop = Some(cap_stop);
+                    sess.camera_guard = Some(new_guard);
+                    tracing::info!(camera = ?normalized, "Hot-swapped active webcam stream");
+                }
+                Err(err) => {
+                    *self.selected_camera.write() = prev_cam.clone();
+                    let rollback_stop = Arc::new(AtomicBool::new(false));
+                    if !prev_cam
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("none"))
+                        && let Ok(fallback_guard) = spawn_platform_camera_pump(
+                            prev_cam,
+                            false,
+                            video_source,
+                            local_identity,
+                            self.session.clone(),
+                            self.state.clone(),
+                            self.events_tx.clone(),
+                            rollback_stop.clone(),
+                        )
+                        .await
+                    {
+                        sess.camera_capture_stop = Some(rollback_stop);
+                        sess.camera_guard = Some(fallback_guard);
+                    } else {
+                        stop_session_camera_parts(sess, &self.events_tx, true).await;
+                        set_state_camera_on(&self.state, &self.events_tx, false);
+                    }
+                    return Err(err);
+                }
+            }
         }
         Ok(())
     }
@@ -1284,21 +1399,130 @@ impl VoiceEngine for LiveKitVoiceEngine {
     }
 
     async fn set_camera_enabled(&self, enabled: bool) -> Result<(), String> {
-        if enabled {
-            return Err("Передача видео с веб-камеры в звонках скоро появится".into());
+        if !enabled {
+            {
+                let mut guard = self.session.lock().await;
+                if let Some(ref mut sess) = *guard {
+                    stop_session_camera_parts(sess, &self.events_tx, true).await;
+                }
+            }
+            set_state_camera_on(&self.state, &self.events_tx, false);
+            return Ok(());
         }
-        if let VoiceConnectionState::Connected {
-            camera_on: ref mut c,
-            ..
-        }
-        | VoiceConnectionState::Reconnecting {
-            camera_on: ref mut c,
-            ..
-        } = *self.state.write()
+
+        let selected_cam = self.selected_camera.read().clone();
+        if selected_cam
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("none"))
         {
-            *c = false;
+            return Err("Видеокамера отключена в настройках".into());
         }
-        Ok(())
+
+        let start_gen = self.join_gen.load(Ordering::Acquire);
+        let mut guard = self.session.lock().await;
+        let Some(ref mut sess) = *guard else {
+            return Err(
+                "Подключитесь к голосовому каналу или звонку, чтобы включить камеру".into(),
+            );
+        };
+        if sess.room.is_none() {
+            return Err(
+                "Подключитесь к голосовому каналу или звонку, чтобы включить камеру".into(),
+            );
+        }
+
+        // Release any prior camera track before starting fresh.
+        stop_session_camera_parts(sess, &self.events_tx, true).await;
+
+        let video_source = NativeVideoSource::new(
+            VideoResolution {
+                width: CAMERA_MAX_WIDTH,
+                height: CAMERA_MAX_HEIGHT,
+            },
+            false,
+        );
+        let cap_stop = Arc::new(AtomicBool::new(false));
+        let local_identity = sess.local_identity.clone();
+        let cam_guard = spawn_platform_camera_pump(
+            selected_cam,
+            false,
+            video_source.clone(),
+            local_identity.clone(),
+            self.session.clone(),
+            self.state.clone(),
+            self.events_tx.clone(),
+            cap_stop.clone(),
+        )
+        .await?;
+
+        if !self.is_generation_current(start_gen) {
+            cap_stop.store(true, Ordering::SeqCst);
+            let _ = tokio::task::spawn_blocking(move || drop(cam_guard)).await;
+            let _ = self.events_tx.send(VoiceEngineEvent::VideoTrackClosed {
+                identity: local_identity,
+                kind: VideoTrackKind::Camera,
+            });
+            return Err("Подключение прервано".into());
+        }
+
+        let Some(room) = sess.room.as_ref() else {
+            cap_stop.store(true, Ordering::SeqCst);
+            let _ = tokio::task::spawn_blocking(move || drop(cam_guard)).await;
+            let _ = self.events_tx.send(VoiceEngineEvent::VideoTrackClosed {
+                identity: local_identity,
+                kind: VideoTrackKind::Camera,
+            });
+            return Err("Голосовая сессия уже завершена".into());
+        };
+
+        let track = LocalVideoTrack::create_video_track(
+            "camera",
+            RtcVideoSource::Native(video_source.clone()),
+        );
+        let opts = TrackPublishOptions {
+            source: TrackSource::Camera,
+            video_codec: VideoCodec::H264,
+            video_encoding: Some(VideoEncoding {
+                max_bitrate: CAMERA_MAX_BITRATE_BPS,
+                max_framerate: f64::from(CAMERA_MAX_FPS),
+            }),
+            simulcast: false,
+            ..Default::default()
+        };
+        match room
+            .local_participant()
+            .publish_track(LocalTrack::Video(track), opts)
+            .await
+        {
+            Ok(pub_track) => {
+                if !self.is_generation_current(start_gen) {
+                    let sid = pub_track.sid();
+                    let _ = room.local_participant().unpublish_track(&sid).await;
+                    cap_stop.store(true, Ordering::SeqCst);
+                    let _ = tokio::task::spawn_blocking(move || drop(cam_guard)).await;
+                    let _ = self.events_tx.send(VoiceEngineEvent::VideoTrackClosed {
+                        identity: local_identity,
+                        kind: VideoTrackKind::Camera,
+                    });
+                    return Err("Подключение прервано".into());
+                }
+                sess.camera_track_sid = Some(pub_track.sid());
+                sess.camera_source = Some(video_source);
+                sess.camera_capture_stop = Some(cap_stop);
+                sess.camera_guard = Some(cam_guard);
+                set_state_camera_on(&self.state, &self.events_tx, true);
+                Ok(())
+            }
+            Err(err) => {
+                cap_stop.store(true, Ordering::SeqCst);
+                let _ = tokio::task::spawn_blocking(move || drop(cam_guard)).await;
+                let _ = self.events_tx.send(VoiceEngineEvent::VideoTrackClosed {
+                    identity: local_identity,
+                    kind: VideoTrackKind::Camera,
+                });
+                Err(format!("Не удалось опубликовать видеопоток камеры: {err}"))
+            }
+        }
     }
 
     async fn set_screen_share_enabled(
@@ -1466,6 +1690,292 @@ impl VoiceEngine for LiveKitVoiceEngine {
         }
         self.emit_event(VoiceEngineEvent::StateChanged(self.state()));
         Ok(())
+    }
+}
+
+async fn stop_session_camera_parts(
+    sess: &mut ActiveSession,
+    ev_tx: &broadcast::Sender<VoiceEngineEvent>,
+    unpublish: bool,
+) {
+    let had_camera = sess.camera_guard.is_some()
+        || sess.camera_track_sid.is_some()
+        || sess.camera_source.is_some();
+    if let Some(flag) = sess.camera_capture_stop.take() {
+        flag.store(true, Ordering::SeqCst);
+    }
+    if let Some(guard) = sess.camera_guard.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+    }
+    sess.camera_source = None;
+    if unpublish && let (Some(sid), Some(room)) = (sess.camera_track_sid.take(), sess.room.as_ref())
+    {
+        let _ = room.local_participant().unpublish_track(&sid).await;
+    } else {
+        sess.camera_track_sid = None;
+    }
+    if had_camera {
+        let _ = ev_tx.send(VoiceEngineEvent::VideoTrackClosed {
+            identity: sess.local_identity.clone(),
+            kind: VideoTrackKind::Camera,
+        });
+    }
+}
+
+fn set_state_camera_on(
+    state: &RwLock<VoiceConnectionState>,
+    ev_tx: &broadcast::Sender<VoiceEngineEvent>,
+    on: bool,
+) {
+    let mut changed = false;
+    {
+        let mut st = state.write();
+        if let VoiceConnectionState::Connected { camera_on, .. }
+        | VoiceConnectionState::Reconnecting { camera_on, .. } = &mut *st
+        {
+            changed = *camera_on != on;
+            *camera_on = on;
+        }
+    }
+    if changed {
+        let _ = ev_tx.send(VoiceEngineEvent::StateChanged(state.read().clone()));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_platform_camera_pump(
+    selected_camera_id: Option<String>,
+    strict_device_match: bool,
+    video_source: NativeVideoSource,
+    local_identity: String,
+    session_ref: Arc<tokio::sync::Mutex<Option<ActiveSession>>>,
+    state_ref: Arc<RwLock<VoiceConnectionState>>,
+    events_tx: broadcast::Sender<VoiceEngineEvent>,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<SendStreamGuard, String> {
+    #[cfg(target_os = "windows")]
+    {
+        spawn_windows_camera_pump(
+            selected_camera_id,
+            strict_device_match,
+            video_source,
+            local_identity,
+            session_ref,
+            state_ref,
+            events_tx,
+            stop_flag,
+        )
+        .await
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (
+            selected_camera_id,
+            strict_device_match,
+            video_source,
+            local_identity,
+            session_ref,
+            state_ref,
+            events_tx,
+            stop_flag,
+        );
+        Err("Захват веб-камеры поддерживается только на Windows".into())
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+async fn spawn_windows_camera_pump(
+    selected_camera_id: Option<String>,
+    strict_device_match: bool,
+    video_source: NativeVideoSource,
+    local_identity: String,
+    session_ref: Arc<tokio::sync::Mutex<Option<ActiveSession>>>,
+    state_ref: Arc<RwLock<VoiceConnectionState>>,
+    events_tx: broadcast::Sender<VoiceEngineEvent>,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<SendStreamGuard, String> {
+    use livekit::webrtc::native::yuv_helper;
+    use livekit::webrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
+
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let (init_tx, init_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let local_stop = Arc::new(AtomicBool::new(false));
+    let local_stop_t = local_stop.clone();
+    let stop_flag_t = stop_flag.clone();
+    let ev_tx_t = events_tx.clone();
+    let local_id_t = local_identity.clone();
+    let rt_handle = tokio::runtime::Handle::current();
+
+    let join_handle =
+        std::thread::Builder::new()
+            .name("astra-cam-livekit-pump".into())
+            .spawn(move || {
+                let cfg = astra_win32::CameraStreamConfig {
+                    selected_camera_id,
+                    max_width: CAMERA_MAX_WIDTH,
+                    max_height: CAMERA_MAX_HEIGHT,
+                    fps: CAMERA_MAX_FPS,
+                    strict_device_match,
+                };
+                let started = astra_win32::CameraStreamSession::start(cfg);
+                match started {
+                    Ok((mut capture, frame_rx)) => {
+                        let _ = init_tx.send(Ok(()));
+                        let mut last_sent = Instant::now() - Duration::from_millis(40);
+                        let mut disconnected_unexpectedly = false;
+                        while !stop_flag_t.load(Ordering::Relaxed)
+                            && !local_stop_t.load(Ordering::Relaxed)
+                            && matches!(
+                                stop_rx.try_recv(),
+                                Err(std::sync::mpsc::TryRecvError::Empty)
+                            )
+                        {
+                            match frame_rx.recv_timeout(Duration::from_millis(25)) {
+                                Ok(mut frame) => {
+                                    while let Ok(newer) = frame_rx.try_recv() {
+                                        frame = newer;
+                                    }
+                                    if stop_flag_t.load(Ordering::Relaxed)
+                                        || local_stop_t.load(Ordering::Relaxed)
+                                        || !matches!(
+                                            stop_rx.try_recv(),
+                                            Err(std::sync::mpsc::TryRecvError::Empty)
+                                        )
+                                    {
+                                        break;
+                                    }
+                                    if last_sent.elapsed() < Duration::from_millis(32) {
+                                        continue;
+                                    }
+                                    let w = frame.width & !1;
+                                    let h = frame.height & !1;
+                                    if w < 2 || h < 2 {
+                                        continue;
+                                    }
+                                    let src_stride = frame.width * 4;
+                                    if frame.bgra.len() < (src_stride as usize) * (h as usize) {
+                                        continue;
+                                    }
+                                    let mut i420 = I420Buffer::new(w, h);
+                                    let (sy, su, sv) = i420.strides();
+                                    let (dy, du, dv) = i420.data_mut();
+                                    yuv_helper::argb_to_i420(
+                                        &frame.bgra,
+                                        src_stride,
+                                        dy,
+                                        sy,
+                                        du,
+                                        su,
+                                        dv,
+                                        sv,
+                                        w as i32,
+                                        h as i32,
+                                    );
+                                    video_source.capture_frame(&VideoFrame {
+                                        rotation: VideoRotation::VideoRotation0,
+                                        buffer: i420,
+                                        timestamp_us: 0,
+                                        frame_metadata: None,
+                                    });
+
+                                    if let Some((pw, ph)) =
+                                        astra_win32::compute_camera_stream_dimensions(
+                                            frame.width,
+                                            frame.height,
+                                            CAMERA_PREVIEW_MAX_WIDTH,
+                                            CAMERA_PREVIEW_MAX_WIDTH,
+                                        )
+                                        && let Some(preview_bgra) =
+                                            astra_win32::normalize_rgb32_to_bgra(
+                                                &frame.bgra,
+                                                frame.width,
+                                                frame.height,
+                                                src_stride as i32,
+                                                pw,
+                                                ph,
+                                                true,
+                                            )
+                                        && let Some(render_img) =
+                                            bgra_to_render_image(pw, ph, preview_bgra)
+                                    {
+                                        let _ = ev_tx_t.send(VoiceEngineEvent::VideoFrameReady {
+                                            identity: local_id_t.clone(),
+                                            kind: VideoTrackKind::Camera,
+                                            frame: render_img,
+                                        });
+                                    }
+
+                                    last_sent = Instant::now();
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    disconnected_unexpectedly = true;
+                                    break;
+                                }
+                            }
+                        }
+                        capture.stop();
+                        drop(capture);
+
+                        if disconnected_unexpectedly
+                            && !stop_flag_t.load(Ordering::Relaxed)
+                            && !local_stop_t.load(Ordering::Relaxed)
+                            && matches!(
+                                stop_rx.try_recv(),
+                                Err(std::sync::mpsc::TryRecvError::Empty)
+                            )
+                        {
+                            let _ = ev_tx_t.send(VoiceEngineEvent::VideoTrackClosed {
+                                identity: local_id_t,
+                                kind: VideoTrackKind::Camera,
+                            });
+                            let flag_match = stop_flag_t;
+                            rt_handle.spawn(async move {
+                                let mut guard = session_ref.lock().await;
+                                if let Some(ref mut sess) = *guard
+                                    && sess
+                                        .camera_capture_stop
+                                        .as_ref()
+                                        .is_some_and(|f| Arc::ptr_eq(f, &flag_match))
+                                {
+                                    stop_session_camera_parts(sess, &ev_tx_t, true).await;
+                                    set_state_camera_on(&state_ref, &ev_tx_t, false);
+                                }
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                    }
+                }
+            })
+            .map_err(|e| format!("Не удалось создать поток камеры: {e}"))?;
+
+    let mut guard = SendStreamGuard {
+        stop_tx: Some(stop_tx),
+        join_handle: Some(join_handle),
+    };
+    match tokio::time::timeout(Duration::from_secs(6), init_rx).await {
+        Ok(Ok(Ok(()))) => Ok(guard),
+        Ok(Ok(Err(err))) => {
+            local_stop.store(true, Ordering::SeqCst);
+            let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+            Err(err)
+        }
+        Ok(Err(_)) => {
+            local_stop.store(true, Ordering::SeqCst);
+            let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+            Err("Поток веб-камеры завершился неожиданно".into())
+        }
+        Err(_) => {
+            local_stop.store(true, Ordering::SeqCst);
+            if let Some(tx) = guard.stop_tx.take() {
+                let _ = tx.send(());
+            }
+            guard.join_handle = None;
+            Err("Таймаут инициализации веб-камеры (6 с)".into())
+        }
     }
 }
 
@@ -2199,5 +2709,192 @@ mod tests {
         engine.leave_room().await.unwrap();
         assert!(!engine.muted.load(Ordering::SeqCst));
         assert!(!engine.mixer.is_deafened());
+    }
+
+    #[tokio::test]
+    async fn camera_enable_validates_disconnected_and_disabled_states() {
+        let engine = LiveKitVoiceEngine::new();
+        let err = engine
+            .set_camera_enabled(true)
+            .await
+            .expect_err("camera enable while disconnected must fail cleanly");
+        assert!(err.contains("Подключитесь"), "unexpected err={err}");
+        assert_eq!(engine.state(), VoiceConnectionState::Disconnected);
+
+        engine
+            .select_camera_device(Some("none".into()))
+            .await
+            .unwrap();
+        let (_ev_tx, ev_rx) = mpsc::unbounded_channel::<RoomEvent>();
+        engine
+            .activate_session_and_spawn_events(
+                None,
+                None,
+                None,
+                ev_rx,
+                "voice-cam-disabled".into(),
+                12,
+                None,
+                None,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .unwrap();
+
+        let err_none = engine
+            .set_camera_enabled(true)
+            .await
+            .expect_err("camera enable with 'none' must fail cleanly");
+        assert!(err_none.contains("отключена"), "unexpected err={err_none}");
+        engine.leave_room().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn camera_teardown_and_select_none_emit_track_closed_and_clear_state() {
+        let engine = Arc::new(LiveKitVoiceEngine::new());
+        let mut rx = engine.subscribe_events();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel::<RoomEvent>();
+        engine
+            .activate_session_and_spawn_events(
+                None,
+                None,
+                None,
+                ev_rx,
+                "voice-cam-cleanup".into(),
+                18,
+                None,
+                None,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .unwrap();
+
+        let cam_stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = engine.session.lock().await;
+            let sess = guard.as_mut().expect("active session");
+            sess.camera_source = Some(NativeVideoSource::new(
+                VideoResolution {
+                    width: 640,
+                    height: 480,
+                },
+                false,
+            ));
+            sess.camera_capture_stop = Some(cam_stop.clone());
+        }
+        set_state_camera_on(&engine.state, &engine.events_tx, true);
+
+        // 1. Selecting "none" during an active stream stops capture and emits VideoTrackClosed.
+        engine
+            .select_camera_device(Some("none".into()))
+            .await
+            .unwrap();
+        assert!(cam_stop.load(Ordering::SeqCst));
+        let mut saw_none_closed = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                VoiceEngineEvent::VideoTrackClosed {
+                    kind: VideoTrackKind::Camera,
+                    ..
+                }
+            ) {
+                saw_none_closed = true;
+            }
+        }
+        assert!(
+            saw_none_closed,
+            "selecting 'none' must emit VideoTrackClosed"
+        );
+
+        // 2. Switching selected camera to nonexistent device during active stream must fail cleanly
+        // and roll back without touching fallback hardware when prev_cam is "none".
+        let cam_stop_swap = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = engine.session.lock().await;
+            let sess = guard.as_mut().expect("active session");
+            sess.camera_source = Some(NativeVideoSource::new(
+                VideoResolution {
+                    width: 640,
+                    height: 480,
+                },
+                false,
+            ));
+            sess.camera_capture_stop = Some(cam_stop_swap.clone());
+        }
+        set_state_camera_on(&engine.state, &engine.events_tx, true);
+        *engine.selected_camera.write() = Some("none".into());
+        let err = engine
+            .select_camera_device(Some("__nonexistent_test_camera__".into()))
+            .await
+            .expect_err("missing target camera must error");
+        assert!(
+            err.contains("не найдена") || err.contains("отключена"),
+            "unexpected err={err}"
+        );
+        assert!(cam_stop_swap.load(Ordering::SeqCst));
+        assert_eq!(engine.selected_camera.read().as_deref(), Some("none"));
+
+        let mut saw_track_closed = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(
+                ev,
+                VoiceEngineEvent::VideoTrackClosed {
+                    kind: VideoTrackKind::Camera,
+                    ..
+                }
+            ) {
+                saw_track_closed = true;
+            }
+        }
+        assert!(
+            saw_track_closed,
+            "camera cleanup must emit VideoTrackClosed"
+        );
+
+        // Re-arm active camera flag & verify UnexpectedDisconnect cleans it up too
+        let cam_stop2 = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = engine.session.lock().await;
+            let sess = guard.as_mut().expect("active session");
+            sess.camera_source = Some(NativeVideoSource::new(
+                VideoResolution {
+                    width: 640,
+                    height: 480,
+                },
+                false,
+            ));
+            sess.camera_capture_stop = Some(cam_stop2.clone());
+        }
+        set_state_camera_on(&engine.state, &engine.events_tx, true);
+        ev_tx
+            .send(RoomEvent::Disconnected {
+                reason: DisconnectReason::ServerShutdown.into(),
+            })
+            .unwrap();
+
+        let mut closed_on_dc = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(40), rx.recv()).await
+                && matches!(
+                    ev,
+                    VoiceEngineEvent::VideoTrackClosed {
+                        kind: VideoTrackKind::Camera,
+                        ..
+                    }
+                )
+            {
+                closed_on_dc = true;
+                break;
+            }
+        }
+        assert!(closed_on_dc, "disconnect must emit Camera VideoTrackClosed");
+        assert!(cam_stop2.load(Ordering::SeqCst));
+        assert_eq!(engine.state(), VoiceConnectionState::Disconnected);
     }
 }

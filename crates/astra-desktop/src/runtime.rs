@@ -93,6 +93,13 @@ pub enum DesktopCoreEvent {
         device_id: Option<String>,
         snap: AudioDevicesSnapshot,
     },
+    VoiceCameraApplied {
+        device_id: Option<String>,
+    },
+    VoiceCameraNotice {
+        message: String,
+        is_error: bool,
+    },
     IncomingCallReceived(Box<DmCallBanner>),
     CallAccepted {
         channel_id: String,

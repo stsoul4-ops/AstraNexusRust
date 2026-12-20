@@ -41,10 +41,13 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::core::{GUID, HSTRING, Interface, PWSTR};
 
 use crate::{
-    CameraDeviceInfo, CapturedVideoFrame, ComApartmentGuard, EncodedVideoNoteMp4, HNS_PER_SEC,
-    MonotonicStreamTimestamp, VIDEO_NOTE_AUDIO_RATE, VideoNoteCaptureConfig,
-    audio_frames_duration_hns, bgra_to_nv12_bt601, crop_resize_rgb32_square_bgra,
-    downmix_and_resample_to_mono_i16,
+    CAMERA_STREAM_FPS, CAMERA_STREAM_MAX_HEIGHT, CAMERA_STREAM_MAX_WIDTH, CameraDeviceInfo,
+    CameraStreamConfig, CapturedVideoFrame, ComApartmentGuard, EncodedVideoNoteMp4,
+    FrameSenderSlot, HNS_PER_SEC, MonotonicStreamTimestamp, VIDEO_NOTE_AUDIO_RATE,
+    VideoNoteCaptureConfig, audio_frames_duration_hns, bgra_to_nv12_bt601, close_frame_tx_slot,
+    compute_camera_stream_dimensions, crop_resize_rgb32_square_bgra,
+    downmix_and_resample_to_mono_i16, new_frame_tx_slot, normalize_rgb32_to_bgra,
+    try_send_frame_on_slot,
 };
 
 struct MfScopeGuard {
@@ -132,10 +135,34 @@ fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 
+const MF_E_VIDEO_DEVICE_LOCKED_HR: i32 = 0xC00D_ABE0_u32 as i32;
+const MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED_HR: i32 = 0xC00D_3EA2_u32 as i32;
+const ERROR_SHARING_VIOLATION_HR: i32 = 0x8007_0020_u32 as i32;
+const ERROR_BUSY_HR: i32 = 0x8007_00AA_u32 as i32;
+
 fn format_device_access_error(kind_ru: &str, hr_code: i32, raw_err: &str) -> String {
-    if hr_code == E_ACCESSDENIED.0 {
+    let raw_lower = raw_err.to_ascii_lowercase();
+    if hr_code == E_ACCESSDENIED.0 || raw_lower.contains("0x80070005") {
         format!(
             "Нет доступа к {kind_ru} (проверьте параметры конфиденциальности Windows): 0x{:08X}",
+            E_ACCESSDENIED.0 as u32
+        )
+    } else if hr_code == MF_E_VIDEO_DEVICE_LOCKED_HR
+        || hr_code == ERROR_SHARING_VIOLATION_HR
+        || hr_code == ERROR_BUSY_HR
+        || raw_lower.contains("0xc00dabe0")
+        || raw_lower.contains("0x80070020")
+        || raw_lower.contains("0x800700aa")
+    {
+        format!(
+            "Доступ к {kind_ru} заблокирован: устройство занято другим приложением (0x{:08X})",
+            hr_code as u32
+        )
+    } else if hr_code == MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED_HR
+        || raw_lower.contains("0xc00d3ea2")
+    {
+        format!(
+            "Устройство ({kind_ru}) было отключено или перезапущено (0x{:08X})",
             hr_code as u32
         )
     } else {
@@ -218,9 +245,10 @@ pub fn list_camera_devices_mf() -> Result<Vec<CameraDeviceInfo>, String> {
     Ok(cameras)
 }
 
-fn select_camera_activate(
+fn select_camera_activate_checked(
     activates: &[IMFActivate],
     selected_camera_id: Option<&str>,
+    allow_fallback: bool,
 ) -> Result<IMFActivate, String> {
     if selected_camera_id
         .map(str::trim)
@@ -257,8 +285,19 @@ fn select_camera_activate(
                 return Ok(act.clone());
             }
         }
+        if !allow_fallback {
+            return Err("Выбранная веб-камера не найдена или отключена".into());
+        }
     }
     Ok(activates[0].clone())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn select_camera_activate(
+    activates: &[IMFActivate],
+    selected_camera_id: Option<&str>,
+) -> Result<IMFActivate, String> {
+    select_camera_activate_checked(activates, selected_camera_id, true)
 }
 
 fn select_mic_activate(
@@ -296,13 +335,8 @@ fn select_mic_activate(
     Ok(activates[0].clone())
 }
 
-fn score_native_camera_format(
-    mt: &IMFMediaType,
-    target_dim: u32,
-    target_fps: u32,
-) -> Option<(i32, u32, u32)> {
-    let subtype = unsafe { mt.GetGUID(&MF_MT_SUBTYPE).ok()? };
-    let subtype_bonus = if subtype == MFVideoFormat_NV12 {
+fn subtype_preference_bonus(subtype: GUID) -> i32 {
+    if subtype == MFVideoFormat_NV12 {
         40
     } else if subtype == MFVideoFormat_YUY2 {
         35
@@ -312,7 +346,26 @@ fn score_native_camera_format(
         25
     } else {
         10
-    };
+    }
+}
+
+fn read_media_type_fps(mt: &IMFMediaType) -> u32 {
+    unsafe { mt.GetUINT64(&MF_MT_FRAME_RATE).ok() }
+        .map(|packed| {
+            let num = (packed >> 32) as u32;
+            let den = ((packed & 0xFFFF_FFFF) as u32).max(1);
+            num / den
+        })
+        .unwrap_or(0)
+}
+
+fn score_native_camera_format(
+    mt: &IMFMediaType,
+    target_dim: u32,
+    target_fps: u32,
+) -> Option<(i32, u32, u32)> {
+    let subtype = unsafe { mt.GetGUID(&MF_MT_SUBTYPE).ok()? };
+    let subtype_bonus = subtype_preference_bonus(subtype);
 
     let packed_sz = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE).ok()? };
     let w = (packed_sz >> 32) as u32;
@@ -322,13 +375,7 @@ fn score_native_camera_format(
         return None;
     }
 
-    let fps = unsafe { mt.GetUINT64(&MF_MT_FRAME_RATE).ok() }
-        .map(|packed| {
-            let num = (packed >> 32) as u32;
-            let den = ((packed & 0xFFFF_FFFF) as u32).max(1);
-            num / den
-        })
-        .unwrap_or(0);
+    let fps = read_media_type_fps(mt);
 
     let res_score = if min_dim >= target_dim {
         // Prefer lowest resolution that is >= target_dim (e.g. 640x480 over 1920x1080)
@@ -340,6 +387,45 @@ fn score_native_camera_format(
         200 - ((fps - target_fps) as i32).min(100)
     } else {
         (fps as i32) * 5
+    };
+    Some((res_score + fps_score + subtype_bonus, w, h))
+}
+
+fn score_landscape_camera_format(
+    mt: &IMFMediaType,
+    max_w: u32,
+    max_h: u32,
+    target_fps: u32,
+) -> Option<(i32, u32, u32)> {
+    let subtype = unsafe { mt.GetGUID(&MF_MT_SUBTYPE).ok()? };
+    let subtype_bonus = subtype_preference_bonus(subtype);
+
+    let packed_sz = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE).ok()? };
+    let w = (packed_sz >> 32) as u32;
+    let h = (packed_sz & 0xFFFF_FFFF) as u32;
+    if w == 0 || h == 0 || w > 3840 || h > 2160 {
+        return None;
+    }
+
+    let fps = read_media_type_fps(mt);
+    let target_area = u64::from(max_w.max(1)) * u64::from(max_h.max(1));
+    let area = u64::from(w) * u64::from(h);
+    let area_ratio = ((area * 1_000) / target_area).min(1_000) as i32;
+
+    let res_score = if w <= max_w && h <= max_h {
+        if w >= 640 && h >= 360 {
+            3_000 + area_ratio
+        } else {
+            area_ratio
+        }
+    } else {
+        let overshoot = (w.saturating_sub(max_w) + h.saturating_sub(max_h)) as i32;
+        2_000 - (overshoot / 8).min(800)
+    };
+    let fps_score = if fps >= target_fps {
+        220 - ((fps - target_fps) as i32).min(100)
+    } else {
+        (fps as i32) * 6
     };
     Some((res_score + fps_score + subtype_bonus, w, h))
 }
@@ -987,16 +1073,37 @@ fn spawn_camera_worker(
     })
 }
 
-fn run_camera_loop(
-    config: VideoNoteCaptureConfig,
-    shared: &SharedCaptureState,
-    mux_tx: &mpsc::SyncSender<MuxPacket>,
-    init_tx: &mpsc::Sender<Result<(), String>>,
-) -> Result<(), String> {
-    let _guard = MfScopeGuard::enter()?;
-    if config
-        .selected_camera_id
-        .as_deref()
+struct OpenedMfCamera {
+    source: IMFMediaSource,
+    reader: IMFSourceReader,
+    width: u32,
+    height: u32,
+    stride: i32,
+}
+
+fn read_rgb32_geometry(mt: &IMFMediaType) -> Option<(u32, u32, i32)> {
+    let packed_sz = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE).ok()? };
+    let w = (packed_sz >> 32) as u32;
+    let h = (packed_sz & 0xFFFF_FFFF) as u32;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut stride = unsafe { mt.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
+        .map(|u| u as i32)
+        .unwrap_or_else(|_| (w * 4) as i32);
+    if stride == 0 {
+        stride = (w * 4) as i32;
+    }
+    Some((w, h, stride))
+}
+
+fn open_mf_camera_reader(
+    selected_camera_id: Option<&str>,
+    allow_fallback: bool,
+    abort_slot: &AbortSourceSlot,
+    format_scorer: impl Fn(&IMFMediaType) -> Option<(i32, u32, u32)>,
+) -> Result<OpenedMfCamera, String> {
+    if selected_camera_id
         .map(str::trim)
         .is_some_and(|s| s.eq_ignore_ascii_case("none"))
     {
@@ -1005,15 +1112,15 @@ fn run_camera_loop(
 
     let activates = enum_mf_activates(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID)
         .map_err(|e| format_device_access_error("веб-камере", e.code().0, &e.to_string()))?;
-    let act = select_camera_activate(&activates, config.selected_camera_id.as_deref())?;
+    let act = select_camera_activate_checked(&activates, selected_camera_id, allow_fallback)?;
     let source: IMFMediaSource = unsafe { act.ActivateObject() }
         .map_err(|e| format_device_access_error("веб-камере", e.code().0, &e.to_string()))?;
 
-    if let Ok(mut guard) = shared.cam_abort.lock() {
+    if let Ok(mut guard) = abort_slot.lock() {
         *guard = Some(MtaSourceHandle(source.clone()));
     }
 
-    let reader_res = (|| -> Result<IMFSourceReader, String> {
+    let setup_res = (|| -> Result<(IMFSourceReader, u32, u32, i32), String> {
         let mut attrs_opt = None;
         unsafe { MFCreateAttributes(&mut attrs_opt, 1) }
             .map_err(|e| format!("MFCreateAttributes(cam) failed: {e}"))?;
@@ -1023,7 +1130,7 @@ fn run_camera_loop(
             }
         }
         let reader = unsafe { MFCreateSourceReaderFromMediaSource(&source, attrs_opt.as_ref()) }
-            .map_err(|e| format!("MFCreateSourceReaderFromMediaSource(cam) failed: {e}"))?;
+            .map_err(|e| format_device_access_error("веб-камере", e.code().0, &e.to_string()))?;
 
         let all_streams = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
         let video_stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -1040,8 +1147,7 @@ fn run_camera_loop(
             let Ok(mt) = (unsafe { reader.GetNativeMediaType(video_stream, idx) }) else {
                 break;
             };
-            if let Some((score, _, _)) =
-                score_native_camera_format(&mt, config.encode_dim, config.fps)
+            if let Some((score, _, _)) = format_scorer(&mt)
                 && score > best_score
             {
                 best_score = score;
@@ -1065,44 +1171,58 @@ fn run_camera_loop(
                 .map_err(|e| format!("SetGUID(cam RGB32) failed: {e}"))?;
             reader
                 .SetCurrentMediaType(video_stream, None, &req_rgb)
-                .map_err(|e| format!("Камера не поддерживает вывод в RGB32: {e}"))?;
+                .map_err(|e| {
+                    format_device_access_error("веб-камере", e.code().0, &e.to_string())
+                })?;
         }
-        Ok(reader)
+
+        let cur_mt = unsafe { reader.GetCurrentMediaType(video_stream) }
+            .map_err(|e| format_device_access_error("веб-камере", e.code().0, &e.to_string()))?;
+        let Some((width, height, stride)) = read_rgb32_geometry(&cur_mt) else {
+            return Err("Не удалось прочитать видеоформат камеры".into());
+        };
+        Ok((reader, width, height, stride))
     })();
 
-    let reader = match reader_res {
-        Ok(r) => r,
+    match setup_res {
+        Ok((reader, width, height, stride)) => Ok(OpenedMfCamera {
+            source,
+            reader,
+            width,
+            height,
+            stride,
+        }),
         Err(err) => {
-            if let Ok(mut guard) = shared.cam_abort.lock() {
+            if let Ok(mut guard) = abort_slot.lock() {
                 *guard = None;
             }
             unsafe {
                 let _ = source.Shutdown();
             }
-            return Err(err);
+            Err(err)
         }
-    };
-
-    let video_stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-    let Ok(cur_mt) = (unsafe { reader.GetCurrentMediaType(video_stream) }) else {
-        if let Ok(mut guard) = shared.cam_abort.lock() {
-            *guard = None;
-        }
-        drop(reader);
-        unsafe {
-            let _ = source.Shutdown();
-        }
-        return Err("Не удалось прочитать видеоформат камеры".into());
-    };
-    let packed_sz = unsafe { cur_mt.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or(0);
-    let mut src_w = (packed_sz >> 32) as u32;
-    let mut src_h = (packed_sz & 0xFFFF_FFFF) as u32;
-    let mut stride = unsafe { cur_mt.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
-        .map(|u| u as i32)
-        .unwrap_or_else(|_| (src_w * 4) as i32);
-    if stride == 0 {
-        stride = (src_w * 4) as i32;
     }
+}
+
+fn run_camera_loop(
+    config: VideoNoteCaptureConfig,
+    shared: &SharedCaptureState,
+    mux_tx: &mpsc::SyncSender<MuxPacket>,
+    init_tx: &mpsc::Sender<Result<(), String>>,
+) -> Result<(), String> {
+    let _guard = MfScopeGuard::enter()?;
+    let opened = open_mf_camera_reader(
+        config.selected_camera_id.as_deref(),
+        true,
+        &shared.cam_abort,
+        |mt| score_native_camera_format(mt, config.encode_dim, config.fps),
+    )?;
+    let source = opened.source;
+    let reader = opened.reader;
+    let mut src_w = opened.width;
+    let mut src_h = opened.height;
+    let mut stride = opened.stride;
+    let video_stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
     let _ = init_tx.send(Ok(()));
 
@@ -1536,6 +1656,218 @@ fn force_shutdown_slot(slot: &AbortSourceSlot) {
     }
 }
 
+/// Continuous Windows MediaFoundation webcam streamer delivering landscape/native `BGRA`
+/// frames without MP4 encoding or microphone capture (for LiveKit calls).
+pub struct CameraStreamSession {
+    stop_flag: Arc<AtomicBool>,
+    tx_slot: FrameSenderSlot<CapturedVideoFrame>,
+    abort_slot: AbortSourceSlot,
+    done_rx: Option<mpsc::Receiver<()>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl CameraStreamSession {
+    pub fn start(
+        mut config: CameraStreamConfig,
+    ) -> Result<(Self, mpsc::Receiver<CapturedVideoFrame>), String> {
+        if config
+            .selected_camera_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| s.eq_ignore_ascii_case("none"))
+        {
+            return Err("Видеокамера отключена в настройках".into());
+        }
+        config.max_width = if config.max_width == 0 {
+            CAMERA_STREAM_MAX_WIDTH
+        } else {
+            config.max_width.clamp(160, 1920)
+        };
+        config.max_height = if config.max_height == 0 {
+            CAMERA_STREAM_MAX_HEIGHT
+        } else {
+            config.max_height.clamp(120, 1080)
+        };
+        config.fps = if config.fps == 0 {
+            CAMERA_STREAM_FPS
+        } else {
+            config.fps.clamp(5, 30)
+        };
+
+        let (tx, rx) = mpsc::sync_channel::<CapturedVideoFrame>(2);
+        let tx_slot = new_frame_tx_slot(tx);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let abort_slot: AbortSourceSlot = Arc::new(Mutex::new(None));
+        let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let cfg_t = config.clone();
+        let stop_t = stop_flag.clone();
+        let tx_slot_t = tx_slot.clone();
+        let abort_t = abort_slot.clone();
+        let join = std::thread::Builder::new()
+            .name("astra-mf-cam-stream".into())
+            .spawn(move || {
+                let outcome =
+                    run_camera_stream_loop(cfg_t, &stop_t, &tx_slot_t, &abort_t, &init_tx);
+                if let Err(err) = outcome {
+                    tracing::warn!(%err, "camera stream worker exited with error");
+                    let _ = init_tx.send(Err(err));
+                }
+                close_frame_tx_slot(&tx_slot_t);
+                let _ = done_tx.send(());
+            })
+            .map_err(|e| format!("Не удалось создать поток веб-камеры: {e}"))?;
+
+        let mut session = Self {
+            stop_flag,
+            tx_slot,
+            abort_slot,
+            done_rx: Some(done_rx),
+            join: Some(join),
+        };
+
+        match init_rx.recv_timeout(Duration::from_secs(6)) {
+            Ok(Ok(())) => Ok((session, rx)),
+            Ok(Err(err)) => {
+                session.stop();
+                Err(err)
+            }
+            Err(_) => {
+                session.stop();
+                Err("Таймаут инициализации веб-камеры (6 с)".into())
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        close_frame_tx_slot(&self.tx_slot);
+        let hung = self
+            .done_rx
+            .take()
+            .is_some_and(|rx| rx.recv_timeout(Duration::from_millis(450)).is_err());
+        if hung {
+            let _guard = MfScopeGuard::enter().ok();
+            force_shutdown_slot(&self.abort_slot);
+        }
+        if let Some(jh) = self.join.take()
+            && jh.thread().id() != std::thread::current().id()
+        {
+            let _ = jh.join();
+        }
+    }
+}
+
+impl Drop for CameraStreamSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_camera_stream_loop(
+    config: CameraStreamConfig,
+    stop_flag: &AtomicBool,
+    tx_slot: &FrameSenderSlot<CapturedVideoFrame>,
+    abort_slot: &AbortSourceSlot,
+    init_tx: &mpsc::Sender<Result<(), String>>,
+) -> Result<(), String> {
+    let _guard = MfScopeGuard::enter()?;
+    let opened = open_mf_camera_reader(
+        config.selected_camera_id.as_deref(),
+        !config.strict_device_match,
+        abort_slot,
+        |mt| score_landscape_camera_format(mt, config.max_width, config.max_height, config.fps),
+    )?;
+    let source = opened.source;
+    let reader = opened.reader;
+    let mut src_w = opened.width;
+    let mut src_h = opened.height;
+    let mut stride = opened.stride;
+    let video_stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+    let _ = init_tx.send(Ok(()));
+
+    let min_interval = Duration::from_millis((1000 / u64::from(config.fps.max(1))).max(1));
+    let mut last_emit = Instant::now() - min_interval;
+
+    while !stop_flag.load(Ordering::Acquire) {
+        let mut flags: u32 = 0;
+        let mut _raw_ts: i64 = 0;
+        let mut sample_opt: Option<IMFSample> = None;
+        let read_res = unsafe {
+            reader.ReadSample(
+                video_stream,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut _raw_ts),
+                Some(&mut sample_opt),
+            )
+        };
+        if read_res.is_err() || (flags & (MF_SOURCE_READERF_ERROR.0 as u32)) != 0 {
+            break;
+        }
+        if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0
+            && let Ok(new_mt) = unsafe { reader.GetCurrentMediaType(video_stream) }
+            && let Some((nw, nh, nstride)) = read_rgb32_geometry(&new_mt)
+        {
+            src_w = nw;
+            src_h = nh;
+            stride = nstride;
+        }
+        if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
+            break;
+        }
+        let Some(sample) = sample_opt else {
+            if (flags & (MF_SOURCE_READERF_STREAMTICK.0 as u32)) == 0 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            continue;
+        };
+
+        if last_emit.elapsed() < min_interval {
+            continue;
+        }
+        let Ok(buffer) = (unsafe { sample.ConvertToContiguousBuffer() }) else {
+            continue;
+        };
+        let Ok(lock) = BufferLock::lock(&buffer) else {
+            continue;
+        };
+        let Some((dst_w, dst_h)) =
+            compute_camera_stream_dimensions(src_w, src_h, config.max_width, config.max_height)
+        else {
+            continue;
+        };
+        if let Some(bgra) =
+            normalize_rgb32_to_bgra(lock.slice, src_w, src_h, stride, dst_w, dst_h, false)
+        {
+            last_emit = Instant::now();
+            if !try_send_frame_on_slot(
+                tx_slot,
+                CapturedVideoFrame {
+                    width: dst_w,
+                    height: dst_h,
+                    bgra,
+                },
+            ) {
+                break;
+            }
+        }
+    }
+
+    if let Ok(mut guard) = abort_slot.lock() {
+        *guard = None;
+    }
+    drop(reader);
+    unsafe {
+        let _ = source.Shutdown();
+    }
+    drop(source);
+    Ok(())
+}
+
 impl VideoNoteCaptureSession {
     /// Starts native Windows webcam + microphone capture immediately into an in-memory
     /// `H.264 + AAC` `.mp4` pipeline with live mirrored `BGRA` preview frames.
@@ -1725,8 +2057,50 @@ mod tests {
 
         let denied = format_device_access_error("веб-камере", E_ACCESSDENIED.0, "Access Denied");
         assert!(denied.contains("конфиденциальности"));
+        let locked = format_device_access_error(
+            "веб-камере",
+            MF_E_VIDEO_DEVICE_LOCKED_HR,
+            "MF_E_VIDEO_DEVICE_LOCKED",
+        );
+        assert!(locked.contains("занято"), "unexpected locked msg={locked}");
+        let sharing = format_device_access_error(
+            "веб-камере",
+            ERROR_SHARING_VIOLATION_HR,
+            "sharing violation",
+        );
+        assert!(
+            sharing.contains("занято"),
+            "unexpected sharing msg={sharing}"
+        );
+        let inv = format_device_access_error(
+            "веб-камере",
+            MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED_HR,
+            "invalidated",
+        );
+        assert!(inv.contains("отключено"), "unexpected inv msg={inv}");
+
         let empty = select_camera_activate(&[], None).unwrap_err();
         assert!(empty.contains("не найдена"));
+
+        let stream_none = CameraStreamSession::start(CameraStreamConfig {
+            selected_camera_id: Some("none".into()),
+            ..Default::default()
+        })
+        .err()
+        .expect("CameraStreamSession 'none' must fail cleanly");
+        assert!(stream_none.contains("отключена"));
+
+        let strict_missing = CameraStreamSession::start(CameraStreamConfig {
+            selected_camera_id: Some("__definitely_missing_camera_id__".into()),
+            strict_device_match: true,
+            ..Default::default()
+        })
+        .err()
+        .expect("strict_device_match missing id must fail cleanly");
+        assert!(
+            strict_missing.contains("не найдена") || strict_missing.contains("отключена"),
+            "unexpected strict_missing msg={strict_missing}"
+        );
     }
 
     fn is_missing_codec_mft_error(err: &str) -> bool {
