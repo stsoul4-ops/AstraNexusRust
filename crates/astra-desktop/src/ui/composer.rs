@@ -1612,6 +1612,239 @@ fn render_poll_toggle(
         )
 }
 
+pub fn render_unencrypted_dm_banner(message: &str, confirmed: bool) -> gpui::Div {
+    let mut row = div()
+        .mx_4()
+        .mb_1()
+        .px_3()
+        .py(px(6.0))
+        .rounded(px(12.0))
+        .bg(AstraTheme::warn_soft_bg())
+        .border_1()
+        .border_color(rgba(0xf59e0b55))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(AstraTheme::warn_text())
+                .child(format!("⚠️ {message}")),
+        );
+    if confirmed {
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .text_color(AstraTheme::text_secondary())
+                .child("отправка подтверждена"),
+        );
+    }
+    row
+}
+
+pub struct UnencryptedDmConfirmView<'a> {
+    pub peer_name: &'a str,
+    pub reason_banner: &'a str,
+    pub preview_label: &'a str,
+}
+
+pub fn render_unencrypted_dm_confirm_modal(
+    props: UnencryptedDmConfirmView<'_>,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::AnyElement {
+    div()
+        .id("unencrypted-dm-confirm-modal-root")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .id("unencrypted-dm-confirm-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(AstraTheme::modal_backdrop())
+                .occlude()
+                .on_mouse_move(cx.listener(|this, ev, _window, cx| {
+                    this.handle_glass_cursor_move(ev, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.confirm_unencrypted_dm = None;
+                            cx.notify();
+                        }
+                    }),
+                ),
+        )
+        .child(
+            div()
+                .id("unencrypted-dm-confirm-card")
+                .relative()
+                .occlude()
+                .w(px(450.0))
+                .max_w(px(490.0))
+                .p_5()
+                .rounded(px(22.0))
+                .shadow(AstraTheme::center_island_shadows())
+                .overflow_hidden()
+                .border_1()
+                .border_color(AstraTheme::glass_contour())
+                .on_mouse_move(cx.listener(|this, ev, _window, cx| {
+                    this.handle_glass_cursor_move(ev, cx);
+                }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(AstraTheme::glass_backdrop_layer(
+                    gpui::Corners::all(px(22.0)),
+                    AstraTheme::modal_glass_params(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_sm()
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(AstraTheme::warn_text())
+                                .child("⚠️")
+                                .child("Отправка без шифрования E2EE"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-close-unencrypted-dm-confirm")
+                                .size(px(28.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(AstraTheme::text_secondary())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.confirm_unencrypted_dm = None;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("✕"),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(AstraTheme::text_light())
+                        .child(format!(
+                            "У собеседника {} отсутствует или недействителен публичный ключ E2EE. Это и последующие сообщения в данном ЛС до появления ключа будут отправлены открытым текстом.",
+                            props.peer_name
+                        )),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .py(px(7.0))
+                        .rounded(px(10.0))
+                        .bg(AstraTheme::warn_soft_bg())
+                        .border_1()
+                        .border_color(rgba(0xf59e0b44))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(AstraTheme::warn_text())
+                        .child(props.reason_banner.to_string()),
+                )
+                .child(
+                    div()
+                        .p_3()
+                        .rounded(px(12.0))
+                        .bg(AstraTheme::input_recessed())
+                        .border_1()
+                        .border_color(AstraTheme::divider())
+                        .text_xs()
+                        .text_color(AstraTheme::text_secondary())
+                        .child(props.preview_label.to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(AstraTheme::text_muted())
+                        .child("Нажмите «Отправить без E2EE» (Enter) или отмените отправку (Esc)."),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("btn-cancel-unencrypted-dm")
+                                .px_4()
+                                .py(px(7.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .border_1()
+                                .border_color(AstraTheme::glass_contour())
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(AstraTheme::text_secondary())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.confirm_unencrypted_dm = None;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("Отмена"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-confirm-unencrypted-dm")
+                                .px_4()
+                                .py(px(7.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::accent_tspu_warn())
+                                .hover(|s| s.opacity(0.9))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::bg_void())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_unencrypted_dm_send_now(cx);
+                                }))
+                                .child("Отправить без E2EE"),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

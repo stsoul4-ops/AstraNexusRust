@@ -18,7 +18,7 @@ use astra_core::auth::{
     AuthManager, BootstrapBundle, PasswordLoginOutcome, QrApprovalOutcome, SessionRestoreOutcome,
 };
 use astra_core::config::{ALT_TLS_ORIGINS, MAX_UPLOAD_BYTES};
-use astra_core::crypto::E2EE_BACKUP_MAX_FILE_BYTES;
+use astra_core::crypto::{E2EE_BACKUP_MAX_FILE_BYTES, parse_p256_public_key};
 use astra_core::models::{
     CreateFeedbackRequest, DeliveryState, DmCallBanner, E2eeAttachmentMetaItem, GifItem,
     NexusAttachment, NexusChannel, NexusMessage, NexusPoll, NexusUser, PinnedMessageRecord,
@@ -61,7 +61,8 @@ use crate::ui::avatar::{
 };
 use crate::ui::composer::{
     ComposerBuffer, ComposerKeyOutcome, PollCreateModalState, PollModalKeyOutcome,
-    render_composer_plus_menu, render_composer_text_canvas, render_poll_create_modal,
+    UnencryptedDmConfirmView, render_composer_plus_menu, render_composer_text_canvas,
+    render_poll_create_modal, render_unencrypted_dm_banner, render_unencrypted_dm_confirm_modal,
 };
 use crate::ui::feedback_view::{FeedbackMode, FeedbackUiState, render_feedback_hub};
 use crate::ui::game_card::{render_markdown_bold_text, render_tic_tac_toe_card};
@@ -352,16 +353,84 @@ fn resolve_reply_target_id(
         .map(|m| m.id.clone())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DmE2eeStatus {
+    NotDm,
+    Encrypted,
+    MissingPeerKey,
+    InvalidPeerKey,
+}
+
+impl DmE2eeStatus {
+    pub(crate) fn is_encrypted(self) -> bool {
+        matches!(self, Self::Encrypted)
+    }
+
+    pub(crate) fn is_unencrypted_dm(self) -> bool {
+        matches!(self, Self::MissingPeerKey | Self::InvalidPeerKey)
+    }
+
+    pub(crate) fn banner_message(self) -> Option<&'static str> {
+        match self {
+            Self::MissingPeerKey => {
+                Some("Сообщения в этом чате отправляются без E2EE (нет ключа собеседника)")
+            }
+            Self::InvalidPeerKey => Some(
+                "Сообщения в этом чате отправляются без E2EE (недействительный ключ собеседника)",
+            ),
+            Self::NotDm | Self::Encrypted => None,
+        }
+    }
+
+    pub(crate) fn header_badge_label(self) -> Option<&'static str> {
+        match self {
+            Self::MissingPeerKey => Some("⚠️ Без E2EE"),
+            Self::InvalidPeerKey => Some("⚠️ Ключ E2EE недействителен"),
+            Self::NotDm | Self::Encrypted => None,
+        }
+    }
+}
+
+pub(crate) fn dm_e2ee_peer_key_status(state: &AppState, channel_id: &str) -> DmE2eeStatus {
+    let canon = canonicalize_channel_id(channel_id);
+    if !canon.starts_with("dm:") {
+        return DmE2eeStatus::NotDm;
+    }
+    let Some(raw_key) = state
+        .dm_peer_for_channel(&canon)
+        .and_then(|u| u.e2ee_public_key.as_deref())
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    else {
+        return DmE2eeStatus::MissingPeerKey;
+    };
+    if parse_p256_public_key(raw_key).is_ok() {
+        DmE2eeStatus::Encrypted
+    } else {
+        DmE2eeStatus::InvalidPeerKey
+    }
+}
+
+fn needs_unencrypted_dm_confirmation(
+    state: &AppState,
+    channel_id: &str,
+    confirmed_channels: &HashSet<String>,
+) -> Option<DmE2eeStatus> {
+    let canon = canonicalize_channel_id(channel_id);
+    let status = dm_e2ee_peer_key_status(state, &canon);
+    if status.is_unencrypted_dm() && !confirmed_channels.contains(&canon) {
+        Some(status)
+    } else {
+        None
+    }
+}
+
 fn is_channel_e2ee(state: &AppState, channel_id: &str) -> bool {
     let canon = canonicalize_channel_id(channel_id);
     if canon.is_empty() {
         return false;
     }
-    let dm_has_e2ee = canon.starts_with("dm:")
-        && state
-            .dm_peer_for_channel(&canon)
-            .and_then(|u| u.e2ee_public_key.as_deref())
-            .is_some_and(|k| !k.trim().is_empty());
+    let dm_has_e2ee = dm_e2ee_peer_key_status(state, &canon).is_encrypted();
     let msgs_have_e2ee = state
         .messages_by_channel
         .get(&canon)
@@ -794,6 +863,28 @@ impl DmSafetyInfoCache {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum PendingUnencryptedDmAction {
+    ComposerSubmit,
+    RemoteMedia {
+        att: NexusAttachment,
+        reply_to: Option<ReplyToInfo>,
+    },
+    SlashCommand {
+        command: &'static str,
+        reply_to: Option<ReplyToInfo>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UnencryptedDmConfirmState {
+    pub(crate) channel_id: String,
+    pub(crate) peer_name: String,
+    pub(crate) status: DmE2eeStatus,
+    pub(crate) preview_label: String,
+    pub(crate) action: PendingUnencryptedDmAction,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NavSection {
     Server,
@@ -890,6 +981,8 @@ pub(crate) struct LiveWorkspaceState {
     pub(crate) replying_to: Option<ReplyToInfo>,
     pub(crate) editing_message: Option<EditingMessageState>,
     pub(crate) confirm_delete_message: Option<DeleteMessageConfirmState>,
+    pub(crate) confirmed_unencrypted_dm_channels: HashSet<String>,
+    pub(crate) confirm_unencrypted_dm: Option<UnencryptedDmConfirmState>,
     pub(crate) show_pins_panel: bool,
     pub(crate) search_open: bool,
     pub(crate) search_query: String,
@@ -1025,6 +1118,8 @@ impl LiveWorkspaceState {
             replying_to: None,
             editing_message: None,
             confirm_delete_message: None,
+            confirmed_unencrypted_dm_channels: HashSet::new(),
+            confirm_unencrypted_dm: None,
             show_pins_panel: false,
             search_open: false,
             search_query: String::new(),
@@ -1925,6 +2020,7 @@ impl AstraWorkspaceView {
                     if ws.snapshot.active_channel_id != prev_active_ch {
                         ws.trim_chat_image_cache(24, cx);
                         ws.confirm_delete_message = None;
+                        ws.confirm_unencrypted_dm = None;
                         if let Some(ref next_ch) = ws.snapshot.active_channel_id
                             && ws
                                 .editing_message
@@ -1933,6 +2029,19 @@ impl AstraWorkspaceView {
                         {
                             let ed = ws.editing_message.take().unwrap();
                             ws.composer.set_text(ed.saved_draft_before_edit);
+                        }
+                    }
+                    if let Some(ref active_ch) = ws.snapshot.active_channel_id {
+                        let active_canon = canonicalize_channel_id(active_ch);
+                        if dm_e2ee_peer_key_status(&ws.snapshot, &active_canon).is_encrypted() {
+                            ws.confirmed_unencrypted_dm_channels.remove(&active_canon);
+                            if ws
+                                .confirm_unencrypted_dm
+                                .as_ref()
+                                .is_some_and(|req| req.channel_id == active_canon)
+                            {
+                                ws.confirm_unencrypted_dm = None;
+                            }
                         }
                     }
                     if let Some(ref ed) = ws.editing_message {
@@ -6741,6 +6850,47 @@ impl AstraWorkspaceView {
         let Some(channel_id) = ws.snapshot.active_channel_id.clone() else {
             return;
         };
+        let has_pending_file = ws.pending_attachment.is_some();
+        let draft_trimmed = ws.composer.text.trim().to_string();
+        if !has_pending_file && draft_trimmed.is_empty() {
+            return;
+        }
+        if let Some(status) = needs_unencrypted_dm_confirmation(
+            &ws.snapshot,
+            &channel_id,
+            &ws.confirmed_unencrypted_dm_channels,
+        ) {
+            let canon = canonicalize_channel_id(&channel_id);
+            let peer_name = ws
+                .snapshot
+                .dm_peer_for_channel(&canon)
+                .map(|u| u.effective_display_name().to_string())
+                .unwrap_or_else(|| "Собеседник".to_string());
+            let preview_label = if let Some(ref file) = ws.pending_attachment {
+                if draft_trimmed.is_empty() {
+                    format!("📎 Файл: {}", file.file_name)
+                } else {
+                    format!(
+                        "📎 {}: {}",
+                        file.file_name,
+                        truncate_snippet(&draft_trimmed, 100)
+                    )
+                }
+            } else {
+                truncate_snippet(&draft_trimmed, 120)
+            };
+            ws.composer_plus_menu_open = false;
+            ws.composer_games_submenu_open = false;
+            ws.confirm_unencrypted_dm = Some(UnencryptedDmConfirmState {
+                channel_id: canon,
+                peer_name,
+                status,
+                preview_label,
+                action: PendingUnencryptedDmAction::ComposerSubmit,
+            });
+            cx.notify();
+            return;
+        }
         ws.stick_to_bottom = true;
         ws.timeline_scroll.scroll_to_bottom();
         let caption = ws.composer.take_trimmed().unwrap_or_default();
@@ -6818,6 +6968,7 @@ impl AstraWorkspaceView {
         ws.replying_to = None;
         ws.pending_attachment = None;
         ws.confirm_delete_message = None;
+        ws.confirm_unencrypted_dm = None;
         let saved_draft_before_edit = match ws.editing_message.as_ref() {
             Some(prev) => prev.saved_draft_before_edit.clone(),
             None => ws.composer.text.clone(),
@@ -6877,6 +7028,46 @@ impl AstraWorkspaceView {
                 .await;
         });
         cx.notify();
+    }
+
+    pub(crate) fn confirm_unencrypted_dm_send_now(&mut self, cx: &mut Context<Self>) {
+        let req = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            let Some(req) = ws.confirm_unencrypted_dm.take() else {
+                return;
+            };
+            let canon = canonicalize_channel_id(&req.channel_id);
+            ws.confirmed_unencrypted_dm_channels.insert(canon);
+            req
+        };
+        self.set_status_banner_with_level(
+            "Отправка без E2EE подтверждена для этого чата",
+            ToastLevel::Warning,
+            cx,
+        );
+        match req.action {
+            PendingUnencryptedDmAction::ComposerSubmit => {
+                self.submit_workspace_composer(cx);
+            }
+            PendingUnencryptedDmAction::RemoteMedia { att, reply_to } => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen
+                    && ws.replying_to.is_none()
+                {
+                    ws.replying_to = reply_to;
+                }
+                self.send_picker_remote_attachment(att, cx);
+            }
+            PendingUnencryptedDmAction::SlashCommand { command, reply_to } => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen
+                    && ws.replying_to.is_none()
+                {
+                    ws.replying_to = reply_to;
+                }
+                self.trigger_quick_chat_command(command, cx);
+            }
+        }
     }
 
     pub(crate) fn retry_failed_message(
@@ -7329,6 +7520,36 @@ impl AstraWorkspaceView {
                 );
                 return;
             };
+            if let Some(status) = needs_unencrypted_dm_confirmation(
+                &ws.snapshot,
+                &channel_id,
+                &ws.confirmed_unencrypted_dm_channels,
+            ) {
+                let canon = canonicalize_channel_id(&channel_id);
+                let peer_name = ws
+                    .snapshot
+                    .dm_peer_for_channel(&canon)
+                    .map(|u| u.effective_display_name().to_string())
+                    .unwrap_or_else(|| "Собеседник".to_string());
+                let media_name = att
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("GIF / Стикер");
+                let preview_label = format!("🖼️ Медиавложение: {media_name}");
+                let reply_to = ws.replying_to.clone();
+                ws.confirm_unencrypted_dm = Some(UnencryptedDmConfirmState {
+                    channel_id: canon,
+                    peer_name,
+                    status,
+                    preview_label,
+                    action: PendingUnencryptedDmAction::RemoteMedia { att, reply_to },
+                });
+                self.close_media_picker(cx);
+                cx.notify();
+                return;
+            }
             ws.media_picker.sending_media = true;
             ws.stick_to_bottom = true;
             ws.timeline_scroll.scroll_to_bottom();
@@ -7593,6 +7814,28 @@ impl AstraWorkspaceView {
             cx.notify();
             return;
         };
+        if let Some(status) = needs_unencrypted_dm_confirmation(
+            &ws.snapshot,
+            &channel_id,
+            &ws.confirmed_unencrypted_dm_channels,
+        ) {
+            let canon = canonicalize_channel_id(&channel_id);
+            let peer_name = ws
+                .snapshot
+                .dm_peer_for_channel(&canon)
+                .map(|u| u.effective_display_name().to_string())
+                .unwrap_or_else(|| "Собеседник".to_string());
+            let reply_to = ws.replying_to.clone();
+            ws.confirm_unencrypted_dm = Some(UnencryptedDmConfirmState {
+                channel_id: canon,
+                peer_name,
+                status,
+                preview_label: format!("Команда {command}"),
+                action: PendingUnencryptedDmAction::SlashCommand { command, reply_to },
+            });
+            cx.notify();
+            return;
+        }
         let is_e2ee = is_channel_e2ee(&ws.snapshot, &channel_id);
         let outgoing = if is_e2ee {
             evaluate_e2ee_slash_command(command, random_entropy_u64())
@@ -8707,6 +8950,15 @@ impl AstraWorkspaceView {
                         cx.notify();
                     } else if event.keystroke.key == "enter" {
                         self.confirm_delete_message_now(cx);
+                    }
+                    return;
+                }
+                if ws.confirm_unencrypted_dm.is_some() {
+                    if event.keystroke.key == "escape" {
+                        ws.confirm_unencrypted_dm = None;
+                        cx.notify();
+                    } else if event.keystroke.key == "enter" {
+                        self.confirm_unencrypted_dm_send_now(cx);
                     }
                     return;
                 }
@@ -10037,10 +10289,16 @@ impl AstraWorkspaceView {
         let dm_peer_online = dm_peer_id
             .as_deref()
             .is_some_and(|pid| ws.snapshot.is_user_online(pid));
-        let dm_peer_has_e2ee = dm_peer_user
-            .as_ref()
-            .and_then(|u| u.e2ee_public_key.as_deref())
-            .is_some_and(|k| !k.trim().is_empty());
+        let dm_e2ee_status = dm_e2ee_peer_key_status(&ws.snapshot, &active_id);
+        let dm_peer_has_e2ee = dm_e2ee_status.is_encrypted();
+        let unencrypted_dm_banner = if is_dm_active {
+            dm_e2ee_status.banner_message()
+        } else {
+            None
+        };
+        let unencrypted_dm_confirmed = ws
+            .confirmed_unencrypted_dm_channels
+            .contains(&canonicalize_channel_id(&active_id));
         let dm_safety_badge = if is_dm_active && dm_peer_has_e2ee {
             let key = DmSafetyCacheKey {
                 channel_id: canonicalize_channel_id(&active_id),
@@ -10078,6 +10336,7 @@ impl AstraWorkspaceView {
         let editing_msg_id = editing_message.as_ref().map(|e| e.message_id.clone());
         let is_editing = editing_message.is_some();
         let has_delete_confirm_modal = ws.confirm_delete_message.is_some();
+        let has_unencrypted_dm_confirm_modal = ws.confirm_unencrypted_dm.is_some();
         let search_open = ws.search_open;
         let search_query = ws.search_query.clone();
         let search_all_channels = ws.search_all_channels;
@@ -12541,6 +12800,12 @@ impl AstraWorkspaceView {
                                 .child(text),
                         )
                     })
+                    // Unencrypted DM warning banner above composer
+                    .when(!is_feedback_section && !show_voice_stage, |el| {
+                        el.when_some(unencrypted_dm_banner, |el, msg| {
+                            el.child(render_unencrypted_dm_banner(msg, unencrypted_dm_confirmed))
+                        })
+                    })
                     // Pending attachment preview chip
                     .when(!is_feedback_section && !show_voice_stage, |el| {
                         el.when_some(pending_att_info, |el, (fname, fsize)| {
@@ -12724,6 +12989,8 @@ impl AstraWorkspaceView {
                                                     "Введите изменённый текст (Enter — сохранить, Esc — отмена)..."
                                                 } else if is_dm_active && dm_peer_has_e2ee {
                                                     "🔒 Зашифрованное сообщение (Enter — отправить)..."
+                                                } else if is_dm_active && dm_e2ee_status.is_unencrypted_dm() {
+                                                    "⚠️ Сообщение без E2EE (Enter — отправить)..."
                                                 } else {
                                                     "Напишите сообщение (Enter — отправить)..."
                                                 };
@@ -12922,7 +13189,7 @@ impl AstraWorkspaceView {
                                     dm_peer_id.as_deref(),
                                     dm_peer_online,
                                     dm_peer_cached_avatar,
-                                    dm_peer_has_e2ee,
+                                    dm_e2ee_status,
                                     dm_safety_badge.as_ref(),
                                     voice_active,
                                     show_voice_stage,
@@ -13029,7 +13296,8 @@ impl AstraWorkspaceView {
                     || composer_plus_open
                     || media_picker_open
                     || has_poll_modal
-                    || has_delete_confirm_modal,
+                    || has_delete_confirm_modal
+                    || has_unencrypted_dm_confirm_modal,
                 |el| {
                     let mut res = el;
                     if composer_plus_open {
@@ -13056,6 +13324,19 @@ impl AstraWorkspaceView {
                         }
                         if let Some(ref del) = ws_ref.confirm_delete_message {
                             res = res.child(render_delete_message_confirm_modal(del, cx));
+                        }
+                        if let Some(ref unenc) = ws_ref.confirm_unencrypted_dm {
+                            let reason_banner = unenc.status.banner_message().unwrap_or(
+                                "Сообщения в этом чате отправляются без E2EE (нет ключа собеседника)",
+                            );
+                            res = res.child(render_unencrypted_dm_confirm_modal(
+                                UnencryptedDmConfirmView {
+                                    peer_name: &unenc.peer_name,
+                                    reason_banner,
+                                    preview_label: &unenc.preview_label,
+                                },
+                                cx,
+                            ));
                         }
                         if ws_ref.settings_modal.open {
                             res = res.child(render_settings_modal(self, ws_ref, cx));
@@ -14420,7 +14701,7 @@ impl AstraWorkspaceView {
         dm_peer_id: Option<&str>,
         dm_peer_online: bool,
         dm_peer_cached_avatar: Option<Arc<Image>>,
-        dm_peer_has_e2ee: bool,
+        dm_e2ee_status: DmE2eeStatus,
         dm_safety_badge: Option<&DmSafetyInfo>,
         voice_active: bool,
         show_voice_stage: bool,
@@ -14514,7 +14795,7 @@ impl AstraWorkspaceView {
                                             .text_color(AstraTheme::text_primary())
                                             .child(header_title),
                                     )
-                                    .when(is_dm_active && dm_peer_has_e2ee, |el| {
+                                    .when(is_dm_active && dm_e2ee_status.is_encrypted(), |el| {
                                         let (badge_text, badge_color) = match dm_safety_badge {
                                             Some(info) if info.pin_status.key_changed => (
                                                 "⚠️ Ключ E2EE изменился!",
@@ -14543,7 +14824,30 @@ impl AstraWorkspaceView {
                                                 }))
                                                 .child(badge_text),
                                         )
-                                    }),
+                                    })
+                                    .when(
+                                        is_dm_active && dm_e2ee_status.is_unencrypted_dm(),
+                                        |el| {
+                                            let badge_text = dm_e2ee_status
+                                                .header_badge_label()
+                                                .unwrap_or("⚠️ Без E2EE");
+                                            el.child(
+                                                div()
+                                                    .id("badge-dm-no-e2ee")
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(AstraTheme::warn_soft_bg())
+                                                    .border_1()
+                                                    .border_color(rgba(0xf59e0b55))
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                                    .text_color(AstraTheme::warn_text())
+                                                    .child(badge_text),
+                                            )
+                                        },
+                                    ),
                             )
                             .when(is_dm_active && !peer_username.is_empty(), |el| {
                                 el.child(
@@ -18378,5 +18682,107 @@ mod tests {
         let truncated = format_message_toast_content(&long_cyrillic, false).1;
         assert_eq!(truncated.chars().count(), 141);
         assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn dm_e2ee_status_distinguishes_valid_missing_invalid_keys_and_non_dm() {
+        let mut state = AppState {
+            current_user_id: Some("usr_a".into()),
+            ..Default::default()
+        };
+        let dm_id = make_dm_channel_id("usr_a", "usr_b");
+
+        assert_eq!(
+            dm_e2ee_peer_key_status(&state, "general"),
+            DmE2eeStatus::NotDm
+        );
+
+        // Missing peer user or empty key -> MissingPeerKey
+        assert_eq!(
+            dm_e2ee_peer_key_status(&state, &dm_id),
+            DmE2eeStatus::MissingPeerKey
+        );
+        state.users.insert(
+            "usr_b".into(),
+            NexusUser {
+                id: "usr_b".into(),
+                e2ee_public_key: Some("   ".into()),
+                ..Default::default()
+            },
+        );
+        let st_missing = dm_e2ee_peer_key_status(&state, &dm_id);
+        assert_eq!(st_missing, DmE2eeStatus::MissingPeerKey);
+        assert_eq!(
+            st_missing.banner_message(),
+            Some("Сообщения в этом чате отправляются без E2EE (нет ключа собеседника)")
+        );
+        assert!(!is_channel_e2ee(&state, &dm_id));
+
+        // Corrupt/invalid key -> InvalidPeerKey (must NEVER be treated as encrypted)
+        state.users.get_mut("usr_b").unwrap().e2ee_public_key = Some("not-a-valid-p256-key".into());
+        let st_invalid = dm_e2ee_peer_key_status(&state, &dm_id);
+        assert_eq!(st_invalid, DmE2eeStatus::InvalidPeerKey);
+        assert!(st_invalid.banner_message().is_some());
+        assert!(!st_invalid.is_encrypted());
+        assert!(!is_channel_e2ee(&state, &dm_id));
+
+        // Valid generated P-256 SEC1 key -> Encrypted
+        let peer_id = astra_core::crypto::E2eeIdentity::generate().unwrap();
+        state.users.get_mut("usr_b").unwrap().e2ee_public_key =
+            Some(peer_id.public_key_base64().to_string());
+        let st_ok = dm_e2ee_peer_key_status(&state, &dm_id);
+        assert_eq!(st_ok, DmE2eeStatus::Encrypted);
+        assert_eq!(st_ok.banner_message(), None);
+        assert!(is_channel_e2ee(&state, &dm_id));
+    }
+
+    #[test]
+    fn unencrypted_dm_confirmation_gates_first_send_and_allows_after_confirm_or_key_added() {
+        let mut state = AppState {
+            current_user_id: Some("usr_a".into()),
+            ..Default::default()
+        };
+        let dm_id = make_dm_channel_id("usr_a", "usr_b");
+        let reversed_dm = "dm:usr_b_usr_a";
+        let mut confirmed = HashSet::new();
+
+        // Group/text channels never require unencrypted DM confirmation
+        assert_eq!(
+            needs_unencrypted_dm_confirmation(&state, "general", &confirmed),
+            None
+        );
+
+        // First send in DM without peer key requires explicit confirmation
+        assert_eq!(
+            needs_unencrypted_dm_confirmation(&state, &dm_id, &confirmed),
+            Some(DmE2eeStatus::MissingPeerKey)
+        );
+        assert_eq!(
+            needs_unencrypted_dm_confirmation(&state, reversed_dm, &confirmed),
+            Some(DmE2eeStatus::MissingPeerKey)
+        );
+
+        // After confirming the canonical DM channel, subsequent sends skip modal
+        confirmed.insert(canonicalize_channel_id(reversed_dm));
+        assert_eq!(
+            needs_unencrypted_dm_confirmation(&state, &dm_id, &confirmed),
+            None
+        );
+
+        // If peer later publishes a valid P-256 key, no confirmation is needed even in fresh map
+        let fresh_confirmed = HashSet::new();
+        let peer_id = astra_core::crypto::E2eeIdentity::generate().unwrap();
+        state.users.insert(
+            "usr_b".into(),
+            NexusUser {
+                id: "usr_b".into(),
+                e2ee_public_key: Some(peer_id.public_key_base64().to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            needs_unencrypted_dm_confirmation(&state, &dm_id, &fresh_confirmed),
+            None
+        );
     }
 }
