@@ -379,100 +379,158 @@ releaseDate: '$ReleaseDate'
             $PrevPref = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             try {
-                if ($Quiet) {
-                    & $GhPath @Arguments 2>&1 | Out-Null
-                } else {
-                    & $GhPath @Arguments 2>&1 | Out-Host
+                $OutLines = @(& $GhPath @Arguments 2>&1)
+                $ExitCode = [int]$LASTEXITCODE
+                if (-not $Quiet -and $OutLines.Count -gt 0) {
+                    $OutLines | Out-Host
                 }
-                return [int]$LASTEXITCODE
+                return @{
+                    ExitCode = $ExitCode
+                    Output   = (($OutLines | Out-String).Trim())
+                }
             } finally {
                 $ErrorActionPreference = $PrevPref
             }
         }
 
-        if ((Invoke-GhCli -Arguments @("auth", "token") -Quiet) -ne 0) {
-            throw "GitHub CLI is not authenticated. Run 'gh auth login' first."
-        }
-
-        $ReleaseAssets = [System.Collections.Generic.List[string]]::new()
-        if ($SetupBuilt) {
-            $ReleaseAssets.Add($SetupPath)
-        }
-        $ReleaseAssets.Add($PortablePath)
-        $ReleaseAssets.Add($LatestYmlPath)
-        $ReleaseAssets.Add((Join-Path $DistDir "astra-nexus-version.json"))
-        $ReleaseAssets.Add((Join-Path $DistDir "SHA256SUMS.txt"))
-
-        $TagName = "v$Version"
-        $RepoArgs = if (-not [string]::IsNullOrWhiteSpace($ReleaseRepo)) {
-            @("--repo", $ReleaseRepo)
-        } else {
-            @()
-        }
-
-        $ViewArgs = @("release", "view", $TagName) + $RepoArgs
-        $ReleaseExists = ((Invoke-GhCli -Arguments $ViewArgs -Quiet) -eq 0)
-
-        if ($ReleaseExists) {
-            Write-Host ">>> Uploading Windows release assets to existing release $TagName..." -ForegroundColor Yellow
-            $UploadArgs = @("release", "upload", $TagName) + $ReleaseAssets + @("--clobber") + $RepoArgs
-            $UploadRc = Invoke-GhCli -Arguments $UploadArgs
-            if ($UploadRc -ne 0) { throw "gh release upload failed with exit code $UploadRc" }
-            if (-not [string]::IsNullOrWhiteSpace($ReleaseNotes)) {
-                $EditNotesTmp = Join-Path $env:TEMP ("astra-release-notes-$Version-" + [guid]::NewGuid().ToString("N") + ".md")
-                try {
-                    [System.IO.File]::WriteAllText($EditNotesTmp, $ReleaseNotes, [System.Text.UTF8Encoding]::new($false))
-                    $EditArgs = @("release", "edit", $TagName, "--notes-file", $EditNotesTmp) + $RepoArgs
-                    $EditRc = Invoke-GhCli -Arguments $EditArgs
-                    if ($EditRc -ne 0) { throw "gh release edit failed with exit code $EditRc" }
-                } finally {
-                    Remove-Item -Force -ErrorAction SilentlyContinue $EditNotesTmp
+        function Invoke-GhWithRetry {
+            param(
+                [Parameter(Mandatory = $true)][string[]]$Arguments,
+                [string]$Label = "gh",
+                [switch]$Quiet,
+                [switch]$StopOnNotFound,
+                [int]$MaxAttempts = 5
+            )
+            $LastRes = @{ ExitCode = 1; Output = "" }
+            for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+                $LastRes = Invoke-GhCli -Arguments $Arguments -Quiet:$Quiet
+                if ($LastRes.ExitCode -eq 0) {
+                    return $LastRes
                 }
-            }
-        } else {
-            $EffectiveNotes = if (-not [string]::IsNullOrWhiteSpace($ReleaseNotes)) {
-                $ReleaseNotes
-            } else {
-                $NoteLines = [System.Collections.Generic.List[string]]::new()
-                $NoteLines.Add("## Astra Nexus v$Version (Windows x86_64)")
-                $NoteLines.Add("")
-                if ($SetupBuilt) {
-                    $SetupSizeMb = [Math]::Round($SetupSizeBytes / 1MB, 2)
-                    $NoteLines.Add(('- **Installer (`{0}`)**: {1} MB | SHA-256: `{2}`' -f $SetupName, $SetupSizeMb, $SetupSha256))
+                if ($StopOnNotFound -and $LastRes.Output -match 'release not found|Not Found|\b404\b') {
+                    return $LastRes
                 }
-                $PortableSizeMb = [Math]::Round($PortableSizeBytes / 1MB, 2)
-                $NoteLines.Add(('- **Portable (`{0}`)**: {1} MB | SHA-256: `{2}`' -f $PortableName, $PortableSizeMb, $PortableSha256))
-                $NoteLines.Add("")
-                $NoteLines.Add('Attached manifests: `latest.yml`, `astra-nexus-version.json`, and `SHA256SUMS.txt`.')
-                $NoteLines -join "`n"
+                if ($attempt -lt $MaxAttempts -and $LastRes.Output -match 'timeout|EOF|reset|refused|502|503|504|i/o timeout|handshake') {
+                    Write-Warning "$Label attempt $attempt/$MaxAttempts failed with transient error; retrying in 2s..."
+                    Start-Sleep -Seconds 2
+                    continue
+                }
+                return $LastRes
             }
-
-            $CurrentBranch = (git rev-parse --abbrev-ref HEAD).Trim()
-            if ([string]::IsNullOrWhiteSpace($CurrentBranch) -or $CurrentBranch -eq "HEAD") {
-                $CurrentBranch = "main"
-            }
-
-            $NotesTmpPath = Join-Path $env:TEMP ("astra-release-notes-$Version-" + [guid]::NewGuid().ToString("N") + ".md")
-            try {
-                [System.IO.File]::WriteAllText($NotesTmpPath, $EffectiveNotes, [System.Text.UTF8Encoding]::new($false))
-                Write-Host ">>> Creating GitHub release $TagName from target branch '$CurrentBranch'..." -ForegroundColor Yellow
-                $CreateArgs = @("release", "create", $TagName) + $ReleaseAssets + @("--title", "Astra Nexus v$Version (Windows)", "--notes-file", $NotesTmpPath, "--target", $CurrentBranch, "--latest") + $RepoArgs
-                $CreateRc = Invoke-GhCli -Arguments $CreateArgs
-                if ($CreateRc -ne 0) { throw "gh release create failed with exit code $CreateRc" }
-            } finally {
-                Remove-Item -Force -ErrorAction SilentlyContinue $NotesTmpPath
-            }
+            return $LastRes
         }
 
-        $UrlArgs = @("release", "view", $TagName) + $RepoArgs + @("--json", "url", "--jq", ".url")
-        $PrevPrefUrl = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
+        $PrevGodebug = $env:GODEBUG
+        $env:GODEBUG = "tlsmlkem=0,http2client=0"
         try {
-            $PublishedUrl = ((& $GhPath @UrlArgs 2>&1 | Out-String)).Trim()
+            # Phase A: Offline token check
+            $AuthRes = Invoke-GhCli -Arguments @("auth", "token") -Quiet
+            if ($AuthRes.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($AuthRes.Output)) {
+                throw "GitHub CLI is not authenticated. Run 'gh auth login' first."
+            }
+
+            $ReleaseAssets = [System.Collections.Generic.List[string]]::new()
+            if ($SetupBuilt) {
+                $ReleaseAssets.Add($SetupPath)
+            }
+            $ReleaseAssets.Add($PortablePath)
+            $ReleaseAssets.Add($LatestYmlPath)
+            $ReleaseAssets.Add((Join-Path $DistDir "astra-nexus-version.json"))
+            $ReleaseAssets.Add((Join-Path $DistDir "SHA256SUMS.txt"))
+
+            $TagName = "v$Version"
+            $RepoArgs = if (-not [string]::IsNullOrWhiteSpace($ReleaseRepo)) {
+                @("--repo", $ReleaseRepo)
+            } else {
+                @()
+            }
+
+            # Phase B: Check / create release metadata cleanly (without assets yet)
+            $ViewArgs = @("release", "view", $TagName) + $RepoArgs
+            $ProbeRes = Invoke-GhWithRetry -Arguments $ViewArgs -Label "gh release view $TagName" -Quiet -StopOnNotFound
+            $ReleaseExists = ($ProbeRes.ExitCode -eq 0)
+            if (-not $ReleaseExists -and $ProbeRes.Output -notmatch 'release not found|Not Found|\b404\b') {
+                throw "Failed to query existing release $TagName (exit $($ProbeRes.ExitCode)): $($ProbeRes.Output)"
+            }
+
+            if ($ReleaseExists) {
+                if (-not [string]::IsNullOrWhiteSpace($ReleaseNotes)) {
+                    $EditNotesTmp = Join-Path $env:TEMP ("astra-release-notes-$Version-" + [guid]::NewGuid().ToString("N") + ".md")
+                    try {
+                        [System.IO.File]::WriteAllText($EditNotesTmp, $ReleaseNotes, [System.Text.UTF8Encoding]::new($false))
+                        $EditArgs = @("release", "edit", $TagName, "--notes-file", $EditNotesTmp) + $RepoArgs
+                        $EditRes = Invoke-GhWithRetry -Arguments $EditArgs -Label "gh release edit $TagName"
+                        if ($EditRes.ExitCode -ne 0) {
+                            throw "gh release edit failed with exit code $($EditRes.ExitCode): $($EditRes.Output)"
+                        }
+                    } finally {
+                        Remove-Item -Force -ErrorAction SilentlyContinue $EditNotesTmp
+                    }
+                }
+            } else {
+                $EffectiveNotes = if (-not [string]::IsNullOrWhiteSpace($ReleaseNotes)) {
+                    $ReleaseNotes
+                } else {
+                    $NoteLines = [System.Collections.Generic.List[string]]::new()
+                    $NoteLines.Add("## Astra Nexus v$Version (Windows x86_64)")
+                    $NoteLines.Add("")
+                    if ($SetupBuilt) {
+                        $SetupSizeMb = [Math]::Round($SetupSizeBytes / 1MB, 2)
+                        $NoteLines.Add(('- **Installer (`{0}`)**: {1} MB | SHA-256: `{2}`' -f $SetupName, $SetupSizeMb, $SetupSha256))
+                    }
+                    $PortableSizeMb = [Math]::Round($PortableSizeBytes / 1MB, 2)
+                    $NoteLines.Add(('- **Portable (`{0}`)**: {1} MB | SHA-256: `{2}`' -f $PortableName, $PortableSizeMb, $PortableSha256))
+                    $NoteLines.Add("")
+                    $NoteLines.Add('Attached manifests: `latest.yml`, `astra-nexus-version.json`, and `SHA256SUMS.txt`.')
+                    $NoteLines -join "`n"
+                }
+
+                $CurrentBranch = (git rev-parse --abbrev-ref HEAD).Trim()
+                if ([string]::IsNullOrWhiteSpace($CurrentBranch) -or $CurrentBranch -eq "HEAD") {
+                    $CurrentBranch = "main"
+                }
+
+                $NotesTmpPath = Join-Path $env:TEMP ("astra-release-notes-$Version-" + [guid]::NewGuid().ToString("N") + ".md")
+                try {
+                    [System.IO.File]::WriteAllText($NotesTmpPath, $EffectiveNotes, [System.Text.UTF8Encoding]::new($false))
+                    Write-Host ">>> Creating GitHub release metadata for $TagName from branch '$CurrentBranch'..." -ForegroundColor Yellow
+                    $CreateArgs = @("release", "create", $TagName, "--title", "Astra Nexus v$Version (Windows)", "--notes-file", $NotesTmpPath, "--target", $CurrentBranch, "--latest") + $RepoArgs
+                    $CreateRes = Invoke-GhWithRetry -Arguments $CreateArgs -Label "gh release create $TagName"
+                    if ($CreateRes.ExitCode -ne 0 -and $CreateRes.Output -notmatch 'already exists') {
+                        throw "gh release create failed with exit code $($CreateRes.ExitCode): $($CreateRes.Output)"
+                    }
+                } finally {
+                    Remove-Item -Force -ErrorAction SilentlyContinue $NotesTmpPath
+                }
+            }
+
+            # Phase C: Per-asset upload with retries
+            foreach ($AssetPath in $ReleaseAssets) {
+                $AssetName = Split-Path -Leaf $AssetPath
+                Write-Host ">>> Uploading $AssetName to release $TagName..." -ForegroundColor Yellow
+                $UploadArgs = @("release", "upload", $TagName, $AssetPath, "--clobber") + $RepoArgs
+                $UploadRes = Invoke-GhWithRetry -Arguments $UploadArgs -Label "gh release upload $AssetName"
+                if ($UploadRes.ExitCode -ne 0) {
+                    throw "gh release upload '$AssetName' failed with exit code $($UploadRes.ExitCode): $($UploadRes.Output)"
+                }
+            }
+
+            # Phase D: Confirm release URL
+            $UrlArgs = @("release", "view", $TagName) + $RepoArgs + @("--json", "url", "--jq", ".url")
+            $UrlRes = Invoke-GhWithRetry -Arguments $UrlArgs -Label "gh release view url" -Quiet
+            $PublishedUrl = if ($UrlRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($UrlRes.Output)) {
+                $UrlRes.Output
+            } else {
+                "https://github.com/stsoul4-ops/AstraNexusRust/releases/tag/$TagName"
+            }
+            Write-Host "  Release  : $PublishedUrl" -ForegroundColor Green
         } finally {
-            $ErrorActionPreference = $PrevPrefUrl
+            if ($null -eq $PrevGodebug) {
+                Remove-Item Env:\GODEBUG -ErrorAction SilentlyContinue
+            } else {
+                $env:GODEBUG = $PrevGodebug
+            }
         }
-        Write-Host "  Release  : $PublishedUrl" -ForegroundColor Green
     }
 } finally {
     if ($null -eq $PrevEncodedRustflags) {
