@@ -16,7 +16,7 @@ use crate::crypto::{
     AttachmentEncryptInput, E2EE_ATTACHMENT_FILENAME, E2EE_ATTACHMENT_MIME, E2eeIdentity,
     SafetyFingerprint, compute_safety_fingerprint, decrypt_attachment_bytes,
     decrypt_e2ee_key_backup, encrypt_attachment_bytes, encrypt_e2ee_key_backup,
-    format_payload_with_meta,
+    format_payload_with_meta, parse_p256_public_key,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
@@ -1317,7 +1317,7 @@ impl AstraSessionEngine {
                 && st
                     .dm_peer_for_channel(&ch_found)
                     .and_then(|u| u.e2ee_public_key.as_deref())
-                    .is_some_and(|k| !k.trim().is_empty());
+                    .is_some_and(|k| parse_p256_public_key(k).is_ok());
             (ch_found, msg, pin, peer_e2ee)
         };
 
@@ -1352,11 +1352,11 @@ impl AstraSessionEngine {
                         .e2ee
                         .as_ref()
                         .and_then(|e| e.recipient_pub.clone())
+                        .filter(|k| parse_p256_public_key(k).is_ok())
                 })
-                .filter(|k| !k.trim().is_empty())
                 .ok_or_else(|| {
                     CoreError::Crypto(
-                        "Невозможно зашифровать изменение: публичный ключ E2EE собеседника ещё не опубликован.".into(),
+                        "Невозможно зашифровать изменение: публичный ключ E2EE собеседника отсутствует или недействителен.".into(),
                     )
                 })?;
             let raw_plain = match prev_msg.e2ee_att_meta.as_deref() {
@@ -2857,7 +2857,7 @@ impl AstraSessionEngine {
         let st = self.state.read();
         st.dm_peer_for_channel(canon_channel_id)
             .and_then(|u| u.e2ee_public_key.as_deref())
-            .is_some_and(|k| !k.trim().is_empty())
+            .is_some_and(|k| parse_p256_public_key(k).is_ok())
     }
 
     async fn run_realtime_consumer(
@@ -4175,7 +4175,12 @@ impl AstraSessionEngine {
         let st = self.state.read();
         let mut extras = Vec::new();
         if let Some(me) = st.users.get(&self.current_user.id) {
-            extras.extend(me.e2ee_public_keys.iter().cloned());
+            extras.extend(
+                me.e2ee_public_keys
+                    .iter()
+                    .filter(|k| parse_p256_public_key(k).is_ok())
+                    .cloned(),
+            );
         }
         let Some(peer) = st.dm_peer_for_channel(channel_id) else {
             return (None, extras);
@@ -4183,8 +4188,13 @@ impl AstraSessionEngine {
         let primary = peer
             .e2ee_public_key
             .clone()
-            .filter(|k| !k.trim().is_empty());
-        extras.extend(peer.e2ee_public_keys.iter().cloned());
+            .filter(|k| parse_p256_public_key(k).is_ok());
+        extras.extend(
+            peer.e2ee_public_keys
+                .iter()
+                .filter(|k| parse_p256_public_key(k).is_ok())
+                .cloned(),
+        );
         (primary, extras)
     }
 
@@ -9455,5 +9465,205 @@ mod tests {
                 .as_deref(),
             Some("1")
         );
+    }
+
+    #[tokio::test]
+    async fn dm_with_invalid_peer_key_sends_and_edits_plaintext_while_blocking_e2ee_downgrade() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let sent_bodies: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_c = sent_bodies.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let recorded = sent_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let hdr_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                    };
+                    let hdr = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                    let path = hdr
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let mut content_len = 0usize;
+                    for l in hdr.lines() {
+                        if let Some((k, v)) = l.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = buf[hdr_end + 4..].to_vec();
+                    while body.len() < content_len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(content_len);
+                    let body_str = String::from_utf8_lossy(&body).to_string();
+                    recorded.lock().push((path.clone(), body_str.clone()));
+
+                    let resp_body = if path == "/api/messages/send" {
+                        let req_v: Value = serde_json::from_str(&body_str).unwrap_or_default();
+                        let ch_id = req_v["channelId"].as_str().unwrap_or("").to_string();
+                        let txt = req_v["text"].as_str().unwrap_or("").to_string();
+                        let cid = req_v["clientTempId"].as_str().unwrap_or("").to_string();
+                        serde_json::to_vec(&json!({
+                            "message": {
+                                "id": "msg_plain_srv_1",
+                                "channelId": ch_id,
+                                "userId": "usr_alice",
+                                "displayName": "Alice",
+                                "text": txt,
+                                "clientTempId": cid,
+                                "timestamp": 1700000000100i64
+                            }
+                        }))
+                        .unwrap()
+                    } else {
+                        br#"{"success":true}"#.to_vec()
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let http = AstraHttpClient::new(format!("http://{addr}")).unwrap();
+        http.set_bearer_token(Some("tok_inv_key".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let alice = NexusUser {
+            id: "usr_alice".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            ..Default::default()
+        };
+        let bob = NexusUser {
+            id: "usr_bob".into(),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            e2ee_public_key: Some("corrupted-not-a-p256-key".into()),
+            e2ee_public_keys: vec!["corrupted-not-a-p256-key".into()],
+            ..Default::default()
+        };
+        let dm_ch = "dm:usr_alice_usr_bob".to_string();
+        let pre_e2ee_msg = NexusMessage {
+            id: "msg_old_e2ee".into(),
+            channel_id: dm_ch.clone(),
+            user_id: "usr_alice".into(),
+            display_name: "Alice".into(),
+            text: "🔒 Зашифрованное сообщение (E2EE)".into(),
+            e2ee: Some(E2eeEnvelope {
+                alg: "P256-AES256GCM".into(),
+                iv: "iv1".into(),
+                ct: "ct1".into(),
+                sender_pub: None,
+                recipient_pub: Some("also-invalid".into()),
+                envelopes: None,
+            }),
+            timestamp: 1700000000000,
+            ..Default::default()
+        };
+
+        let engine = AstraSessionEngine::from_bootstrap(
+            http,
+            store,
+            BootstrapBundle {
+                token: "tok_inv_key".into(),
+                user: alice.clone(),
+                e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(alice),
+                    channels: vec![NexusChannel {
+                        id: dm_ch.clone(),
+                        name: "Bob".into(),
+                        kind: "dm".into(),
+                        member_ids: vec!["usr_alice".into(), "usr_bob".into()],
+                        ..Default::default()
+                    }],
+                    messages: vec![pre_e2ee_msg],
+                    ..Default::default()
+                },
+                contacts: vec![bob],
+                offline_cached: false,
+            },
+        );
+        engine.start();
+
+        // 1. Sending in DM with InvalidPeerKey must send plaintext cleanly (not E2EE-queued).
+        let _tmp_id = engine
+            .send_text_message(&dm_ch, "Привет без шифрования".into())
+            .await
+            .expect("plaintext send with invalid peer key");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if sent_bodies
+                .lock()
+                .iter()
+                .any(|(p, _)| p == "/api/messages/send")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for HTTP message send"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        {
+            let recorded = sent_bodies.lock();
+            let (_, body_json) = recorded
+                .iter()
+                .find(|(p, _)| p == "/api/messages/send")
+                .unwrap();
+            let parsed: Value = serde_json::from_str(body_json).unwrap();
+            assert_eq!(parsed["text"], "Привет без шифрования");
+            assert!(parsed.get("e2ee").is_none() || parsed["e2ee"].is_null());
+        }
+
+        // 2. Editing that plaintext message in InvalidPeerKey DM must succeed in plaintext.
+        engine
+            .edit_message(&dm_ch, "msg_plain_srv_1", "Отредактировано".into())
+            .await
+            .expect("plaintext edit in DM with invalid peer key");
+        let edit_sent = sent_bodies
+            .lock()
+            .iter()
+            .any(|(p, b)| p == "/api/socket-action" && b.contains("Отредактировано"));
+        assert!(
+            edit_sent,
+            "expected plaintext edit via socket-action fallback"
+        );
+
+        // 3. Editing an already-E2EE message with no valid P-256 key MUST refuse downgrade!
+        let err = engine
+            .edit_message(&dm_ch, "msg_old_e2ee", "Попытка даунгрейда".into())
+            .await
+            .expect_err("must refuse editing previously-E2EE message without valid key");
+        assert!(matches!(err, CoreError::Crypto(_)));
+
+        engine.stop();
+        srv.abort();
     }
 }
