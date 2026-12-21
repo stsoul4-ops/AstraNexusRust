@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::config::{
-    DEFAULT_USER_AGENT, HEADER_ASTRA_SLICE, is_loopback_host, is_port_443_or_cloudflare_url,
-    is_trusted_static_backend_host, is_valid_dynamic_tunnel_host,
+    DEFAULT_USER_AGENT, HEADER_ASTRA_SLICE, PROBE_18K_MIN_PAD_LEN, is_loopback_host,
+    is_port_443_or_cloudflare_url, is_trusted_static_backend_host, is_valid_dynamic_tunnel_host,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
@@ -251,6 +251,12 @@ pub(crate) fn host_matches_no_proxy(host: &str, port: Option<u16>, no_proxy: Opt
         if entry == "*" {
             return true;
         }
+        if entry.eq_ignore_ascii_case("<local>") {
+            if !clean_host.contains('.') && host_ip.is_none() {
+                return true;
+            }
+            continue;
+        }
         if entry.contains('/') {
             if let Some(ip) = host_ip
                 && parse_cidr_match(ip, entry)
@@ -296,6 +302,159 @@ pub(crate) fn host_matches_no_proxy(host: &str, port: Option<u16>, no_proxy: Opt
         }
     }
     false
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WindowsSystemProxyConfig {
+    pub http_proxy: Option<String>,
+    pub https_proxy: Option<String>,
+    pub all_proxy: Option<String>,
+    pub no_proxy: Option<String>,
+}
+
+fn normalize_wininet_entry_url(raw: &str, default_scheme: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("{default_scheme}://{trimmed}"))
+    }
+}
+
+fn ipv4_wildcard_to_cidr(value: &str) -> Option<String> {
+    let parts: Vec<&str> = value.split('.').collect();
+    if parts.len() > 4 {
+        return None;
+    }
+    let wildcard = parts.iter().position(|part| *part == "*")?;
+    if wildcard == 0 || wildcard > 3 || parts[wildcard..].iter().any(|part| *part != "*") {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    for (idx, part) in parts[..wildcard].iter().enumerate() {
+        octets[idx] = part.parse::<u8>().ok()?;
+    }
+    Some(format!(
+        "{}.{}.{}.{}/{}",
+        octets[0],
+        octets[1],
+        octets[2],
+        octets[3],
+        wildcard * 8
+    ))
+}
+
+pub(crate) fn normalize_windows_proxy_override(raw: &str) -> Option<String> {
+    let items: Vec<String> = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|entry| ipv4_wildcard_to_cidr(entry).unwrap_or_else(|| entry.to_string()))
+        .collect();
+    if items.is_empty() {
+        None
+    } else {
+        Some(items.join(","))
+    }
+}
+
+pub(crate) fn parse_windows_wininet_proxy_settings(
+    proxy_enable: u32,
+    proxy_server: Option<&str>,
+    proxy_override: Option<&str>,
+) -> WindowsSystemProxyConfig {
+    if proxy_enable == 0 {
+        return WindowsSystemProxyConfig::default();
+    }
+    let mut cfg = WindowsSystemProxyConfig::default();
+    if let Some(raw_server) = proxy_server {
+        for item in raw_server
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some((scheme, authority)) = item.split_once('=') else {
+                cfg.all_proxy = normalize_wininet_entry_url(item, "http");
+                continue;
+            };
+            match scheme.trim().to_ascii_lowercase().as_str() {
+                "http" => cfg.http_proxy = normalize_wininet_entry_url(authority, "http"),
+                "https" => cfg.https_proxy = normalize_wininet_entry_url(authority, "http"),
+                "socks" => cfg.all_proxy = normalize_wininet_entry_url(authority, "socks5"),
+                _ => {}
+            }
+        }
+    }
+    cfg.no_proxy = proxy_override.and_then(normalize_windows_proxy_override);
+    cfg
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_system_proxy() -> Option<WindowsSystemProxyConfig> {
+    let settings = windows_registry::CURRENT_USER
+        .open(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
+    let enabled = settings.get_u32("ProxyEnable").unwrap_or(0);
+    if enabled == 0 {
+        return None;
+    }
+    let server = settings.get_string("ProxyServer").ok();
+    let overrides = settings.get_string("ProxyOverride").ok();
+    let cfg =
+        parse_windows_wininet_proxy_settings(enabled, server.as_deref(), overrides.as_deref());
+    if cfg.http_proxy.is_some() || cfg.https_proxy.is_some() || cfg.all_proxy.is_some() {
+        Some(cfg)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_proxy_url_for_target_with_env_and_system(
+    target_url: &str,
+    force_no_proxy: bool,
+    is_cgi: bool,
+    all_proxy: Option<&str>,
+    http_proxy: Option<&str>,
+    https_proxy: Option<&str>,
+    no_proxy: Option<&str>,
+    system_proxy: Option<&WindowsSystemProxyConfig>,
+) -> Option<String> {
+    if force_no_proxy || is_cgi {
+        return None;
+    }
+    let eff_env_http = http_proxy
+        .and_then(normalize_env_proxy_url)
+        .or_else(|| all_proxy.and_then(normalize_env_proxy_url));
+    let eff_env_https = https_proxy
+        .and_then(normalize_env_proxy_url)
+        .or_else(|| all_proxy.and_then(normalize_env_proxy_url));
+    if eff_env_http.is_some() || eff_env_https.is_some() {
+        return resolve_proxy_url_for_target_with_env(
+            target_url,
+            force_no_proxy,
+            is_cgi,
+            all_proxy,
+            http_proxy,
+            https_proxy,
+            no_proxy,
+        );
+    }
+    if let Some(sys) = system_proxy {
+        return resolve_proxy_url_for_target_with_env(
+            target_url,
+            force_no_proxy,
+            is_cgi,
+            sys.all_proxy.as_deref(),
+            sys.http_proxy.as_deref(),
+            sys.https_proxy.as_deref(),
+            no_proxy.or(sys.no_proxy.as_deref()),
+        );
+    }
+    None
 }
 
 pub(crate) fn resolve_proxy_url_for_target_with_env(
@@ -495,7 +654,8 @@ impl AstraHttpClient {
     }
 
     /// Rebuilds the keep-alive connection pool, flushes DNS cache, updates VPN DNS mode,
-    /// and resets `route_16k_capped = true` (safe anti-TSPU default until re-probed) on network transitions.
+    /// and resets `route_16k_capped = true` (safe anti-TSPU default) on network transitions,
+    /// spawning an asynchronous 18 KB probe so uncapped networks recover automatically.
     pub fn on_network_changed(&self, vpn_active: bool) -> CoreResult<()> {
         self.dns_resolver.set_vpn_active(vpn_active);
         self.dns_resolver.clear_cache();
@@ -503,14 +663,67 @@ impl AstraHttpClient {
             self.force_no_proxy || is_loopback_origin_url(&self.state.read().active_origin);
         let fresh_pooled = Self::build_pooled_client(self.dns_resolver.clone(), loopback_now)?;
         *self.pooled.write() = fresh_pooled;
-        let mut st = self.state.write();
-        if let Ok(parsed) = url::Url::parse(&st.active_origin)
-            && parsed.host_str().is_some_and(is_loopback_host)
+        let (is_loopback, origin) = {
+            let mut st = self.state.write();
+            let loopback = url::Url::parse(&st.active_origin)
+                .ok()
+                .and_then(|p| p.host_str().map(is_loopback_host))
+                .unwrap_or(false);
+            if !loopback {
+                st.route_16k_capped = true;
+            }
+            (loopback, st.active_origin.clone())
+        };
+        if !is_loopback
+            && !is_port_443_or_cloudflare_url(&origin)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            return Ok(());
+            let cli = self.clone();
+            handle.spawn(async move {
+                let _ = cli.reprobe_active_origin_16k_cap().await;
+            });
         }
-        st.route_16k_capped = true;
         Ok(())
+    }
+
+    /// Probes the active origin with `/api/ping?probe=18k` and clears `route_16k_capped`
+    /// if the path passes uncompressed >=18 KB frames cleanly. Returns `Some(false)` when
+    /// proven uncapped, `Some(true)` when still capped, or `None` on probe error/timeout.
+    pub async fn reprobe_active_origin_16k_cap(&self) -> Option<bool> {
+        let origin = self.state.read().active_origin.clone();
+        if is_port_443_or_cloudflare_url(&origin) {
+            return Some(true);
+        }
+        let probe_url = format!("{origin}/api/ping?probe=18k");
+        let resp = self
+            .ephemeral
+            .get(&probe_url)
+            .header("Accept-Encoding", "identity")
+            .header("Connection", "close")
+            .header("Cache-Control", "no-store")
+            .timeout(Duration::from_millis(3_500))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return Some(true);
+        }
+        let val: Value = resp.json().await.ok()?;
+        let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let pad_len = val.get("pad").and_then(|v| v.as_str()).map_or(0, str::len);
+        if ok && pad_len >= PROBE_18K_MIN_PAD_LEN {
+            let mut st = self.state.write();
+            if st.active_origin.eq_ignore_ascii_case(&origin) && st.route_16k_capped {
+                st.route_16k_capped = false;
+                tracing::info!(
+                    %origin,
+                    pad_len,
+                    "Cleared route_16k_capped after successful 18 KB probe"
+                );
+            }
+            return Some(false);
+        }
+        Some(true)
     }
 
     /// Clears the DNS cache and rebuilds the keep-alive pool on transport reconnects
@@ -573,7 +786,12 @@ impl AstraHttpClient {
         let http_proxy = first_env_var(&["HTTP_PROXY", "http_proxy"]);
         let https_proxy = first_env_var(&["HTTPS_PROXY", "https_proxy"]);
         let no_proxy = first_env_var(&["NO_PROXY", "no_proxy"]);
-        resolve_proxy_url_for_target_with_env(
+        #[cfg(target_os = "windows")]
+        let sys_proxy = read_windows_system_proxy();
+        #[cfg(not(target_os = "windows"))]
+        let sys_proxy: Option<WindowsSystemProxyConfig> = None;
+
+        resolve_proxy_url_for_target_with_env_and_system(
             target_url,
             self.force_no_proxy,
             is_cgi,
@@ -581,6 +799,7 @@ impl AstraHttpClient {
             http_proxy.as_deref(),
             https_proxy.as_deref(),
             no_proxy.as_deref(),
+            sys_proxy.as_ref(),
         )
     }
 
@@ -1011,6 +1230,24 @@ impl AstraHttpClient {
         .await;
 
         if is_active_origin_req {
+            if let Ok(ref raw) = outcome
+                && !raw.via_slice
+                && (200..300).contains(&raw.status)
+                && raw.bytes.len() >= PROBE_18K_MIN_PAD_LEN
+                && state_capped
+                && !is_port_443_or_cloudflare_url(&raw.active_origin)
+            {
+                let mut st = self.state.write();
+                if st.active_origin.eq_ignore_ascii_case(&raw.active_origin) && st.route_16k_capped
+                {
+                    st.route_16k_capped = false;
+                    tracing::info!(
+                        origin = %raw.active_origin,
+                        bytes = raw.bytes.len(),
+                        "Cleared route_16k_capped after non-sliced >=18 KB response"
+                    );
+                }
+            }
             let failed = match &outcome {
                 Ok(raw) => raw.status >= 500,
                 Err(_) => true,
@@ -4532,5 +4769,166 @@ mod tests {
             .expect("raw external request");
         assert_eq!(raw.status, 503);
         assert_eq!(client.consecutive_origin_failures(), 0);
+    }
+
+    #[test]
+    fn reqwest_accepts_socks5_and_socks5h_proxy_urls() {
+        assert!(reqwest::Proxy::http("socks5://127.0.0.1:1080").is_ok());
+        assert!(reqwest::Proxy::https("socks5h://127.0.0.1:1080").is_ok());
+        assert!(reqwest::Proxy::all("socks5://127.0.0.1:2080").is_ok());
+    }
+
+    #[test]
+    fn windows_wininet_proxy_parser_handles_enable_schemes_overrides_and_env_precedence() {
+        // Disabled WinINET returns empty config regardless of ProxyServer string.
+        assert_eq!(
+            parse_windows_wininet_proxy_settings(
+                0,
+                Some("http=127.0.0.1:2080;https=127.0.0.1:2080"),
+                Some("127.*;<local>"),
+            ),
+            WindowsSystemProxyConfig::default()
+        );
+
+        // Per-scheme + SOCKS + wildcard override parsing.
+        let cfg = parse_windows_wininet_proxy_settings(
+            1,
+            Some("http=127.0.0.1:8080;https=127.0.0.1:2080;socks=127.0.0.1:1080"),
+            Some("127.*;192.168.*;<local>;*.corp.internal"),
+        );
+        assert_eq!(cfg.http_proxy.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(cfg.https_proxy.as_deref(), Some("http://127.0.0.1:2080"));
+        assert_eq!(cfg.all_proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(
+            cfg.no_proxy.as_deref(),
+            Some("127.0.0.0/8,192.168.0.0/16,<local>,*.corp.internal")
+        );
+
+        // System proxy resolves HTTPS & WSS via https_proxy, respects <local> & wildcards.
+        assert_eq!(
+            resolve_proxy_url_for_target_with_env_and_system(
+                "wss://arlekin.com.ru:8443/socket.io/",
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                Some(&cfg),
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:2080")
+        );
+        assert_eq!(
+            resolve_proxy_url_for_target_with_env_and_system(
+                "http://intranet/health",
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                Some(&cfg),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_proxy_url_for_target_with_env_and_system(
+                "https://192.168.50.10:8443/api/ping",
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                Some(&cfg),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_proxy_url_for_target_with_env_and_system(
+                "https://app.corp.internal/api/ping",
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                Some(&cfg),
+            ),
+            None
+        );
+
+        // Explicit env vars override system proxy completely.
+        assert_eq!(
+            resolve_proxy_url_for_target_with_env_and_system(
+                "wss://arlekin.com.ru:8443/socket.io/",
+                false,
+                false,
+                Some("socks5://10.0.0.1:1080"),
+                None,
+                None,
+                None,
+                Some(&cfg),
+            )
+            .as_deref(),
+            Some("socks5://10.0.0.1:1080")
+        );
+
+        // Bare host:port ProxyServer sets all_proxy; socks5h schemes preserve.
+        let single = parse_windows_wininet_proxy_settings(1, Some("127.0.0.1:2080"), None);
+        assert_eq!(single.all_proxy.as_deref(), Some("http://127.0.0.1:2080"));
+    }
+
+    #[tokio::test]
+    async fn route_16k_capped_recovers_via_reprobe_and_large_non_sliced_response() {
+        let large_json = format!("{{\"data\":\"{}\"}}", "x".repeat(19_000));
+        let large_c = large_json.clone();
+        let pad_ok = Arc::new(AtomicBool::new(false));
+        let pad_flag = pad_ok.clone();
+        let origin = spawn_mock_server(move |_method, path, _hdrs, _body| {
+            let big = large_c.clone();
+            let flag = pad_flag.load(Ordering::Acquire);
+            async move {
+                if path.starts_with("/api/ping") {
+                    let body = if flag && path.contains("probe=18k") {
+                        json!({ "ok": true, "pad": "p".repeat(18_500) })
+                    } else {
+                        json!({ "ok": true })
+                    };
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&body).unwrap(),
+                    );
+                }
+                (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    big.into_bytes(),
+                )
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).expect("http client");
+        client.set_route_16k_capped(true);
+        assert_eq!(client.reprobe_active_origin_16k_cap().await, Some(true));
+        assert!(client.is_route_16k_capped());
+
+        // Passing 18 KB reprobe clears route_16k_capped.
+        pad_ok.store(true, Ordering::Release);
+        assert_eq!(client.reprobe_active_origin_16k_cap().await, Some(false));
+        assert!(!client.is_route_16k_capped());
+
+        // Large non-sliced response >= 18 KB also clears stale route_16k_capped.
+        client.set_route_16k_capped(true);
+        let raw = client
+            .request_raw(Method::GET, "/api/messages", None, false, &[])
+            .await
+            .unwrap();
+        assert!(!raw.via_slice);
+        assert!(raw.bytes.len() >= PROBE_18K_MIN_PAD_LEN);
+        assert!(!client.is_route_16k_capped());
     }
 }

@@ -68,6 +68,12 @@ enum PacketDispatchOutcome {
     FatalAuth(CoreError),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollingExitReason {
+    Stopped,
+    UpgradeToWebSocket,
+}
+
 fn classify_connect_error(val: &Value) -> Option<CoreError> {
     let status_code = val.get("status").and_then(|v| v.as_u64());
     let detail = val
@@ -131,6 +137,7 @@ pub struct RealtimeClient {
     next_ack_id: Arc<AtomicU64>,
     session_gen: Arc<AtomicU64>,
     ws_cooldown_until: Arc<RwLock<Option<Instant>>>,
+    ws_cooldown_duration: Arc<RwLock<Duration>>,
     shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     #[cfg(test)]
     test_proxy_override: Arc<RwLock<Option<String>>>,
@@ -149,10 +156,16 @@ impl RealtimeClient {
             next_ack_id: Arc::new(AtomicU64::new(1)),
             session_gen: Arc::new(AtomicU64::new(0)),
             ws_cooldown_until: Arc::new(RwLock::new(None)),
+            ws_cooldown_duration: Arc::new(RwLock::new(WS_AUTO_COOLDOWN)),
             shutdown_tx: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             test_proxy_override: Arc::new(RwLock::new(None)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ws_cooldown_duration(&self, duration: Duration) {
+        *self.ws_cooldown_duration.write() = duration;
     }
 
     #[cfg(test)]
@@ -383,13 +396,14 @@ impl RealtimeClient {
             self.set_status(RealtimeStatus::Connecting);
             let configured_mode = *self.mode.read();
             let started_at = Instant::now();
-            let res = match configured_mode {
+            let res: CoreResult<PollingExitReason> = match configured_mode {
                 RealtimeTransportMode::PollingOnly => {
                     self.run_polling_session(&mut stop_rx, my_gen).await
                 }
-                RealtimeTransportMode::WebSocket => {
-                    self.run_websocket_session(&mut stop_rx, my_gen).await
-                }
+                RealtimeTransportMode::WebSocket => self
+                    .run_websocket_session(&mut stop_rx, my_gen)
+                    .await
+                    .map(|()| PollingExitReason::Stopped),
                 RealtimeTransportMode::Auto => {
                     if self.http.is_route_16k_capped() || self.is_ws_in_cooldown() {
                         self.run_polling_session(&mut stop_rx, my_gen).await
@@ -417,16 +431,17 @@ impl RealtimeClient {
                             }
                         }
                         match ws_res {
-                            Ok(()) => Ok(()),
+                            Ok(()) => Ok(PollingExitReason::Stopped),
                             Err(err @ (CoreError::Unauthorized | CoreError::Banned(_))) => Err(err),
                             Err(err) => {
                                 if ws_start.elapsed() < Duration::from_secs(15) {
+                                    let cooldown = *self.ws_cooldown_duration.read();
                                     tracing::warn!(
                                         %err,
-                                        cooldown_secs = WS_AUTO_COOLDOWN.as_secs(),
-                                        "WS realtime failed; falling back to polling for 60s cooldown"
+                                        cooldown_secs = cooldown.as_secs(),
+                                        "WS realtime failed; falling back to polling for cooldown"
                                     );
-                                    self.set_ws_cooldown(WS_AUTO_COOLDOWN);
+                                    self.set_ws_cooldown(cooldown);
                                     self.run_polling_session(&mut stop_rx, my_gen).await
                                 } else {
                                     Err(err)
@@ -449,7 +464,13 @@ impl RealtimeClient {
             }
 
             match res {
-                Ok(()) => break,
+                Ok(PollingExitReason::Stopped) => break,
+                Ok(PollingExitReason::UpgradeToWebSocket) => {
+                    tracing::info!("Upgrading realtime transport from polling back to WebSocket");
+                    backoff_ms = 500;
+                    consecutive_errors = 0;
+                    continue;
+                }
                 Err(CoreError::Unauthorized) => {
                     tracing::warn!("Realtime rejected token (44 / 401); halting reconnects");
                     let _ = self.events_tx.send(RealtimeNotification::Event(
@@ -476,13 +497,7 @@ impl RealtimeClient {
                         consecutive_errors,
                         "Realtime transport dropped; flushing sockets/DNS and reconnecting"
                     );
-                    if consecutive_errors >= 2 {
-                        let _ = self
-                            .http
-                            .on_network_changed(self.http.dns_resolver().is_vpn_active());
-                    } else {
-                        let _ = self.http.refresh_connections_on_reconnect();
-                    }
+                    let _ = self.http.refresh_connections_on_reconnect();
                     self.set_status(RealtimeStatus::Reconnecting {
                         reason: err.to_string(),
                     });
@@ -508,7 +523,7 @@ impl RealtimeClient {
         &self,
         stop_rx: &mut oneshot::Receiver<()>,
         my_gen: u64,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<PollingExitReason> {
         let origin = self.http.active_origin();
         let capped = self.http.is_route_16k_capped();
         let cli = if capped {
@@ -525,7 +540,7 @@ impl RealtimeClient {
             .timeout(Duration::from_secs(12))
             .send();
         let open_resp = tokio::select! {
-            _ = &mut *stop_rx => return Ok(()),
+            _ = &mut *stop_rx => return Ok(PollingExitReason::Stopped),
             res = open_req => res?,
         };
         if !open_resp.status().is_success() {
@@ -563,7 +578,7 @@ impl RealtimeClient {
         .timeout(Duration::from_secs(12))
         .send();
         let post_resp = tokio::select! {
-            _ = &mut *stop_rx => return Ok(()),
+            _ = &mut *stop_rx => return Ok(PollingExitReason::Stopped),
             res = post_req => res?,
         };
         if !post_resp.status().is_success() {
@@ -574,7 +589,7 @@ impl RealtimeClient {
         }
 
         if self.session_gen.load(Ordering::Acquire) != my_gen {
-            return Ok(());
+            return Ok(PollingExitReason::Stopped);
         }
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutboundFrame>();
@@ -656,12 +671,27 @@ impl RealtimeClient {
             }
         });
 
+        let mut next_upgrade_check_at: Option<tokio::time::Instant> =
+            if *self.mode.read() == RealtimeTransportMode::Auto {
+                if !capped {
+                    self.ws_cooldown_until
+                        .read()
+                        .map(tokio::time::Instant::from_std)
+                } else if !crate::config::is_port_443_or_cloudflare_url(&origin) {
+                    Some(tokio::time::Instant::now() + *self.ws_cooldown_duration.read())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
         let mut alive = true;
         let mut fatal_err: Option<CoreError> = None;
         let mut consecutive_empty_polls = 0u32;
         let mut get_net_retries = 0u8;
         let mut last_server_activity = Instant::now();
-        let result: CoreResult<()> = loop {
+        let result: CoreResult<PollingExitReason> = loop {
             if let Some(err) = fatal_err.take() {
                 break Err(err);
             }
@@ -675,9 +705,31 @@ impl RealtimeClient {
             let get_fut = maybe_connection_close(cli.get(&timed_get_url), capped)
                 .timeout(poll_timeout)
                 .send();
+            let upgrade_sleep = async {
+                match next_upgrade_check_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
 
             tokio::select! {
-                _ = &mut *stop_rx => break Ok(()),
+                _ = &mut *stop_rx => break Ok(PollingExitReason::Stopped),
+                _ = upgrade_sleep => {
+                    if *self.mode.read() != RealtimeTransportMode::Auto {
+                        next_upgrade_check_at = None;
+                        continue;
+                    }
+                    if !self.http.is_route_16k_capped() {
+                        self.clear_ws_cooldown();
+                        break Ok(PollingExitReason::UpgradeToWebSocket);
+                    }
+                    if self.http.reprobe_active_origin_16k_cap().await == Some(false) {
+                        self.clear_ws_cooldown();
+                        break Ok(PollingExitReason::UpgradeToWebSocket);
+                    }
+                    next_upgrade_check_at =
+                        Some(tokio::time::Instant::now() + *self.ws_cooldown_duration.read());
+                }
                 post_err = &mut post_err_rx => {
                     match post_err {
                         Ok(err) => break Err(err),
@@ -701,7 +753,7 @@ impl RealtimeClient {
                                     "long-poll GET network error; retrying same sid"
                                 );
                                 tokio::select! {
-                                    _ = &mut *stop_rx => break Ok(()),
+                                    _ = &mut *stop_rx => break Ok(PollingExitReason::Stopped),
                                     post_err = &mut post_err_rx => match post_err {
                                         Ok(pe) => break Err(pe),
                                         Err(_) => break Err(CoreError::Network("polling POST task stopped".into())),
@@ -745,7 +797,7 @@ impl RealtimeClient {
                                     "long-poll GET body read error; retrying same sid"
                                 );
                                 tokio::select! {
-                                    _ = &mut *stop_rx => break Ok(()),
+                                    _ = &mut *stop_rx => break Ok(PollingExitReason::Stopped),
                                     post_err = &mut post_err_rx => match post_err {
                                         Ok(pe) => break Err(pe),
                                         Err(_) => break Err(CoreError::Network("polling POST task stopped".into())),
@@ -834,7 +886,7 @@ impl RealtimeClient {
                     )
                     .await;
                 }
-                "socks5" | "socks5h" => {
+                "socks" | "socks5" | "socks5h" => {
                     tracing::debug!(
                         target_host,
                         target_port,
@@ -2165,5 +2217,188 @@ mod tests {
             classify_connect_error(&json!({ "message": "Account banned by admin" })),
             Some(CoreError::Banned(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn auto_mode_upgrades_from_polling_back_to_websocket_after_cooldown_expires() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_attempts = Arc::new(AtomicUsize::new(0));
+        let ws_c = ws_attempts.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let ws_num = ws_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let hdr_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                    };
+                    let hdr = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                    let lower_hdr = hdr.to_ascii_lowercase();
+                    let mut first = hdr.lines().next().unwrap_or_default().split_whitespace();
+                    let method = first.next().unwrap_or("GET").to_string();
+                    let path = first.next().unwrap_or("/").to_string();
+
+                    if lower_hdr.contains("upgrade: websocket") {
+                        let n = ws_num.fetch_add(1, Ordering::SeqCst);
+                        if n < 2 {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                        // 3rd WS attempt (after polling cooldown) succeeds!
+                        let sec_key = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("sec-websocket-key")
+                                    .then(|| v.trim().to_string())
+                            })
+                            .unwrap_or_default();
+                        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                            sec_key.as_bytes(),
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                            sock,
+                            tokio_tungstenite::tungstenite::protocol::Role::Server,
+                            None,
+                        )
+                        .await;
+                        let _ = ws
+                            .send(WsMessage::Text(
+                                r#"0{"sid":"ws_upgraded_sid","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#
+                                    .into(),
+                            ))
+                            .await;
+                        let _ = ws.next().await;
+                        let _ = ws
+                            .send(WsMessage::Text(r#"40{"sid":"ns_up"}"#.into()))
+                            .await;
+                        let _ = tokio::time::sleep(Duration::from_secs(3)).await;
+                        return;
+                    }
+
+                    if method == "GET" && !path.contains("sid=") {
+                        let body = br#"0{"sid":"poll_sid_1","upgrades":["websocket"],"pingInterval":25000,"pingTimeout":20000}"#;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                        return;
+                    }
+                    if method == "POST" {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                        return;
+                    }
+                    // Keep long-poll GET pending past cooldown so cooldown upgrade timer triggers.
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n6",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let rt = RealtimeClient::new(http, RealtimeTransportMode::Auto);
+        rt.set_ws_cooldown_duration(Duration::from_millis(250));
+        let mut rx = rt.subscribe();
+        rt.start();
+
+        let mut saw_polling = false;
+        let mut saw_ws_upgrade = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(RealtimeNotification::StatusChanged(st))) =
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            {
+                match st {
+                    RealtimeStatus::Connected {
+                        transport: "polling",
+                        ..
+                    } => saw_polling = true,
+                    RealtimeStatus::Connected {
+                        transport: "websocket",
+                        sid,
+                    } if sid == "ws_upgraded_sid" => {
+                        saw_ws_upgrade = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_polling,
+            "must first fall back to polling after 2 failed WS dials"
+        );
+        assert!(
+            saw_ws_upgrade,
+            "must upgrade from polling back to websocket after cooldown expires"
+        );
+        rt.stop();
+    }
+
+    #[tokio::test]
+    async fn consecutive_realtime_drops_do_not_latch_route_16k_capped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_route_16k_capped(false);
+        let rt = RealtimeClient::new(http.clone(), RealtimeTransportMode::PollingOnly);
+        let mut rx = rt.subscribe();
+        rt.start();
+
+        let mut reconnecting_count = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && reconnecting_count < 2 {
+            if let Ok(Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Reconnecting {
+                ..
+            }))) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+            {
+                reconnecting_count += 1;
+            }
+        }
+        assert!(reconnecting_count >= 2);
+        assert!(
+            !http.is_route_16k_capped(),
+            "consecutive realtime drops must not permanently latch route_16k_capped"
+        );
+        rt.stop();
     }
 }
