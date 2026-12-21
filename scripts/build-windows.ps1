@@ -382,15 +382,15 @@ releaseDate: '$ReleaseDate'
                 if ($Quiet) {
                     & $GhPath @Arguments 2>&1 | Out-Null
                 } else {
-                    & $GhPath @Arguments
+                    & $GhPath @Arguments 2>&1 | Out-Host
                 }
-                return $LASTEXITCODE
+                return [int]$LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $PrevPref
             }
         }
 
-        if ((Invoke-GhCli -Arguments @("auth", "status") -Quiet) -ne 0) {
+        if ((Invoke-GhCli -Arguments @("auth", "token") -Quiet) -ne 0) {
             throw "GitHub CLI is not authenticated. Run 'gh auth login' first."
         }
 
@@ -419,9 +419,15 @@ releaseDate: '$ReleaseDate'
             $UploadRc = Invoke-GhCli -Arguments $UploadArgs
             if ($UploadRc -ne 0) { throw "gh release upload failed with exit code $UploadRc" }
             if (-not [string]::IsNullOrWhiteSpace($ReleaseNotes)) {
-                $EditArgs = @("release", "edit", $TagName, "--notes", $ReleaseNotes) + $RepoArgs
-                $EditRc = Invoke-GhCli -Arguments $EditArgs
-                if ($EditRc -ne 0) { throw "gh release edit failed with exit code $EditRc" }
+                $EditNotesTmp = Join-Path $env:TEMP ("astra-release-notes-$Version-" + [guid]::NewGuid().ToString("N") + ".md")
+                try {
+                    [System.IO.File]::WriteAllText($EditNotesTmp, $ReleaseNotes, [System.Text.UTF8Encoding]::new($false))
+                    $EditArgs = @("release", "edit", $TagName, "--notes-file", $EditNotesTmp) + $RepoArgs
+                    $EditRc = Invoke-GhCli -Arguments $EditArgs
+                    if ($EditRc -ne 0) { throw "gh release edit failed with exit code $EditRc" }
+                } finally {
+                    Remove-Item -Force -ErrorAction SilentlyContinue $EditNotesTmp
+                }
             }
         } else {
             $EffectiveNotes = if (-not [string]::IsNullOrWhiteSpace($ReleaseNotes)) {
@@ -446,17 +452,23 @@ releaseDate: '$ReleaseDate'
                 $CurrentBranch = "main"
             }
 
-            Write-Host ">>> Creating GitHub release $TagName from target branch '$CurrentBranch'..." -ForegroundColor Yellow
-            $CreateArgs = @("release", "create", $TagName) + $ReleaseAssets + @("--title", "Astra Nexus v$Version (Windows)", "--notes", $EffectiveNotes, "--target", $CurrentBranch, "--latest") + $RepoArgs
-            $CreateRc = Invoke-GhCli -Arguments $CreateArgs
-            if ($CreateRc -ne 0) { throw "gh release create failed with exit code $CreateRc" }
+            $NotesTmpPath = Join-Path $env:TEMP ("astra-release-notes-$Version-" + [guid]::NewGuid().ToString("N") + ".md")
+            try {
+                [System.IO.File]::WriteAllText($NotesTmpPath, $EffectiveNotes, [System.Text.UTF8Encoding]::new($false))
+                Write-Host ">>> Creating GitHub release $TagName from target branch '$CurrentBranch'..." -ForegroundColor Yellow
+                $CreateArgs = @("release", "create", $TagName) + $ReleaseAssets + @("--title", "Astra Nexus v$Version (Windows)", "--notes-file", $NotesTmpPath, "--target", $CurrentBranch, "--latest") + $RepoArgs
+                $CreateRc = Invoke-GhCli -Arguments $CreateArgs
+                if ($CreateRc -ne 0) { throw "gh release create failed with exit code $CreateRc" }
+            } finally {
+                Remove-Item -Force -ErrorAction SilentlyContinue $NotesTmpPath
+            }
         }
 
         $UrlArgs = @("release", "view", $TagName) + $RepoArgs + @("--json", "url", "--jq", ".url")
         $PrevPrefUrl = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            $PublishedUrl = ((& $GhPath @UrlArgs) | Out-String).Trim()
+            $PublishedUrl = ((& $GhPath @UrlArgs 2>&1 | Out-String)).Trim()
         } finally {
             $ErrorActionPreference = $PrevPrefUrl
         }
