@@ -60,6 +60,102 @@ struct TransportState {
     mirror_discovered: bool,
 }
 
+pub(crate) fn contains_ban_indicator(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("заблокир") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "ban" | "banned"))
+}
+
+pub(crate) fn is_auth_rejection_detail(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "unauthorized",
+        "unauthenticated",
+        "invalid token",
+        "invalid_token",
+        "token invalid",
+        "token_invalid",
+        "token expired",
+        "token_expired",
+        "session expired",
+        "session_expired",
+        "session revoked",
+        "session_revoked",
+        "session not found",
+        "invalid session",
+        "invalid_session",
+        "revoked",
+        "not authenticated",
+        "not authorized",
+        "missing auth",
+        "missing token",
+        "no token",
+        "jwt",
+        "не авториз",
+        "сессия истек",
+        "сессия заверш",
+        "недействительный токен",
+        "токен истек",
+        "неверный токен",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Classifies HTTP `401`/`403` error payloads ONLY when they follow the server's JSON contract
+/// (`error` / `message` / `success` / `banned`), so non-JSON captive-portal, proxy, or WAF
+/// `401`/`403` responses stay retryable `CoreError::HttpStatus` instead of revoking the session.
+pub(crate) fn classify_json_auth_http_error(status: u16, body: &str) -> Option<CoreError> {
+    if status != 401 && status != 403 {
+        return None;
+    }
+    let val: Value = serde_json::from_str(body).ok()?;
+    let obj = val.as_object()?;
+    if !(obj.contains_key("error")
+        || obj.contains_key("message")
+        || obj.contains_key("success")
+        || obj.contains_key("banned"))
+    {
+        return None;
+    }
+    let detail = obj
+        .get("error")
+        .or_else(|| obj.get("message"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let reason = obj
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if obj.get("banned").and_then(|v| v.as_bool()).unwrap_or(false)
+        || detail.is_some_and(contains_ban_indicator)
+        || reason.is_some_and(contains_ban_indicator)
+    {
+        let msg = detail
+            .or(reason)
+            .unwrap_or("Ваш аккаунт заблокирован")
+            .to_string();
+        return Some(CoreError::Banned(msg));
+    }
+
+    if status == 401 {
+        return Some(CoreError::Unauthorized);
+    }
+
+    if detail.is_some_and(is_auth_rejection_detail) || reason.is_some_and(is_auth_rejection_detail)
+    {
+        return Some(CoreError::Unauthorized);
+    }
+    None
+}
+
 const LOOPBACK_NO_PROXY_LIST: &str = "127.0.0.1,127.0.0.0/8,::1,localhost";
 
 fn is_loopback_origin_url(raw_url: &str) -> bool {
@@ -1029,11 +1125,13 @@ impl AstraHttpClient {
                     if obj.get("banned").and_then(|v| v.as_bool()).unwrap_or(false)
                         || obj
                             .get("error")
+                            .or_else(|| obj.get("message"))
                             .and_then(|v| v.as_str())
-                            .is_some_and(|e| e.contains("заблокирован"))
+                            .is_some_and(contains_ban_indicator)
                     {
                         let reason = obj
                             .get("error")
+                            .or_else(|| obj.get("message"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("Ваш аккаунт заблокирован")
                             .to_string();
@@ -1099,11 +1197,13 @@ impl AstraHttpClient {
             if obj.get("banned").and_then(|v| v.as_bool()).unwrap_or(false)
                 || obj
                     .get("error")
+                    .or_else(|| obj.get("message"))
                     .and_then(|v| v.as_str())
-                    .is_some_and(|e| e.contains("заблокирован"))
+                    .is_some_and(contains_ban_indicator)
             {
                 let reason = obj
                     .get("error")
+                    .or_else(|| obj.get("message"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("Ваш аккаунт заблокирован")
                     .to_string();

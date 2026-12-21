@@ -2479,16 +2479,21 @@ impl AstraSessionEngine {
             Err(CoreError::HttpStatus {
                 status: status @ (401 | 403),
                 body,
-            }) => {
-                self.stop();
-                let lower = body.to_ascii_lowercase();
-                if status == 403 && (lower.contains("ban") || lower.contains("заблокир")) {
-                    let _ = self.ui_tx.send(SessionUiEvent::AccountBanned(body.clone()));
-                    return Err(CoreError::Banned(body));
+            }) => match crate::net::client::classify_json_auth_http_error(status, &body) {
+                Some(CoreError::Banned(reason)) => {
+                    self.stop();
+                    let _ = self
+                        .ui_tx
+                        .send(SessionUiEvent::AccountBanned(reason.clone()));
+                    return Err(CoreError::Banned(reason));
                 }
-                let _ = self.ui_tx.send(SessionUiEvent::SessionRevoked);
-                return Err(CoreError::Unauthorized);
-            }
+                Some(CoreError::Unauthorized) => {
+                    self.stop();
+                    let _ = self.ui_tx.send(SessionUiEvent::SessionRevoked);
+                    return Err(CoreError::Unauthorized);
+                }
+                _ => return Err(CoreError::HttpStatus { status, body }),
+            },
             Err(err) => return Err(err),
         };
         let count = payload.messages.len();
@@ -6778,6 +6783,106 @@ mod tests {
                     .unwrap();
                 assert!(matches!(ev, SessionUiEvent::SessionRevoked));
             }
+            srv.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_delta_now_does_not_revoke_or_ban_on_html_or_ban_substring_401_403() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for (status_line, content_type, body, expect_http_status) in [
+            (
+                "401 Unauthorized",
+                "text/html",
+                "<html>Captive portal 401 Unauthorized</html>",
+                false,
+            ),
+            (
+                "403 Forbidden",
+                "text/html",
+                "<html>WAF 403 banner/bandwidth block</html>",
+                false,
+            ),
+            (
+                "403 Forbidden",
+                "application/json",
+                r#"{"error":"banner upload quota exceeded"}"#,
+                true,
+            ),
+            (
+                "403 Forbidden",
+                "application/json",
+                r#"{"error":"bandwidth limit reached"}"#,
+                true,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let st_owned = status_line.to_string();
+            let ct_owned = content_type.to_string();
+            let body_owned = body.to_string();
+            let srv = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let st_line = st_owned.clone();
+                    let ct = ct_owned.clone();
+                    let b = body_owned.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 2048];
+                        let _ = sock.read(&mut buf).await;
+                        let resp = format!(
+                            "HTTP/1.1 {st_line}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                            b.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let http = AstraHttpClient::new(format!("http://{addr}")).unwrap();
+            let store = LocalStore::open_in_memory().unwrap();
+            let me = NexusUser {
+                id: "usr_me".into(),
+                username: "me".into(),
+                display_name: "Me".into(),
+                ..Default::default()
+            };
+            let engine = AstraSessionEngine::from_bootstrap(
+                http,
+                store,
+                BootstrapBundle {
+                    token: "tok_captive_403".into(),
+                    user: me.clone(),
+                    e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+                    initial_data: crate::models::InitialDataResponse {
+                        user: Some(me),
+                        ..Default::default()
+                    },
+                    contacts: vec![],
+                    offline_cached: false,
+                },
+            );
+            let mut rx = engine.subscribe_ui();
+            let err = engine.sync_delta_now().await.unwrap_err();
+            if expect_http_status {
+                assert!(matches!(err, CoreError::HttpStatus { status: 403, .. }));
+            } else {
+                assert!(!matches!(
+                    err,
+                    CoreError::Unauthorized | CoreError::Banned(_)
+                ));
+            }
+            let maybe_ev = tokio::time::timeout(Duration::from_millis(80), rx.recv()).await;
+            assert!(
+                !matches!(
+                    maybe_ev,
+                    Ok(Ok(
+                        SessionUiEvent::SessionRevoked | SessionUiEvent::AccountBanned(_)
+                    ))
+                ),
+                "unexpected session revocation or ban event for `{body}`"
+            );
             srv.abort();
         }
     }

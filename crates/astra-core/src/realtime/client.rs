@@ -82,7 +82,7 @@ fn classify_connect_error(val: &Value) -> Option<CoreError> {
         .unwrap_or("")
         .to_string();
     let lower = detail.to_ascii_lowercase();
-    if lower.contains("ban") || lower.contains("заблокир") {
+    if crate::net::client::contains_ban_indicator(&detail) {
         let msg = if detail.is_empty() {
             "Аккаунт заблокирован".to_string()
         } else {
@@ -114,17 +114,8 @@ fn classify_connect_error(val: &Value) -> Option<CoreError> {
 }
 
 fn polling_http_status_error(status: u16, body: String) -> CoreError {
-    if status == 401 {
-        return CoreError::Unauthorized;
-    }
-    if status == 403 {
-        let lower = body.to_ascii_lowercase();
-        if lower.contains("ban") || lower.contains("заблокир") {
-            return CoreError::Banned(body);
-        }
-        return CoreError::Unauthorized;
-    }
-    CoreError::HttpStatus { status, body }
+    crate::net::client::classify_json_auth_http_error(status, &body)
+        .unwrap_or(CoreError::HttpStatus { status, body })
 }
 
 /// Engine.IO v4 / Socket.IO v4 realtime client with mandatory Anti-TSPU `polling-only` mode
@@ -2114,5 +2105,65 @@ mod tests {
         }
         assert!(!saw_disconnected_before_connecting);
         rt.stop();
+    }
+
+    #[test]
+    fn polling_and_connect_auth_classifiers_ignore_non_json_and_ban_substrings() {
+        // Non-JSON / HTML / plain-text captive portal or WAF 401/403 must stay retryable HttpStatus.
+        assert!(matches!(
+            polling_http_status_error(
+                401,
+                "<html><title>401 Unauthorized - Captive Portal</title></html>".into(),
+            ),
+            CoreError::HttpStatus { status: 401, .. }
+        ));
+        assert!(matches!(
+            polling_http_status_error(
+                403,
+                "<html>403 Forbidden: bandwidth limit & banner block</html>".into(),
+            ),
+            CoreError::HttpStatus { status: 403, .. }
+        ));
+
+        // JSON 403 with "banner"/"bandwidth" substring or generic Forbidden is NOT a ban or logout.
+        assert!(matches!(
+            polling_http_status_error(403, r#"{"error":"banner upload forbidden"}"#.into()),
+            CoreError::HttpStatus { status: 403, .. }
+        ));
+        assert!(matches!(
+            polling_http_status_error(403, r#"{"message":"bandwidth exceeded"}"#.into()),
+            CoreError::HttpStatus { status: 403, .. }
+        ));
+        assert!(matches!(
+            polling_http_status_error(403, r#"{"error":"Forbidden"}"#.into()),
+            CoreError::HttpStatus { status: 403, .. }
+        ));
+
+        // Authentic JSON 401 and auth-rejection 403 map to Unauthorized.
+        assert!(matches!(
+            polling_http_status_error(401, r#"{"error":"Invalid token"}"#.into()),
+            CoreError::Unauthorized
+        ));
+        assert!(matches!(
+            polling_http_status_error(403, r#"{"error":"session expired"}"#.into()),
+            CoreError::Unauthorized
+        ));
+
+        // Authentic ban payloads map to Banned.
+        assert!(matches!(
+            polling_http_status_error(403, r#"{"banned":true,"error":"Account banned"}"#.into()),
+            CoreError::Banned(_)
+        ));
+        assert!(matches!(
+            polling_http_status_error(403, r#"{"error":"Ваш аккаунт заблокирован"}"#.into()),
+            CoreError::Banned(_)
+        ));
+
+        // ConnectError must not misclassify "banner" or "bandwidth" as Banned.
+        assert!(classify_connect_error(&json!({ "message": "banner unavailable" })).is_none());
+        assert!(matches!(
+            classify_connect_error(&json!({ "message": "Account banned by admin" })),
+            Some(CoreError::Banned(_))
+        ));
     }
 }
