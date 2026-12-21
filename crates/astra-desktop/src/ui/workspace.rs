@@ -832,6 +832,13 @@ fn extract_shutdown_call_state(screen: &mut AppScreen) -> Option<ShutdownCallCle
         .as_deref()
         .filter(|id| id.starts_with("dm:"))
         .and_then(|id| ws.snapshot.dm_peer_id_for_channel(id));
+    let (active_room, dm_peer) = if active_room.is_some() {
+        (active_room, dm_peer)
+    } else if let Some((pending_room, pending_peer)) = ws.pending_voice_cleanup.lock().take() {
+        (Some(pending_room), pending_peer)
+    } else {
+        (None, None)
+    };
     let outgoing = ws.snapshot.outgoing_call.clone();
     let incoming = ws.snapshot.incoming_call.clone();
 
@@ -887,6 +894,24 @@ async fn shutdown_calls_engine_and_store(
         engine.stop();
     }
     let _ = tokio::task::spawn_blocking(move || store.checkpoint_and_close()).await;
+}
+
+fn should_apply_voice_state_event(
+    current: &VoiceConnectionState,
+    last_room_id: Option<&str>,
+    incoming: &VoiceConnectionState,
+) -> bool {
+    match incoming {
+        VoiceConnectionState::Disconnected => {
+            !matches!(current, VoiceConnectionState::Connecting { .. })
+        }
+        VoiceConnectionState::Connecting { room_id }
+        | VoiceConnectionState::Connected { room_id, .. }
+        | VoiceConnectionState::Reconnecting { room_id, .. } => {
+            last_room_id == Some(room_id.as_str())
+        }
+        VoiceConnectionState::Failed(_) => last_room_id.is_some(),
+    }
 }
 
 fn voice_state_transition_toast(
@@ -1082,6 +1107,8 @@ pub(crate) enum UpdaterUiState {
     Error,
 }
 
+pub(crate) type PendingVoiceCleanup = Arc<Mutex<Option<(String, Option<String>)>>>;
+
 pub(crate) struct LiveWorkspaceState {
     pub(crate) engine: AstraSessionEngine,
     pub(crate) snapshot: AppState,
@@ -1119,6 +1146,9 @@ pub(crate) struct LiveWorkspaceState {
     pub(crate) last_scroll_autoload_ms: i64,
     pub(crate) voice_ui: VoiceUiState,
     pub(crate) voice_refresh_stop: Option<tokio::sync::oneshot::Sender<()>>,
+    pub(crate) voice_op_seq: Arc<AtomicU64>,
+    pub(crate) voice_op_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) pending_voice_cleanup: PendingVoiceCleanup,
     // --- Persisted Desktop Prefs & Modals ---
     pub(crate) appearance: AppearancePrefs,
     pub(crate) voice_dsp: VoiceDspPrefs,
@@ -1262,6 +1292,9 @@ impl LiveWorkspaceState {
             last_scroll_autoload_ms: 0,
             voice_ui,
             voice_refresh_stop: None,
+            voice_op_seq: Arc::new(AtomicU64::new(0)),
+            voice_op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pending_voice_cleanup: Arc::new(Mutex::new(None)),
             appearance: AppearancePrefs::default(),
             voice_dsp: VoiceDspPrefs::default(),
             profile_overrides: LocalProfileOverrides::default(),
@@ -2404,6 +2437,9 @@ impl AstraWorkspaceView {
                 };
                 let banners_dir = self.platform.app_data_dir().join("banners");
                 self.clear_workspace_gpu_assets(cx);
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.voice_op_seq.fetch_add(1, Ordering::SeqCst);
+                }
                 let cleanup = extract_shutdown_call_state(&mut self.screen);
                 let voice = self.voice.clone();
                 cx.global::<TokioBridge>().spawn(async move {
@@ -2550,6 +2586,19 @@ impl AstraWorkspaceView {
                 let mut voice_notice: Option<(String, ToastLevel)> = None;
                 let mut start_timer = false;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    if !should_apply_voice_state_event(
+                        &ws.voice_ui.connection,
+                        ws.voice_ui.last_room_id.as_deref(),
+                        &state,
+                    ) {
+                        tracing::debug!(
+                            incoming = ?state,
+                            current = ?ws.voice_ui.connection,
+                            expected_room = ?ws.voice_ui.last_room_id,
+                            "Ignoring stale voice connection state transition"
+                        );
+                        return;
+                    }
                     voice_notice = voice_state_transition_toast(&ws.voice_ui.connection, &state);
                     match &state {
                         VoiceConnectionState::Connected { .. } => {
@@ -2603,8 +2652,22 @@ impl AstraWorkspaceView {
                 }
             }
             DesktopCoreEvent::VoiceUnexpectedlyDisconnected { room_id, reason } => {
-                let mut cleanup_target: Option<(AstraSessionEngine, Option<String>)> = None;
+                struct UnexpectedVoiceCleanup {
+                    engine: AstraSessionEngine,
+                    dm_peer: Option<String>,
+                    my_seq: u64,
+                    op_seq: Arc<AtomicU64>,
+                    op_lock: Arc<tokio::sync::Mutex<()>>,
+                }
+                let mut cleanup_target: Option<UnexpectedVoiceCleanup> = None;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    if ws.voice_ui.active_or_failed_room_id() != Some(room_id.as_str()) {
+                        return;
+                    }
+                    let my_seq = ws.voice_op_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let op_seq = ws.voice_op_seq.clone();
+                    let op_lock = ws.voice_op_lock.clone();
+                    let _ = ws.pending_voice_cleanup.lock().take();
                     if let Some(stop_tx) = ws.voice_refresh_stop.take() {
                         let _ = stop_tx.send(());
                     }
@@ -2630,15 +2693,31 @@ impl AstraWorkspaceView {
                     ws.voice_ui.mic_unavailable_reason = None;
                     ws.voice_ui.connected_at = None;
                     ws.voice_ui.capture_sources.clear();
-                    cleanup_target = Some((ws.engine.clone(), dm_peer));
+                    cleanup_target = Some(UnexpectedVoiceCleanup {
+                        engine: ws.engine.clone(),
+                        dm_peer,
+                        my_seq,
+                        op_seq,
+                        op_lock,
+                    });
                 }
-                if let Some((eng, dm_peer)) = cleanup_target {
+                if let Some(cleanup) = cleanup_target {
                     cx.global::<TokioBridge>().spawn(async move {
-                        eng.leave_voice_signaling().await;
+                        if cleanup.op_seq.load(Ordering::Acquire) != cleanup.my_seq {
+                            return;
+                        }
+                        let _op_guard = cleanup.op_lock.lock().await;
+                        if cleanup.op_seq.load(Ordering::Acquire) != cleanup.my_seq {
+                            return;
+                        }
+                        cleanup.engine.leave_voice_signaling().await;
                         if room_id.starts_with("dm:")
-                            && let Some(peer) = dm_peer
+                            && let Some(peer) = cleanup.dm_peer
                         {
-                            eng.cancel_or_end_dm_call(&room_id, &peer, false).await;
+                            cleanup
+                                .engine
+                                .cancel_or_end_dm_call(&room_id, &peer, false)
+                                .await;
                         }
                     });
                 }
@@ -2862,9 +2941,11 @@ impl AstraWorkspaceView {
                 return;
             }
             DesktopCoreEvent::CallEnded { channel_id, reason } => {
+                let mut clear_incoming_toast = true;
                 let should_leave = if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.snapshot = ws.engine.snapshot_state();
                     ws.voice_ui.outgoing_call_in_flight = false;
+                    clear_incoming_toast = ws.snapshot.incoming_call.is_none();
                     if ws.snapshot.incoming_call.is_none() && ws.snapshot.outgoing_call.is_none() {
                         ws.voice_ui.ringing_started_at = None;
                         ws.voice_ui.ringing_call_key = None;
@@ -4628,13 +4709,17 @@ impl AstraWorkspaceView {
         self.call_tone.stop();
         self.platform.set_tray_unread_count(0);
         let _ = self.platform.set_push_to_talk_hotkey(None);
-        let disk_cache = if let AppScreen::Workspace(ref mut ws) = self.screen {
+        let (disk_cache, voice_op_lock) = if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.voice_op_seq.fetch_add(1, Ordering::SeqCst);
             ws.settings_modal.open = false;
-            ws.disk_cache.clone()
+            (ws.disk_cache.clone(), Some(ws.voice_op_lock.clone()))
         } else {
-            Arc::new(DiskMediaCache::new(
-                self.platform.app_data_dir().join("media_cache"),
-            ))
+            (
+                Arc::new(DiskMediaCache::new(
+                    self.platform.app_data_dir().join("media_cache"),
+                )),
+                None,
+            )
         };
         let banners_dir = self.platform.app_data_dir().join("banners");
         self.clear_workspace_gpu_assets(cx);
@@ -4644,6 +4729,10 @@ impl AstraWorkspaceView {
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
             let _ = tokio::time::timeout(Duration::from_millis(1_500), async move {
+                let _op_guard = match voice_op_lock {
+                    Some(ref lock) => Some(lock.lock().await),
+                    None => None,
+                };
                 let ((), ()) = tokio::join!(
                     async move {
                         let _ = voice.leave_room().await;
@@ -4691,6 +4780,10 @@ impl AstraWorkspaceView {
         if let Some(stop_tx) = ws.voice_refresh_stop.take() {
             let _ = stop_tx.send(());
         }
+        let my_seq = ws.voice_op_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let op_seq = ws.voice_op_seq.clone();
+        let op_lock = ws.voice_op_lock.clone();
+        let pending_cleanup = ws.pending_voice_cleanup.lock().take();
         let prev_room = ws
             .voice_ui
             .active_or_failed_room_id()
@@ -4729,16 +4822,44 @@ impl AstraWorkspaceView {
         let ch = channel_id.clone();
 
         cx.global::<TokioBridge>().spawn(async move {
-            if had_live_voice || prev_room.is_some() {
-                let _ = voice.prepare_room_switch(&ch).await;
-                engine.leave_voice_signaling().await;
-                if let (Some(prev_ch), Some(peer)) = (prev_room, prev_dm_peer) {
-                    engine.cancel_or_end_dm_call(&prev_ch, &peer, false).await;
+            {
+                let _op_guard = tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => return,
+                    g = op_lock.lock() => g,
+                };
+                if op_seq.load(Ordering::Acquire) != my_seq {
+                    return;
                 }
-                if !matches!(
-                    stop_rx.try_recv(),
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                ) {
+                let need_teardown = had_live_voice
+                    || prev_room.is_some()
+                    || pending_cleanup.is_some()
+                    || !matches!(voice.state(), VoiceConnectionState::Disconnected);
+                if need_teardown {
+                    let cleanup_room_peer = prev_room
+                        .map(|r| (r, prev_dm_peer))
+                        .or(pending_cleanup);
+                    let prep_fut = async {
+                        let _ = voice.prepare_room_switch(&ch).await;
+                        engine.leave_voice_signaling().await;
+                        if let Some((prev_ch, Some(peer))) = cleanup_room_peer
+                            && prev_ch != ch
+                        {
+                            engine.cancel_or_end_dm_call(&prev_ch, &peer, false).await;
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop_rx => return,
+                        _ = prep_fut => {}
+                    }
+                }
+                if op_seq.load(Ordering::Acquire) != my_seq
+                    || !matches!(
+                        stop_rx.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    )
+                {
                     return;
                 }
             }
@@ -4759,10 +4880,12 @@ impl AstraWorkspaceView {
 
             match token_res {
                 Ok(Ok(resp)) => {
-                    if !matches!(
-                        stop_rx.try_recv(),
-                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                    ) {
+                    if op_seq.load(Ordering::Acquire) != my_seq
+                        || !matches!(
+                            stop_rx.try_recv(),
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                        )
+                    {
                         return;
                     }
                     if resp.enabled == Some(false) {
@@ -4795,10 +4918,7 @@ impl AstraWorkspaceView {
 
                     let join_res = tokio::select! {
                         biased;
-                        _ = &mut stop_rx => {
-                            let _ = voice.leave_room().await;
-                            return;
-                        }
+                        _ = &mut stop_rx => return,
                         res = tokio::time::timeout(
                             Duration::from_secs(30),
                             voice.join_room(cfg),
@@ -4807,16 +4927,22 @@ impl AstraWorkspaceView {
 
                     match join_res {
                         Ok(Ok(())) => {
-                            if !matches!(
-                                stop_rx.try_recv(),
-                                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                            ) {
-                                let _ = voice.leave_room().await;
+                            if op_seq.load(Ordering::Acquire) != my_seq
+                                || !matches!(
+                                    stop_rx.try_recv(),
+                                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                                )
+                            {
                                 return;
                             }
                             let mut camera_started = false;
                             if enable_camera {
-                                match voice.set_camera_enabled(true).await {
+                                let cam_res = tokio::select! {
+                                    biased;
+                                    _ = &mut stop_rx => return,
+                                    res = voice.set_camera_enabled(true) => res,
+                                };
+                                match cam_res {
                                     Ok(()) => {
                                         camera_started = true;
                                     }
@@ -4831,17 +4957,31 @@ impl AstraWorkspaceView {
                                             .await;
                                     }
                                 }
-                                if !matches!(
-                                    stop_rx.try_recv(),
-                                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                                ) {
-                                    let _ = voice.leave_room().await;
+                            }
+                            {
+                                let _sig_guard = tokio::select! {
+                                    biased;
+                                    _ = &mut stop_rx => return,
+                                    g = op_lock.lock() => g,
+                                };
+                                if op_seq.load(Ordering::Acquire) != my_seq
+                                    || !matches!(
+                                        stop_rx.try_recv(),
+                                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                                    )
+                                {
                                     return;
                                 }
+                                engine
+                                    .join_voice_signaling(
+                                        &ch,
+                                        start_muted,
+                                        true,
+                                        camera_started,
+                                        false,
+                                    )
+                                    .await;
                             }
-                            engine
-                                .join_voice_signaling(&ch, start_muted, true, camera_started, false)
-                                .await;
 
                             // Background 22.5-min LiveKit JWT refresh keep-alive loop
                             loop {
@@ -4889,10 +5029,12 @@ impl AstraWorkspaceView {
                             }
                         }
                         Ok(Err(err)) => {
-                            if matches!(
-                                stop_rx.try_recv(),
-                                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                            ) && !matches!(voice.state(), VoiceConnectionState::Failed(_))
+                            if op_seq.load(Ordering::Acquire) == my_seq
+                                && matches!(
+                                    stop_rx.try_recv(),
+                                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                                )
+                                && !matches!(voice.state(), VoiceConnectionState::Failed(_))
                             {
                                 let _ = tx
                                     .send(DesktopCoreEvent::VoiceStateChanged(
@@ -4902,28 +5044,35 @@ impl AstraWorkspaceView {
                             }
                         }
                         Err(_elapsed) => {
-                            let _ = voice.leave_room().await;
-                            if matches!(
-                                stop_rx.try_recv(),
-                                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                            ) {
-                                let _ = tx
-                                    .send(DesktopCoreEvent::VoiceStateChanged(
-                                        VoiceConnectionState::Failed(
-                                            "Превышено время подключения к голосовому серверу (30 с)"
-                                                .into(),
-                                        ),
-                                    ))
-                                    .await;
+                            if op_seq.load(Ordering::Acquire) == my_seq
+                                && matches!(
+                                    stop_rx.try_recv(),
+                                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                                )
+                            {
+                                let _op_guard = op_lock.lock().await;
+                                if op_seq.load(Ordering::Acquire) == my_seq {
+                                    let _ = voice.leave_room().await;
+                                    let _ = tx
+                                        .send(DesktopCoreEvent::VoiceStateChanged(
+                                            VoiceConnectionState::Failed(
+                                                "Превышено время подключения к голосовому серверу (30 с)"
+                                                    .into(),
+                                            ),
+                                        ))
+                                        .await;
+                                }
                             }
                         }
                     }
                 }
                 Ok(Err(err)) => {
-                    if matches!(
-                        stop_rx.try_recv(),
-                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                    ) {
+                    if op_seq.load(Ordering::Acquire) == my_seq
+                        && matches!(
+                            stop_rx.try_recv(),
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                        )
+                    {
                         let _ = tx
                             .send(DesktopCoreEvent::VoiceStateChanged(
                                 VoiceConnectionState::Failed(format!(
@@ -4934,10 +5083,12 @@ impl AstraWorkspaceView {
                     }
                 }
                 Err(_elapsed) => {
-                    if matches!(
-                        stop_rx.try_recv(),
-                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                    ) {
+                    if op_seq.load(Ordering::Acquire) == my_seq
+                        && matches!(
+                            stop_rx.try_recv(),
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                        )
+                    {
                         let _ = tx
                             .send(DesktopCoreEvent::VoiceStateChanged(
                                 VoiceConnectionState::Failed(
@@ -4997,6 +5148,10 @@ impl AstraWorkspaceView {
         if let Some(stop_tx) = ws.voice_refresh_stop.take() {
             let _ = stop_tx.send(());
         }
+        let my_seq = ws.voice_op_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let op_seq = ws.voice_op_seq.clone();
+        let op_lock = ws.voice_op_lock.clone();
+        let pending_cleanup = ws.pending_voice_cleanup.clone();
         let active_room = ws
             .voice_ui
             .active_or_failed_room_id()
@@ -5005,6 +5160,11 @@ impl AstraWorkspaceView {
             .as_deref()
             .filter(|id| id.starts_with("dm:"))
             .and_then(|id| ws.snapshot.dm_peer_id_for_channel(id));
+        if let Some(ref room) = active_room {
+            *pending_cleanup.lock() = Some((room.clone(), dm_peer.clone()));
+        } else {
+            *pending_cleanup.lock() = None;
+        }
 
         ws.engine.clear_active_voice_channel();
         ws.voice_ui.clear_all_video_frames(cx);
@@ -5027,6 +5187,14 @@ impl AstraWorkspaceView {
         self.sync_call_tone();
         let voice = self.voice.clone();
         cx.global::<TokioBridge>().spawn(async move {
+            if op_seq.load(Ordering::Acquire) != my_seq {
+                return;
+            }
+            let _op_guard = op_lock.lock().await;
+            if op_seq.load(Ordering::Acquire) != my_seq {
+                return;
+            }
+            let _ = pending_cleanup.lock().take();
             let _ = voice.leave_room().await;
             engine.leave_voice_signaling().await;
             if let (Some(ch), Some(peer)) = (active_room, dm_peer) {
@@ -19707,6 +19875,84 @@ mod tests {
             voice_state_transition_toast(&reconnecting, &connected).map(|(_, l)| l),
             Some(ToastLevel::Success)
         );
+    }
+
+    #[test]
+    fn voice_state_event_filter_drops_stale_leave_and_room_switch_events() {
+        let connecting_b = VoiceConnectionState::Connecting {
+            room_id: "voice-b".into(),
+        };
+        let connecting_c = VoiceConnectionState::Connecting {
+            room_id: "voice-c".into(),
+        };
+        let connected_a = VoiceConnectionState::Connected {
+            room_id: "voice-a".into(),
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            screen_share_on: false,
+            noise_suppression: true,
+            ping_ms: 12,
+        };
+        let connected_b = VoiceConnectionState::Connected {
+            room_id: "voice-b".into(),
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            screen_share_on: false,
+            noise_suppression: true,
+            ping_ms: 12,
+        };
+        let connected_c = VoiceConnectionState::Connected {
+            room_id: "voice-c".into(),
+            muted: false,
+            deafened: false,
+            camera_on: false,
+            screen_share_on: false,
+            noise_suppression: true,
+            ping_ms: 12,
+        };
+
+        // Leave -> Join B: late Disconnected must NOT stomp Connecting { voice-b }.
+        assert!(!should_apply_voice_state_event(
+            &connecting_b,
+            Some("voice-b"),
+            &VoiceConnectionState::Disconnected,
+        ));
+        // Rapid A -> B -> C: late events for A or B must be dropped once C is expected.
+        assert!(!should_apply_voice_state_event(
+            &connecting_c,
+            Some("voice-c"),
+            &connected_a,
+        ));
+        assert!(!should_apply_voice_state_event(
+            &connecting_c,
+            Some("voice-c"),
+            &connected_b,
+        ));
+        // Join A -> Leave: late Connected/Failed after Disconnected must be dropped.
+        assert!(!should_apply_voice_state_event(
+            &VoiceConnectionState::Disconnected,
+            None,
+            &connected_a,
+        ));
+        assert!(!should_apply_voice_state_event(
+            &VoiceConnectionState::Disconnected,
+            None,
+            &VoiceConnectionState::Failed("late".into()),
+        ));
+        // Matching room Connecting -> Connected applies cleanly.
+        assert!(should_apply_voice_state_event(
+            &connecting_c,
+            Some("voice-c"),
+            &connected_c,
+        ));
+        // Explicit Disconnected while Connected applies.
+        assert!(should_apply_voice_state_event(
+            &connected_c,
+            Some("voice-c"),
+            &VoiceConnectionState::Disconnected,
+        ));
     }
 
     #[test]

@@ -43,6 +43,8 @@ const LIVEKIT_SIGNAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const LIVEKIT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(12);
 const LIVEKIT_TOTAL_JOIN_TIMEOUT: Duration = Duration::from_secs(24);
 const LIVEKIT_PUBLISH_MIC_TIMEOUT: Duration = Duration::from_secs(6);
+const LIVEKIT_PUBLISH_VIDEO_TIMEOUT: Duration = Duration::from_secs(8);
+const LIVEKIT_UNPUBLISH_TIMEOUT: Duration = Duration::from_secs(4);
 const AUDIO_FALLBACK_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 const CAMERA_MAX_WIDTH: u32 = 1280;
@@ -655,17 +657,26 @@ impl LiveKitVoiceEngine {
         self.muted.store(false, Ordering::SeqCst);
         self.mixer.set_deafened(false);
         self.reverse_ring.drain_discard();
-        if let Some(mut sess) = self.session.lock().await.take() {
-            stop_session_camera_parts(&mut sess, &self.events_tx, false).await;
-            stop_session_screen_share_parts(&mut sess, false).await;
-            sess.input_stream_handle = None;
-            sess.output_stream_handle = None;
-            sess.input_pcm_tx = None;
+        let maybe_sess = self.session.lock().await.take();
+        if let Some(mut sess) = maybe_sess {
             sess.stop_signal.store(true, Ordering::SeqCst);
-            if let Some(room) = sess.room.take() {
+            let cam_parts = detach_session_camera_parts(&mut sess);
+            let screen_parts = detach_session_screen_share_parts(&mut sess);
+            let in_guard = sess.input_stream_handle.take();
+            let out_guard = sess.output_stream_handle.take();
+            sess.input_pcm_tx = None;
+            let room = sess.room.take();
+            let room_id = sess.room_id.clone();
+
+            finish_detached_camera_parts(cam_parts, &self.events_tx, false).await;
+            finish_detached_screen_share_parts(screen_parts, false).await;
+            if in_guard.is_some() || out_guard.is_some() {
+                let _ = tokio::task::spawn_blocking(move || drop((in_guard, out_guard))).await;
+            }
+            if let Some(room) = room {
                 let _ = room.close().await;
             }
-            tracing::info!(room_id = %sess.room_id, "Left LiveKit voice room");
+            tracing::info!(room_id = %room_id, "Left LiveKit voice room");
         }
     }
 
@@ -839,78 +850,6 @@ impl LiveKitVoiceEngine {
                 guard.join_handle = None;
                 Err("Таймаут инициализации динамиков (3 с)".into())
             }
-        }
-    }
-
-    fn start_input_device_thread(
-        &self,
-        pcm_tx: mpsc::Sender<[i16; APM_FRAME_SAMPLES]>,
-        allow_default_fallback: bool,
-        fail_tx: Option<mpsc::UnboundedSender<AudioStreamFailure>>,
-    ) -> (Option<SendStreamGuard>, u64) {
-        let in_name = self.selected_input.read().clone();
-        let stream_id = self.next_stream_id();
-        let expected_stop = Arc::new(AtomicBool::new(false));
-        let expected_stop_t = expected_stop.clone();
-        let notified = Arc::new(AtomicBool::new(false));
-        let notified_t = notified.clone();
-        let fail_tx_t = fail_tx.clone();
-        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
-
-        let spawned = std::thread::Builder::new()
-            .name("astra-cpal-in".into())
-            .spawn(move || {
-                let err_expected = expected_stop_t.clone();
-                let err_notified = notified_t.clone();
-                let err_tx = fail_tx_t.clone();
-                match spawn_cpal_input_stream_with_error_cb(
-                    in_name.as_deref(),
-                    allow_default_fallback,
-                    move |frame| {
-                        let _ = pcm_tx.try_send(frame);
-                    },
-                    move |err| {
-                        if is_recoverable_cpal_stream_failure(err.kind())
-                            && !err_expected.load(Ordering::Acquire)
-                            && !err_notified.swap(true, Ordering::AcqRel)
-                            && let Some(ref tx) = err_tx
-                        {
-                            let _ = tx.send(AudioStreamFailure {
-                                direction: AudioDeviceDirection::Input,
-                                stream_id,
-                                reason: err.to_string(),
-                            });
-                        }
-                    },
-                ) {
-                    Ok((_stream, _resolved)) => {
-                        let _ = stop_rx.recv();
-                        if !expected_stop_t.load(Ordering::Acquire)
-                            && !notified_t.swap(true, Ordering::AcqRel)
-                            && let Some(ref tx) = fail_tx_t
-                        {
-                            let _ = tx.send(AudioStreamFailure {
-                                direction: AudioDeviceDirection::Input,
-                                stream_id,
-                                reason: "Поток захвата микрофона завершился неожиданно".into(),
-                            });
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, "cpal microphone stream unavailable");
-                    }
-                }
-            });
-        match spawned {
-            Ok(handle) => (
-                Some(SendStreamGuard {
-                    stop_tx: Some(stop_tx),
-                    expected_stop: Some(expected_stop),
-                    join_handle: Some(handle),
-                }),
-                stream_id,
-            ),
-            Err(_) => (None, 0),
         }
     }
 
@@ -1319,8 +1258,10 @@ impl LiveKitVoiceEngine {
             {
                 drop(guard);
                 stop_signal.store(true, Ordering::SeqCst);
-                drop(input_guard);
-                drop(output_guard);
+                if input_guard.is_some() || output_guard.is_some() {
+                    let _ = tokio::task::spawn_blocking(move || drop((input_guard, output_guard)))
+                        .await;
+                }
                 if let Some(r) = room.take() {
                     let _ = r.close().await;
                 }
@@ -1358,10 +1299,19 @@ impl LiveKitVoiceEngine {
             prev
         };
         if let Some(mut old) = prev_session_to_close {
-            stop_session_camera_parts(&mut old, &self.events_tx, false).await;
-            stop_session_screen_share_parts(&mut old, false).await;
             old.stop_signal.store(true, Ordering::SeqCst);
-            if let Some(prev_room) = old.room.take() {
+            let cam_parts = detach_session_camera_parts(&mut old);
+            let screen_parts = detach_session_screen_share_parts(&mut old);
+            let in_guard = old.input_stream_handle.take();
+            let out_guard = old.output_stream_handle.take();
+            old.input_pcm_tx = None;
+            let prev_room = old.room.take();
+            finish_detached_camera_parts(cam_parts, &self.events_tx, false).await;
+            finish_detached_screen_share_parts(screen_parts, false).await;
+            if in_guard.is_some() || out_guard.is_some() {
+                let _ = tokio::task::spawn_blocking(move || drop((in_guard, out_guard))).await;
+            }
+            if let Some(prev_room) = prev_room {
                 let _ = prev_room.close().await;
             }
         }
@@ -1746,17 +1696,27 @@ impl LiveKitVoiceEngine {
                             {
                                 let fresh_cfg =
                                     sess.pending_refresh_config.take().expect("checked");
-                                stop_session_camera_parts(sess, &ev_tx, false).await;
-                                stop_session_screen_share_parts(sess, false).await;
+                                let cam_parts = detach_session_camera_parts(sess);
+                                let screen_parts = detach_session_screen_share_parts(sess);
                                 let dead_room = sess.room.take();
                                 sess.mic_publication = None;
-                                Some((sess.room_id.clone(), fresh_cfg, dead_room))
+                                Some((
+                                    sess.room_id.clone(),
+                                    fresh_cfg,
+                                    dead_room,
+                                    cam_parts,
+                                    screen_parts,
+                                ))
                             } else {
                                 None
                             }
                         };
 
-                        if let Some((dc_room_id, fresh_cfg, dead_room)) = refresh_attempt {
+                        if let Some((dc_room_id, fresh_cfg, dead_room, cam_parts, screen_parts)) =
+                            refresh_attempt
+                        {
+                            finish_detached_camera_parts(cam_parts, &ev_tx, false).await;
+                            finish_detached_screen_share_parts(screen_parts, false).await;
                             let leftover: Vec<(String, VideoTrackKind, Arc<AtomicBool>)> =
                                 active_video_stoppers
                                     .lock()
@@ -1850,16 +1810,25 @@ impl LiveKitVoiceEngine {
                     }
                 };
                 if let Some(mut sess) = maybe_sess {
-                    stop_session_camera_parts(&mut sess, &ev_tx, false).await;
-                    stop_session_screen_share_parts(&mut sess, false).await;
-                    sess.input_stream_handle = None;
-                    sess.output_stream_handle = None;
+                    sess.stop_signal.store(true, Ordering::SeqCst);
+                    let cam_parts = detach_session_camera_parts(&mut sess);
+                    let screen_parts = detach_session_screen_share_parts(&mut sess);
+                    let in_guard = sess.input_stream_handle.take();
+                    let out_guard = sess.output_stream_handle.take();
                     sess.input_pcm_tx = None;
+                    let room = sess.room.take();
+                    let dc_room_id = sess.room_id.clone();
+
+                    finish_detached_camera_parts(cam_parts, &ev_tx, false).await;
+                    finish_detached_screen_share_parts(screen_parts, false).await;
+                    if in_guard.is_some() || out_guard.is_some() {
+                        let _ =
+                            tokio::task::spawn_blocking(move || drop((in_guard, out_guard))).await;
+                    }
                     *active_audio_source_ref.write() = None;
                     muted_ref.store(false, Ordering::SeqCst);
                     mixer_ref.set_deafened(false);
-                    let dc_room_id = sess.room_id.clone();
-                    if let Some(room) = sess.room.take() {
+                    if let Some(room) = room {
                         let _ = room.close().await;
                     }
                     parts_ref.write().clear();
@@ -1923,53 +1892,104 @@ impl VoiceEngine for LiveKitVoiceEngine {
         let mut mic_status_to_emit: Option<Option<String>> = None;
         let mut publish_needed_lp: Option<(LocalParticipant, u32)> = None;
         let mut publish_gen_start = 0u64;
-        {
+
+        let active_swap = {
             let mut guard = self.session.lock().await;
             if let Some(ref mut sess) = *guard
                 && let Some(pcm_tx) = sess.input_pcm_tx.clone()
             {
-                let fail_tx = sess.audio_fail_tx.clone();
-                // Release current WASAPI input stream before opening the replacement microphone.
-                sess.input_stream_handle = None;
+                let old_guard = sess.input_stream_handle.take();
                 sess.input_stream_id = 0;
-                let allow_fallback = normalized.is_none();
-                match self
-                    .start_input_device_thread_checked_for_name(
-                        normalized.clone(),
-                        pcm_tx.clone(),
-                        allow_fallback,
-                        Some(fail_tx.clone()),
-                    )
-                    .await
-                {
-                    Ok((new_guard, new_id, _resolved)) => {
-                        sess.input_stream_handle = Some(new_guard);
-                        sess.input_stream_id = new_id;
-                        tracing::info!(
-                            device = ?normalized,
-                            "Hot-swapped active microphone input stream"
-                        );
-                        if sess.mic_publication.is_none() {
-                            if let Some(ref room) = sess.room {
-                                let bitrate = sess
-                                    .active_config
-                                    .as_ref()
-                                    .map_or(96_000, |c| c.opus_bitrate_bps);
-                                publish_needed_lp = Some((room.local_participant(), bitrate));
-                                publish_gen_start = self.join_gen.load(Ordering::Acquire);
+                Some((
+                    old_guard,
+                    pcm_tx,
+                    sess.audio_fail_tx.clone(),
+                    sess.stop_signal.clone(),
+                    self.join_gen.load(Ordering::Acquire),
+                ))
+            } else {
+                None
+            }
+        };
+
+        if let Some((old_guard, pcm_tx, fail_tx, session_stop, start_gen)) = active_swap {
+            if let Some(g) = old_guard {
+                let _ = tokio::task::spawn_blocking(move || drop(g)).await;
+            }
+            let allow_fallback = normalized.is_none();
+            match self
+                .start_input_device_thread_checked_for_name(
+                    normalized.clone(),
+                    pcm_tx.clone(),
+                    allow_fallback,
+                    Some(fail_tx.clone()),
+                )
+                .await
+            {
+                Ok((new_guard, new_id, _resolved)) => {
+                    let mut stale_guard = Some(new_guard);
+                    {
+                        let mut guard = self.session.lock().await;
+                        if let Some(ref mut sess) = *guard
+                            && Arc::ptr_eq(&sess.stop_signal, &session_stop)
+                            && !session_stop.load(Ordering::Relaxed)
+                            && self.is_generation_current(start_gen)
+                        {
+                            sess.input_stream_handle = stale_guard.take();
+                            sess.input_stream_id = new_id;
+                            tracing::info!(
+                                device = ?normalized,
+                                "Hot-swapped active microphone input stream"
+                            );
+                            if sess.mic_publication.is_none() {
+                                if let Some(ref room) = sess.room {
+                                    let bitrate = sess
+                                        .active_config
+                                        .as_ref()
+                                        .map_or(96_000, |c| c.opus_bitrate_bps);
+                                    publish_needed_lp = Some((room.local_participant(), bitrate));
+                                    publish_gen_start = start_gen;
+                                }
+                            } else if sess.mic_unavailable_reason.take().is_some() {
+                                mic_status_to_emit = Some(None);
                             }
-                        } else if sess.mic_unavailable_reason.take().is_some() {
-                            mic_status_to_emit = Some(None);
                         }
                     }
-                    Err(err) => {
-                        *self.selected_input.write() = prev_input;
-                        let (rollback_guard, rollback_id) =
-                            self.start_input_device_thread(pcm_tx, true, Some(fail_tx));
-                        sess.input_stream_handle = rollback_guard;
-                        sess.input_stream_id = rollback_id;
-                        return Err(err);
+                    if let Some(g) = stale_guard {
+                        let _ = tokio::task::spawn_blocking(move || drop(g)).await;
                     }
+                }
+                Err(err) => {
+                    *self.selected_input.write() = prev_input.clone();
+                    if !session_stop.load(Ordering::Relaxed)
+                        && self.is_generation_current(start_gen)
+                        && let Ok((rb_guard, rb_id, _)) = self
+                            .start_input_device_thread_checked_for_name(
+                                prev_input,
+                                pcm_tx,
+                                true,
+                                Some(fail_tx),
+                            )
+                            .await
+                    {
+                        let mut leftover = Some(rb_guard);
+                        {
+                            let mut guard = self.session.lock().await;
+                            if let Some(ref mut sess) = *guard
+                                && Arc::ptr_eq(&sess.stop_signal, &session_stop)
+                                && !session_stop.load(Ordering::Relaxed)
+                                && self.is_generation_current(start_gen)
+                                && sess.input_stream_id == 0
+                            {
+                                sess.input_stream_handle = leftover.take();
+                                sess.input_stream_id = rb_id;
+                            }
+                        }
+                        if let Some(g) = leftover {
+                            let _ = tokio::task::spawn_blocking(move || drop(g)).await;
+                        }
+                    }
+                    return Err(err);
                 }
             }
         }
@@ -2046,12 +2066,27 @@ impl VoiceEngine for LiveKitVoiceEngine {
             .filter(|s| !s.is_empty());
         let prev_output = self.selected_output.read().clone();
 
-        let mut guard = self.session.lock().await;
-        if let Some(ref mut sess) = *guard {
-            *self.selected_output.write() = normalized.clone();
-            let fail_tx = sess.audio_fail_tx.clone();
-            sess.output_stream_handle = None;
-            sess.output_stream_id = 0;
+        let active_swap = {
+            let mut guard = self.session.lock().await;
+            if let Some(ref mut sess) = *guard {
+                *self.selected_output.write() = normalized.clone();
+                let old_guard = sess.output_stream_handle.take();
+                sess.output_stream_id = 0;
+                Some((
+                    old_guard,
+                    sess.audio_fail_tx.clone(),
+                    sess.stop_signal.clone(),
+                    self.join_gen.load(Ordering::Acquire),
+                ))
+            } else {
+                None
+            }
+        };
+
+        if let Some((old_guard, fail_tx, session_stop, start_gen)) = active_swap {
+            if let Some(g) = old_guard {
+                let _ = tokio::task::spawn_blocking(move || drop(g)).await;
+            }
             let allow_fallback = normalized.is_none();
             match self
                 .start_output_device_thread_checked_for_name(
@@ -2062,19 +2097,55 @@ impl VoiceEngine for LiveKitVoiceEngine {
                 .await
             {
                 Ok((new_guard, new_id, _resolved)) => {
-                    sess.output_stream_handle = Some(new_guard);
-                    sess.output_stream_id = new_id;
-                    tracing::info!(
-                        device = ?normalized,
-                        "Hot-swapped active speaker output stream"
-                    );
+                    let mut stale_guard = Some(new_guard);
+                    {
+                        let mut guard = self.session.lock().await;
+                        if let Some(ref mut sess) = *guard
+                            && Arc::ptr_eq(&sess.stop_signal, &session_stop)
+                            && !session_stop.load(Ordering::Relaxed)
+                            && self.is_generation_current(start_gen)
+                        {
+                            sess.output_stream_handle = stale_guard.take();
+                            sess.output_stream_id = new_id;
+                            tracing::info!(
+                                device = ?normalized,
+                                "Hot-swapped active speaker output stream"
+                            );
+                        }
+                    }
+                    if let Some(g) = stale_guard {
+                        let _ = tokio::task::spawn_blocking(move || drop(g)).await;
+                    }
                 }
                 Err(err) => {
-                    *self.selected_output.write() = prev_output;
-                    let (rollback_guard, rollback_id) =
-                        self.start_output_device_thread(true, Some(fail_tx));
-                    sess.output_stream_handle = rollback_guard;
-                    sess.output_stream_id = rollback_id;
+                    *self.selected_output.write() = prev_output.clone();
+                    if !session_stop.load(Ordering::Relaxed)
+                        && self.is_generation_current(start_gen)
+                        && let Ok((rb_guard, rb_id, _)) = self
+                            .start_output_device_thread_checked_for_name(
+                                prev_output,
+                                true,
+                                Some(fail_tx),
+                            )
+                            .await
+                    {
+                        let mut leftover = Some(rb_guard);
+                        {
+                            let mut guard = self.session.lock().await;
+                            if let Some(ref mut sess) = *guard
+                                && Arc::ptr_eq(&sess.stop_signal, &session_stop)
+                                && !session_stop.load(Ordering::Relaxed)
+                                && self.is_generation_current(start_gen)
+                                && sess.output_stream_id == 0
+                            {
+                                sess.output_stream_handle = leftover.take();
+                                sess.output_stream_id = rb_id;
+                            }
+                        }
+                        if let Some(g) = leftover {
+                            let _ = tokio::task::spawn_blocking(move || drop(g)).await;
+                        }
+                    }
                     return Err(err);
                 }
             }
@@ -2130,76 +2201,157 @@ impl VoiceEngine for LiveKitVoiceEngine {
         let prev_cam = self.selected_camera.read().clone();
         *self.selected_camera.write() = normalized.clone();
 
-        let mut guard = self.session.lock().await;
-        if let Some(ref mut sess) = *guard
-            && sess.camera_source.is_some()
-        {
-            if is_disabled {
-                stop_session_camera_parts(sess, &self.events_tx, true).await;
+        enum CameraSwapAction {
+            Disable(DetachedCameraParts),
+            Replace {
+                session_stop: Arc<AtomicBool>,
+                start_gen: u64,
+                video_source: NativeVideoSource,
+                local_identity: String,
+                old_flag: Option<Arc<AtomicBool>>,
+                old_guard: Option<SendStreamGuard>,
+            },
+        }
+
+        let action = {
+            let mut guard = self.session.lock().await;
+            if let Some(ref mut sess) = *guard
+                && sess.camera_source.is_some()
+            {
+                if is_disabled {
+                    Some(CameraSwapAction::Disable(detach_session_camera_parts(sess)))
+                } else {
+                    Some(CameraSwapAction::Replace {
+                        session_stop: sess.stop_signal.clone(),
+                        start_gen: self.join_gen.load(Ordering::Acquire),
+                        video_source: sess
+                            .camera_source
+                            .clone()
+                            .expect("checked camera_source.is_some()"),
+                        local_identity: sess.local_identity.clone(),
+                        old_flag: sess.camera_capture_stop.take(),
+                        old_guard: sess.camera_guard.take(),
+                    })
+                }
+            } else {
+                None
+            }
+        };
+
+        match action {
+            Some(CameraSwapAction::Disable(parts)) => {
+                finish_detached_camera_parts(parts, &self.events_tx, true).await;
                 set_state_camera_on(&self.state, &self.events_tx, false);
                 return Ok(());
             }
-
-            let video_source = sess
-                .camera_source
-                .clone()
-                .expect("checked camera_source.is_some()");
-            let local_identity = sess.local_identity.clone();
-
-            // Stop existing camera capture first so the hardware driver releases it cleanly.
-            if let Some(old_flag) = sess.camera_capture_stop.take() {
-                old_flag.store(true, Ordering::SeqCst);
-            }
-            if let Some(old_guard) = sess.camera_guard.take() {
-                let _ = tokio::task::spawn_blocking(move || drop(old_guard)).await;
-            }
-
-            let cap_stop = Arc::new(AtomicBool::new(false));
-            let strict = normalized.is_some();
-            match spawn_platform_camera_pump(
-                normalized.clone(),
-                strict,
-                video_source.clone(),
-                local_identity.clone(),
-                self.session.clone(),
-                self.state.clone(),
-                self.events_tx.clone(),
-                cap_stop.clone(),
-            )
-            .await
-            {
-                Ok(new_guard) => {
-                    sess.camera_capture_stop = Some(cap_stop);
-                    sess.camera_guard = Some(new_guard);
-                    tracing::info!(camera = ?normalized, "Hot-swapped active webcam stream");
+            Some(CameraSwapAction::Replace {
+                session_stop,
+                start_gen,
+                video_source,
+                local_identity,
+                old_flag,
+                old_guard,
+            }) => {
+                // Stop existing camera capture outside the mutex so drivers release cleanly.
+                if let Some(f) = old_flag {
+                    f.store(true, Ordering::SeqCst);
                 }
-                Err(err) => {
-                    *self.selected_camera.write() = prev_cam.clone();
-                    let rollback_stop = Arc::new(AtomicBool::new(false));
-                    if !prev_cam
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("none"))
-                        && let Ok(fallback_guard) = spawn_platform_camera_pump(
-                            prev_cam,
-                            false,
-                            video_source,
-                            local_identity,
-                            self.session.clone(),
-                            self.state.clone(),
-                            self.events_tx.clone(),
-                            rollback_stop.clone(),
-                        )
-                        .await
-                    {
-                        sess.camera_capture_stop = Some(rollback_stop);
-                        sess.camera_guard = Some(fallback_guard);
-                    } else {
-                        stop_session_camera_parts(sess, &self.events_tx, true).await;
-                        set_state_camera_on(&self.state, &self.events_tx, false);
+                if let Some(g) = old_guard {
+                    let _ = tokio::task::spawn_blocking(move || drop(g)).await;
+                }
+
+                let cap_stop = Arc::new(AtomicBool::new(false));
+                let strict = normalized.is_some();
+                match spawn_platform_camera_pump(
+                    normalized.clone(),
+                    strict,
+                    video_source.clone(),
+                    local_identity.clone(),
+                    self.session.clone(),
+                    self.state.clone(),
+                    self.events_tx.clone(),
+                    cap_stop.clone(),
+                )
+                .await
+                {
+                    Ok(new_guard) => {
+                        let mut stale_guard = Some(new_guard);
+                        {
+                            let mut guard = self.session.lock().await;
+                            if let Some(ref mut sess) = *guard
+                                && Arc::ptr_eq(&sess.stop_signal, &session_stop)
+                                && !session_stop.load(Ordering::Relaxed)
+                                && self.is_generation_current(start_gen)
+                                && sess.camera_source.is_some()
+                            {
+                                sess.camera_capture_stop = Some(cap_stop.clone());
+                                sess.camera_guard = stale_guard.take();
+                                tracing::info!(camera = ?normalized, "Hot-swapped active webcam stream");
+                            }
+                        }
+                        if let Some(g) = stale_guard {
+                            cap_stop.store(true, Ordering::SeqCst);
+                            let _ = tokio::task::spawn_blocking(move || drop(g)).await;
+                        }
                     }
-                    return Err(err);
+                    Err(err) => {
+                        *self.selected_camera.write() = prev_cam.clone();
+                        let rollback_stop = Arc::new(AtomicBool::new(false));
+                        let mut rolled_back = false;
+                        if !prev_cam
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case("none"))
+                            && !session_stop.load(Ordering::Relaxed)
+                            && self.is_generation_current(start_gen)
+                            && let Ok(fallback_guard) = spawn_platform_camera_pump(
+                                prev_cam,
+                                false,
+                                video_source,
+                                local_identity,
+                                self.session.clone(),
+                                self.state.clone(),
+                                self.events_tx.clone(),
+                                rollback_stop.clone(),
+                            )
+                            .await
+                        {
+                            let mut stale_fb = Some(fallback_guard);
+                            {
+                                let mut guard = self.session.lock().await;
+                                if let Some(ref mut sess) = *guard
+                                    && Arc::ptr_eq(&sess.stop_signal, &session_stop)
+                                    && !session_stop.load(Ordering::Relaxed)
+                                    && self.is_generation_current(start_gen)
+                                    && sess.camera_source.is_some()
+                                {
+                                    sess.camera_capture_stop = Some(rollback_stop.clone());
+                                    sess.camera_guard = stale_fb.take();
+                                    rolled_back = true;
+                                }
+                            }
+                            if let Some(g) = stale_fb {
+                                rollback_stop.store(true, Ordering::SeqCst);
+                                let _ = tokio::task::spawn_blocking(move || drop(g)).await;
+                            }
+                        }
+                        if !rolled_back {
+                            let leftover_parts = {
+                                let mut guard = self.session.lock().await;
+                                guard
+                                    .as_mut()
+                                    .filter(|s| Arc::ptr_eq(&s.stop_signal, &session_stop))
+                                    .map(detach_session_camera_parts)
+                            };
+                            if let Some(parts) = leftover_parts {
+                                finish_detached_camera_parts(parts, &self.events_tx, true).await;
+                            }
+                            set_state_camera_on(&self.state, &self.events_tx, false);
+                        }
+                        return Err(err);
+                    }
                 }
             }
+            None => {}
         }
         Ok(())
     }
@@ -2355,11 +2507,12 @@ impl VoiceEngine for LiveKitVoiceEngine {
 
     async fn set_camera_enabled(&self, enabled: bool) -> Result<(), String> {
         if !enabled {
-            {
+            let detached = {
                 let mut guard = self.session.lock().await;
-                if let Some(ref mut sess) = *guard {
-                    stop_session_camera_parts(sess, &self.events_tx, true).await;
-                }
+                guard.as_mut().map(detach_session_camera_parts)
+            };
+            if let Some(parts) = detached {
+                finish_detached_camera_parts(parts, &self.events_tx, true).await;
             }
             set_state_camera_on(&self.state, &self.events_tx, false);
             return Ok(());
@@ -2374,20 +2527,32 @@ impl VoiceEngine for LiveKitVoiceEngine {
         }
 
         let start_gen = self.join_gen.load(Ordering::Acquire);
-        let mut guard = self.session.lock().await;
-        let Some(ref mut sess) = *guard else {
-            return Err(
-                "Подключитесь к голосовому каналу или звонку, чтобы включить камеру".into(),
-            );
+        let mut gen_rx = self.gen_tx.subscribe();
+        let (prev_parts, session_stop, local_identity, local_participant) = {
+            let mut guard = self.session.lock().await;
+            let Some(ref mut sess) = *guard else {
+                return Err(
+                    "Подключитесь к голосовому каналу или звонку, чтобы включить камеру".into(),
+                );
+            };
+            let Some(room) = sess.room.as_ref() else {
+                return Err(
+                    "Подключитесь к голосовому каналу или звонку, чтобы включить камеру".into(),
+                );
+            };
+            let lp = room.local_participant();
+            let stop = sess.stop_signal.clone();
+            let id = sess.local_identity.clone();
+            let prev = detach_session_camera_parts(sess);
+            (prev, stop, id, lp)
         };
-        if sess.room.is_none() {
-            return Err(
-                "Подключитесь к голосовому каналу или звонку, чтобы включить камеру".into(),
-            );
-        }
 
-        // Release any prior camera track before starting fresh.
-        stop_session_camera_parts(sess, &self.events_tx, true).await;
+        // Release any prior camera track cleanly outside the session mutex.
+        finish_detached_camera_parts(prev_parts, &self.events_tx, true).await;
+        if !self.is_generation_current(start_gen) || session_stop.load(Ordering::Relaxed) {
+            set_state_camera_on(&self.state, &self.events_tx, false);
+            return Err("Подключение прервано".into());
+        }
 
         let video_source = NativeVideoSource::new(
             VideoResolution {
@@ -2397,20 +2562,25 @@ impl VoiceEngine for LiveKitVoiceEngine {
             false,
         );
         let cap_stop = Arc::new(AtomicBool::new(false));
-        let local_identity = sess.local_identity.clone();
-        let cam_guard = spawn_platform_camera_pump(
-            selected_cam,
-            false,
-            video_source.clone(),
-            local_identity.clone(),
-            self.session.clone(),
-            self.state.clone(),
-            self.events_tx.clone(),
-            cap_stop.clone(),
-        )
-        .await?;
+        let cam_guard = tokio::select! {
+            biased;
+            _ = wait_generation_changed(&mut gen_rx, start_gen) => {
+                cap_stop.store(true, Ordering::SeqCst);
+                return Err("Подключение прервано".into());
+            }
+            res = spawn_platform_camera_pump(
+                selected_cam,
+                false,
+                video_source.clone(),
+                local_identity.clone(),
+                self.session.clone(),
+                self.state.clone(),
+                self.events_tx.clone(),
+                cap_stop.clone(),
+            ) => res?,
+        };
 
-        if !self.is_generation_current(start_gen) {
+        if !self.is_generation_current(start_gen) || session_stop.load(Ordering::Relaxed) {
             cap_stop.store(true, Ordering::SeqCst);
             let _ = tokio::task::spawn_blocking(move || drop(cam_guard)).await;
             let _ = self.events_tx.send(VoiceEngineEvent::VideoTrackClosed {
@@ -2419,16 +2589,6 @@ impl VoiceEngine for LiveKitVoiceEngine {
             });
             return Err("Подключение прервано".into());
         }
-
-        let Some(room) = sess.room.as_ref() else {
-            cap_stop.store(true, Ordering::SeqCst);
-            let _ = tokio::task::spawn_blocking(move || drop(cam_guard)).await;
-            let _ = self.events_tx.send(VoiceEngineEvent::VideoTrackClosed {
-                identity: local_identity,
-                kind: VideoTrackKind::Camera,
-            });
-            return Err("Голосовая сессия уже завершена".into());
-        };
 
         let track = LocalVideoTrack::create_video_track(
             "camera",
@@ -2444,31 +2604,62 @@ impl VoiceEngine for LiveKitVoiceEngine {
             simulcast: false,
             ..Default::default()
         };
-        match room
-            .local_participant()
-            .publish_track(LocalTrack::Video(track), opts)
-            .await
-        {
-            Ok(pub_track) => {
-                if !self.is_generation_current(start_gen) {
-                    let sid = pub_track.sid();
-                    let _ = room.local_participant().unpublish_track(&sid).await;
+        let pub_res = tokio::select! {
+            biased;
+            _ = wait_generation_changed(&mut gen_rx, start_gen) => None,
+            res = tokio::time::timeout(
+                LIVEKIT_PUBLISH_VIDEO_TIMEOUT,
+                local_participant.publish_track(LocalTrack::Video(track), opts),
+            ) => Some(res),
+        };
+        match pub_res {
+            Some(Ok(Ok(pub_track))) => {
+                let mut concurrent_prev = None;
+                let mut committed = false;
+                let mut stale_cam = Some(cam_guard);
+                {
+                    let mut guard = self.session.lock().await;
+                    if let Some(ref mut sess) = *guard
+                        && Arc::ptr_eq(&sess.stop_signal, &session_stop)
+                        && !session_stop.load(Ordering::Relaxed)
+                        && self.is_generation_current(start_gen)
+                        && sess.room.is_some()
+                    {
+                        let prev = detach_session_camera_parts(sess);
+                        if prev.had_camera {
+                            concurrent_prev = Some(prev);
+                        }
+                        sess.camera_track_sid = Some(pub_track.sid());
+                        sess.camera_source = Some(video_source);
+                        sess.camera_capture_stop = Some(cap_stop.clone());
+                        sess.camera_guard = stale_cam.take();
+                        committed = true;
+                    }
+                }
+                if let Some(g) = stale_cam {
                     cap_stop.store(true, Ordering::SeqCst);
-                    let _ = tokio::task::spawn_blocking(move || drop(cam_guard)).await;
+                    let _ = tokio::task::spawn_blocking(move || drop(g)).await;
+                }
+                if let Some(prev) = concurrent_prev {
+                    finish_detached_camera_parts(prev, &self.events_tx, true).await;
+                }
+                if !committed {
+                    let sid = pub_track.sid();
+                    let _ = tokio::time::timeout(
+                        LIVEKIT_UNPUBLISH_TIMEOUT,
+                        local_participant.unpublish_track(&sid),
+                    )
+                    .await;
                     let _ = self.events_tx.send(VoiceEngineEvent::VideoTrackClosed {
                         identity: local_identity,
                         kind: VideoTrackKind::Camera,
                     });
                     return Err("Подключение прервано".into());
                 }
-                sess.camera_track_sid = Some(pub_track.sid());
-                sess.camera_source = Some(video_source);
-                sess.camera_capture_stop = Some(cap_stop);
-                sess.camera_guard = Some(cam_guard);
                 set_state_camera_on(&self.state, &self.events_tx, true);
                 Ok(())
             }
-            Err(err) => {
+            Some(Ok(Err(err))) => {
                 cap_stop.store(true, Ordering::SeqCst);
                 let _ = tokio::task::spawn_blocking(move || drop(cam_guard)).await;
                 let _ = self.events_tx.send(VoiceEngineEvent::VideoTrackClosed {
@@ -2476,6 +2667,24 @@ impl VoiceEngine for LiveKitVoiceEngine {
                     kind: VideoTrackKind::Camera,
                 });
                 Err(format!("Не удалось опубликовать видеопоток камеры: {err}"))
+            }
+            Some(Err(_elapsed)) => {
+                cap_stop.store(true, Ordering::SeqCst);
+                let _ = tokio::task::spawn_blocking(move || drop(cam_guard)).await;
+                let _ = self.events_tx.send(VoiceEngineEvent::VideoTrackClosed {
+                    identity: local_identity,
+                    kind: VideoTrackKind::Camera,
+                });
+                Err("Таймаут публикации видеопотока камеры (8 с)".into())
+            }
+            None => {
+                cap_stop.store(true, Ordering::SeqCst);
+                let _ = tokio::task::spawn_blocking(move || drop(cam_guard)).await;
+                let _ = self.events_tx.send(VoiceEngineEvent::VideoTrackClosed {
+                    identity: local_identity,
+                    kind: VideoTrackKind::Camera,
+                });
+                Err("Подключение прервано".into())
             }
         }
     }
@@ -2486,37 +2695,50 @@ impl VoiceEngine for LiveKitVoiceEngine {
         target: Option<ScreenShareTarget>,
     ) -> Result<(), String> {
         if !enabled {
-            {
+            let detached = {
                 let mut guard = self.session.lock().await;
-                if let Some(ref mut sess) = *guard {
-                    stop_session_screen_share_parts(sess, true).await;
-                }
+                guard.as_mut().map(detach_session_screen_share_parts)
+            };
+            if let Some(parts) = detached {
+                finish_detached_screen_share_parts(parts, true).await;
             }
             set_state_screen_share_on(&self.state, &self.events_tx, false);
             return Ok(());
         }
 
-        let mut guard = self.session.lock().await;
-        let Some(ref mut sess) = *guard else {
-            return Err("Голосовая сессия не активна".into());
+        let start_gen = self.join_gen.load(Ordering::Acquire);
+        let mut gen_rx = self.gen_tx.subscribe();
+        let (prev_parts, session_stop, local_participant) = {
+            let mut guard = self.session.lock().await;
+            let Some(ref mut sess) = *guard else {
+                return Err("Голосовая сессия не активна".into());
+            };
+            let prev = detach_session_screen_share_parts(sess);
+            let stop = sess.stop_signal.clone();
+            let lp = sess.room.as_ref().map(|r| r.local_participant());
+            (prev, stop, lp)
         };
-        stop_session_screen_share_parts(sess, true).await;
+
+        finish_detached_screen_share_parts(prev_parts, true).await;
 
         #[cfg(target_os = "windows")]
         let tgt = match validate_windows_screen_share_target(target.as_ref()) {
             Ok(t) => t.clone(),
             Err(err) => {
-                drop(guard);
                 set_state_screen_share_on(&self.state, &self.events_tx, false);
                 return Err(err);
             }
         };
 
-        let Some(room) = sess.room.as_ref() else {
-            drop(guard);
+        let Some(local_participant) = local_participant else {
             set_state_screen_share_on(&self.state, &self.events_tx, false);
             return Err("LiveKit room not active".into());
         };
+        if !self.is_generation_current(start_gen) || session_stop.load(Ordering::Relaxed) {
+            set_state_screen_share_on(&self.state, &self.events_tx, false);
+            return Err("Подключение прервано".into());
+        }
+
         let video_source = NativeVideoSource::new(
             VideoResolution {
                 width: 1920,
@@ -2524,6 +2746,49 @@ impl VoiceEngine for LiveKitVoiceEngine {
             },
             true,
         );
+        let cap_stop = Arc::new(AtomicBool::new(false));
+        let mut audio_guard: Option<SendStreamGuard> = None;
+        let mut video_sid: Option<TrackSid> = None;
+        let mut audio_sid: Option<TrackSid> = None;
+
+        #[cfg(target_os = "windows")]
+        let wgc_guard: Option<SendStreamGuard> = {
+            let rt_handle = tokio::runtime::Handle::current();
+            let sess_ref = self.session.clone();
+            let state_ref = self.state.clone();
+            let ev_tx = self.events_tx.clone();
+            let vid_src_wgc = video_source.clone();
+            let stop_wgc = cap_stop.clone();
+            let is_monitor = tgt.is_monitor;
+            let handle_raw = tgt.handle_raw;
+            let wgc_res = tokio::task::spawn_blocking(move || {
+                spawn_windows_wgc_pump(
+                    is_monitor,
+                    handle_raw,
+                    vid_src_wgc,
+                    sess_ref,
+                    state_ref,
+                    ev_tx,
+                    stop_wgc,
+                    rt_handle,
+                )
+            })
+            .await
+            .map_err(|e| format!("WGC capture task failed: {e}"))
+            .and_then(|r| r);
+
+            match wgc_res {
+                Ok(g) => Some(g),
+                Err(err) => {
+                    cap_stop.store(true, Ordering::SeqCst);
+                    set_state_screen_share_on(&self.state, &self.events_tx, false);
+                    return Err(format!("Не удалось начать захват экрана (WGC): {err}"));
+                }
+            }
+        };
+        #[cfg(not(target_os = "windows"))]
+        let wgc_guard: Option<SendStreamGuard> = None;
+
         let track = LocalVideoTrack::create_video_track(
             "screen",
             RtcVideoSource::Native(video_source.clone()),
@@ -2534,49 +2799,61 @@ impl VoiceEngine for LiveKitVoiceEngine {
             simulcast: false,
             ..Default::default()
         };
-        match room
-            .local_participant()
-            .publish_track(LocalTrack::Video(track), opts)
-            .await
-        {
-            Ok(pub_track) => {
-                sess.screen_track_sid = Some(pub_track.sid());
+        let pub_video_res = tokio::select! {
+            biased;
+            _ = wait_generation_changed(&mut gen_rx, start_gen) => None,
+            res = tokio::time::timeout(
+                LIVEKIT_PUBLISH_VIDEO_TIMEOUT,
+                local_participant.publish_track(LocalTrack::Video(track), opts),
+            ) => Some(res),
+        };
+        match pub_video_res {
+            Some(Ok(Ok(pub_track))) => {
+                video_sid = Some(pub_track.sid());
             }
-            Err(err) => {
-                drop(guard);
+            Some(Ok(Err(err))) => {
+                cleanup_screen_share_setup(
+                    cap_stop,
+                    wgc_guard,
+                    audio_guard,
+                    video_sid,
+                    audio_sid,
+                    &local_participant,
+                )
+                .await;
                 set_state_screen_share_on(&self.state, &self.events_tx, false);
                 return Err(format!("Не удалось опубликовать видеопоток экрана: {err}"));
             }
+            Some(Err(_elapsed)) => {
+                cleanup_screen_share_setup(
+                    cap_stop,
+                    wgc_guard,
+                    audio_guard,
+                    video_sid,
+                    audio_sid,
+                    &local_participant,
+                )
+                .await;
+                set_state_screen_share_on(&self.state, &self.events_tx, false);
+                return Err("Таймаут публикации видеопотока экрана (8 с)".into());
+            }
+            None => {
+                cleanup_screen_share_setup(
+                    cap_stop,
+                    wgc_guard,
+                    audio_guard,
+                    video_sid,
+                    audio_sid,
+                    &local_participant,
+                )
+                .await;
+                set_state_screen_share_on(&self.state, &self.events_tx, false);
+                return Err("Подключение прервано".into());
+            }
         }
 
-        let cap_stop = Arc::new(AtomicBool::new(false));
-        sess.screen_capture_stop = Some(cap_stop.clone());
-
-        // On Windows: start native WGC (window or monitor) -> SIMD BGRA->I420 -> LiveKit,
-        // and optionally pair WASAPI Process Loopback (either target process tree for a window or
-        // exclude Astra PID for full-monitor system audio with zero voice echo).
         #[cfg(target_os = "windows")]
         {
-            match spawn_windows_wgc_pump(
-                tgt.is_monitor,
-                tgt.handle_raw,
-                video_source,
-                self.session.clone(),
-                self.state.clone(),
-                self.events_tx.clone(),
-                cap_stop.clone(),
-            ) {
-                Ok(wgc_guard) => {
-                    sess.screen_wgc_guard = Some(wgc_guard);
-                }
-                Err(err) => {
-                    stop_session_screen_share_parts(sess, true).await;
-                    drop(guard);
-                    set_state_screen_share_on(&self.state, &self.events_tx, false);
-                    return Err(format!("Не удалось начать захват экрана (WGC): {err}"));
-                }
-            }
-
             let loopback_target = if tgt.capture_process_audio {
                 if tgt.is_monitor {
                     Some((std::process::id(), true))
@@ -2600,9 +2877,52 @@ impl VoiceEngine for LiveKitVoiceEngine {
                     2,
                     100,
                 );
+                let rt_handle = tokio::runtime::Handle::current();
+                let aud_src_loop = screen_audio_src.clone();
+                let stop_aud = cap_stop.clone();
+                let loopback_res = tokio::task::spawn_blocking(move || {
+                    spawn_windows_wasapi_loopback_pump(
+                        pid,
+                        exclude_pid,
+                        aud_src_loop,
+                        stop_aud,
+                        rt_handle,
+                    )
+                })
+                .await
+                .map_err(|e| format!("WASAPI loopback task failed: {e}"))
+                .and_then(|r| r);
+
+                match loopback_res {
+                    Ok(aud_g) => {
+                        audio_guard = Some(aud_g);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            pid,
+                            exclude_pid,
+                            %err,
+                            "WASAPI Process Loopback start failed; rolling back screen share"
+                        );
+                        cleanup_screen_share_setup(
+                            cap_stop,
+                            wgc_guard,
+                            audio_guard,
+                            video_sid,
+                            audio_sid,
+                            &local_participant,
+                        )
+                        .await;
+                        set_state_screen_share_on(&self.state, &self.events_tx, false);
+                        return Err(format!(
+                            "Не удалось запустить захват звука (WASAPI loopback): {err}"
+                        ));
+                    }
+                }
+
                 let screen_audio_track = LocalAudioTrack::create_audio_track(
                     "screen-audio",
-                    RtcAudioSource::Native(screen_audio_src.clone()),
+                    RtcAudioSource::Native(screen_audio_src),
                 );
                 let audio_opts = TrackPublishOptions {
                     source: TrackSource::ScreenshareAudio,
@@ -2613,64 +2933,100 @@ impl VoiceEngine for LiveKitVoiceEngine {
                     red: true,
                     ..Default::default()
                 };
-                let publish_audio_res = if let Some(room) = sess.room.as_ref() {
-                    Some(
-                        room.local_participant()
-                            .publish_track(LocalTrack::Audio(screen_audio_track), audio_opts)
-                            .await,
-                    )
-                } else {
-                    None
+                let pub_audio_res = tokio::select! {
+                    biased;
+                    _ = wait_generation_changed(&mut gen_rx, start_gen) => None,
+                    res = tokio::time::timeout(
+                        LIVEKIT_PUBLISH_VIDEO_TIMEOUT,
+                        local_participant.publish_track(LocalTrack::Audio(screen_audio_track), audio_opts),
+                    ) => Some(res),
                 };
-                match publish_audio_res {
-                    Some(Ok(pub_audio)) => {
-                        sess.screen_audio_track_sid = Some(pub_audio.sid());
-                        match spawn_windows_wasapi_loopback_pump(
-                            pid,
-                            exclude_pid,
-                            screen_audio_src,
-                            cap_stop,
-                        ) {
-                            Ok(aud_guard) => {
-                                sess.screen_audio_guard = Some(aud_guard);
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    pid,
-                                    exclude_pid,
-                                    %err,
-                                    "WASAPI Process Loopback start failed; rolling back screen share"
-                                );
-                                stop_session_screen_share_parts(sess, true).await;
-                                drop(guard);
-                                set_state_screen_share_on(&self.state, &self.events_tx, false);
-                                return Err(format!(
-                                    "Не удалось запустить захват звука (WASAPI loopback): {err}"
-                                ));
-                            }
-                        }
+                match pub_audio_res {
+                    Some(Ok(Ok(pub_audio))) => {
+                        audio_sid = Some(pub_audio.sid());
                     }
-                    Some(Err(err)) => {
+                    Some(Ok(Err(err))) => {
                         tracing::warn!(%err, "ScreenshareAudio publish failed; rolling back screen share");
-                        stop_session_screen_share_parts(sess, true).await;
-                        drop(guard);
+                        cleanup_screen_share_setup(
+                            cap_stop,
+                            wgc_guard,
+                            audio_guard,
+                            video_sid,
+                            audio_sid,
+                            &local_participant,
+                        )
+                        .await;
                         set_state_screen_share_on(&self.state, &self.events_tx, false);
                         return Err(format!(
                             "Не удалось опубликовать звук демонстрации экрана: {err}"
                         ));
                     }
-                    None => {
-                        stop_session_screen_share_parts(sess, true).await;
-                        drop(guard);
+                    Some(Err(_elapsed)) => {
+                        cleanup_screen_share_setup(
+                            cap_stop,
+                            wgc_guard,
+                            audio_guard,
+                            video_sid,
+                            audio_sid,
+                            &local_participant,
+                        )
+                        .await;
                         set_state_screen_share_on(&self.state, &self.events_tx, false);
-                        return Err("LiveKit room not active".into());
+                        return Err("Таймаут публикации звука демонстрации экрана (8 с)".into());
+                    }
+                    None => {
+                        cleanup_screen_share_setup(
+                            cap_stop,
+                            wgc_guard,
+                            audio_guard,
+                            video_sid,
+                            audio_sid,
+                            &local_participant,
+                        )
+                        .await;
+                        set_state_screen_share_on(&self.state, &self.events_tx, false);
+                        return Err("Подключение прервано".into());
                     }
                 }
             }
         }
         #[cfg(not(target_os = "windows"))]
-        let _ = (&target, &video_source, &cap_stop);
-        drop(guard);
+        let _ = (&target, &video_source);
+
+        let mut committed = false;
+        let mut stale_wgc = wgc_guard;
+        let mut stale_aud = audio_guard;
+        let mut stale_vs = video_sid;
+        let mut stale_as = audio_sid;
+        {
+            let mut guard = self.session.lock().await;
+            if let Some(ref mut sess) = *guard
+                && Arc::ptr_eq(&sess.stop_signal, &session_stop)
+                && !session_stop.load(Ordering::Relaxed)
+                && self.is_generation_current(start_gen)
+                && sess.room.is_some()
+            {
+                sess.screen_track_sid = stale_vs.take();
+                sess.screen_audio_track_sid = stale_as.take();
+                sess.screen_capture_stop = Some(cap_stop.clone());
+                sess.screen_wgc_guard = stale_wgc.take();
+                sess.screen_audio_guard = stale_aud.take();
+                committed = true;
+            }
+        }
+        if !committed {
+            cleanup_screen_share_setup(
+                cap_stop,
+                stale_wgc,
+                stale_aud,
+                stale_vs,
+                stale_as,
+                &local_participant,
+            )
+            .await;
+            set_state_screen_share_on(&self.state, &self.events_tx, false);
+            return Err("Подключение прервано".into());
+        }
 
         set_state_screen_share_on(&self.state, &self.events_tx, true);
         Ok(())
@@ -2706,28 +3062,70 @@ async fn unpublish_sids<T, F, Fut>(
     }
 }
 
-async fn stop_session_screen_share_parts(sess: &mut ActiveSession, unpublish: bool) {
-    if let Some(flag) = sess.screen_capture_stop.take() {
+struct DetachedScreenShareParts {
+    stop_flag: Option<Arc<AtomicBool>>,
+    wgc_guard: Option<SendStreamGuard>,
+    audio_guard: Option<SendStreamGuard>,
+    video_sid: Option<TrackSid>,
+    audio_sid: Option<TrackSid>,
+    local_participant: Option<LocalParticipant>,
+}
+
+fn detach_session_screen_share_parts(sess: &mut ActiveSession) -> DetachedScreenShareParts {
+    DetachedScreenShareParts {
+        stop_flag: sess.screen_capture_stop.take(),
+        wgc_guard: sess.screen_wgc_guard.take(),
+        audio_guard: sess.screen_audio_guard.take(),
+        video_sid: sess.screen_track_sid.take(),
+        audio_sid: sess.screen_audio_track_sid.take(),
+        local_participant: sess.room.as_ref().map(|r| r.local_participant()),
+    }
+}
+
+async fn finish_detached_screen_share_parts(mut parts: DetachedScreenShareParts, unpublish: bool) {
+    if let Some(flag) = parts.stop_flag.take() {
         flag.store(true, Ordering::SeqCst);
     }
-    let wgc_guard = sess.screen_wgc_guard.take();
-    let audio_guard = sess.screen_audio_guard.take();
+    let wgc_guard = parts.wgc_guard.take();
+    let audio_guard = parts.audio_guard.take();
     if wgc_guard.is_some() || audio_guard.is_some() {
         let _ = tokio::task::spawn_blocking(move || drop((wgc_guard, audio_guard))).await;
     }
-    if unpublish && let Some(room) = sess.room.as_ref() {
-        unpublish_sids(
-            &mut sess.screen_track_sid,
-            &mut sess.screen_audio_track_sid,
-            |sid| async move {
-                let _ = room.local_participant().unpublish_track(&sid).await;
-            },
-        )
+    if unpublish && let Some(lp) = parts.local_participant.take() {
+        unpublish_sids(&mut parts.video_sid, &mut parts.audio_sid, |sid| {
+            let lp_c = lp.clone();
+            async move {
+                let _ = tokio::time::timeout(LIVEKIT_UNPUBLISH_TIMEOUT, lp_c.unpublish_track(&sid))
+                    .await;
+            }
+        })
         .await;
     } else {
-        sess.screen_track_sid = None;
-        sess.screen_audio_track_sid = None;
+        parts.video_sid = None;
+        parts.audio_sid = None;
     }
+}
+
+async fn cleanup_screen_share_setup(
+    cap_stop: Arc<AtomicBool>,
+    wgc_guard: Option<SendStreamGuard>,
+    audio_guard: Option<SendStreamGuard>,
+    video_sid: Option<TrackSid>,
+    audio_sid: Option<TrackSid>,
+    local_participant: &LocalParticipant,
+) {
+    finish_detached_screen_share_parts(
+        DetachedScreenShareParts {
+            stop_flag: Some(cap_stop),
+            wgc_guard,
+            audio_guard,
+            video_sid,
+            audio_sid,
+            local_participant: Some(local_participant.clone()),
+        },
+        true,
+    )
+    .await;
 }
 
 fn set_state_screen_share_on(
@@ -2754,30 +3152,49 @@ fn set_state_screen_share_on(
     }
 }
 
-async fn stop_session_camera_parts(
-    sess: &mut ActiveSession,
-    ev_tx: &broadcast::Sender<VoiceEngineEvent>,
-    unpublish: bool,
-) {
+struct DetachedCameraParts {
+    stop_flag: Option<Arc<AtomicBool>>,
+    guard: Option<SendStreamGuard>,
+    track_sid: Option<TrackSid>,
+    local_participant: Option<LocalParticipant>,
+    local_identity: String,
+    had_camera: bool,
+}
+
+fn detach_session_camera_parts(sess: &mut ActiveSession) -> DetachedCameraParts {
     let had_camera = sess.camera_guard.is_some()
         || sess.camera_track_sid.is_some()
         || sess.camera_source.is_some();
-    if let Some(flag) = sess.camera_capture_stop.take() {
+    sess.camera_source = None;
+    DetachedCameraParts {
+        stop_flag: sess.camera_capture_stop.take(),
+        guard: sess.camera_guard.take(),
+        track_sid: sess.camera_track_sid.take(),
+        local_participant: sess.room.as_ref().map(|r| r.local_participant()),
+        local_identity: sess.local_identity.clone(),
+        had_camera,
+    }
+}
+
+async fn finish_detached_camera_parts(
+    mut parts: DetachedCameraParts,
+    ev_tx: &broadcast::Sender<VoiceEngineEvent>,
+    unpublish: bool,
+) {
+    if let Some(flag) = parts.stop_flag.take() {
         flag.store(true, Ordering::SeqCst);
     }
-    if let Some(guard) = sess.camera_guard.take() {
+    if let Some(guard) = parts.guard.take() {
         let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
     }
-    sess.camera_source = None;
-    if unpublish && let (Some(sid), Some(room)) = (sess.camera_track_sid.take(), sess.room.as_ref())
-    {
-        let _ = room.local_participant().unpublish_track(&sid).await;
+    if unpublish && let (Some(sid), Some(lp)) = (parts.track_sid.take(), parts.local_participant) {
+        let _ = tokio::time::timeout(LIVEKIT_UNPUBLISH_TIMEOUT, lp.unpublish_track(&sid)).await;
     } else {
-        sess.camera_track_sid = None;
+        parts.track_sid = None;
     }
-    if had_camera {
+    if parts.had_camera {
         let _ = ev_tx.send(VoiceEngineEvent::VideoTrackClosed {
-            identity: sess.local_identity.clone(),
+            identity: parts.local_identity,
             kind: VideoTrackKind::Camera,
         });
     }
@@ -2993,14 +3410,21 @@ async fn spawn_windows_camera_pump(
                             });
                             let flag_match = stop_flag_t;
                             rt_handle.spawn(async move {
-                                let mut guard = session_ref.lock().await;
-                                if let Some(ref mut sess) = *guard
-                                    && sess
-                                        .camera_capture_stop
-                                        .as_ref()
-                                        .is_some_and(|f| Arc::ptr_eq(f, &flag_match))
-                                {
-                                    stop_session_camera_parts(sess, &ev_tx_t, true).await;
+                                let detached = {
+                                    let mut guard = session_ref.lock().await;
+                                    if let Some(ref mut sess) = *guard
+                                        && sess
+                                            .camera_capture_stop
+                                            .as_ref()
+                                            .is_some_and(|f| Arc::ptr_eq(f, &flag_match))
+                                    {
+                                        Some(detach_session_camera_parts(sess))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(parts) = detached {
+                                    finish_detached_camera_parts(parts, &ev_tx_t, true).await;
                                     set_state_camera_on(&state_ref, &ev_tx_t, false);
                                 }
                             });
@@ -3051,6 +3475,7 @@ fn spawn_windows_wgc_pump(
     state_ref: Arc<RwLock<VoiceConnectionState>>,
     events_tx: broadcast::Sender<VoiceEngineEvent>,
     stop_flag: Arc<AtomicBool>,
+    rt_handle: tokio::runtime::Handle,
 ) -> Result<SendStreamGuard, String> {
     use livekit::webrtc::native::yuv_helper;
     use livekit::webrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
@@ -3059,7 +3484,6 @@ fn spawn_windows_wgc_pump(
     let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let local_stop = Arc::new(AtomicBool::new(false));
     let local_stop_t = local_stop.clone();
-    let rt_handle = tokio::runtime::Handle::current();
 
     let join_handle = std::thread::Builder::new()
         .name("astra-wgc-livekit-pump".into())
@@ -3148,8 +3572,7 @@ fn spawn_windows_wgc_pump(
                         };
                         let flag_match = stop_flag;
                         rt_handle.spawn(async move {
-                            let mut ended = false;
-                            {
+                            let detached = {
                                 let mut guard = session_ref.lock().await;
                                 if let Some(ref mut sess) = *guard
                                     && sess
@@ -3157,11 +3580,13 @@ fn spawn_windows_wgc_pump(
                                         .as_ref()
                                         .is_some_and(|f| Arc::ptr_eq(f, &flag_match))
                                 {
-                                    stop_session_screen_share_parts(sess, true).await;
-                                    ended = true;
+                                    Some(detach_session_screen_share_parts(sess))
+                                } else {
+                                    None
                                 }
-                            }
-                            if ended {
+                            };
+                            if let Some(parts) = detached {
+                                finish_detached_screen_share_parts(parts, true).await;
                                 set_state_screen_share_on(&state_ref, &events_tx, false);
                                 let _ =
                                     events_tx.send(VoiceEngineEvent::ScreenShareEnded { reason });
@@ -3202,6 +3627,7 @@ fn spawn_windows_wasapi_loopback_pump(
     exclude_pid: bool,
     audio_source: NativeAudioSource,
     stop_flag: Arc<AtomicBool>,
+    rt_handle: tokio::runtime::Handle,
 ) -> Result<SendStreamGuard, String> {
     let (mut loopback, audio_rx) = if exclude_pid {
         astra_win32::wasapi_loopback::WasapiProcessLoopbackCapture::start_system_excluding_pid(
@@ -3211,7 +3637,6 @@ fn spawn_windows_wasapi_loopback_pump(
         astra_win32::wasapi_loopback::WasapiProcessLoopbackCapture::start(process_id)?
     };
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-    let rt_handle = tokio::runtime::Handle::current();
 
     let join_handle = std::thread::Builder::new()
         .name(format!("astra-wasapi-livekit-pump-{process_id}"))
@@ -4660,5 +5085,89 @@ mod tests {
         ));
 
         engine.leave_room().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_mutex_is_not_held_across_blocking_guard_drops_or_disable_calls() {
+        let engine = Arc::new(LiveKitVoiceEngine::new());
+        let (_ev_tx, ev_rx) = mpsc::unbounded_channel::<RoomEvent>();
+        let stop_signal = Arc::new(AtomicBool::new(false));
+        engine
+            .activate_session_and_spawn_events(
+                None,
+                None,
+                None,
+                ev_rx,
+                "lock-freedom-test".into(),
+                10,
+                None,
+                None,
+                None,
+                None,
+                stop_signal,
+                SessionActivationMeta::default(),
+            )
+            .await
+            .unwrap();
+
+        let (cam_stop_tx, cam_stop_rx) = std::sync::mpsc::channel::<()>();
+        let (in_stop_tx, in_stop_rx) = std::sync::mpsc::channel::<()>();
+        let cam_flag = Arc::new(AtomicBool::new(false));
+        let dropped_on_blocking_thread = Arc::new(AtomicBool::new(false));
+        let dropped_flag_c = dropped_on_blocking_thread.clone();
+        let worker_tid = std::thread::current().id();
+
+        let cam_thread = std::thread::spawn(move || {
+            let _ = cam_stop_rx.recv();
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        let in_thread = std::thread::spawn(move || {
+            let _ = in_stop_rx.recv();
+            std::thread::sleep(Duration::from_millis(40));
+            dropped_flag_c.store(std::thread::current().id() != worker_tid, Ordering::SeqCst);
+        });
+
+        {
+            let mut guard = engine.session.lock().await;
+            let sess = guard.as_mut().unwrap();
+            sess.camera_source = Some(NativeVideoSource::new(
+                VideoResolution {
+                    width: 640,
+                    height: 480,
+                },
+                false,
+            ));
+            sess.camera_capture_stop = Some(cam_flag.clone());
+            sess.camera_guard = Some(SendStreamGuard {
+                stop_tx: Some(cam_stop_tx),
+                expected_stop: None,
+                join_handle: Some(cam_thread),
+            });
+            sess.input_stream_handle = Some(SendStreamGuard {
+                stop_tx: Some(in_stop_tx),
+                expected_stop: None,
+                join_handle: Some(in_thread),
+            });
+        }
+
+        // Disable camera & concurrently lock `session`: mutex acquisition must remain immediate.
+        let eng_lock = engine.clone();
+        let lock_probe = tokio::spawn(async move {
+            let t0 = Instant::now();
+            let _g = eng_lock.session.lock().await;
+            t0.elapsed()
+        });
+        engine.set_camera_enabled(false).await.unwrap();
+        let waited = lock_probe.await.unwrap();
+        assert!(cam_flag.load(Ordering::SeqCst));
+        assert!(waited < Duration::from_millis(50), "waited={waited:?}");
+
+        engine.set_screen_share_enabled(false, None).await.unwrap();
+        let _ = engine
+            .select_output_device(Some("__nonexistent_output__".into()))
+            .await;
+
+        engine.leave_room().await.unwrap();
+        assert!(dropped_on_blocking_thread.load(Ordering::SeqCst));
     }
 }
