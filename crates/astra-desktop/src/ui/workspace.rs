@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
@@ -1441,6 +1441,7 @@ pub struct AstraWorkspaceView {
     rt_handle: tokio::runtime::Handle,
     shutdown_signaled: bool,
     logout_in_flight: bool,
+    incoming_call_toast_active: AtomicBool,
     pub(crate) probe_in_flight: bool,
     pub(crate) active_origin: String,
     pub(crate) route_16k_capped: bool,
@@ -1707,6 +1708,7 @@ impl AstraWorkspaceView {
             rt_handle,
             shutdown_signaled: false,
             logout_in_flight: false,
+            incoming_call_toast_active: AtomicBool::new(false),
             probe_in_flight: true,
             active_origin: default_origin.to_string(),
             route_16k_capped: false,
@@ -1793,8 +1795,20 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
+    fn dismiss_incoming_call_toast(&self) {
+        if self
+            .incoming_call_toast_active
+            .swap(false, Ordering::AcqRel)
+        {
+            self.platform.dismiss_incoming_call_notification();
+        }
+    }
+
     fn sync_call_tone(&self) {
         if let AppScreen::Workspace(ref ws) = self.screen {
+            if ws.snapshot.incoming_call.is_none() {
+                self.dismiss_incoming_call_toast();
+            }
             let desired = desired_call_tone(
                 ws.snapshot.incoming_call.is_some(),
                 ws.snapshot.outgoing_call.is_some(),
@@ -1805,6 +1819,7 @@ impl AstraWorkspaceView {
             self.call_tone
                 .sync(desired, ws.voice_dsp.selected_output_id.as_deref());
         } else {
+            self.dismiss_incoming_call_toast();
             self.call_tone.stop();
         }
     }
@@ -2376,6 +2391,7 @@ impl AstraWorkspaceView {
             }
             DesktopCoreEvent::SessionRevoked(reason) => {
                 self.logout_in_flight = false;
+                self.dismiss_incoming_call_toast();
                 self.call_tone.stop();
                 self.platform.set_tray_unread_count(0);
                 let _ = self.platform.set_push_to_talk_hotkey(None);
@@ -2797,6 +2813,8 @@ impl AstraWorkspaceView {
                 } else {
                     "Входящий аудиозвонок"
                 };
+                self.incoming_call_toast_active
+                    .store(true, Ordering::Release);
                 self.platform
                     .show_incoming_call_notification(&banner.caller_name, banner.with_video);
                 self.set_status_banner_with_level(
@@ -2825,6 +2843,7 @@ impl AstraWorkspaceView {
                 channel_id,
                 with_video,
             } => {
+                self.dismiss_incoming_call_toast();
                 let outgoing_wanted_video = if let AppScreen::Workspace(ref mut ws) = self.screen {
                     let wanted = ws
                         .snapshot
@@ -2854,6 +2873,9 @@ impl AstraWorkspaceView {
                 } else {
                     false
                 };
+                if clear_incoming_toast {
+                    self.dismiss_incoming_call_toast();
+                }
                 self.set_status_banner_with_level(
                     format!("📞 Звонок завершён: {reason}"),
                     ToastLevel::Info,
@@ -4337,6 +4359,7 @@ impl AstraWorkspaceView {
             },
             DesktopCoreEvent::LoggedOut => {
                 self.logout_in_flight = false;
+                self.dismiss_incoming_call_toast();
                 self.call_tone.stop();
                 self.platform.set_tray_unread_count(0);
                 let _ = self.platform.set_push_to_talk_hotkey(None);
@@ -4601,6 +4624,7 @@ impl AstraWorkspaceView {
             return;
         }
         self.logout_in_flight = true;
+        self.dismiss_incoming_call_toast();
         self.call_tone.stop();
         self.platform.set_tray_unread_count(0);
         let _ = self.platform.set_push_to_talk_hotkey(None);
@@ -6037,10 +6061,12 @@ impl AstraWorkspaceView {
         cx.global::<TokioBridge>().spawn(async move {
             let _ = engine.accept_dm_call(&ch, &caller, with_video).await;
         });
+        self.dismiss_incoming_call_toast();
         self.join_voice_channel(banner.channel_id, with_video, cx);
     }
 
     pub(crate) fn decline_incoming_call(&mut self, banner: DmCallBanner, cx: &mut Context<Self>) {
+        self.dismiss_incoming_call_toast();
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };

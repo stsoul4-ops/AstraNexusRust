@@ -11,6 +11,8 @@ pub const ASTRA_WINDOWS_APP_USER_MODEL_ID: &str = "ru.arlekin.AstraNexus.Rust";
 pub const ASTRA_WINDOWS_APP_DISPLAY_NAME: &str = "Astra Nexus";
 pub const ASTRA_WINDOWS_AUMID_REG_SUBKEY: &str =
     r"Software\Classes\AppUserModelId\ru.arlekin.AstraNexus.Rust";
+pub const INCOMING_CALL_TOAST_TAG: &str = "incoming_call";
+pub const INCOMING_CALL_TOAST_GROUP: &str = "calls";
 
 static AUMID_PROCESS_INIT: Once = Once::new();
 
@@ -61,31 +63,61 @@ pub fn show_message_toast(title: &str, body: &str) -> Result<(), String> {
         escape_toast_xml(title),
         escape_toast_xml(body)
     );
-    show_raw_toast_xml(&xml_str)
+    show_raw_toast_xml(&xml_str, None)
 }
 
-/// Displays a high-priority Windows 10/11 incoming call Toast (`scenario="incomingCall"`).
-pub fn show_incoming_call_toast(caller_name: &str, with_video: bool) -> Result<(), String> {
+pub(crate) fn build_incoming_call_toast_xml(caller_name: &str, with_video: bool) -> String {
     let kind = if with_video {
         "Входящий видеозвонок"
     } else {
         "Входящий голосовой звонок"
     };
-    let xml_str = format!(
-        "<toast scenario=\"incomingCall\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual><audio src=\"ms-winsoundevent:Notification.Looping.Call\" loop=\"true\"/></toast>",
+    format!(
+        "<toast scenario=\"incomingCall\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual><audio silent=\"true\"/></toast>",
         escape_toast_xml(caller_name),
         escape_toast_xml(kind)
-    );
-    show_raw_toast_xml(&xml_str)
+    )
 }
 
-fn show_raw_toast_xml(xml_str: &str) -> Result<(), String> {
+/// Displays a high-priority Windows 10/11 incoming call Toast (`scenario="incomingCall"`).
+/// Audio is marked silent because `CallTonePlayer` owns the in-app ringtone playback.
+pub fn show_incoming_call_toast(caller_name: &str, with_video: bool) -> Result<(), String> {
+    let xml_str = build_incoming_call_toast_xml(caller_name, with_video);
+    show_raw_toast_xml(
+        &xml_str,
+        Some((INCOMING_CALL_TOAST_TAG, INCOMING_CALL_TOAST_GROUP)),
+    )
+}
+
+/// Dismisses the active incoming-call Toast from Windows Action Center / notification history.
+pub fn dismiss_incoming_call_toast() -> Result<(), String> {
+    ensure_aumid_registered_once();
+    let history = ToastNotificationManager::History()
+        .map_err(|e| format!("ToastNotificationManager::History failed: {e}"))?;
+    history
+        .RemoveGroupedTagWithId(
+            &HSTRING::from(INCOMING_CALL_TOAST_TAG),
+            &HSTRING::from(INCOMING_CALL_TOAST_GROUP),
+            &HSTRING::from(ASTRA_WINDOWS_APP_USER_MODEL_ID),
+        )
+        .map_err(|e| format!("ToastNotificationHistory::RemoveGroupedTagWithId failed: {e}"))
+}
+
+fn show_raw_toast_xml(xml_str: &str, tag_group: Option<(&str, &str)>) -> Result<(), String> {
     ensure_aumid_registered_once();
     let doc = XmlDocument::new().map_err(|e| format!("XmlDocument::new failed: {e}"))?;
     doc.LoadXml(&HSTRING::from(xml_str))
         .map_err(|e| format!("XmlDocument::LoadXml failed: {e}"))?;
     let toast = ToastNotification::CreateToastNotification(&doc)
         .map_err(|e| format!("CreateToastNotification failed: {e}"))?;
+    if let Some((tag, group)) = tag_group {
+        toast
+            .SetTag(&HSTRING::from(tag))
+            .map_err(|e| format!("ToastNotification::SetTag failed: {e}"))?;
+        toast
+            .SetGroup(&HSTRING::from(group))
+            .map_err(|e| format!("ToastNotification::SetGroup failed: {e}"))?;
+    }
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(
         ASTRA_WINDOWS_APP_USER_MODEL_ID,
     ))
@@ -100,6 +132,26 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
     use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+
+    #[test]
+    fn incoming_call_toast_xml_is_silent_and_escapes_caller() {
+        let xml = build_incoming_call_toast_xml("Alice <Admin> & \"Bob\"", false);
+        assert!(xml.contains("scenario=\"incomingCall\""));
+        assert!(xml.contains("<audio silent=\"true\"/>"));
+        assert!(!xml.contains("Notification.Looping.Call"));
+        assert!(!xml.contains("loop=\"true\""));
+        assert!(xml.contains("Alice &lt;Admin&gt; &amp; &quot;Bob&quot;"));
+        assert!(xml.contains("Входящий голосовой звонок"));
+
+        let video_xml = build_incoming_call_toast_xml("Dana", true);
+        assert!(video_xml.contains("<audio silent=\"true\"/>"));
+        assert!(video_xml.contains("Входящий видеозвонок"));
+    }
+
+    #[test]
+    fn dismiss_incoming_call_toast_does_not_panic_when_absent() {
+        let _ = dismiss_incoming_call_toast();
+    }
 
     #[test]
     fn hkcu_aumid_registration_is_idempotent_without_admin() {

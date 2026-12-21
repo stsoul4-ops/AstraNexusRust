@@ -399,6 +399,12 @@ impl DesktopPlatformHooks for WindowsPlatformHooks {
         }
     }
 
+    fn dismiss_incoming_call_notification(&self) {
+        if let Err(err) = toast::dismiss_incoming_call_toast() {
+            tracing::debug!(%err, "Windows incoming call Toast dismiss log");
+        }
+    }
+
     fn is_app_window_focused(&self) -> Option<bool> {
         Some(astra_win32::single_instance::is_current_process_window_foreground_and_visible())
     }

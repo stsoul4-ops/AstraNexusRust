@@ -125,6 +125,9 @@ pub trait DesktopPlatformHooks: Send + Sync {
         self.show_desktop_notification(caller_name, label);
     }
 
+    /// Dismisses any lingering incoming-call OS notification from the notification center/history.
+    fn dismiss_incoming_call_notification(&self) {}
+
     /// Returns `Some(true)` when this app's window is actively focused, visible, and not minimized.
     fn is_app_window_focused(&self) -> Option<bool> {
         None
