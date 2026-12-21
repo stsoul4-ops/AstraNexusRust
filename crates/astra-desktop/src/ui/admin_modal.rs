@@ -1,5 +1,5 @@
 use gpui::{
-    Context, CursorStyle, FontWeight, KeyDownEvent, SharedString, div, prelude::*, px, rgb, rgba,
+    Context, FontWeight, KeyDownEvent, MouseButton, SharedString, div, prelude::*, px, rgb, rgba,
 };
 
 use astra_core::models::{AdminUserRecord, AdminUserSessionRecord, NexusUser, ServerHealthReport};
@@ -9,7 +9,10 @@ use crate::ui::avatar::{
     render_role_badge,
 };
 use crate::ui::feedback_view::{FeedbackMode, render_feedback_hub};
-use crate::ui::prefs::{edit_text_on_key_down, format_last_seen_label, format_registration_date};
+use crate::ui::login::copy_text_to_clipboard;
+use crate::ui::prefs::{
+    edit_text_on_key_down, format_last_seen_label, format_registration_date, unix_ms_to_utc_ymdhms,
+};
 use crate::ui::settings_modal::SettingsTab;
 use crate::ui::theme::AstraTheme;
 use crate::ui::workspace::{
@@ -21,27 +24,35 @@ const ADMIN_TITLE_SWATCHES: &[&str] = &[
     "#A855F7", "#38BDF8", "#10B981", "#F59E0B", "#EF4444", "#EC4899",
 ];
 
-pub const ADMIN_DELETE_DISABLED_TOOLTIP: &str =
-    "Удаление аккаунтов пока не поддерживается сервером — используйте «Бан»";
+pub const ADMIN_DELETE_CONFIRM_TEXT: &str = "Аккаунт, сессии и E2EE-ключи будут удалены без возможности восстановления. Это не бан — пользователь сможет зарегистрироваться заново.";
 
-struct AdminTooltipView {
-    text: SharedString,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmDeleteUserState {
+    pub user_id: String,
+    pub display_name: String,
+    pub username: String,
 }
 
-impl gpui::Render for AdminTooltipView {
-    fn render(&mut self, _window: &mut gpui::Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_3()
-            .py(px(6.0))
-            .rounded(px(8.0))
-            .bg(rgba(0x0c0a18f5))
-            .border_1()
-            .border_color(AstraTheme::card_border())
-            .shadow(AstraTheme::island_shadows())
-            .text_size(px(11.0))
-            .text_color(AstraTheme::text_primary())
-            .child(self.text.clone())
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdminResetCodeModalState {
+    pub user_id: String,
+    pub display_name: String,
+    pub username: String,
+    pub reset_code: String,
+    pub expires_at: Option<i64>,
+    pub copied: bool,
+}
+
+pub fn format_reset_code_expiry(expires_at: Option<i64>, now_ms: i64) -> String {
+    let Some(ts) = expires_at.filter(|&v| v > 0) else {
+        return "Действует 30 минут (одноразовый)".to_string();
+    };
+    if ts <= now_ms {
+        return "Срок действия кода истёк".to_string();
     }
+    let remaining_mins = (((ts - now_ms) + 59_999) / 60_000).max(1);
+    let (_, _, _, hh, mm, _) = unix_ms_to_utc_ymdhms(ts);
+    format!("Действует ~{remaining_mins} мин. (до {hh:02}:{mm:02} UTC)")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -75,6 +86,8 @@ pub struct AdminModalState {
     pub admin_users_loading: bool,
     pub admin_users_error: Option<String>,
     pub busy_user_id: Option<String>,
+    pub confirm_delete_user: Option<ConfirmDeleteUserState>,
+    pub reset_code_modal: Option<AdminResetCodeModalState>,
 }
 
 impl AdminModalState {
@@ -89,6 +102,69 @@ impl AdminModalState {
         self.open = false;
         self.active_input = None;
         self.title_editing_user_id = None;
+        self.confirm_delete_user = None;
+        self.reset_code_modal = None;
+    }
+
+    pub fn show_reset_code_modal(&mut self, modal: AdminResetCodeModalState) {
+        self.active_input = None;
+        self.reset_code_modal = Some(modal);
+    }
+
+    pub fn dismiss_reset_code_modal(&mut self) {
+        self.reset_code_modal = None;
+    }
+
+    pub fn mark_reset_code_copied(&mut self) {
+        if let Some(ref mut modal) = self.reset_code_modal {
+            modal.copied = true;
+        }
+    }
+
+    pub fn request_delete_user(&mut self, user: &NexusUser) {
+        self.active_input = None;
+        self.confirm_delete_user = Some(ConfirmDeleteUserState {
+            user_id: user.id.clone(),
+            display_name: user.effective_display_name().to_string(),
+            username: user.username.clone(),
+        });
+    }
+
+    pub fn cancel_delete_user(&mut self) {
+        self.confirm_delete_user = None;
+    }
+
+    pub fn remove_user(&mut self, user_id: &str) {
+        self.admin_users.retain(|r| r.user.id != user_id);
+        if self.expanded_ips_user_id.as_deref() == Some(user_id) {
+            self.expanded_ips_user_id = None;
+        }
+        if self.title_editing_user_id.as_deref() == Some(user_id) {
+            self.title_editing_user_id = None;
+            self.title_draft.clear();
+            self.title_color_draft.clear();
+            self.hide_role_badge_draft = false;
+            if self.active_input == Some(AdminInputField::TitleDraft) {
+                self.active_input = None;
+            }
+        }
+        if self.busy_user_id.as_deref() == Some(user_id) {
+            self.busy_user_id = None;
+        }
+        if self
+            .confirm_delete_user
+            .as_ref()
+            .is_some_and(|c| c.user_id == user_id)
+        {
+            self.confirm_delete_user = None;
+        }
+        if self
+            .reset_code_modal
+            .as_ref()
+            .is_some_and(|m| m.user_id == user_id)
+        {
+            self.reset_code_modal = None;
+        }
     }
 
     pub fn toggle_ips_drawer(&mut self, user_id: &str) {
@@ -183,7 +259,11 @@ impl AdminModalState {
             return false;
         }
         if event.keystroke.key.as_str() == "escape" {
-            if self.active_input.is_some() {
+            if self.reset_code_modal.is_some() {
+                self.dismiss_reset_code_modal();
+            } else if self.confirm_delete_user.is_some() {
+                self.cancel_delete_user();
+            } else if self.active_input.is_some() {
                 self.active_input = None;
             } else if self.title_editing_user_id.is_some() {
                 self.title_editing_user_id = None;
@@ -392,7 +472,7 @@ pub fn render_admin_modal(
             .child(div().flex_1().min_h_0().p_5().flex().flex_col().child(body))
     };
 
-    div()
+    let mut root = div()
         .id("admin-modal-root")
         .absolute()
         .inset_0()
@@ -435,6 +515,435 @@ pub fn render_admin_modal(
                     AstraTheme::modal_glass_params(),
                 ))
                 .child(card_inner),
+        );
+    if let Some(ref confirm) = st.confirm_delete_user {
+        let confirm_busy = st.busy_user_id.as_deref() == Some(confirm.user_id.as_str());
+        root = root.child(render_delete_user_confirm_modal(confirm, confirm_busy, cx));
+    }
+    if let Some(ref reset_modal) = st.reset_code_modal {
+        root = root.child(render_reset_code_modal(reset_modal, unix_now_ms(), cx));
+    }
+    root.into_any_element()
+}
+
+fn render_reset_code_modal(
+    modal: &AdminResetCodeModalState,
+    now_ms: i64,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::AnyElement {
+    let user_line = if modal.username.trim().is_empty() {
+        format!("{} • ID: {}", modal.display_name, modal.user_id)
+    } else {
+        format!(
+            "{} (@{}) • ID: {}",
+            modal.display_name,
+            modal.username.trim(),
+            modal.user_id
+        )
+    };
+    let expiry_text = format_reset_code_expiry(modal.expires_at, now_ms);
+    let code_for_copy = modal.reset_code.clone();
+
+    div()
+        .id("admin-reset-code-overlay")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .id("admin-reset-code-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(AstraTheme::modal_backdrop())
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                        w.admin_modal.dismiss_reset_code_modal();
+                        cx.notify();
+                    }
+                })),
+        )
+        .child(
+            div()
+                .id("admin-reset-code-card")
+                .relative()
+                .occlude()
+                .w(px(470.0))
+                .max_w(px(520.0))
+                .p_5()
+                .rounded(px(22.0))
+                .shadow(AstraTheme::center_island_shadows())
+                .overflow_hidden()
+                .border_1()
+                .border_color(AstraTheme::glass_contour())
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(AstraTheme::glass_backdrop_layer(
+                    gpui::Corners::all(px(22.0)),
+                    AstraTheme::modal_glass_params(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_sm()
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .child("🔑")
+                                .child("Одноразовый код сброса пароля"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-close-admin-reset-code")
+                                .size(px(28.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(AstraTheme::text_secondary())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.admin_modal.dismiss_reset_code_modal();
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("✕"),
+                        ),
+                )
+                .child(
+                    div()
+                        .p_3()
+                        .rounded(px(12.0))
+                        .bg(AstraTheme::input_recessed())
+                        .border_1()
+                        .border_color(AstraTheme::divider())
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(AstraTheme::text_primary())
+                        .child(user_line),
+                )
+                .child(
+                    div()
+                        .p(px(14.0))
+                        .rounded(px(14.0))
+                        .bg(rgba(0x7c3aed24))
+                        .border_1()
+                        .border_color(rgba(0xa78bfa70))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .child(modal.reset_code.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("btn-copy-admin-reset-code")
+                                .flex_shrink_0()
+                                .px_3()
+                                .py(px(7.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if modal.copied {
+                                    AstraTheme::accent_e2ee()
+                                } else {
+                                    AstraTheme::accent_primary()
+                                })
+                                .hover(|s| s.opacity(0.92))
+                                .shadow(AstraTheme::active_tab_glow())
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if modal.copied {
+                                    AstraTheme::bg_void()
+                                } else {
+                                    AstraTheme::text_primary()
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    copy_text_to_clipboard(&code_for_copy, cx);
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.admin_modal.mark_reset_code_copied();
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(if modal.copied {
+                                    "✓ Скопировано"
+                                } else {
+                                    "📋 Скопировать"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(AstraTheme::emerald_soft_bg())
+                        .border_1()
+                        .border_color(AstraTheme::accent_e2ee())
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::emerald_text())
+                                .child(expiry_text),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(AstraTheme::text_secondary())
+                                .child("Передайте код пользователю. На сервере хранится только хэш кода — повторно посмотреть его нельзя, а новый запрос отменит этот код."),
+                        ),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("btn-done-admin-reset-code")
+                                .px_4()
+                                .py(px(7.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .border_1()
+                                .border_color(AstraTheme::glass_contour())
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.admin_modal.dismiss_reset_code_modal();
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("Готово"),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_delete_user_confirm_modal(
+    confirm: &ConfirmDeleteUserState,
+    is_busy: bool,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::AnyElement {
+    let target_uid = confirm.user_id.clone();
+    let user_line = if confirm.username.trim().is_empty() {
+        format!("{} • ID: {}", confirm.display_name, confirm.user_id)
+    } else {
+        format!(
+            "{} (@{}) • ID: {}",
+            confirm.display_name,
+            confirm.username.trim(),
+            confirm.user_id
+        )
+    };
+
+    div()
+        .id("admin-delete-confirm-overlay")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .id("admin-delete-confirm-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(AstraTheme::modal_backdrop())
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if is_busy {
+                        return;
+                    }
+                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                        w.admin_modal.cancel_delete_user();
+                        cx.notify();
+                    }
+                })),
+        )
+        .child(
+            div()
+                .id("admin-delete-confirm-card")
+                .relative()
+                .occlude()
+                .w(px(460.0))
+                .max_w(px(520.0))
+                .p_5()
+                .rounded(px(22.0))
+                .shadow(AstraTheme::center_island_shadows())
+                .overflow_hidden()
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(AstraTheme::glass_backdrop_layer(
+                    gpui::Corners::all(px(22.0)),
+                    AstraTheme::modal_glass_params(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_sm()
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .child("🗑️")
+                                .child("Удалить аккаунт?"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-close-admin-delete-confirm")
+                                .size(px(28.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(AstraTheme::text_secondary())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_busy {
+                                        return;
+                                    }
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.admin_modal.cancel_delete_user();
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("✕"),
+                        ),
+                )
+                .child(
+                    div()
+                        .p_3()
+                        .rounded(px(12.0))
+                        .bg(AstraTheme::input_recessed())
+                        .border_1()
+                        .border_color(AstraTheme::divider())
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(AstraTheme::text_primary())
+                        .child(user_line),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(AstraTheme::text_light())
+                        .child(ADMIN_DELETE_CONFIRM_TEXT),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(AstraTheme::text_muted())
+                        .child("Enter — удалить • Esc — отмена"),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("btn-cancel-admin-delete-confirm")
+                                .px_4()
+                                .py(px(7.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .border_1()
+                                .border_color(AstraTheme::glass_contour())
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(AstraTheme::text_secondary())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_busy {
+                                        return;
+                                    }
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.admin_modal.cancel_delete_user();
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("Отмена"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-submit-admin-delete-confirm")
+                                .px_4()
+                                .py(px(7.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::accent_danger())
+                                .when(is_busy, |el| el.opacity(0.65))
+                                .when(!is_busy, |el| el.hover(|s| s.opacity(0.9)))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !is_busy {
+                                        this.trigger_admin_delete_user(target_uid.clone(), cx);
+                                    }
+                                }))
+                                .child(if is_busy {
+                                    "⏳ Удаление..."
+                                } else {
+                                    "Удалить аккаунт"
+                                }),
+                        ),
+                ),
         )
         .into_any_element()
 }
@@ -617,15 +1126,6 @@ fn render_members_tab(
         );
     }
 
-    root = root.child(
-        div()
-            .text_size(px(10.5))
-            .text_color(AstraTheme::text_muted())
-            .child(
-                "Удаление аккаунтов (DELETE /api/admin/users/:id) пока не поддерживается сервером — используйте блокировку («Бан»).",
-            ),
-    );
-
     let mut list = div()
         .id("admin-members-scroll")
         .flex_1()
@@ -666,6 +1166,7 @@ fn render_members_tab(
         let seen = format_last_seen_label(online, user.last_seen, now_ms);
 
         let prof_user = user.clone();
+        let del_user = user.clone();
         let uid_ips = user.id.clone();
         let uid_title = user.id.clone();
         let existing_title = user.custom_title.clone();
@@ -680,6 +1181,9 @@ fn render_members_tab(
         };
         let is_dev_target = user.role.eq_ignore_ascii_case("developer");
         let uid_ban = user.id.clone();
+        let uid_reset = user.id.clone();
+        let display_name_reset = display_name.clone();
+        let username_reset = user.username.clone();
         let was_banned = user.is_banned;
 
         let ips_open = st.expanded_ips_user_id.as_deref() == Some(user.id.as_str());
@@ -847,67 +1351,104 @@ fn render_members_tab(
                         .child(role_btn_label),
                 );
             }
-            actions = actions
-                .child(
+            actions = actions.child(
+                div()
+                    .id(SharedString::from(format!("adm-ban-{idx}")))
+                    .px_2()
+                    .py(px(4.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(if was_banned {
+                        AstraTheme::emerald_soft_bg()
+                    } else {
+                        AstraTheme::warn_soft_bg()
+                    })
+                    .border_1()
+                    .border_color(if was_banned {
+                        AstraTheme::accent_e2ee()
+                    } else {
+                        rgba(0xf59e0b55)
+                    })
+                    .text_size(px(11.0))
+                    .text_color(if was_banned {
+                        AstraTheme::emerald_text()
+                    } else {
+                        AstraTheme::warn_text()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !is_busy {
+                            this.trigger_admin_toggle_ban(uid_ban.clone(), !was_banned, cx);
+                        }
+                    }))
+                    .child(if is_busy {
+                        "⏳..."
+                    } else if was_banned {
+                        "✅ Разбанить"
+                    } else {
+                        "🚫 Бан"
+                    }),
+            );
+            if !is_dev_target {
+                actions = actions.child(
                     div()
-                        .id(SharedString::from(format!("adm-ban-{idx}")))
+                        .id(SharedString::from(format!("adm-reset-code-{idx}")))
                         .px_2()
                         .py(px(4.0))
                         .rounded_full()
                         .cursor_pointer()
-                        .bg(if was_banned {
-                            AstraTheme::emerald_soft_bg()
-                        } else {
-                            AstraTheme::warn_soft_bg()
-                        })
+                        .bg(AstraTheme::pill_idle())
+                        .hover(|s| s.bg(AstraTheme::active_channel_bg()))
                         .border_1()
-                        .border_color(if was_banned {
-                            AstraTheme::accent_e2ee()
-                        } else {
-                            rgba(0xf59e0b55)
-                        })
+                        .border_color(rgba(0xa78bfa55))
                         .text_size(px(11.0))
-                        .text_color(if was_banned {
-                            AstraTheme::emerald_text()
-                        } else {
-                            AstraTheme::warn_text()
-                        })
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(AstraTheme::accent_primary_light())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !is_busy {
-                                this.trigger_admin_toggle_ban(uid_ban.clone(), !was_banned, cx);
+                                this.trigger_admin_create_reset_code(
+                                    uid_reset.clone(),
+                                    display_name_reset.clone(),
+                                    username_reset.clone(),
+                                    cx,
+                                );
                             }
                         }))
                         .child(if is_busy {
                             "⏳..."
-                        } else if was_banned {
-                            "✅ Разбанить"
                         } else {
-                            "🚫 Бан"
+                            "🔑 Код сброса"
                         }),
-                )
-                .child(
+                );
+                actions = actions.child(
                     div()
                         .id(SharedString::from(format!("adm-del-{idx}")))
                         .px_2()
                         .py(px(4.0))
                         .rounded_full()
-                        .cursor(CursorStyle::OperationNotAllowed)
-                        .opacity(0.45)
-                        .bg(rgba(0xef444414))
+                        .cursor_pointer()
+                        .bg(rgba(0xef444422))
+                        .hover(|s| s.bg(rgba(0xef444438)))
                         .border_1()
-                        .border_color(rgba(0xffffff1a))
+                        .border_color(rgba(0xef444466))
                         .text_size(px(11.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(AstraTheme::text_muted())
-                        .tooltip_show_delay(std::time::Duration::from_millis(180))
-                        .tooltip(|_window, cx| {
-                            cx.new(|_| AdminTooltipView {
-                                text: ADMIN_DELETE_DISABLED_TOOLTIP.into(),
-                            })
-                            .into()
-                        })
-                        .child("🗑️ Удалить"),
+                        .text_color(AstraTheme::danger_text())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_busy {
+                                return;
+                            }
+                            if let AppScreen::Workspace(ref mut w) = this.screen {
+                                w.admin_modal.request_delete_user(&del_user);
+                                cx.notify();
+                            }
+                        }))
+                        .child(if is_busy {
+                            "⏳..."
+                        } else {
+                            "🗑️ Удалить"
+                        }),
                 );
+            }
         }
 
         let mut card = div()
@@ -1652,7 +2193,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn admin_modal_toggles_ips_and_marks_delete_unsupported() {
+    fn admin_modal_toggles_ips_and_manages_delete_confirmation() {
         let mut adm = AdminModalState::default();
         adm.open_tab(AdminTab::Members);
         assert!(adm.open);
@@ -1663,10 +2204,40 @@ mod tests {
         adm.toggle_ips_drawer("usr_42");
         assert!(adm.expanded_ips_user_id.is_none());
 
-        assert!(ADMIN_DELETE_DISABLED_TOOLTIP.contains("не поддерживается сервером"));
+        assert!(ADMIN_DELETE_CONFIRM_TEXT.contains("не бан"));
+        assert!(ADMIN_DELETE_CONFIRM_TEXT.contains("зарегистрироваться заново"));
 
+        let bob = NexusUser {
+            id: "usr_42".into(),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            ..Default::default()
+        };
+        adm.admin_users.push(AdminUserRecord {
+            user: bob.clone(),
+            sessions: vec![],
+        });
+        adm.request_delete_user(&bob);
+        assert_eq!(
+            adm.confirm_delete_user.as_ref().map(|c| c.user_id.as_str()),
+            Some("usr_42")
+        );
+        adm.cancel_delete_user();
+        assert!(adm.confirm_delete_user.is_none());
+
+        adm.request_delete_user(&bob);
+        adm.toggle_ips_drawer("usr_42");
+        adm.begin_title_edit("usr_42", Some("Tester"));
+        adm.remove_user("usr_42");
+        assert!(adm.admin_users.is_empty());
+        assert!(adm.confirm_delete_user.is_none());
+        assert!(adm.expanded_ips_user_id.is_none());
+        assert!(adm.title_editing_user_id.is_none());
+
+        adm.request_delete_user(&bob);
         adm.close();
         assert!(!adm.open);
+        assert!(adm.confirm_delete_user.is_none());
     }
 
     #[test]
@@ -1680,5 +2251,55 @@ mod tests {
         adm.begin_title_edit("u1", Some("VIP"));
         assert!(adm.title_editing_user_id.is_none());
         assert!(adm.title_draft.is_empty());
+    }
+
+    #[test]
+    fn admin_reset_code_modal_lifecycle_and_expiry_formatting() {
+        assert!(format_reset_code_expiry(None, 1_000).contains("30 минут"));
+        assert!(format_reset_code_expiry(Some(1_000), 1_000).contains("истёк"));
+        let future_txt = format_reset_code_expiry(Some(1_000 + 15 * 60_000), 1_000);
+        assert!(future_txt.contains("~15 мин."));
+        assert!(future_txt.contains("UTC"));
+
+        let mut adm = AdminModalState {
+            open: true,
+            active_input: Some(AdminInputField::Search),
+            ..Default::default()
+        };
+        adm.show_reset_code_modal(AdminResetCodeModalState {
+            user_id: "usr_target".into(),
+            display_name: "Алиса".into(),
+            username: "alice".into(),
+            reset_code: "AB12CD34".into(),
+            expires_at: Some(1_000 + 30 * 60_000),
+            copied: false,
+        });
+        assert!(adm.active_input.is_none());
+        assert!(
+            adm.reset_code_modal
+                .as_ref()
+                .is_some_and(|m| m.reset_code == "AB12CD34" && !m.copied)
+        );
+
+        adm.mark_reset_code_copied();
+        assert!(adm.reset_code_modal.as_ref().is_some_and(|m| m.copied));
+
+        // Removing unrelated user leaves modal open; removing target clears it.
+        adm.remove_user("usr_other");
+        assert!(adm.reset_code_modal.is_some());
+        adm.remove_user("usr_target");
+        assert!(adm.reset_code_modal.is_none());
+
+        adm.show_reset_code_modal(AdminResetCodeModalState {
+            user_id: "usr_target".into(),
+            display_name: "Алиса".into(),
+            username: "alice".into(),
+            reset_code: "ZY98XW76".into(),
+            expires_at: None,
+            copied: false,
+        });
+        adm.close();
+        assert!(!adm.open);
+        assert!(adm.reset_code_modal.is_none());
     }
 }

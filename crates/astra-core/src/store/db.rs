@@ -503,6 +503,23 @@ impl LocalStore {
         })
     }
 
+    pub fn delete_user(&self, user_id: &str) -> CoreResult<()> {
+        let clean_id = user_id.trim();
+        if clean_id.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM users WHERE id = ?1", params![clean_id])?;
+            tx.execute(
+                "DELETE FROM e2ee_peer_pins WHERE peer_user_id = ?1",
+                params![clean_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Monotonically marks a View-Once message consumed and scrubs its stored payload & FTS entry.
     pub fn mark_view_once_consumed(
         &self,
@@ -1141,7 +1158,7 @@ impl LocalStore {
                  DELETE FROM users;
                  DELETE FROM schema_meta
                   WHERE key NOT LIKE 'migrated_%_tofu_pins_%'
-                    AND key NOT IN ('desktop.appearance.v1', 'desktop.voice_dsp.v1');",
+                    AND key NOT IN ('desktop.appearance.v1', 'desktop.voice_dsp.v1', 'astra.voice_dsp.v1', 'astra.peer_volumes.v1');",
             )?;
             tx.commit()?;
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -1465,6 +1482,12 @@ mod tests {
         store
             .set_meta("desktop.voice_dsp.v1", r#"{"pttMode":true}"#)
             .unwrap();
+        store
+            .set_meta("astra.voice_dsp.v1", r#"{"inputGainPct":135}"#)
+            .unwrap();
+        store
+            .set_meta("astra.peer_volumes.v1", r#"{"u2":150}"#)
+            .unwrap();
         store.set_meta("migrated_v1_tofu_pins_u1", "1").unwrap();
 
         store
@@ -1495,6 +1518,14 @@ mod tests {
         assert_eq!(
             store.get_meta("desktop.voice_dsp.v1").unwrap().as_deref(),
             Some(r#"{"pttMode":true}"#)
+        );
+        assert_eq!(
+            store.get_meta("astra.voice_dsp.v1").unwrap().as_deref(),
+            Some(r#"{"inputGainPct":135}"#)
+        );
+        assert_eq!(
+            store.get_meta("astra.peer_volumes.v1").unwrap().as_deref(),
+            Some(r#"{"u2":150}"#)
         );
         assert_eq!(
             store
@@ -1558,5 +1589,60 @@ mod tests {
         );
         reopened.checkpoint_and_close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_user_removes_target_user_and_peer_pins_only() {
+        let store = LocalStore::open_in_memory().expect("open memory db");
+        let alice = NexusUser {
+            id: "usr_alice".into(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            ..Default::default()
+        };
+        let bob = NexusUser {
+            id: "usr_bob".into(),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            ..Default::default()
+        };
+        let carol = NexusUser {
+            id: "usr_carol".into(),
+            username: "carol".into(),
+            display_name: "Carol".into(),
+            ..Default::default()
+        };
+        store.upsert_users(&[alice, bob, carol]).unwrap();
+        store
+            .trust_peer_key_pin("usr_alice", "usr_bob", "BOB_PUB", true, 1000)
+            .unwrap();
+        store
+            .trust_peer_key_pin("usr_alice", "usr_carol", "CAROL_PUB", true, 1000)
+            .unwrap();
+
+        store.delete_user("usr_bob").unwrap();
+
+        let remaining_ids: Vec<String> = store
+            .list_users()
+            .unwrap()
+            .into_iter()
+            .map(|u| u.id)
+            .collect();
+        assert!(remaining_ids.contains(&"usr_alice".to_string()));
+        assert!(remaining_ids.contains(&"usr_carol".to_string()));
+        assert!(!remaining_ids.contains(&"usr_bob".to_string()));
+
+        // Carol's pin stays verified; Bob's old pin is gone so a new account ID/pin won't collide.
+        let carol_pin = store
+            .inspect_peer_key_pin("usr_alice", "usr_carol", "CAROL_PUB", 2000)
+            .unwrap();
+        assert!(!carol_pin.key_changed);
+        assert!(carol_pin.verified);
+
+        let bob_pin = store
+            .inspect_peer_key_pin("usr_alice", "usr_bob", "BOB_NEW_PUB", 2000)
+            .unwrap();
+        assert!(!bob_pin.key_changed);
+        assert!(!bob_pin.verified);
     }
 }

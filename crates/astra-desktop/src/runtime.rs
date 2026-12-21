@@ -12,9 +12,9 @@ use astra_core::auth::{
     BootstrapBundle, PasswordLoginOutcome, QrApprovalOutcome, QrCancelGuard, SessionRestoreOutcome,
 };
 use astra_core::models::{
-    ActiveSessionRecord, AdminUserRecord, CustomEmojiItem, DmCallBanner, GifItem, NexusMessage,
-    NexusUser, QrInitResponse, ServerBackupItem, ServerHealthReport, StickerPack,
-    TwoFactorSetupPayload, TwoFactorStatus,
+    ActiveSessionRecord, AdminResetCodeResponse, AdminUserRecord, CustomEmojiItem, DmCallBanner,
+    GifItem, NexusMessage, NexusUser, QrInitResponse, ServerBackupItem, ServerHealthReport,
+    StickerPack, TwoFactorSetupPayload, TwoFactorStatus,
 };
 use astra_core::net::MirrorDiscoveryResult;
 use astra_core::session::{E2eeBackupImportSummary, IncomingMessageNotice};
@@ -73,6 +73,7 @@ pub enum DesktopCoreEvent {
     SessionRestoreFinished(Result<SessionRestoreOutcome, String>),
     PasswordLoginFinished(Result<PasswordLoginOutcome, String>),
     RegisterFinished(Result<Box<BootstrapBundle>, String>),
+    PasswordResetFinished(Result<String, String>),
     QrSessionStarted {
         session_gen: u64,
         res: Result<(QrInitResponse, SharedQrCancelGuard), String>,
@@ -84,6 +85,7 @@ pub enum DesktopCoreEvent {
     QrBootstrapFinished(Result<Box<BootstrapBundle>, String>),
     EngineStateChanged,
     SessionRevoked(String),
+    AccountDeleted(String),
     IncomingMessageToast(Box<IncomingMessageNotice>),
     MirrorSwitched(MirrorDiscoveryResult),
     AttachmentPicked(Option<Result<PickedAttachmentFile, String>>),
@@ -226,6 +228,17 @@ pub enum DesktopCoreEvent {
         user_id: String,
         res: Result<(String, Option<NexusUser>), String>,
     },
+    AdminUserDeleted {
+        user_id: String,
+        res: Result<String, String>,
+    },
+    AdminResetCodeCreated {
+        user_id: String,
+        display_name: String,
+        username: String,
+        res: Result<AdminResetCodeResponse, String>,
+    },
+    AdminUserDeletedRealtime(String),
     ServerHealthLoaded(Result<ServerHealthReport, String>),
     ServerBackupFinished(Result<Vec<ServerBackupItem>, String>),
     FeedbackListLoaded(Result<Vec<LocalFeedbackTicket>, String>),

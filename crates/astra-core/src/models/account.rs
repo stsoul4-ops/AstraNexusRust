@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use super::{NexusAttachment, NexusUser, de_null_default};
+use super::{NexusAttachment, NexusUser, de_null_default, first_non_empty};
 use crate::models::ActiveSessionRecord;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +83,230 @@ pub struct AdminToggleBanResponse {
     pub success: bool,
     #[serde(default, deserialize_with = "de_null_default")]
     pub is_banned: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "AdminDeleteUserResponseWire")]
+pub struct AdminDeleteUserResponse {
+    pub success: bool,
+    pub deleted_user_id: String,
+    pub username: Option<String>,
+    pub invalidated_sessions: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminDeleteUserResponseWire {
+    #[serde(default)]
+    success: Option<bool>,
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    deleted_user_id: Option<String>,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    invalidated_sessions: Option<u32>,
+}
+
+impl From<AdminDeleteUserResponseWire> for AdminDeleteUserResponse {
+    fn from(w: AdminDeleteUserResponseWire) -> Self {
+        Self {
+            success: w.success.or(w.ok).unwrap_or(false),
+            deleted_user_id: first_non_empty([w.deleted_user_id, w.user_id, w.id]),
+            username: w
+                .username
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            invalidated_sessions: w.invalidated_sessions.unwrap_or(0),
+        }
+    }
+}
+
+pub const MIN_RESET_CODE_LEN: usize = 6;
+pub const MAX_RESET_CODE_LEN: usize = 64;
+pub const MIN_RESET_PASSWORD_LEN: usize = 6;
+pub const MAX_RESET_PASSWORD_LEN: usize = 128;
+
+pub fn normalize_reset_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+pub fn validate_reset_password_inputs(
+    username: &str,
+    reset_code: &str,
+    new_password: &str,
+) -> Result<(String, String), String> {
+    let clean_user = username.trim().to_ascii_lowercase();
+    if clean_user.is_empty() {
+        return Err("Введите имя пользователя (логин)".to_string());
+    }
+    let clean_code = normalize_reset_code(reset_code);
+    if clean_code.is_empty() {
+        return Err("Введите одноразовый код сброса".to_string());
+    }
+    let alnum_count = clean_code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .count();
+    if alnum_count < MIN_RESET_CODE_LEN || clean_code.len() > MAX_RESET_CODE_LEN {
+        return Err("Одноразовый код сброса должен содержать от 6 до 64 символов".to_string());
+    }
+    let pass_len = new_password.chars().count();
+    if pass_len < MIN_RESET_PASSWORD_LEN {
+        return Err("Новый пароль должен содержать минимум 6 символов".to_string());
+    }
+    if pass_len > MAX_RESET_PASSWORD_LEN {
+        return Err("Новый пароль слишком длинный (максимум 128 символов)".to_string());
+    }
+    Ok((clean_user, clean_code))
+}
+
+fn de_flexible_expires_at<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<Value>::deserialize(deserializer)?;
+    let Some(val) = opt else {
+        return Ok(None);
+    };
+    let parsed = match val {
+        Value::Number(n) => n.as_i64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| f.round() as i64)
+        }),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    Ok(parsed.map(|ts| {
+        if ts > 0 && ts < 10_000_000_000 {
+            ts.saturating_mul(1_000)
+        } else {
+            ts
+        }
+    }))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "AdminResetCodeResponseWire")]
+pub struct AdminResetCodeResponse {
+    pub success: bool,
+    pub user_id: String,
+    pub reset_code: String,
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub reset_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminResetCodeResponseWire {
+    #[serde(default)]
+    success: Option<bool>,
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default, rename = "user_id")]
+    user_id_snake: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    reset_code: Option<String>,
+    #[serde(default, rename = "reset_code")]
+    reset_code_snake: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default, deserialize_with = "de_flexible_expires_at")]
+    expires_at: Option<i64>,
+    #[serde(
+        default,
+        rename = "expires_at",
+        deserialize_with = "de_flexible_expires_at"
+    )]
+    expires_at_snake: Option<i64>,
+    #[serde(default)]
+    reset_url: Option<String>,
+    #[serde(default, rename = "reset_url")]
+    reset_url_snake: Option<String>,
+}
+
+impl From<AdminResetCodeResponseWire> for AdminResetCodeResponse {
+    fn from(w: AdminResetCodeResponseWire) -> Self {
+        Self {
+            success: w.success.or(w.ok).unwrap_or(false),
+            user_id: first_non_empty([w.user_id, w.user_id_snake, w.id])
+                .trim()
+                .to_string(),
+            reset_code: first_non_empty([w.reset_code, w.reset_code_snake, w.code])
+                .trim()
+                .to_string(),
+            expires_at: w.expires_at.or(w.expires_at_snake),
+            reset_url: w
+                .reset_url
+                .or(w.reset_url_snake)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetPasswordRequest {
+    pub username: String,
+    pub reset_code: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "ResetPasswordResponseWire")]
+pub struct ResetPasswordResponse {
+    pub success: bool,
+    pub message: Option<String>,
+    pub invalidated_sessions: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResetPasswordResponseWire {
+    #[serde(default)]
+    success: Option<bool>,
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    invalidated_sessions: Option<u32>,
+    #[serde(default, rename = "invalidated_sessions")]
+    invalidated_sessions_snake: Option<u32>,
+    #[serde(default)]
+    revoked_sessions: Option<u32>,
+}
+
+impl From<ResetPasswordResponseWire> for ResetPasswordResponse {
+    fn from(w: ResetPasswordResponseWire) -> Self {
+        Self {
+            success: w.success.or(w.ok).unwrap_or(false),
+            message: w
+                .message
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            invalidated_sessions: w
+                .invalidated_sessions
+                .or(w.invalidated_sessions_snake)
+                .or(w.revoked_sessions)
+                .unwrap_or(0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -729,5 +953,83 @@ mod tests {
             body: "<html>Bad Gateway</html>".into(),
         };
         assert_eq!(html_err.api_error_message(), "Ошибка сервера (HTTP 502)");
+    }
+
+    #[test]
+    fn reset_code_normalization_validation_and_wire_aliases() {
+        assert_eq!(normalize_reset_code("  ab-12 cD\t34\n"), "AB-12CD34");
+
+        assert!(
+            validate_reset_password_inputs("   ", "ABCD1234", "secret123")
+                .unwrap_err()
+                .contains("логин")
+        );
+        assert!(
+            validate_reset_password_inputs("alice", "   ", "secret123")
+                .unwrap_err()
+                .contains("код сброса")
+        );
+        assert!(
+            validate_reset_password_inputs("alice", "ABC12", "secret123")
+                .unwrap_err()
+                .contains("от 6 до 64")
+        );
+        let too_long_code = "A".repeat(MAX_RESET_CODE_LEN + 1);
+        assert!(
+            validate_reset_password_inputs("alice", &too_long_code, "secret123")
+                .unwrap_err()
+                .contains("от 6 до 64")
+        );
+        assert!(
+            validate_reset_password_inputs("alice", "ABCD1234", "12345")
+                .unwrap_err()
+                .contains("минимум 6")
+        );
+        let too_long_pass = "x".repeat(MAX_RESET_PASSWORD_LEN + 1);
+        assert!(
+            validate_reset_password_inputs("alice", "ABCD1234", &too_long_pass)
+                .unwrap_err()
+                .contains("128")
+        );
+
+        let (user, code) =
+            validate_reset_password_inputs("  Alice  ", "  ab 12 cd 34 ", "NewPass1!")
+                .expect("valid inputs");
+        assert_eq!(user, "alice");
+        assert_eq!(code, "AB12CD34");
+
+        let admin_camel: AdminResetCodeResponse = serde_json::from_str(
+            r#"{"success":true,"userId":"usr_42","resetCode":"ZXCV9876","expiresAt":1700000000,"resetUrl":"https://arlekin.com.ru/reset?u=bob&code=ZXCV9876"}"#,
+        )
+        .unwrap();
+        assert!(admin_camel.success);
+        assert_eq!(admin_camel.user_id, "usr_42");
+        assert_eq!(admin_camel.reset_code, "ZXCV9876");
+        assert_eq!(admin_camel.expires_at, Some(1_700_000_000_000));
+        assert_eq!(
+            admin_camel.reset_url.as_deref(),
+            Some("https://arlekin.com.ru/reset?u=bob&code=ZXCV9876")
+        );
+
+        let admin_alias: AdminResetCodeResponse = serde_json::from_str(
+            r#"{"ok":true,"id":"usr_99","code":"QWER1234","expires_at":"1700000100123","reset_url":"  https://arlekin.com.ru/reset?u=alice&code=QWER1234  "}"#,
+        )
+        .unwrap();
+        assert!(admin_alias.success);
+        assert_eq!(admin_alias.user_id, "usr_99");
+        assert_eq!(admin_alias.reset_code, "QWER1234");
+        assert_eq!(admin_alias.expires_at, Some(1_700_000_100_123));
+        assert_eq!(
+            admin_alias.reset_url.as_deref(),
+            Some("https://arlekin.com.ru/reset?u=alice&code=QWER1234")
+        );
+
+        let reset_ok: ResetPasswordResponse = serde_json::from_str(
+            r#"{"ok":true,"message":"  Пароль обновлён  ","revokedSessions":4}"#,
+        )
+        .unwrap();
+        assert!(reset_ok.success);
+        assert_eq!(reset_ok.message.as_deref(), Some("Пароль обновлён"));
+        assert_eq!(reset_ok.invalidated_sessions, 4);
     }
 }

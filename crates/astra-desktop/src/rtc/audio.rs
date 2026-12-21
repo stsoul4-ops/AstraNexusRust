@@ -15,8 +15,53 @@ use parking_lot::Mutex;
 use crate::rtc::apm::ApmReverseRingBuffer;
 
 pub const VOICE_SAMPLE_RATE: u32 = 48_000;
+pub const DEFAULT_INPUT_GAIN_PCT: u8 = 100;
+pub const MAX_VOLUME_PCT: u8 = 200;
+const SOFT_LIMITER_KNEE: f32 = 0.85;
 const MAX_MIXER_BUFFER_SAMPLES: usize = (VOICE_SAMPLE_RATE as usize) / 4; // 250 ms jitter ceiling
 const VOICE_GATE_HOLD_SAMPLES: usize = (VOICE_SAMPLE_RATE as usize * 140) / 1000; // 140 ms hold
+
+/// Converts a `0..=200` percentage slider value into a linear gain multiplier (`0.0..=2.0`).
+#[inline]
+pub fn volume_pct_to_gain(pct: u8) -> f32 {
+    f32::from(pct.min(MAX_VOLUME_PCT)) / 100.0
+}
+
+/// C1-continuous odd-symmetric soft limiter: linear pass-through up to `0.85`, smooth `tanh`
+/// shoulder above `0.85`, strictly bounded within `[-1.0, 1.0]` with NaN/Inf protection.
+#[inline]
+pub fn soft_limit_sample(sample: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    let abs = sample.abs();
+    if abs <= SOFT_LIMITER_KNEE {
+        return sample;
+    }
+    let headroom = 1.0 - SOFT_LIMITER_KNEE;
+    let excess = abs - SOFT_LIMITER_KNEE;
+    (sample.signum() * (SOFT_LIMITER_KNEE + headroom * (excess / headroom).tanh())).clamp(-1.0, 1.0)
+}
+
+/// Applies `0.0..=2.0` gain to a normalized sample:
+/// `0%` yields exact silence (`0.0`), `100%` passes `[-1.0, 1.0]` undistorted,
+/// and `> 100%` engages [`soft_limit_sample`] to prevent hard clipping.
+#[inline]
+pub fn apply_gain_soft_limit(sample: f32, gain: f32) -> f32 {
+    if !sample.is_finite() || !gain.is_finite() {
+        return 0.0;
+    }
+    let g = gain.clamp(0.0, 2.0);
+    if g <= 0.0 {
+        0.0
+    } else if (g - 1.0).abs() <= f32::EPSILON {
+        sample.clamp(-1.0, 1.0)
+    } else if g < 1.0 {
+        (sample.clamp(-1.0, 1.0) * g).clamp(-1.0, 1.0)
+    } else {
+        soft_limit_sample(sample * g)
+    }
+}
 
 /// Live microphone & WebRTC DSP configuration mapped from user preferences (`VoiceDspPrefs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +74,7 @@ pub struct VoiceDspConfig {
     pub eq_low_db: i8,
     pub eq_mid_db: i8,
     pub eq_high_db: i8,
+    pub input_gain_pct: u8,
 }
 
 impl Default for VoiceDspConfig {
@@ -42,6 +88,7 @@ impl Default for VoiceDspConfig {
             eq_low_db: 0,
             eq_mid_db: 0,
             eq_high_db: 0,
+            input_gain_pct: DEFAULT_INPUT_GAIN_PCT,
         }
     }
 }
@@ -58,6 +105,7 @@ impl VoiceDspConfig {
             eq_low_db: self.eq_low_db.clamp(-12, 12),
             eq_mid_db: self.eq_mid_db.clamp(-12, 12),
             eq_high_db: self.eq_high_db.clamp(-12, 12),
+            input_gain_pct: self.input_gain_pct.min(MAX_VOLUME_PCT),
         }
     }
 }
@@ -95,6 +143,7 @@ impl VoiceDspAtomic {
         bits |= u64::from(cfg.eq_low_db as u8) << 24;
         bits |= u64::from(cfg.eq_mid_db as u8) << 32;
         bits |= u64::from(cfg.eq_high_db as u8) << 40;
+        bits |= u64::from(cfg.input_gain_pct) << 48;
         bits
     }
 
@@ -108,6 +157,7 @@ impl VoiceDspAtomic {
             eq_low_db: (((bits >> 24) & 0xff) as u8) as i8,
             eq_mid_db: (((bits >> 32) & 0xff) as u8) as i8,
             eq_high_db: (((bits >> 40) & 0xff) as u8) as i8,
+            input_gain_pct: ((bits >> 48) & 0xff) as u8,
         }
     }
 }
@@ -577,15 +627,28 @@ impl RnnoiseVadProcessor {
         self.eq
             .process_frame(&mut work, cfg.eq_low_db, cfg.eq_mid_db, cfg.eq_high_db);
 
+        let input_gain = volume_pct_to_gain(cfg.input_gain_pct);
+        if cfg.input_gain_pct == 0 {
+            work.fill(0.0);
+        } else if cfg.input_gain_pct != DEFAULT_INPUT_GAIN_PCT {
+            for sample in &mut work {
+                *sample = apply_gain_soft_limit(*sample, input_gain);
+            }
+        }
+
         // Speech detected when RNNoise neural VAD > 0.55 AND signal above noise floor,
-        // suppressed while Voice Gate is actively closed.
+        // suppressed while Voice Gate is actively closed or microphone input gain is 0%.
         let gate_blocks = cfg.voice_gate_pct > 0 && !self.gate.is_open && self.gate.gain < 0.05;
-        let frame_has_speech =
-            !gate_blocks && ((vad_prob >= 0.55 && raw_rms >= 0.008) || raw_rms >= 0.045);
+        let effective_rms = raw_rms * input_gain;
+        let frame_has_speech = cfg.input_gain_pct > 0
+            && !gate_blocks
+            && ((vad_prob >= 0.55 && effective_rms >= 0.008) || effective_rms >= 0.045);
         let now = Instant::now();
         if frame_has_speech {
             self.speaking = true;
             self.last_voice_at = Some(now);
+        } else if cfg.input_gain_pct == 0 {
+            self.reset_speaking();
         } else if self.speaking
             && self
                 .last_voice_at
@@ -671,11 +734,34 @@ impl ParticipantAudioMixer {
     }
 
     pub fn set_participant_volume(&self, identity: &str, gain: f32) {
-        let clamped = gain.clamp(0.0, 2.0);
-        self.inner
-            .lock()
-            .volumes
-            .insert(identity.to_string(), clamped);
+        let clamped = if gain.is_finite() {
+            gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        let mut guard = self.inner.lock();
+        if (clamped - 1.0).abs() <= f32::EPSILON {
+            guard.volumes.remove(identity);
+        } else {
+            guard.volumes.insert(identity.to_string(), clamped);
+        }
+    }
+
+    pub fn seed_participant_volumes(&self, volumes_pct: &std::collections::BTreeMap<String, u8>) {
+        let mut guard = self.inner.lock();
+        guard.volumes.clear();
+        for (identity, &pct) in volumes_pct {
+            let trimmed = identity.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let clamped_pct = pct.min(MAX_VOLUME_PCT);
+            if clamped_pct != DEFAULT_INPUT_GAIN_PCT {
+                guard
+                    .volumes
+                    .insert(trimmed.to_string(), volume_pct_to_gain(clamped_pct));
+            }
+        }
     }
 
     pub fn participant_volume(&self, identity: &str) -> f32 {
@@ -746,14 +832,23 @@ impl ParticipantAudioMixer {
 
         for frame_idx in 0..frames {
             let mut sum = 0.0f32;
+            let mut active_tracks = 0usize;
             for tq in queues.values_mut() {
                 if let Some(sample) = tq.samples.pop_front() {
                     let gain = volumes.get(&tq.identity).copied().unwrap_or(1.0);
-                    sum += sample * gain;
+                    if gain.is_finite() && gain > 0.0 {
+                        sum += apply_gain_soft_limit(sample, gain);
+                        active_tracks += 1;
+                    }
                 }
             }
-            // Soft saturation preventing harsh clipping when multiple participants speak at >100%
-            let limited = if sum.abs() > 0.9 { sum.tanh() } else { sum };
+            // Single-track pass-through stays clean at 100% (soft limiting already ran per-track >100%);
+            // multi-track sums engage soft limiting smoothly above 0.85 to prevent harsh bus clipping.
+            let limited = match active_tracks {
+                0 => 0.0,
+                1 => clamp_audio_sample(sum),
+                _ => soft_limit_sample(sum),
+            };
             let base = frame_idx * channels;
             for ch in 0..channels {
                 out_buf[base + ch] = limited;
@@ -1650,6 +1745,7 @@ mod tests {
             eq_low_db: -40,
             eq_mid_db: 7,
             eq_high_db: 35,
+            input_gain_pct: 255,
         });
         assert_eq!(
             atomic.load(),
@@ -1662,6 +1758,7 @@ mod tests {
                 eq_low_db: -12,
                 eq_mid_db: 7,
                 eq_high_db: 12,
+                input_gain_pct: 200,
             }
         );
 
@@ -1674,6 +1771,7 @@ mod tests {
             eq_low_db: -3,
             eq_mid_db: 4,
             eq_high_db: -12,
+            input_gain_pct: 145,
         };
         atomic.store(updated);
         assert_eq!(atomic.load(), updated);
@@ -1692,6 +1790,7 @@ mod tests {
             eq_low_db: 0,
             eq_mid_db: 0,
             eq_high_db: 0,
+            input_gain_pct: 100,
         };
         let (frames, _) = proc.process_samples_with_dsp(&input, cfg);
         assert_eq!(frames.len(), 4);
@@ -1714,6 +1813,7 @@ mod tests {
             eq_low_db: 0,
             eq_mid_db: 0,
             eq_high_db: 0,
+            input_gain_pct: 100,
         };
 
         // Quiet background hum (amp 0.01 -> RMS 0.00707 << 0.0316) stays suppressed
@@ -1834,6 +1934,7 @@ mod tests {
                 eq_low_db: low,
                 eq_mid_db: mid,
                 eq_high_db: high,
+                input_gain_pct: 100,
             };
             let (frames, _) = proc.process_samples_with_dsp(&input, cfg);
             let steady: Vec<i16> = frames[10..].iter().flatten().copied().collect();
@@ -1900,6 +2001,7 @@ mod tests {
             eq_low_db: 99,
             eq_mid_db: -99,
             eq_high_db: 99,
+            input_gain_pct: 255,
         };
         let (frames_bad, _) = proc.process_samples_with_dsp(&bad, extreme_cfg);
         assert_eq!(frames_bad.len(), 2);
@@ -1916,6 +2018,7 @@ mod tests {
             eq_low_db: 12,
             eq_mid_db: -12,
             eq_high_db: 12,
+            input_gain_pct: 100,
         };
         let (frames_clean, _) = proc.process_samples_with_dsp(&clean, recovery_cfg);
         assert_eq!(frames_clean.len(), 4);
@@ -2011,5 +2114,198 @@ mod tests {
         assert!(is_recoverable_cpal_stream_failure(
             cpal::ErrorKind::DeviceBusy
         ));
+    }
+
+    #[test]
+    fn apply_gain_soft_limit_handles_silence_unity_and_boost_bounds() {
+        assert_eq!(volume_pct_to_gain(0), 0.0);
+        assert_eq!(volume_pct_to_gain(100), 1.0);
+        assert_eq!(volume_pct_to_gain(200), 2.0);
+        assert_eq!(volume_pct_to_gain(255), 2.0);
+
+        // 0% must produce strict silence regardless of input magnitude
+        for s in [-1.0f32, -0.75, -0.1, 0.0, 0.1, 0.75, 1.0] {
+            assert_eq!(apply_gain_soft_limit(s, 0.0), 0.0);
+        }
+
+        // 100% must pass normalized [-1.0, 1.0] through without limiter distortion
+        for s in [-1.0f32, -0.95, -0.85, -0.5, 0.0, 0.5, 0.85, 0.95, 1.0] {
+            assert_eq!(apply_gain_soft_limit(s, 1.0), s);
+        }
+
+        // 200% amplifies sub-knee signals linearly and keeps peaks softly bounded within [-1.0, 1.0]
+        assert!((apply_gain_soft_limit(0.25, 2.0) - 0.5).abs() < 1e-6);
+        assert!((apply_gain_soft_limit(-0.25, 2.0) - (-0.5)).abs() < 1e-6);
+        let peak_pos = apply_gain_soft_limit(1.0, 2.0);
+        let peak_neg = apply_gain_soft_limit(-1.0, 2.0);
+        assert!(peak_pos > 0.95 && peak_pos <= 1.0, "peak_pos={peak_pos}");
+        assert!((peak_pos + peak_neg).abs() < 1e-6);
+
+        // Monotonic across knee up to max boost
+        let mut prev = -1.1f32;
+        for step in -100..=100 {
+            let x = step as f32 / 100.0;
+            let y = apply_gain_soft_limit(x, 2.0);
+            assert!((-1.0..=1.0).contains(&y), "out of bounds at x={x}: y={y}");
+            assert!(y >= prev, "non-monotonic at x={x}: {y} < {prev}");
+            prev = y;
+        }
+
+        // Non-finite samples/gains fail safe to 0.0
+        assert_eq!(apply_gain_soft_limit(f32::NAN, 1.5), 0.0);
+        assert_eq!(apply_gain_soft_limit(f32::INFINITY, 1.0), 0.0);
+        assert_eq!(apply_gain_soft_limit(0.4, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn rnnoise_capture_dsp_applies_input_gain_with_soft_limiter() {
+        // 0% input gain -> exact digital silence and speaking=false
+        let mut proc_mute = RnnoiseVadProcessor::new();
+        let tone = sine_wave(440.0, 0.45, RNNOISE_FRAME_SIZE * 3);
+        let mute_cfg = VoiceDspConfig {
+            noise_suppression: false,
+            ns_strength_pct: 0,
+            voice_gate_pct: 0,
+            echo_cancellation: false,
+            auto_gain_control: false,
+            eq_low_db: 0,
+            eq_mid_db: 0,
+            eq_high_db: 0,
+            input_gain_pct: 0,
+        };
+        let (mute_frames, mute_speaking) = proc_mute.process_samples_with_dsp(&tone, mute_cfg);
+        assert!(!mute_speaking);
+        assert!(
+            mute_frames
+                .iter()
+                .all(|frame| frame.iter().all(|&sample| sample == 0))
+        );
+
+        // 100% -> undistorted bit-exact pass-through
+        let mut proc_unity = RnnoiseVadProcessor::new();
+        let moderate = sine_wave(440.0, 0.2, RNNOISE_FRAME_SIZE * 3);
+        let unity_cfg = VoiceDspConfig {
+            input_gain_pct: 100,
+            ..mute_cfg
+        };
+        let (unity_frames, _) = proc_unity.process_samples_with_dsp(&moderate, unity_cfg);
+        let unity_flat: Vec<i16> = unity_frames.into_iter().flatten().collect();
+        for (&actual, &orig) in unity_flat.iter().zip(moderate.iter()) {
+            assert_eq!(actual, (orig * 32_767.0).round() as i16);
+        }
+
+        // 200% on moderate signal -> ~2x RMS without hitting ceiling
+        let mut proc_boost = RnnoiseVadProcessor::new();
+        let boost_cfg = VoiceDspConfig {
+            input_gain_pct: 200,
+            ..mute_cfg
+        };
+        let (boost_frames, _) = proc_boost.process_samples_with_dsp(&moderate, boost_cfg);
+        let boost_flat: Vec<i16> = boost_frames.into_iter().flatten().collect();
+        let unity_rms = rms_i16(&unity_flat);
+        let boost_rms = rms_i16(&boost_flat);
+        assert!(
+            (boost_rms / unity_rms - 2.0).abs() < 0.05,
+            "expected ~2x boost: unity={unity_rms}, boost={boost_rms}"
+        );
+
+        // 200% on 0.60 signal (1.20x unclipped) compresses smoothly on soft-limiter shoulder under i16::MAX
+        let mut proc_shoulder = RnnoiseVadProcessor::new();
+        let shoulder = sine_wave(440.0, 0.60, RNNOISE_FRAME_SIZE * 2);
+        let (shoulder_frames, _) = proc_shoulder.process_samples_with_dsp(&shoulder, boost_cfg);
+        let shoulder_max = shoulder_frames
+            .iter()
+            .flatten()
+            .copied()
+            .map(i16::saturating_abs)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            shoulder_max > 31_000 && shoulder_max < i16::MAX,
+            "expected soft-limiter shoulder under i16::MAX, got {shoulder_max}"
+        );
+
+        // 200% on loud 0.95 signal -> soft limited strictly within [-i16::MAX, i16::MAX] ([-1.0, 1.0])
+        let mut proc_hot = RnnoiseVadProcessor::new();
+        let hot = sine_wave(440.0, 0.95, RNNOISE_FRAME_SIZE * 2);
+        let (hot_frames, _) = proc_hot.process_samples_with_dsp(&hot, boost_cfg);
+        let max_sample = hot_frames
+            .iter()
+            .flatten()
+            .copied()
+            .map(i16::saturating_abs)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_sample >= shoulder_max
+                && hot_frames
+                    .iter()
+                    .flatten()
+                    .all(|&s| (-32_767..=32_767).contains(&s)),
+            "expected monotonic bounded peak without wrap/overflow, got {max_sample} (shoulder={shoulder_max})"
+        );
+    }
+
+    #[test]
+    fn mixer_per_user_volume_handles_zero_unity_and_200pct_soft_limit() {
+        let mixer = ParticipantAudioMixer::new();
+
+        // 0% -> strict silence
+        mixer.set_participant_volume("peer_a", 0.0);
+        mixer.push_mono_i16("peer_a", &[32_767, -32_767]);
+        let mut out_zero = [1.0f32; 4];
+        mixer.mix_into_interleaved(&mut out_zero, 2);
+        assert_eq!(out_zero, [0.0; 4]);
+
+        // 100% single track above 0.9 -> clean pass-through without non-linear jump
+        mixer.set_participant_volume("peer_a", 1.0);
+        let hot_i16 = (0.95f32 * 32_768.0).round() as i16;
+        mixer.push_mono_i16("peer_a", &[hot_i16, -hot_i16]);
+        let mut out_unity = [0.0f32; 4];
+        mixer.mix_into_interleaved(&mut out_unity, 2);
+        assert!(
+            (out_unity[0] - 0.95).abs() < 0.002 && (out_unity[2] + 0.95).abs() < 0.002,
+            "expected clean 100% output ~±0.95, got {out_unity:?}"
+        );
+
+        // 200% single track at ±1.0 -> bounded in [-1.0, 1.0]
+        mixer.set_participant_volume("peer_a", 2.0);
+        mixer.push_mono_i16("peer_a", &[32_767, -32_767]);
+        let mut out_boost = [0.0f32; 4];
+        mixer.mix_into_interleaved(&mut out_boost, 2);
+        for s in out_boost {
+            assert!(
+                (-1.0..=1.0).contains(&s),
+                "boosted sample out of bounds: {s}"
+            );
+        }
+        assert!(out_boost[0] > 0.95 && out_boost[2] < -0.95);
+
+        // Multiple participants at 200% simultaneously -> bus soft limiter stays in [-1.0, 1.0]
+        mixer.set_participant_volume("peer_b", 2.0);
+        mixer.push_mono_i16("peer_a", &[25_000, -25_000]);
+        mixer.push_mono_i16("peer_b", &[25_000, -25_000]);
+        let mut out_multi = [0.0f32; 4];
+        mixer.mix_into_interleaved(&mut out_multi, 2);
+        for s in out_multi {
+            assert!(
+                (-1.0..=1.0).contains(&s),
+                "multi-speaker sample out of bounds: {s}"
+            );
+        }
+        assert!(out_multi[0] > 0.95 && out_multi[2] < -0.95);
+
+        // NaN guard resets to 1.0 & seed_participant_volumes applies bounds cleanly
+        mixer.set_participant_volume("peer_a", f32::NAN);
+        assert_eq!(mixer.participant_volume("peer_a"), 1.0);
+
+        let mut seeded = std::collections::BTreeMap::new();
+        seeded.insert("usr_zero".to_string(), 0);
+        seeded.insert("usr_unity".to_string(), 100);
+        seeded.insert("usr_over".to_string(), 240);
+        mixer.seed_participant_volumes(&seeded);
+        assert_eq!(mixer.participant_volume("usr_zero"), 0.0);
+        assert_eq!(mixer.participant_volume("usr_unity"), 1.0);
+        assert_eq!(mixer.participant_volume("usr_over"), 2.0);
     }
 }

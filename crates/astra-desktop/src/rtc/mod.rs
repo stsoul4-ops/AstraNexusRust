@@ -184,6 +184,7 @@ pub trait VoiceEngine: Send + Sync {
 
     fn set_participant_volume(&self, identity: &str, gain: f32);
     fn participant_volume(&self, identity: &str) -> f32;
+    fn seed_participant_volumes(&self, volumes_pct: &std::collections::BTreeMap<String, u8>);
 
     fn is_noise_suppression_enabled(&self) -> bool;
     fn set_noise_suppression_enabled(&self, enabled: bool);
@@ -305,6 +306,10 @@ impl VoiceEngine for StubVoiceEngine {
 
     fn participant_volume(&self, identity: &str) -> f32 {
         self.mixer.participant_volume(identity)
+    }
+
+    fn seed_participant_volumes(&self, volumes_pct: &std::collections::BTreeMap<String, u8>) {
+        self.mixer.seed_participant_volumes(volumes_pct);
     }
 
     fn is_noise_suppression_enabled(&self) -> bool {
@@ -520,6 +525,7 @@ mod tests {
             eq_low_db: 4,
             eq_mid_db: -2,
             eq_high_db: 6,
+            input_gain_pct: 135,
         };
         engine.set_dsp_config(custom_dsp);
         assert_eq!(engine.dsp_config(), custom_dsp);

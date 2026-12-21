@@ -331,6 +331,9 @@ pub enum CoreAction {
         user_id: String,
         is_banned: bool,
     },
+    RemoveUser {
+        user_id: String,
+    },
     ApplyFriendsState(FriendsState),
     ApplyIncomingFriendRequest(FriendRequestItem),
 }
@@ -340,6 +343,9 @@ pub enum CoreEffect {
     PersistMessage(Box<NexusMessage>),
     DeleteMessageFromStore {
         message_id: String,
+    },
+    DeleteUserFromStore {
+        user_id: String,
     },
     ClearChannelInStore {
         channel_id: String,
@@ -1388,6 +1394,46 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             if is_banned {
                 state.online_user_ids.remove(&user_id);
             }
+        }
+        CoreAction::RemoveUser { user_id } => {
+            let clean_id = user_id.trim().to_string();
+            if clean_id.is_empty() {
+                return effects;
+            }
+            state.users.remove(&clean_id);
+            state.online_user_ids.remove(&clean_id);
+            for map in state.typing_by_channel.values_mut() {
+                map.remove(&clean_id);
+            }
+            state.typing_by_channel.retain(|_, m| !m.is_empty());
+            for peers in state.voice_states.values_mut() {
+                peers.retain(|p| p.user_id != clean_id);
+            }
+            state.voice_states.retain(|_, peers| !peers.is_empty());
+            state.friends_state.friends.retain(|u| u.id != clean_id);
+            state.friends_state.incoming_requests.retain(|req| {
+                req.from_user.as_ref().is_none_or(|u| u.id != clean_id)
+                    && req.to_user.as_ref().is_none_or(|u| u.id != clean_id)
+            });
+            state.friends_state.outgoing_requests.retain(|req| {
+                req.from_user.as_ref().is_none_or(|u| u.id != clean_id)
+                    && req.to_user.as_ref().is_none_or(|u| u.id != clean_id)
+            });
+            if state
+                .incoming_call
+                .as_ref()
+                .is_some_and(|c| c.caller_id == clean_id || c.target_user_id == clean_id)
+            {
+                state.incoming_call = None;
+            }
+            if state
+                .outgoing_call
+                .as_ref()
+                .is_some_and(|c| c.caller_id == clean_id || c.target_user_id == clean_id)
+            {
+                state.outgoing_call = None;
+            }
+            effects.push(CoreEffect::DeleteUserFromStore { user_id: clean_id });
         }
         CoreAction::ApplyFriendsState(friends_state) => {
             apply_friends_state_to_app(state, friends_state);

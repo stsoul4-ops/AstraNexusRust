@@ -1,13 +1,15 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f64::consts::TAU;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use astra_core::models::{DmCallBanner, NexusUser};
 use gpui::{
     AnyElement, App, BoxShadow, Context, Corners, ElementId, FontWeight, Image, ImageSource,
-    MouseButton, RenderImage, Rgba, SharedString, div, img, linear_color_stop, linear_gradient,
-    prelude::*, px, rgb, rgba,
+    MouseButton, Pixels, Point, RenderImage, Rgba, SharedString, div, img, linear_color_stop,
+    linear_gradient, prelude::*, px, rgb, rgba,
 };
 
 use crate::platform::ScreenCaptureSource;
@@ -17,6 +19,7 @@ use crate::rtc::{
     LOCAL_CAMERA_PREVIEW_IDENTITY, VideoTrackKind, VoiceConnectionState, VoiceParticipantView,
 };
 use crate::ui::avatar::render_nexus_avatar;
+use crate::ui::settings_modal::{i32_to_slider_ratio, slider_ratio_to_i32};
 use crate::ui::theme::AstraTheme;
 use crate::ui::workspace::{AppScreen, AstraWorkspaceView, lookup_cached_avatar};
 
@@ -70,6 +73,42 @@ impl CallUiPreviewMode {
     }
 }
 
+/// State for the floating Liquid Glass per-user playback volume menu opened via right-click
+/// on voice channel members or call participant tiles.
+#[derive(Debug, Clone)]
+pub struct PeerVolumeContextMenuState {
+    pub user_id: String,
+    pub display_name: String,
+    pub handle: String,
+    pub anchor_pos: Point<Pixels>,
+    pub dragging_slider: bool,
+    pub track_left_px: f32,
+    pub track_width_px: f32,
+    pub suppress_next_backdrop_close: bool,
+    pub slider_bounds: Rc<RefCell<Option<(f32, f32)>>>,
+}
+
+impl PeerVolumeContextMenuState {
+    pub fn new(
+        user_id: String,
+        display_name: String,
+        handle: String,
+        anchor_pos: Point<Pixels>,
+    ) -> Self {
+        Self {
+            user_id,
+            display_name,
+            handle,
+            anchor_pos,
+            dragging_slider: false,
+            track_left_px: 0.0,
+            track_width_px: 200.0,
+            suppress_next_backdrop_close: false,
+            slider_bounds: Rc::new(RefCell::new(None)),
+        }
+    }
+}
+
 /// UI state for the active LiveKit voice channel, video/screen streams, PTT mode, and pickers.
 pub struct VoiceUiState {
     pub connection: VoiceConnectionState,
@@ -81,6 +120,7 @@ pub struct VoiceUiState {
     pub show_voice_stage: bool,
     pub show_audio_picker: bool,
     pub show_screen_picker: bool,
+    pub peer_volume_menu: Option<PeerVolumeContextMenuState>,
     pub last_room_id: Option<String>,
     pub last_enable_camera: bool,
     pub capture_sources: Vec<ScreenCaptureSource>,
@@ -116,6 +156,7 @@ impl Default for VoiceUiState {
             show_voice_stage: false,
             show_audio_picker: false,
             show_screen_picker: false,
+            peer_volume_menu: None,
             last_room_id: None,
             last_enable_camera: false,
             capture_sources: Vec::new(),
@@ -1935,6 +1976,31 @@ pub fn render_active_call_dock(
             .border_color(border_col)
             .shadow(AstraTheme::island_shadows())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when_some(props.dm_peer, |card, peer| {
+                let uid = peer.id.clone();
+                if uid.is_empty() {
+                    return card;
+                }
+                let name = peer.effective_display_name().to_string();
+                let handle = if peer.username.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("@{}", peer.username.trim())
+                };
+                card.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_peer_volume_context_menu(
+                            uid.clone(),
+                            name.clone(),
+                            handle.clone(),
+                            ev.position,
+                            cx,
+                        );
+                    }),
+                )
+            })
             .on_mouse_move(cx.listener(|this, ev, _, cx| this.handle_glass_cursor_move(ev, cx)))
             .px_3()
             .py(px(8.0))
@@ -2750,6 +2816,29 @@ pub fn render_voice_stage_view(
                                 rgba(0x10b98155)
                             })
                             .shadow(AstraTheme::island_shadows())
+                            .when_some(
+                                remote_p
+                                    .map(|p| p.identity.clone())
+                                    .or_else(|| remote_user.map(|u| u.id.clone()))
+                                    .filter(|id| !id.is_empty() && id != props.me_user_id),
+                                |card, ctx_uid| {
+                                    let ctx_name = peer_name.to_string();
+                                    let ctx_handle = peer_handle.clone();
+                                    card.on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_peer_volume_context_menu(
+                                                ctx_uid.clone(),
+                                                ctx_name.clone(),
+                                                ctx_handle.clone(),
+                                                ev.position,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                },
+                            )
                             .on_mouse_move(
                                 cx.listener(|this, ev, _, cx| {
                                     this.handle_glass_cursor_move(ev, cx)
@@ -2932,26 +3021,14 @@ pub fn render_voice_stage_view(
                                                             .text_color(AstraTheme::text_primary())
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
-                                                                    this.voice
-                                                                        .set_participant_volume(
-                                                                            &id_clone, gain,
-                                                                        );
-                                                                    if let AppScreen::Workspace(
-                                                                        ref mut w,
-                                                                    ) = this.screen
-                                                                    {
-                                                                        for item in &mut w
-                                                                            .voice_ui
-                                                                            .participants
-                                                                        {
-                                                                            if item.identity
-                                                                                == id_clone
-                                                                            {
-                                                                                item.volume = gain;
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                    cx.notify();
+                                                                    let pct = (gain * 100.0).round()
+                                                                        as u8;
+                                                                    this.set_remote_peer_volume_pct(
+                                                                        &id_clone,
+                                                                        pct,
+                                                                        true,
+                                                                        cx,
+                                                                    );
                                                                 },
                                                             ))
                                                             .child(label)
@@ -3003,13 +3080,29 @@ pub fn render_voice_stage_view(
                                 VideoTrackKind::Camera if is_local_tile => "📹 Ваша камера",
                                 VideoTrackKind::Camera => "📹 Камера",
                             };
+                            let resolved_video_user = (!is_local_tile).then(|| {
+                                resolve_voice_participant_user(identity, "", props.users)
+                            });
                             let owner_name = if is_local_tile {
                                 format!("{} (Вы)", props.me_name)
                             } else {
-                                resolve_voice_participant_user(identity, "", props.users)
+                                resolved_video_user
+                                    .flatten()
                                     .map(|u| u.effective_display_name().to_string())
                                     .unwrap_or_else(|| identity.clone())
                             };
+                            let remote_video_ctx = (!is_local_tile
+                                && !identity.is_empty()
+                                && identity != props.me_user_id)
+                                .then(|| {
+                                    let handle = resolved_video_user
+                                        .flatten()
+                                        .map(|u| u.username.trim())
+                                        .filter(|u| !u.is_empty())
+                                        .map(|u| format!("@{u}"))
+                                        .unwrap_or_default();
+                                    (identity.clone(), owner_name.clone(), handle)
+                                });
                             div()
                                 .id(SharedString::from(format!("voice-video-tile-{v_idx}")))
                                 .relative()
@@ -3019,6 +3112,21 @@ pub fn render_voice_stage_view(
                                 .border_1()
                                 .border_color(rgba(0xa78bfa66))
                                 .shadow(AstraTheme::island_shadows())
+                                .when_some(remote_video_ctx, |tile, (ctx_uid, ctx_name, ctx_handle)| {
+                                    tile.on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_peer_volume_context_menu(
+                                                ctx_uid.clone(),
+                                                ctx_name.clone(),
+                                                ctx_handle.clone(),
+                                                ev.position,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                })
                                 .on_mouse_move(cx.listener(|this, ev, _, cx| {
                                     this.handle_glass_cursor_move(ev, cx)
                                 }))
@@ -3174,6 +3282,16 @@ pub fn render_voice_stage_view(
                         let remote_raw_av = extract_user_avatar_raw(remote_user);
                         let remote_cached_av =
                             lookup_cached_avatar(remote_user, remote_raw_av, props.avatar_cache);
+                        let remote_handle = remote_user
+                            .map(|u| u.username.trim())
+                            .filter(|u| !u.is_empty())
+                            .map(|u| format!("@{u}"))
+                            .unwrap_or_default();
+                        let ctx_uid = identity_base.clone();
+                        let ctx_name = remote_user
+                            .map(|u| u.effective_display_name().to_string())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| p.display_name.clone());
                         let presets: [(f32, &str); 5] = [
                             (0.0, "🔇"),
                             (0.5, "50%"),
@@ -3198,6 +3316,19 @@ pub fn render_voice_stage_view(
                             .when(!remote_speaking, |card| {
                                 card.shadow(AstraTheme::island_shadows())
                             })
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_peer_volume_context_menu(
+                                        ctx_uid.clone(),
+                                        ctx_name.clone(),
+                                        remote_handle.clone(),
+                                        ev.position,
+                                        cx,
+                                    );
+                                }),
+                            )
                             .on_mouse_move(
                                 cx.listener(|this, ev, _, cx| {
                                     this.handle_glass_cursor_move(ev, cx)
@@ -3299,20 +3430,10 @@ pub fn render_voice_stage_view(
                                                     .text_xs()
                                                     .text_color(AstraTheme::text_primary())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.voice.set_participant_volume(
-                                                            &id_clone, gain,
+                                                        let pct = (gain * 100.0).round() as u8;
+                                                        this.set_remote_peer_volume_pct(
+                                                            &id_clone, pct, true, cx,
                                                         );
-                                                        if let AppScreen::Workspace(ref mut w) =
-                                                            this.screen
-                                                        {
-                                                            for item in &mut w.voice_ui.participants
-                                                            {
-                                                                if item.identity == id_clone {
-                                                                    item.volume = gain;
-                                                                }
-                                                            }
-                                                        }
-                                                        cx.notify();
                                                     }))
                                                     .child(label)
                                             }),
@@ -3408,6 +3529,511 @@ fn render_voice_mic_badge(speaking: bool, muted: bool, idle_label: &'static str)
             el.child(div().size(px(7.0)).rounded_full().bg(AstraTheme::online()))
         })
         .child(label)
+}
+
+/// Clamps a floating context menu origin inside the viewport with automatic upward flip near the bottom edge.
+pub fn clamp_context_menu_origin(
+    anchor_x: f32,
+    anchor_y: f32,
+    menu_w: f32,
+    menu_h: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, f32) {
+    let pad = 12.0;
+    let max_x = (viewport_w - menu_w - pad).max(pad);
+    let max_y = (viewport_h - menu_h - pad).max(pad);
+    let left = anchor_x.clamp(pad, max_x);
+    let top = if anchor_y + menu_h + pad > viewport_h && anchor_y - menu_h - 6.0 >= pad {
+        (anchor_y - menu_h - 6.0).clamp(pad, max_y)
+    } else {
+        anchor_y.clamp(pad, max_y)
+    };
+    (left, top)
+}
+
+/// Floating Liquid Glass context menu allowing live `0–200%` per-user volume adjustment + `100%` reset.
+pub fn render_peer_volume_context_menu(
+    menu: &PeerVolumeContextMenuState,
+    current_vol_pct: u8,
+    has_profile_user: bool,
+    viewport_width: Pixels,
+    viewport_height: Pixels,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> AnyElement {
+    let menu_w = 280.0;
+    let menu_h = if menu.handle.is_empty() { 214.0 } else { 230.0 };
+    let (left_px, top_px) = clamp_context_menu_origin(
+        f32::from(menu.anchor_pos.x),
+        f32::from(menu.anchor_pos.y),
+        menu_w,
+        menu_h,
+        f32::from(viewport_width),
+        f32::from(viewport_height),
+    );
+    let vol_pct = current_vol_pct.min(crate::rtc::audio::MAX_VOLUME_PCT);
+    let ratio = i32_to_slider_ratio(i32::from(vol_pct), 0, 200);
+    let is_dragging = menu.dragging_slider;
+    let is_muted = vol_pct == 0;
+    let is_boosted = vol_pct > 100;
+
+    let badge_bg = if is_muted {
+        AstraTheme::danger_soft_bg()
+    } else if is_boosted {
+        rgba(0x7c3aed3d)
+    } else if vol_pct == 100 {
+        AstraTheme::pill_idle()
+    } else {
+        AstraTheme::emerald_soft_bg()
+    };
+    let badge_fg = if is_muted {
+        AstraTheme::danger_text()
+    } else if is_boosted {
+        AstraTheme::accent_primary_light()
+    } else if vol_pct == 100 {
+        AstraTheme::text_light()
+    } else {
+        AstraTheme::emerald_text()
+    };
+    let fill_color = if is_muted {
+        AstraTheme::accent_danger()
+    } else if is_boosted {
+        AstraTheme::accent_primary_hover()
+    } else {
+        AstraTheme::accent_primary()
+    };
+
+    let capture_bounds = menu.slider_bounds.clone();
+    let read_bounds = menu.slider_bounds.clone();
+    let uid_drag = menu.user_id.clone();
+    let uid_mute = menu.user_id.clone();
+    let uid_reset = menu.user_id.clone();
+    let uid_profile = menu.user_id.clone();
+    let anchor_fallback_left = (left_px + 20.0).max(16.0);
+
+    div()
+        .id("peer-volume-menu-root")
+        .absolute()
+        .inset_0()
+        .child(
+            div()
+                .id("peer-volume-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| {
+                        if let AppScreen::Workspace(ref mut w) = this.screen
+                            && let Some(ref mut m) = w.voice_ui.peer_volume_menu
+                        {
+                            m.suppress_next_backdrop_close = false;
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.finish_peer_volume_slider_drag(true, cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                            w.voice_ui.peer_volume_menu = None;
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                        if let Some(ref mut m) = w.voice_ui.peer_volume_menu
+                            && m.suppress_next_backdrop_close
+                        {
+                            m.suppress_next_backdrop_close = false;
+                            cx.notify();
+                            return;
+                        }
+                        w.voice_ui.peer_volume_menu = None;
+                        cx.notify();
+                    }
+                })),
+        )
+        .child(
+            div()
+                .id("peer-volume-menu-card")
+                .absolute()
+                .left(px(left_px))
+                .top(px(top_px))
+                .w(px(menu_w))
+                .rounded(px(18.0))
+                .overflow_hidden()
+                .occlude()
+                .border_1()
+                .border_color(AstraTheme::glass_contour())
+                .shadow(AstraTheme::center_island_shadows())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.finish_peer_volume_slider_drag(false, cx)),
+                )
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
+                .p(px(13.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(AstraTheme::glass_backdrop_layer(
+                    Corners::all(px(18.0)),
+                    AstraTheme::modal_glass_params(),
+                ))
+                // Header
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.5))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::EXTRA_BOLD)
+                                        .text_color(AstraTheme::text_primary())
+                                        .child(menu.display_name.clone()),
+                                )
+                                .when(!menu.handle.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(AstraTheme::text_muted())
+                                            .child(menu.handle.clone()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("btn-peer-vol-menu-close")
+                                .size(px(22.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.5))
+                                .text_color(AstraTheme::text_secondary())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.voice_ui.peer_volume_menu = None;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("✕"),
+                        ),
+                )
+                // Continuous 0–200% Volume Slider Section
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(12.0))
+                        .bg(AstraTheme::input_recessed())
+                        .border_1()
+                        .border_color(if is_dragging {
+                            AstraTheme::accent_primary()
+                        } else {
+                            AstraTheme::divider()
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(AstraTheme::text_light())
+                                        .child("Громкость участника"),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(badge_bg)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(badge_fg)
+                                        .child(format!("{vol_pct}%")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("peer-volume-slider-track")
+                                .w_full()
+                                .h(px(22.0))
+                                .px(px(7.0))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        let (left, width) = read_bounds
+                                            .borrow()
+                                            .unwrap_or((anchor_fallback_left, menu_w - 60.0));
+                                        let safe_w = width.max(1.0);
+                                        if let AppScreen::Workspace(ref mut w) = this.screen
+                                            && let Some(ref mut m) = w.voice_ui.peer_volume_menu
+                                        {
+                                            m.dragging_slider = true;
+                                            m.track_left_px = left;
+                                            m.track_width_px = safe_w;
+                                        }
+                                        let initial_ratio = ((f32::from(ev.position.x) - left)
+                                            / safe_w)
+                                            .clamp(0.0, 1.0);
+                                        let next_pct =
+                                            slider_ratio_to_i32(initial_ratio, 0, 200) as u8;
+                                        this.set_remote_peer_volume_pct(
+                                            &uid_drag, next_pct, false, cx,
+                                        );
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(rgba(0xffffff22))
+                                        // Unity 100% midpoint notch
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left(gpui::relative(0.5))
+                                                .top(px(-2.0))
+                                                .w(px(2.0))
+                                                .h(px(10.0))
+                                                .rounded_full()
+                                                .bg(rgba(0xffffff55)),
+                                        )
+                                        .child(
+                                            gpui::canvas(
+                                                move |bounds, _, _| {
+                                                    *capture_bounds.borrow_mut() = Some((
+                                                        f32::from(bounds.origin.x),
+                                                        f32::from(bounds.size.width),
+                                                    ));
+                                                },
+                                                |_, _, _, _| {},
+                                            )
+                                            .absolute()
+                                            .inset_0(),
+                                        )
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .h_full()
+                                                .w(gpui::relative(ratio))
+                                                .rounded_full()
+                                                .bg(fill_color)
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .right(px(-7.0))
+                                                        .top(px(-4.5))
+                                                        .size(px(15.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(0xffffff))
+                                                        .border_2()
+                                                        .border_color(if is_dragging {
+                                                            AstraTheme::accent_primary_light()
+                                                        } else {
+                                                            AstraTheme::accent_primary()
+                                                        })
+                                                        .shadow(vec![
+                                                            BoxShadow::new(
+                                                                px(0.0),
+                                                                px(1.0),
+                                                                rgba(0x00000088).into(),
+                                                            )
+                                                            .blur_radius(px(5.0)),
+                                                        ]),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(10.0))
+                                .text_color(AstraTheme::text_muted())
+                                .child("0%")
+                                .child(if is_boosted {
+                                    "Мягкий лимитер (>100%)"
+                                } else {
+                                    "100%"
+                                })
+                                .child("200%"),
+                        ),
+                )
+                // Quick Actions: Mute + Reset to 100% + Profile
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("btn-peer-vol-mute-toggle")
+                                .flex_1()
+                                .px(px(9.0))
+                                .py(px(6.0))
+                                .rounded(px(10.0))
+                                .cursor_pointer()
+                                .bg(if is_muted {
+                                    AstraTheme::emerald_soft_bg()
+                                } else {
+                                    AstraTheme::danger_soft_bg()
+                                })
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .border_1()
+                                .border_color(if is_muted {
+                                    rgba(0x10b98166)
+                                } else {
+                                    rgba(0xef444466)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .whitespace_nowrap()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if is_muted {
+                                    AstraTheme::emerald_text()
+                                } else {
+                                    AstraTheme::danger_text()
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let target_pct = if is_muted { 100 } else { 0 };
+                                    this.set_remote_peer_volume_pct(
+                                        &uid_mute, target_pct, true, cx,
+                                    );
+                                }))
+                                .child(if is_muted {
+                                    "🔊 Включить"
+                                } else {
+                                    "🔇 Заглушить"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("btn-peer-vol-reset-100")
+                                .flex_1()
+                                .px(px(9.0))
+                                .py(px(6.0))
+                                .rounded(px(10.0))
+                                .cursor_pointer()
+                                .bg(if vol_pct != 100 {
+                                    AstraTheme::active_channel_bg()
+                                } else {
+                                    AstraTheme::pill_idle()
+                                })
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .border_1()
+                                .border_color(if vol_pct != 100 {
+                                    rgba(0xa78bfa78)
+                                } else {
+                                    AstraTheme::divider()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .whitespace_nowrap()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if vol_pct != 100 {
+                                    AstraTheme::text_primary()
+                                } else {
+                                    AstraTheme::text_secondary()
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_remote_peer_volume_pct(&uid_reset, 100, true, cx);
+                                }))
+                                .child("↺ Сбросить 100%"),
+                        )
+                        .when(has_profile_user, |row| {
+                            row.child(
+                                div()
+                                    .id("btn-peer-vol-open-profile")
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .rounded(px(10.0))
+                                    .cursor_pointer()
+                                    .bg(AstraTheme::pill_idle())
+                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                    .border_1()
+                                    .border_color(AstraTheme::divider())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .text_color(AstraTheme::text_light())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let target_user =
+                                            if let AppScreen::Workspace(ref mut w) = this.screen {
+                                                w.voice_ui.peer_volume_menu = None;
+                                                w.snapshot.users.get(&uid_profile).cloned()
+                                            } else {
+                                                None
+                                            };
+                                        if let Some(u) = target_user {
+                                            this.open_user_profile(u, cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("👤"),
+                            )
+                        }),
+                ),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -3561,5 +4187,29 @@ mod tests {
         assert_ne!(name3, "Arlekin");
         assert!(handle3.is_empty());
         assert!(u3.is_none());
+    }
+
+    #[test]
+    fn clamp_context_menu_origin_keeps_menu_inside_viewport() {
+        // Normal placement fits directly at anchor
+        assert_eq!(
+            clamp_context_menu_origin(320.0, 200.0, 280.0, 220.0, 1280.0, 800.0),
+            (320.0, 200.0)
+        );
+        // Near right edge clamps inward with 12 px margin
+        assert_eq!(
+            clamp_context_menu_origin(1220.0, 200.0, 280.0, 220.0, 1280.0, 800.0),
+            (988.0, 200.0)
+        );
+        // Near bottom edge flips upward cleanly above cursor
+        assert_eq!(
+            clamp_context_menu_origin(320.0, 760.0, 280.0, 220.0, 1280.0, 800.0),
+            (320.0, 534.0)
+        );
+        // Top/left boundary never goes negative or inside padding
+        assert_eq!(
+            clamp_context_menu_origin(-20.0, -10.0, 280.0, 220.0, 1280.0, 800.0),
+            (12.0, 12.0)
+        );
     }
 }

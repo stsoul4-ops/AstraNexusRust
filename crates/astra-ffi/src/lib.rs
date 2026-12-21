@@ -1,5 +1,6 @@
 #![allow(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -12,19 +13,27 @@ use astra_core::auth::{
 use astra_core::config::{MAX_UPLOAD_BYTES, is_trusted_static_backend_host};
 use astra_core::crypto::{
     AttachmentEncryptInput, E2eeIdentity, compute_safety_fingerprint, decrypt_attachment_bytes,
-    encrypt_attachment_bytes,
+    decrypt_e2ee_key_backup, encrypt_attachment_bytes, encrypt_e2ee_key_backup,
 };
 use astra_core::error::{CoreError, CoreResult};
 use astra_core::models::{
     AuthLoginRequest, E2eeAttachmentMetaItem, E2eeEnvelope, NexusChannel, NexusMessage, NexusUser,
-    OutboxItem, OutboxState, QrPollStatus, canonicalize_channel_id,
+    OutboxItem, OutboxState, QrPollStatus, canonicalize_channel_id, normalize_reset_code,
+    validate_reset_password_inputs,
 };
-use astra_core::net::{AstraHttpClient, ChunkedUploadRequest, VerifySessionStrictResult};
+use astra_core::net::{
+    AstraHttpClient, ChunkedUploadRequest, VerifySessionStrictResult,
+    format_reset_endpoint_http_error,
+};
 use astra_core::store::LocalStore;
 
 uniffi::setup_scaffolding!();
 
 static TMP_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const META_KEY_ANDROID_VOICE_DSP: &str = "astra.voice_dsp.v1";
+const META_KEY_ANDROID_PEER_VOLUMES: &str = "astra.peer_volumes.v1";
+const MAX_AUDIO_VOLUME_PCT: u32 = 200;
+const SOFT_LIMITER_KNEE: f32 = 0.85;
 
 #[derive(Debug, Error, uniffi::Error)]
 pub enum FfiError {
@@ -255,6 +264,95 @@ pub struct FfiOutboxItem {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAdminDeleteUserResult {
+    pub success: bool,
+    pub deleted_user_id: String,
+    pub username: Option<String>,
+    pub invalidated_sessions: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAdminResetCodeResult {
+    pub success: bool,
+    pub user_id: String,
+    pub reset_code: String,
+    pub expires_at: Option<i64>,
+    pub reset_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiResetPasswordResult {
+    pub success: bool,
+    pub message: Option<String>,
+    pub invalidated_sessions: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Record)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FfiVoiceDspSettings {
+    pub input_gain_pct: u32,
+    pub echo_cancellation: bool,
+    pub noise_suppression: bool,
+    pub auto_gain_control: bool,
+    pub ns_strength_pct: u32,
+    pub voice_gate_pct: u32,
+    pub eq_low_db: i32,
+    pub eq_mid_db: i32,
+    pub eq_high_db: i32,
+    pub ptt_mode: bool,
+}
+
+impl Default for FfiVoiceDspSettings {
+    fn default() -> Self {
+        Self {
+            input_gain_pct: 100,
+            echo_cancellation: true,
+            noise_suppression: true,
+            auto_gain_control: true,
+            ns_strength_pct: 85,
+            voice_gate_pct: 22,
+            eq_low_db: 0,
+            eq_mid_db: 0,
+            eq_high_db: 0,
+            ptt_mode: false,
+        }
+    }
+}
+
+impl FfiVoiceDspSettings {
+    fn sanitized(self) -> Self {
+        Self {
+            input_gain_pct: self.input_gain_pct.min(MAX_AUDIO_VOLUME_PCT),
+            echo_cancellation: self.echo_cancellation,
+            noise_suppression: self.noise_suppression,
+            auto_gain_control: self.auto_gain_control,
+            ns_strength_pct: self.ns_strength_pct.min(100),
+            voice_gate_pct: self.voice_gate_pct.min(80),
+            eq_low_db: self.eq_low_db.clamp(-12, 12),
+            eq_mid_db: self.eq_mid_db.clamp(-12, 12),
+            eq_high_db: self.eq_high_db.clamp(-12, 12),
+            ptt_mode: self.ptt_mode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPeerVolumeEntry {
+    pub user_id: String,
+    pub volume_pct: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiDecryptedE2eeBackup {
+    pub user_id: String,
+    pub username: String,
+    pub public_key_b64: String,
+    pub private_scalar_bytes: Vec<u8>,
+    pub pkcs8_b64: String,
+    pub created_at_ms: i64,
+}
+
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiCoreEvent {
     TransportUpdated {
@@ -483,6 +581,123 @@ pub fn canonicalize_astra_channel_id(raw: String) -> String {
 #[uniffi::export]
 pub fn is_trusted_static_update_host(host: String) -> bool {
     is_trusted_static_backend_host(&host)
+}
+
+#[uniffi::export]
+pub fn normalize_password_reset_code(raw: String) -> String {
+    normalize_reset_code(&raw)
+}
+
+#[uniffi::export]
+pub fn validate_password_reset_inputs(
+    username: String,
+    reset_code: String,
+    new_password: String,
+) -> Result<(), FfiError> {
+    validate_reset_password_inputs(&username, &reset_code, &new_password)
+        .map(|_| ())
+        .map_err(|msg| FfiError::InvalidArgument { msg })
+}
+
+#[uniffi::export]
+pub fn format_reset_endpoint_error(status: u16, body: String, endpoint_label: String) -> String {
+    let err = CoreError::HttpStatus { status, body };
+    format_reset_endpoint_http_error(&err, &endpoint_label)
+}
+
+#[inline]
+fn soft_limit_sample_internal(sample: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    let abs = sample.abs();
+    if abs <= SOFT_LIMITER_KNEE {
+        return sample;
+    }
+    let headroom = 1.0 - SOFT_LIMITER_KNEE;
+    let excess = abs - SOFT_LIMITER_KNEE;
+    (sample.signum() * (SOFT_LIMITER_KNEE + headroom * (excess / headroom).tanh())).clamp(-1.0, 1.0)
+}
+
+#[uniffi::export]
+pub fn apply_audio_gain_soft_limit_sample(sample: f32, gain_pct: u32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    let clamped_pct = gain_pct.min(MAX_AUDIO_VOLUME_PCT);
+    if clamped_pct == 0 {
+        return 0.0;
+    }
+    if clamped_pct == 100 {
+        return sample.clamp(-1.0, 1.0);
+    }
+    let gain = clamped_pct as f32 / 100.0;
+    if clamped_pct < 100 {
+        (sample.clamp(-1.0, 1.0) * gain).clamp(-1.0, 1.0)
+    } else {
+        soft_limit_sample_internal(sample * gain)
+    }
+}
+
+#[uniffi::export]
+pub fn process_pcm16_le_gain_soft_limit(pcm_le_bytes: Vec<u8>, gain_pct: u32) -> Vec<u8> {
+    let clamped_pct = gain_pct.min(MAX_AUDIO_VOLUME_PCT);
+    if clamped_pct == 100 {
+        return pcm_le_bytes;
+    }
+    if clamped_pct == 0 {
+        let mut out = pcm_le_bytes;
+        let even_len = out.len() - (out.len() % 2);
+        out[..even_len].fill(0);
+        return out;
+    }
+    let mut out = Vec::with_capacity(pcm_le_bytes.len());
+    let (chunks, rem) = pcm_le_bytes.as_chunks::<2>();
+    for pair in chunks {
+        let raw = i16::from_le_bytes(*pair);
+        let norm = (f32::from(raw) / 32768.0).clamp(-1.0, 1.0);
+        let scaled = apply_audio_gain_soft_limit_sample(norm, clamped_pct);
+        let q = (scaled * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    if !rem.is_empty() {
+        out.extend_from_slice(rem);
+    }
+    out
+}
+
+#[uniffi::export]
+pub fn encrypt_e2ee_key_backup_bytes(
+    private_scalar: Vec<u8>,
+    user_id: String,
+    username: String,
+    passphrase: String,
+    now_ms: i64,
+) -> Result<Vec<u8>, FfiError> {
+    let id = identity_from_scalar_or_pkcs8(&private_scalar)?;
+    Ok(encrypt_e2ee_key_backup(
+        &id,
+        &user_id,
+        &username,
+        &passphrase,
+        now_ms,
+    )?)
+}
+
+#[uniffi::export]
+pub fn decrypt_e2ee_key_backup_bytes(
+    encrypted_bytes: Vec<u8>,
+    passphrase: String,
+) -> Result<FfiDecryptedE2eeBackup, FfiError> {
+    let dec = decrypt_e2ee_key_backup(&encrypted_bytes, &passphrase)?;
+    Ok(FfiDecryptedE2eeBackup {
+        user_id: dec.user_id,
+        username: dec.username,
+        public_key_b64: dec.public_key_b64,
+        private_scalar_bytes: dec.identity.to_raw_private_bytes().to_vec(),
+        pkcs8_b64: dec.identity.to_pkcs8_base64()?,
+        created_at_ms: dec.created_at_ms,
+    })
 }
 
 // --- Stateful Core Handle ---
@@ -751,9 +966,17 @@ impl AstraCoreHandle {
                 msg: "Введите логин и пароль".to_string(),
             });
         }
-        let clean_totp = totp_code
+        let clean_2fa = totp_code
             .map(|c| c.trim().replace([' ', '-'], ""))
             .filter(|c| !c.is_empty());
+        let has_2fa = clean_2fa.is_some();
+        let (eff_totp, eff_backup) = match clean_2fa.as_deref() {
+            Some(code) if code.len() == 6 && code.chars().all(|ch| ch.is_ascii_digit()) => {
+                (Some(code.to_string()), None)
+            }
+            Some(code) => (None, Some(code.to_string())),
+            None => (None, None),
+        };
         let clean_temp = temp_token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
@@ -761,10 +984,10 @@ impl AstraCoreHandle {
         let req = AuthLoginRequest {
             username: clean_user,
             password,
-            totp_code: clean_totp.clone(),
-            totp: clean_totp.clone(),
-            code: clean_totp.clone(),
-            backup_code: None,
+            totp_code: eff_totp.clone(),
+            totp: eff_totp.clone(),
+            code: clean_2fa.clone(),
+            backup_code: eff_backup,
             temp_token: clean_temp,
             device_info: Some(
                 device_info
@@ -774,13 +997,32 @@ impl AstraCoreHandle {
             ),
         };
 
-        let resp = self.http.login(&req).await?;
+        let resp = match self.http.login(&req).await {
+            Ok(r) => r,
+            Err(
+                err @ CoreError::HttpStatus {
+                    status: 400 | 401, ..
+                },
+            ) if has_2fa => {
+                let msg = err.api_error_message();
+                let lower = msg.to_lowercase();
+                if lower.contains("истек")
+                    || lower.contains("истёк")
+                    || lower.contains("expired")
+                    || lower.contains("temp")
+                {
+                    return Err(err.into());
+                }
+                return Ok(FfiLoginOutcome::Invalid2Fa { message: msg });
+            }
+            Err(err) => return Err(err.into()),
+        };
         if resp.requires_2fa.unwrap_or(false) {
             let msg = resp
                 .error
                 .or(resp.message)
                 .unwrap_or_else(|| "Введите 6-значный код двухфакторной защиты (2FA)".to_string());
-            if clean_totp.is_some() {
+            if has_2fa {
                 return Ok(FfiLoginOutcome::Invalid2Fa { message: msg });
             }
             return Ok(FfiLoginOutcome::Requires2Fa {
@@ -1527,9 +1769,259 @@ impl AstraCoreHandle {
         self.store.wipe_sensitive_session_data()?;
         Ok(())
     }
+
+    pub fn sync_current_user_meta(&self, user_json: String) -> Result<(), FfiError> {
+        let parsed: NexusUser =
+            serde_json::from_str(&user_json).map_err(|e| FfiError::InvalidArgument {
+                msg: format!("invalid current user json: {e}"),
+            })?;
+        if parsed.id.trim().is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "current_user_json missing user id".to_string(),
+            });
+        }
+        self.store.set_meta("current_user_json", &user_json)?;
+        Ok(())
+    }
+
+    // --- Admin Non-Ban Account Deletion & One-Time Password Reset ---
+
+    pub async fn admin_delete_user(
+        &self,
+        user_id: String,
+    ) -> Result<FfiAdminDeleteUserResult, FfiError> {
+        let clean_id = user_id.trim().to_string();
+        if clean_id.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "Не указан ID пользователя для удаления".to_string(),
+            });
+        }
+        self.ensure_admin_target_modifiable(
+            &clean_id,
+            "Нельзя удалить собственный аккаунт",
+            "Нельзя удалить аккаунт разработчика",
+        )
+        .await?;
+
+        let resp = self.http.admin_delete_user(&clean_id).await?;
+        let deleted_id = resp.deleted_user_id.clone();
+        let store = self.store.clone();
+        let deleted_id_for_db = deleted_id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = store.delete_user(&deleted_id_for_db);
+        })
+        .await;
+
+        Ok(FfiAdminDeleteUserResult {
+            success: resp.success,
+            deleted_user_id: deleted_id,
+            username: resp.username,
+            invalidated_sessions: resp.invalidated_sessions,
+        })
+    }
+
+    pub fn remove_deleted_user_from_cache(&self, user_id: String) -> Result<(), FfiError> {
+        let clean = user_id.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        self.store.delete_user(clean)?;
+        Ok(())
+    }
+
+    pub fn wipe_local_account_deleted(&self, user_id: Option<String>) -> Result<(), FfiError> {
+        self.http.set_bearer_token(None);
+        self.auth.wipe_local_account_deleted(user_id.as_deref());
+        self.emit_event(FfiCoreEvent::AuthStateChanged {
+            authenticated: false,
+            user_id: None,
+            reason: Some("account_deleted".to_string()),
+        });
+        Ok(())
+    }
+
+    pub async fn admin_create_reset_code(
+        &self,
+        user_id: String,
+    ) -> Result<FfiAdminResetCodeResult, FfiError> {
+        let clean_id = user_id.trim().to_string();
+        if clean_id.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "Не указан ID пользователя для сброса пароля".to_string(),
+            });
+        }
+        self.ensure_admin_target_modifiable(
+            &clean_id,
+            "Для смены собственного пароля используйте раздел «Безопасность» в настройках",
+            "Нельзя создать код сброса пароля для разработчика",
+        )
+        .await?;
+
+        let resp = self.http.admin_create_reset_code(&clean_id).await?;
+        Ok(FfiAdminResetCodeResult {
+            success: resp.success,
+            user_id: resp.user_id,
+            reset_code: resp.reset_code,
+            expires_at: resp.expires_at,
+            reset_url: resp.reset_url,
+        })
+    }
+
+    pub async fn reset_password_with_code(
+        &self,
+        username: String,
+        reset_code: String,
+        new_password: String,
+    ) -> Result<FfiResetPasswordResult, FfiError> {
+        let resp = self
+            .auth
+            .reset_password_with_code(&username, &reset_code, &new_password)
+            .await?;
+        Ok(FfiResetPasswordResult {
+            success: resp.success,
+            message: resp.message,
+            invalidated_sessions: resp.invalidated_sessions,
+        })
+    }
+
+    // --- Audio DSP & Per-User Volume Settings (Persistent Across Logout) ---
+
+    pub fn get_voice_dsp_settings(&self) -> Result<FfiVoiceDspSettings, FfiError> {
+        let raw = self.store.get_meta(META_KEY_ANDROID_VOICE_DSP)?;
+        let parsed = raw
+            .and_then(|s| serde_json::from_str::<FfiVoiceDspSettings>(&s).ok())
+            .unwrap_or_default()
+            .sanitized();
+        Ok(parsed)
+    }
+
+    pub fn set_voice_dsp_settings(
+        &self,
+        settings: FfiVoiceDspSettings,
+    ) -> Result<FfiVoiceDspSettings, FfiError> {
+        let clean = settings.sanitized();
+        let json = serde_json::to_string(&clean)
+            .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+        self.store.set_meta(META_KEY_ANDROID_VOICE_DSP, &json)?;
+        Ok(clean)
+    }
+
+    pub fn reset_input_gain_pct(&self) -> Result<FfiVoiceDspSettings, FfiError> {
+        let mut settings = self.get_voice_dsp_settings()?;
+        settings.input_gain_pct = 100;
+        self.set_voice_dsp_settings(settings)
+    }
+
+    pub fn get_peer_volume_pct(&self, peer_user_id: String) -> Result<u32, FfiError> {
+        let clean_uid = peer_user_id.trim();
+        if clean_uid.is_empty() {
+            return Ok(100);
+        }
+        let map = self.load_peer_volumes_map()?;
+        Ok(map
+            .get(clean_uid)
+            .copied()
+            .unwrap_or(100)
+            .min(MAX_AUDIO_VOLUME_PCT))
+    }
+
+    pub fn set_peer_volume_pct(
+        &self,
+        peer_user_id: String,
+        volume_pct: u32,
+    ) -> Result<u32, FfiError> {
+        let clean_uid = peer_user_id.trim();
+        if clean_uid.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "peer_user_id cannot be empty".to_string(),
+            });
+        }
+        let clamped = volume_pct.min(MAX_AUDIO_VOLUME_PCT);
+        let mut map = self.load_peer_volumes_map()?;
+        if clamped == 100 {
+            map.remove(clean_uid);
+        } else {
+            map.insert(clean_uid.to_string(), clamped);
+        }
+        let json = serde_json::to_string(&map)
+            .map_err(|e| FfiError::Serialization { msg: e.to_string() })?;
+        self.store.set_meta(META_KEY_ANDROID_PEER_VOLUMES, &json)?;
+        Ok(clamped)
+    }
+
+    pub fn list_peer_volumes(&self) -> Result<Vec<FfiPeerVolumeEntry>, FfiError> {
+        let map = self.load_peer_volumes_map()?;
+        Ok(map
+            .into_iter()
+            .map(|(user_id, volume_pct)| FfiPeerVolumeEntry {
+                user_id,
+                volume_pct: volume_pct.min(MAX_AUDIO_VOLUME_PCT),
+            })
+            .collect())
+    }
 }
 
 impl AstraCoreHandle {
+    async fn ensure_admin_target_modifiable(
+        &self,
+        target_id: &str,
+        self_error_msg: &'static str,
+        dev_error_msg: &'static str,
+    ) -> Result<(), FfiError> {
+        let store = self.store.clone();
+        let id_for_check = target_id.to_string();
+        let guard_check = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let current_id = store
+                .get_meta("current_user_json")
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<NexusUser>(&raw).ok())
+                .map(|u| u.id);
+            if current_id.as_deref() == Some(id_for_check.as_str()) {
+                return Err(self_error_msg.to_string());
+            }
+            if let Ok(raw_users) = store.list_users_raw_json() {
+                for raw in raw_users {
+                    if let Ok(u) = serde_json::from_str::<NexusUser>(&raw)
+                        && u.id == id_for_check
+                        && matches!(
+                            u.role.trim().to_ascii_lowercase().as_str(),
+                            "developer" | "creator"
+                        )
+                    {
+                        return Err(dev_error_msg.to_string());
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| FfiError::Storage {
+            msg: format!("admin guard join error: {e}"),
+        })?;
+        guard_check.map_err(|msg| FfiError::InvalidArgument { msg })
+    }
+
+    fn load_peer_volumes_map(&self) -> Result<BTreeMap<String, u32>, FfiError> {
+        let raw = self.store.get_meta(META_KEY_ANDROID_PEER_VOLUMES)?;
+        let Some(raw_json) = raw else {
+            return Ok(BTreeMap::new());
+        };
+        let parsed: BTreeMap<String, u32> = serde_json::from_str(&raw_json).unwrap_or_default();
+        Ok(parsed
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let ck = k.trim().to_string();
+                let cv = v.min(MAX_AUDIO_VOLUME_PCT);
+                if ck.is_empty() || cv == 100 {
+                    None
+                } else {
+                    Some((ck, cv))
+                }
+            })
+            .collect())
+    }
+
     fn emit_event(&self, ev: FfiCoreEvent) {
         // Clone Arc under lock and release immediately before crossing FFI boundary!
         let listener = self.listener.lock().clone();
@@ -2140,5 +2632,413 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_delete_user_and_account_deleted_wipe_preserve_global_dsp_and_peer_volumes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&buf);
+                    let first = req_str.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("/");
+                    let (status, body) = match (method, path) {
+                        ("DELETE", "/api/admin/users/usr_bob") => (
+                            200,
+                            r#"{"success":true,"deletedUserId":"usr_bob","username":"bob","invalidatedSessions":2}"#,
+                        ),
+                        _ => (404, r#"{"error":"Пользователь не найден"}"#),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let handle = AstraCoreHandle::new(
+            ":memory:".into(),
+            format!("http://{addr}"),
+            Box::new(MemSecrets(Mutex::new(HashMap::new()))),
+            Box::new(FixedClock(1_730_000_000_000)),
+        )
+        .expect("handle");
+
+        handle.set_bearer_token(Some("tok_admin".into()));
+        handle
+            .sync_current_user_meta(
+                r#"{"id":"usr_me","username":"admin","displayName":"Admin","role":"admin"}"#.into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            handle.sync_current_user_meta("not json".into()),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        handle
+            .upsert_users_batch_json(
+                r#"[
+                    {"id":"usr_me","username":"admin","displayName":"Admin","role":"admin"},
+                    {"id":"usr_dev","username":"arlekin","displayName":"Dev","role":"developer"},
+                    {"id":"usr_creator","username":"founder","displayName":"Founder","role":"creator"},
+                    {"id":"usr_bob","username":"bob","displayName":"Bob","role":"user"}
+                ]"#
+                .into(),
+            )
+            .unwrap();
+
+        // Self-deletion and developer/creator deletion are blocked locally.
+        assert!(matches!(
+            handle.admin_delete_user("usr_me".into()).await,
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            handle.admin_delete_user("usr_dev".into()).await,
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            handle.admin_delete_user("usr_creator".into()).await,
+            Err(FfiError::InvalidArgument { .. })
+        ));
+
+        // Deleting Bob calls DELETE /api/admin/users/usr_bob and cleans Bob from SQLite users cache.
+        let del = handle.admin_delete_user("usr_bob".into()).await.unwrap();
+        assert!(del.success);
+        assert_eq!(del.deleted_user_id, "usr_bob");
+        assert_eq!(del.username.as_deref(), Some("bob"));
+        assert_eq!(del.invalidated_sessions, 2);
+        assert!(
+            !handle
+                .list_users_json()
+                .unwrap()
+                .iter()
+                .any(|u| u.contains("usr_bob"))
+        );
+
+        // Store DSP & per-user volume settings, plus E2EE private key + cached messages, then trigger account-deleted wipe.
+        handle
+            .set_voice_dsp_settings(FfiVoiceDspSettings {
+                input_gain_pct: 165,
+                ptt_mode: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            handle
+                .set_peer_volume_pct("usr_friend".into(), 145)
+                .unwrap(),
+            145
+        );
+
+        handle
+            .secrets
+            .set_secret(
+                &astra_core::auth::e2ee_private_key_secret_name("usr_me"),
+                b"secret_key",
+            )
+            .unwrap();
+        handle
+            .upsert_messages_batch_json(
+                r#"[{"id":"m_priv","channelId":"general","userId":"usr_me","displayName":"Admin","text":"hi","timestamp":1730000001000}]"#.into(),
+            )
+            .unwrap();
+
+        handle
+            .wipe_local_account_deleted(Some("usr_me".into()))
+            .unwrap();
+
+        // Token, E2EE key, and messages are wiped; global DSP & per-user volumes survive logout/delete.
+        assert!(matches!(
+            handle.secrets.get_secret_status(SECRET_KEY_AUTH_TOKEN),
+            SecretReadResult::NotFound
+        ));
+        assert!(matches!(
+            handle
+                .secrets
+                .get_secret_status(&astra_core::auth::e2ee_private_key_secret_name("usr_me")),
+            SecretReadResult::NotFound
+        ));
+        assert!(
+            handle
+                .list_messages_json("general".into(), 20)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(handle.get_voice_dsp_settings().unwrap().input_gain_pct, 165);
+        assert!(handle.get_voice_dsp_settings().unwrap().ptt_mode);
+        assert_eq!(
+            handle.get_peer_volume_pct("usr_friend".into()).unwrap(),
+            145
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn reset_code_and_reset_password_ffi_endpoints_handle_success_401_404_and_429() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let hdr_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = hdr_str.lines();
+                    let first = lines.next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("/");
+                    let mut content_len = 0usize;
+                    let mut has_auth = false;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                            if k.trim().eq_ignore_ascii_case("authorization") {
+                                has_auth = true;
+                            }
+                        }
+                    }
+                    let mut body_bytes = buf[header_end + 4..].to_vec();
+                    while body_bytes.len() < content_len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        body_bytes.extend_from_slice(&tmp[..n]);
+                    }
+                    body_bytes.truncate(content_len);
+
+                    let (status, extra_hdr, resp_body) = match (method, path) {
+                        ("POST", "/api/admin/users/usr_bob/reset-code") => (
+                            200,
+                            "Content-Type: application/json\r\n",
+                            r#"{"success":true,"userId":"usr_bob","resetCode":"RST8844K","expiresAt":1800000000,"resetUrl":"https://arlekin.com.ru/reset?u=bob&code=RST8844K"}"#,
+                        ),
+                        ("POST", "/api/admin/users/usr_404/reset-code") => (
+                            404,
+                            "Content-Type: text/html\r\n",
+                            "<html>Cannot POST /api/admin/users/usr_404/reset-code</html>",
+                        ),
+                        ("POST", "/api/auth/reset-password") => {
+                            assert!(!has_auth, "reset-password must never send Bearer header");
+                            let val: serde_json::Value =
+                                serde_json::from_slice(&body_bytes).unwrap();
+                            match val["resetCode"].as_str().unwrap_or("") {
+                                "RST8844K" => (
+                                    200,
+                                    "Content-Type: application/json\r\n",
+                                    r#"{"success":true,"message":"Пароль обновлён","invalidatedSessions":3}"#,
+                                ),
+                                "RATE1234" => (
+                                    429,
+                                    "Content-Type: application/json\r\nRetry-After: 12\r\n",
+                                    r#"{"error":"Слишком много попыток"}"#,
+                                ),
+                                _ => (
+                                    401,
+                                    "Content-Type: application/json\r\n",
+                                    r#"{"error":"Код сброса недействителен"}"#,
+                                ),
+                            }
+                        }
+                        _ => (
+                            404,
+                            "Content-Type: application/json\r\n",
+                            r#"{"error":"not found"}"#,
+                        ),
+                    };
+
+                    let out = format!(
+                        "HTTP/1.1 {status} OK\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(out.as_bytes()).await;
+                });
+            }
+        });
+
+        let handle = AstraCoreHandle::new(
+            ":memory:".into(),
+            format!("http://{addr}"),
+            Box::new(MemSecrets(Mutex::new(HashMap::new()))),
+            Box::new(FixedClock(1_730_000_000_000)),
+        )
+        .expect("handle");
+        handle.set_bearer_token(Some("tok_admin".into()));
+
+        let created = handle
+            .admin_create_reset_code("usr_bob".into())
+            .await
+            .unwrap();
+        assert!(created.success);
+        assert_eq!(created.reset_code, "RST8844K");
+        assert_eq!(
+            created.reset_url.as_deref(),
+            Some("https://arlekin.com.ru/reset?u=bob&code=RST8844K")
+        );
+
+        let err_404 = handle
+            .admin_create_reset_code("usr_404".into())
+            .await
+            .unwrap_err();
+        match err_404 {
+            FfiError::HttpStatus { status, body } => {
+                assert_eq!(status, 404);
+                let formatted = format_reset_endpoint_error(
+                    status,
+                    body,
+                    "POST /api/admin/users/:id/reset-code".into(),
+                );
+                assert!(formatted.contains("HTTP 404"));
+            }
+            other => panic!("expected HttpStatus 404, got {other:?}"),
+        }
+
+        let err_401 = handle
+            .reset_password_with_code("bob".into(), "BADCODE1".into(), "NewPass123".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(err_401, FfiError::HttpStatus { status: 401, .. }));
+
+        let err_429 = handle
+            .reset_password_with_code("bob".into(), "RATE1234".into(), "NewPass123".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(err_429, FfiError::RateLimited { .. }));
+
+        let ok = handle
+            .reset_password_with_code(" Bob ".into(), " rst 8844k ".into(), "NewPass123".into())
+            .await
+            .unwrap();
+        assert!(ok.success);
+        assert_eq!(ok.invalidated_sessions, 3);
+
+        assert_eq!(
+            normalize_password_reset_code(" ab 12-cd ".into()),
+            "AB12-CD"
+        );
+        assert!(
+            validate_password_reset_inputs("bob".into(), "RST8844K".into(), "secret1".into())
+                .is_ok()
+        );
+
+        srv.abort();
+    }
+
+    #[test]
+    fn audio_gain_soft_limit_pcm16_dsp_settings_and_e2ee_backup_roundtrip() {
+        assert_eq!(apply_audio_gain_soft_limit_sample(0.75, 0), 0.0);
+        assert!((apply_audio_gain_soft_limit_sample(0.5, 100) - 0.5).abs() < 1e-6);
+        let boosted = apply_audio_gain_soft_limit_sample(0.95, 200);
+        assert!(boosted > 0.85 && boosted <= 1.0);
+        assert_eq!(apply_audio_gain_soft_limit_sample(f32::NAN, 150), 0.0);
+
+        let sample_pos = (16_384i16).to_le_bytes();
+        let sample_neg = (-16_384i16).to_le_bytes();
+        let pcm = vec![
+            sample_pos[0],
+            sample_pos[1],
+            sample_neg[0],
+            sample_neg[1],
+            0x7F,
+        ];
+        assert_eq!(process_pcm16_le_gain_soft_limit(pcm.clone(), 100), pcm);
+        let silenced = process_pcm16_le_gain_soft_limit(pcm.clone(), 0);
+        assert_eq!(&silenced[..4], &[0, 0, 0, 0]);
+        assert_eq!(silenced[4], 0x7F);
+        let pcm_boosted = process_pcm16_le_gain_soft_limit(pcm, 200);
+        let s0 = i16::from_le_bytes([pcm_boosted[0], pcm_boosted[1]]);
+        assert!(s0 > 28_000);
+
+        let handle = AstraCoreHandle::new(
+            ":memory:".into(),
+            "https://arlekin.com.ru:8443".into(),
+            Box::new(MemSecrets(Mutex::new(HashMap::new()))),
+            Box::new(FixedClock(1_730_000_000_000)),
+        )
+        .expect("handle");
+
+        let saved_dsp = handle
+            .set_voice_dsp_settings(FfiVoiceDspSettings {
+                input_gain_pct: 250,
+                ns_strength_pct: 120,
+                voice_gate_pct: 95,
+                eq_low_db: 20,
+                eq_mid_db: -20,
+                eq_high_db: 4,
+                ptt_mode: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(saved_dsp.input_gain_pct, 200);
+        assert_eq!(saved_dsp.ns_strength_pct, 100);
+        assert_eq!(saved_dsp.voice_gate_pct, 80);
+        assert_eq!(saved_dsp.eq_low_db, 12);
+        assert_eq!(saved_dsp.eq_mid_db, -12);
+        assert_eq!(handle.reset_input_gain_pct().unwrap().input_gain_pct, 100);
+
+        assert_eq!(handle.get_peer_volume_pct("u2".into()).unwrap(), 100);
+        assert_eq!(handle.set_peer_volume_pct("u2".into(), 230).unwrap(), 200);
+        assert_eq!(handle.list_peer_volumes().unwrap().len(), 1);
+        assert_eq!(handle.set_peer_volume_pct("u2".into(), 100).unwrap(), 100);
+        assert!(handle.list_peer_volumes().unwrap().is_empty());
+
+        let kp = generate_e2ee_keypair().unwrap();
+        let backup = encrypt_e2ee_key_backup_bytes(
+            kp.private_scalar_bytes.clone(),
+            "usr_1".into(),
+            "alice".into(),
+            "StrongBackup1!".into(),
+            1_730_000_000_000,
+        )
+        .unwrap();
+        assert!(decrypt_e2ee_key_backup_bytes(backup.clone(), "WrongPass1!".into()).is_err());
+        let dec = decrypt_e2ee_key_backup_bytes(backup, "StrongBackup1!".into()).unwrap();
+        assert_eq!(dec.user_id, "usr_1");
+        assert_eq!(dec.username, "alice");
+        assert_eq!(dec.public_key_b64, kp.public_key_b64);
+        assert_eq!(dec.private_scalar_bytes, kp.private_scalar_bytes);
     }
 }

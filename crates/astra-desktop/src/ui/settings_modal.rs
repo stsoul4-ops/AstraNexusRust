@@ -100,6 +100,7 @@ pub enum SettingsSliderId {
     AmbientGlow,
     WallpaperBrightness,
     WallpaperSpeed,
+    VoiceInputGain,
     VoiceNsStrength,
     VoiceGate,
     VoiceEqLow,
@@ -719,6 +720,14 @@ pub fn apply_slider_ratio(ws: &mut LiveWorkspaceState, id: SettingsSliderId, rat
             }
             ws.appearance.wallpaper_speed_pct = next;
             AstraTheme::apply_appearance(&ws.appearance);
+            true
+        }
+        SettingsSliderId::VoiceInputGain => {
+            let next = slider_ratio_to_i32(ratio, 0, 200) as u8;
+            if ws.voice_dsp.input_gain_pct == next {
+                return false;
+            }
+            ws.voice_dsp.input_gain_pct = next;
             true
         }
         SettingsSliderId::VoiceNsStrength => {
@@ -1651,6 +1660,66 @@ fn render_voice_tab(
                                 })
                         })),
                 )
+                .child({
+                    let mic_gain_pct = dsp.normalized_input_gain_pct();
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(render_slider_row(
+                            "slider-voice-input-gain",
+                            SettingsSliderId::VoiceInputGain,
+                            "Громкость микрофона",
+                            Some(
+                                "0% — тишина, 100% — стандарт, выше 100% — мягкий лимитер без клиппинга",
+                            ),
+                            format!("{mic_gain_pct}%"),
+                            i32_to_slider_ratio(i32::from(mic_gain_pct), 0, 200),
+                            ws.settings_modal.active_slider.map(|d| d.id)
+                                == Some(SettingsSliderId::VoiceInputGain),
+                            ws.settings_modal.slider_bounds.clone(),
+                            cx,
+                        ))
+                        .when(mic_gain_pct != 100, |col| {
+                            col.child(
+                                div().w_full().flex().justify_end().child(
+                                    div()
+                                        .id("btn-reset-mic-input-gain")
+                                        .px_3()
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(AstraTheme::pill_idle())
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .border_1()
+                                        .border_color(AstraTheme::divider())
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(AstraTheme::text_secondary())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let mut live_cfg = None;
+                                            if let AppScreen::Workspace(ref mut w) = this.screen {
+                                                w.voice_dsp.input_gain_pct =
+                                                    crate::rtc::audio::DEFAULT_INPUT_GAIN_PCT;
+                                                live_cfg = Some(w.voice_dsp.to_rtc_dsp_config());
+                                                let _ = DesktopPrefsStore::save_json(
+                                                    &this.store,
+                                                    KEY_VOICE_DSP,
+                                                    &w.voice_dsp,
+                                                );
+                                            }
+                                            if let Some(cfg) = live_cfg {
+                                                this.voice.set_dsp_config(cfg);
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child("↺ Сбросить 100%"),
+                                ),
+                            )
+                        })
+                })
                 .child(
                     div()
                         .flex()

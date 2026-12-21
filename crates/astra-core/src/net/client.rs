@@ -30,6 +30,29 @@ use crate::net::mirrors::{
 use crate::net::slice::{reassemble_sliced_response, try_parse_sliced_envelope};
 use crate::net::tls::build_astra_tls_config;
 
+/// Formats errors returned by password-reset endpoints so a missing route (`HTTP 404` HTML/Express
+/// fallback before `server.js` is upgraded) shows a clear hint while preserving real JSON 404 messages.
+pub fn format_reset_endpoint_http_error(err: &CoreError, endpoint_label: &str) -> String {
+    if let CoreError::HttpStatus { status: 404, body } = err {
+        let json_msg = serde_json::from_str::<Value>(body).ok().and_then(|val| {
+            ["error", "message"].into_iter().find_map(|key| {
+                val.get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+        });
+        if let Some(msg) = json_msg {
+            return msg;
+        }
+        return format!(
+            "Функция ({endpoint_label}) ещё не развёрнута на сервере (HTTP 404). Обновите server.js."
+        );
+    }
+    err.api_error_message()
+}
+
 #[derive(Debug, Clone)]
 pub struct RawHttpResponse {
     pub status: u16,
@@ -1670,6 +1693,70 @@ impl AstraHttpClient {
         self.parse_auth_response(raw.status, &raw.bytes, true, false)
     }
 
+    /// Public password recovery endpoint (`POST /api/auth/reset-password`).
+    /// Does not send a bearer token and keeps HTTP 401 as `CoreError::HttpStatus` so an invalid
+    /// or expired reset code surfaces its exact error instead of triggering session revocation.
+    pub async fn reset_password_with_code(
+        &self,
+        username: &str,
+        reset_code: &str,
+        new_password: &str,
+    ) -> CoreResult<crate::models::ResetPasswordResponse> {
+        let (clean_user, clean_code) =
+            crate::models::validate_reset_password_inputs(username, reset_code, new_password)
+                .map_err(CoreError::InvalidArgument)?;
+        let req = crate::models::ResetPasswordRequest {
+            username: clean_user,
+            reset_code: clean_code,
+            new_password: new_password.to_string(),
+        };
+        let body_json = serde_json::to_string(&req)?;
+        let raw = self
+            .request_raw(
+                Method::POST,
+                "/api/auth/reset-password",
+                Some(&body_json),
+                false,
+                &[],
+            )
+            .await?;
+
+        let status = raw.status;
+        if status == 429 {
+            let err_text = String::from_utf8_lossy(&raw.bytes).to_string();
+            let retry_after_secs = parse_retry_after_secs(raw.retry_after.as_deref(), &err_text);
+            return Err(CoreError::RateLimited {
+                retry_after_secs,
+                body: err_text,
+            });
+        }
+        if !(200..300).contains(&status) {
+            return Err(CoreError::HttpStatus {
+                status,
+                body: String::from_utf8_lossy(&raw.bytes).to_string(),
+            });
+        }
+        if raw.bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(crate::models::ResetPasswordResponse {
+                success: true,
+                message: None,
+                invalidated_sessions: 0,
+            });
+        }
+        let val: Value = serde_json::from_slice(&raw.bytes)
+            .map_err(|e| CoreError::Serialization(e.to_string()))?;
+        if val.get("success").and_then(|v| v.as_bool()) == Some(false) {
+            return Err(CoreError::HttpStatus {
+                status,
+                body: String::from_utf8_lossy(&raw.bytes).to_string(),
+            });
+        }
+        let mut resp: crate::models::ResetPasswordResponse =
+            serde_json::from_value(val).map_err(|e| CoreError::Serialization(e.to_string()))?;
+        resp.success = true;
+        Ok(resp)
+    }
+
     pub async fn verify_session(&self, token: &str) -> CoreResult<VerifySessionResponse> {
         let prev = self.bearer_token();
         self.set_bearer_token(Some(token.to_string()));
@@ -2298,6 +2385,67 @@ impl AstraHttpClient {
             .request_json(Method::POST, "/api/admin/set-title", Some(&body))
             .await?;
         Self::deserialize_wrapped_field(val, "user")
+    }
+
+    /// Permanently deletes a user account (non-ban) (`DELETE /api/admin/users/:id`).
+    pub async fn admin_delete_user(
+        &self,
+        user_id: &str,
+    ) -> CoreResult<crate::models::AdminDeleteUserResponse> {
+        let id = Self::require_path_id(user_id, "user_id")?;
+        if id.contains('/')
+            || id.contains('\\')
+            || id.contains("..")
+            || id.contains('?')
+            || id.contains('#')
+        {
+            return Err(CoreError::InvalidArgument(
+                "user_id contains invalid path characters".into(),
+            ));
+        }
+        let path = format!("/api/admin/users/{}", urlencoding_component(id));
+        let mut resp: crate::models::AdminDeleteUserResponse = self
+            .request_json_or_empty(Method::DELETE, &path, Option::<&()>::None)
+            .await?;
+        if resp.deleted_user_id.trim().is_empty() {
+            resp.deleted_user_id = id.to_string();
+        }
+        if !resp.success {
+            resp.success = true;
+        }
+        Ok(resp)
+    }
+
+    /// Generates a single-use password reset code for a user (`POST /api/admin/users/:id/reset-code`).
+    pub async fn admin_create_reset_code(
+        &self,
+        user_id: &str,
+    ) -> CoreResult<crate::models::AdminResetCodeResponse> {
+        let id = Self::require_path_id(user_id, "user_id")?;
+        if id.contains('/')
+            || id.contains('\\')
+            || id.contains("..")
+            || id.contains('?')
+            || id.contains('#')
+        {
+            return Err(CoreError::InvalidArgument(
+                "user_id contains invalid path characters".into(),
+            ));
+        }
+        let path = format!("/api/admin/users/{}/reset-code", urlencoding_component(id));
+        let mut resp: crate::models::AdminResetCodeResponse = self
+            .request_json(Method::POST, &path, Some(&serde_json::json!({})))
+            .await?;
+        if resp.reset_code.trim().is_empty() {
+            return Err(CoreError::Protocol(
+                "Сервер не вернул одноразовый код сброса".to_string(),
+            ));
+        }
+        if resp.user_id.trim().is_empty() {
+            resp.user_id = id.to_string();
+        }
+        resp.success = true;
+        Ok(resp)
     }
 
     /// Fetches server host/runtime metrics and backups (`GET /api/admin/server-health`).
@@ -4930,5 +5078,234 @@ mod tests {
         assert!(!raw.via_slice);
         assert!(raw.bytes.len() >= PROBE_18K_MIN_PAD_LEN);
         assert!(!client.is_route_16k_capped());
+    }
+
+    #[tokio::test]
+    async fn admin_delete_user_handles_full_json_aliases_empty_204_and_invalid_ids() {
+        let origin = spawn_mock_server(|method, path, _hdrs, _body| async move {
+            match (method.as_str(), path.as_str()) {
+                ("DELETE", "/api/admin/users/usr_full") => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"success":true,"deletedUserId":"usr_full","username":"bob","invalidatedSessions":3}"#.to_vec(),
+                ),
+                ("DELETE", "/api/admin/users/usr_alias") => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"ok":true,"userId":"usr_alias"}"#.to_vec(),
+                ),
+                ("DELETE", "/api/admin/users/usr_empty") => (204, vec![], vec![]),
+                _ => (
+                    404,
+                    vec![],
+                    r#"{"error":"Пользователь не найден"}"#.as_bytes().to_vec(),
+                ),
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).expect("http client");
+        client.set_bearer_token(Some("tok_admin".into()));
+
+        let full = client.admin_delete_user("usr_full").await.unwrap();
+        assert!(full.success);
+        assert_eq!(full.deleted_user_id, "usr_full");
+        assert_eq!(full.username.as_deref(), Some("bob"));
+        assert_eq!(full.invalidated_sessions, 3);
+
+        let alias = client.admin_delete_user("usr_alias").await.unwrap();
+        assert!(alias.success);
+        assert_eq!(alias.deleted_user_id, "usr_alias");
+        assert_eq!(alias.invalidated_sessions, 0);
+
+        let empty = client.admin_delete_user("usr_empty").await.unwrap();
+        assert!(empty.success);
+        assert_eq!(empty.deleted_user_id, "usr_empty");
+
+        let empty_id_err = client.admin_delete_user("   ").await.unwrap_err();
+        assert!(matches!(empty_id_err, CoreError::InvalidUrl(_)));
+
+        let traversal_err = client.admin_delete_user("../admin").await.unwrap_err();
+        assert!(matches!(traversal_err, CoreError::InvalidArgument(_)));
+    }
+
+    #[tokio::test]
+    async fn reset_code_http_endpoints_and_error_handling() {
+        let origin = spawn_mock_server(|method, path, hdrs, body| async move {
+            let auth = hdrs
+                .iter()
+                .find(|(k, _)| k == "authorization")
+                .map(|(_, v)| v.clone());
+            match (method.as_str(), path.as_str()) {
+                ("POST", "/api/admin/users/usr_bob/reset-code") => {
+                    assert_eq!(auth.as_deref(), Some("Bearer tok_admin"));
+                    (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"success":true,"userId":"usr_bob","resetCode":"RST8844K","expiresAt":1800000000}"#.to_vec(),
+                    )
+                }
+                ("POST", "/api/admin/users/usr_empty_code/reset-code") => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"ok":true}"#.to_vec(),
+                ),
+                ("POST", "/api/admin/users/usr_dev/reset-code") => (
+                    403,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    r#"{"error":"Нельзя сбросить пароль разработчика"}"#.as_bytes().to_vec(),
+                ),
+                ("POST", "/api/admin/users/usr_missing_route/reset-code") => (
+                    404,
+                    vec![("Content-Type".into(), "text/html".into())],
+                    b"<!DOCTYPE html><html><body>Cannot POST /api/admin/users/usr_missing_route/reset-code</body></html>".to_vec(),
+                ),
+                ("POST", "/api/admin/users/usr_unknown/reset-code") => (
+                    404,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    r#"{"error":"Пользователь не найден"}"#.as_bytes().to_vec(),
+                ),
+                ("POST", "/api/auth/reset-password") => {
+                    // Password recovery must never attach a stale local Bearer token.
+                    assert!(auth.is_none(), "unexpected Authorization header: {auth:?}");
+                    let val: Value = serde_json::from_slice(&body).unwrap();
+                    let user = val["username"].as_str().unwrap_or_default();
+                    let code = val["resetCode"].as_str().unwrap_or_default();
+                    if user == "alice" && code == "RST8844K" {
+                        (
+                            200,
+                            vec![("Content-Type".into(), "application/json".into())],
+                            r#"{"success":true,"message":"Пароль обновлён","invalidatedSessions":2}"#
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    } else if code == "RATE1234" {
+                        (
+                            429,
+                            vec![
+                                ("Content-Type".into(), "application/json".into()),
+                                ("Retry-After".into(), "15".into()),
+                            ],
+                            r#"{"error":"Слишком много попыток"}"#.as_bytes().to_vec(),
+                        )
+                    } else if code == "MISSING1" {
+                        (
+                            404,
+                            vec![("Content-Type".into(), "text/plain".into())],
+                            b"Not Found".to_vec(),
+                        )
+                    } else {
+                        (
+                            401,
+                            vec![("Content-Type".into(), "application/json".into())],
+                            r#"{"error":"Код сброса недействителен или истёк"}"#
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    }
+                }
+                _ => (404, vec![], b"{}".to_vec()),
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).expect("http client");
+        client.set_bearer_token(Some("tok_admin".into()));
+
+        let created = client.admin_create_reset_code("usr_bob").await.unwrap();
+        assert!(created.success);
+        assert_eq!(created.user_id, "usr_bob");
+        assert_eq!(created.reset_code, "RST8844K");
+        assert_eq!(created.expires_at, Some(1_800_000_000_000));
+
+        let empty_code_err = client
+            .admin_create_reset_code("usr_empty_code")
+            .await
+            .unwrap_err();
+        assert!(matches!(empty_code_err, CoreError::Protocol(_)));
+
+        let dev_err = client.admin_create_reset_code("usr_dev").await.unwrap_err();
+        assert!(matches!(dev_err, CoreError::HttpStatus { status: 403, .. }));
+        assert_eq!(
+            format_reset_endpoint_http_error(&dev_err, "POST /api/admin/users/:id/reset-code"),
+            "Нельзя сбросить пароль разработчика"
+        );
+
+        let missing_route_err = client
+            .admin_create_reset_code("usr_missing_route")
+            .await
+            .unwrap_err();
+        let html_404_msg = format_reset_endpoint_http_error(
+            &missing_route_err,
+            "POST /api/admin/users/:id/reset-code",
+        );
+        assert!(html_404_msg.contains("HTTP 404"));
+        assert!(html_404_msg.contains("/api/admin/users/:id/reset-code"));
+
+        let missing_user_err = client
+            .admin_create_reset_code("usr_unknown")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format_reset_endpoint_http_error(
+                &missing_user_err,
+                "POST /api/admin/users/:id/reset-code"
+            ),
+            "Пользователь не найден"
+        );
+
+        assert!(matches!(
+            client.admin_create_reset_code("   ").await.unwrap_err(),
+            CoreError::InvalidUrl(_)
+        ));
+        assert!(matches!(
+            client
+                .admin_create_reset_code("../admin")
+                .await
+                .unwrap_err(),
+            CoreError::InvalidArgument(_)
+        ));
+
+        // Reset password succeeds without sending the local Bearer token.
+        let reset_ok = client
+            .reset_password_with_code("  Alice ", " rst 8844k ", "NewStrongPass9")
+            .await
+            .unwrap();
+        assert!(reset_ok.success);
+        assert_eq!(reset_ok.invalidated_sessions, 2);
+
+        // HTTP 401 invalid/expired code must surface as HttpStatus (not Unauthorized session wipe).
+        let bad_code_err = client
+            .reset_password_with_code("alice", "BADCODE1", "NewStrongPass9")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            bad_code_err,
+            CoreError::HttpStatus { status: 401, .. }
+        ));
+        assert_eq!(
+            format_reset_endpoint_http_error(&bad_code_err, "POST /api/auth/reset-password"),
+            "Код сброса недействителен или истёк"
+        );
+
+        let rate_err = client
+            .reset_password_with_code("alice", "RATE1234", "NewStrongPass9")
+            .await
+            .unwrap_err();
+        assert!(matches!(rate_err, CoreError::RateLimited { .. }));
+
+        let auth_404_err = client
+            .reset_password_with_code("alice", "MISSING1", "NewStrongPass9")
+            .await
+            .unwrap_err();
+        let auth_404_msg =
+            format_reset_endpoint_http_error(&auth_404_err, "POST /api/auth/reset-password");
+        assert!(auth_404_msg.contains("/api/auth/reset-password"));
+
+        let local_invalid = client
+            .reset_password_with_code("alice", "SHORT", "NewStrongPass9")
+            .await
+            .unwrap_err();
+        assert!(matches!(local_invalid, CoreError::InvalidArgument(_)));
     }
 }

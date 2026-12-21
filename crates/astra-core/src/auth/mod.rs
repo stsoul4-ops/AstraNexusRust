@@ -656,6 +656,19 @@ impl AuthManager {
         Ok(bundle)
     }
 
+    /// Resets a forgotten account password using a one-time admin reset code
+    /// (`POST /api/auth/reset-password`). Does not touch existing local E2EE private keys.
+    pub async fn reset_password_with_code(
+        &self,
+        username: &str,
+        reset_code: &str,
+        new_password: &str,
+    ) -> CoreResult<crate::models::ResetPasswordResponse> {
+        self.http
+            .reset_password_with_code(username, reset_code, new_password)
+            .await
+    }
+
     /// Starts a live QR login session:
     /// 1. Calls `POST /api/auth/qr/init` to obtain `{ qrId, secret, payload, expiresAt }`.
     /// 2. Opens an unauthenticated `RealtimeClient` (auto `PollingOnly` on `:443`/CF/16KB TSPU)
@@ -890,6 +903,16 @@ impl AuthManager {
         self.http.set_bearer_token(None);
         let _ = self.secrets.delete_secret(SECRET_KEY_AUTH_TOKEN);
         let _ = self.store.wipe_sensitive_session_data();
+    }
+
+    /// Wipes session secrets, local SQLite cache, and the deleted user's private E2EE key.
+    pub fn wipe_local_account_deleted(&self, deleted_user_id: Option<&str>) {
+        self.wipe_local_session_keep_e2ee_key();
+        if let Some(uid) = deleted_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = self
+                .secrets
+                .delete_secret(&e2ee_private_key_secret_name(uid));
+        }
     }
 
     fn persist_bootstrap_to_store(

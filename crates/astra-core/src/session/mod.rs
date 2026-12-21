@@ -53,6 +53,8 @@ pub enum SessionUiEvent {
     StateChanged,
     SessionRevoked,
     AccountBanned(String),
+    AccountDeleted(String),
+    UserDeleted(String),
     IncomingMessageNotification(Box<IncomingMessageNotice>),
     MirrorSwitched(MirrorDiscoveryResult),
     IncomingCall(Box<DmCallBanner>),
@@ -3025,6 +3027,49 @@ impl AstraSessionEngine {
                     .to_string();
                 let _ = self.ui_tx.send(SessionUiEvent::AccountBanned(reason));
             }
+            ServerEvent::AdminUserDeleted(val) => {
+                let deleted_id = val
+                    .as_str()
+                    .or_else(|| {
+                        val.get("userId")
+                            .or_else(|| val.get("deletedUserId"))
+                            .or_else(|| val.get("id"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::trim)
+                    .unwrap_or("");
+                if deleted_id.is_empty() {
+                    return;
+                }
+                if deleted_id == self.current_user.id {
+                    let reason = val
+                        .get("reason")
+                        .or_else(|| val.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(
+                            "Ваш аккаунт был удалён администратором. Вы можете зарегистрироваться заново.",
+                        )
+                        .to_string();
+                    self.stop();
+                    let _ = self.ui_tx.send(SessionUiEvent::AccountDeleted(reason));
+                } else {
+                    let deleted_owned = deleted_id.to_string();
+                    let effs = {
+                        let mut st = self.state.write();
+                        reduce(
+                            &mut st,
+                            CoreAction::RemoveUser {
+                                user_id: deleted_owned.clone(),
+                            },
+                        )
+                    };
+                    self.apply_effects(effs).await;
+                    let _ = self.ui_tx.send(SessionUiEvent::UserDeleted(deleted_owned));
+                    self.notify_ui();
+                }
+            }
             ServerEvent::ChatMessage(val) => {
                 if let Ok(raw_msg) = serde_json::from_value::<NexusMessage>(val) {
                     let norm = raw_msg.normalize();
@@ -4207,6 +4252,9 @@ impl AstraSessionEngine {
                 CoreEffect::DeleteMessageFromStore { message_id } => {
                     let _ = self.store.delete_message(&message_id);
                 }
+                CoreEffect::DeleteUserFromStore { user_id } => {
+                    let _ = self.store.delete_user(&user_id);
+                }
                 CoreEffect::ClearChannelInStore { channel_id } => {
                     let _ = self.store.clear_channel_messages(&channel_id);
                 }
@@ -4444,6 +4492,88 @@ impl AstraSessionEngine {
         self.persist_updated_user(&user);
         self.notify_ui();
         Ok(user)
+    }
+
+    /// Permanently deletes a user account (non-ban) (`DELETE /api/admin/users/:id`) and updates state.
+    pub async fn admin_delete_user(
+        &self,
+        user_id: &str,
+    ) -> CoreResult<crate::models::AdminDeleteUserResponse> {
+        let clean_id = user_id.trim();
+        if clean_id.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Не указан ID пользователя для удаления".to_string(),
+            ));
+        }
+        if clean_id == self.current_user.id {
+            return Err(CoreError::InvalidArgument(
+                "Нельзя удалить собственный аккаунт".to_string(),
+            ));
+        }
+        let mut resp = self.http.admin_delete_user(clean_id).await?;
+        let deleted_id = if resp.deleted_user_id.trim().is_empty() {
+            clean_id.to_string()
+        } else {
+            resp.deleted_user_id.trim().to_string()
+        };
+        resp.deleted_user_id = deleted_id.clone();
+
+        let effs = {
+            let mut st = self.state.write();
+            reduce(
+                &mut st,
+                CoreAction::RemoveUser {
+                    user_id: deleted_id.clone(),
+                },
+            )
+        };
+        self.apply_effects(effs).await;
+        let _ = self.ui_tx.send(SessionUiEvent::UserDeleted(deleted_id));
+        self.notify_ui();
+        Ok(resp)
+    }
+
+    /// Creates a one-time password reset code (`POST /api/admin/users/:id/reset-code`).
+    pub async fn admin_create_reset_code(
+        &self,
+        user_id: &str,
+    ) -> CoreResult<crate::models::AdminResetCodeResponse> {
+        let clean_id = user_id.trim();
+        if clean_id.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Не указан ID пользователя для сброса пароля".to_string(),
+            ));
+        }
+        if clean_id == self.current_user.id {
+            return Err(CoreError::InvalidArgument(
+                "Для смены собственного пароля используйте раздел «Безопасность» в настройках"
+                    .to_string(),
+            ));
+        }
+        let is_developer = {
+            let st = self.state.read();
+            st.users
+                .get(clean_id)
+                .is_some_and(|u| u.role.trim().eq_ignore_ascii_case("developer"))
+        };
+        if is_developer {
+            return Err(CoreError::InvalidArgument(
+                "Нельзя создать код сброса пароля для разработчика".to_string(),
+            ));
+        }
+        self.http.admin_create_reset_code(clean_id).await
+    }
+
+    /// Completes password recovery with a one-time reset code (`POST /api/auth/reset-password`).
+    pub async fn reset_password_with_code(
+        &self,
+        username: &str,
+        reset_code: &str,
+        new_password: &str,
+    ) -> CoreResult<crate::models::ResetPasswordResponse> {
+        self.http
+            .reset_password_with_code(username, reset_code, new_password)
+            .await
     }
 
     /// Fetches server host/runtime metrics and backups (`GET /api/admin/server-health`).
@@ -9662,6 +9792,572 @@ mod tests {
             .await
             .expect_err("must refuse editing previously-E2EE message without valid key");
         assert!(matches!(err, CoreError::Crypto(_)));
+
+        engine.stop();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_delete_user_clears_keys_sessions_allows_reregister_and_does_not_ban() {
+        use std::collections::{HashMap as StdHashMap, HashSet as StdHashSet};
+
+        #[derive(Clone)]
+        struct ServerUser {
+            id: String,
+            username: String,
+            display_name: String,
+            e2ee_public_key: Option<String>,
+            totp_enabled: bool,
+        }
+        #[derive(Default)]
+        struct MockDb {
+            users_by_id: StdHashMap<String, ServerUser>,
+            banned_usernames: StdHashSet<String>,
+            banned_ips: StdHashSet<String>,
+            sessions_by_token: StdHashMap<String, String>,
+            friends: Vec<(String, String)>,
+            delete_requests: Vec<String>,
+            deleted_snapshots: Vec<ServerUser>,
+            next_seq: u64,
+        }
+
+        let db = Arc::new(Mutex::new(MockDb::default()));
+        {
+            let mut g = db.lock();
+            g.users_by_id.insert(
+                "usr_admin".into(),
+                ServerUser {
+                    id: "usr_admin".into(),
+                    username: "admin".into(),
+                    display_name: "Admin".into(),
+                    e2ee_public_key: Some("ADMIN_PUB".into()),
+                    totp_enabled: true,
+                },
+            );
+            g.users_by_id.insert(
+                "usr_bob_1".into(),
+                ServerUser {
+                    id: "usr_bob_1".into(),
+                    username: "bob".into(),
+                    display_name: "Bob One".into(),
+                    e2ee_public_key: Some("BOB_PUB_1".into()),
+                    totp_enabled: true,
+                },
+            );
+            g.sessions_by_token
+                .insert("tok_admin".into(), "usr_admin".into());
+            g.sessions_by_token
+                .insert("tok_bob_web".into(), "usr_bob_1".into());
+            g.sessions_by_token
+                .insert("tok_bob_mob".into(), "usr_bob_1".into());
+            g.friends.push(("usr_admin".into(), "usr_bob_1".into()));
+            g.next_seq = 1;
+        }
+
+        let db_srv = db.clone();
+        let origin = spawn_session_mock(move |method, path, body| {
+            let db = db_srv.clone();
+            async move {
+                match (method.as_str(), path.as_str()) {
+                    ("DELETE", p) if p.starts_with("/api/admin/users/") => {
+                        let target_id = p.trim_start_matches("/api/admin/users/");
+                        let mut g = db.lock();
+                        g.delete_requests.push(target_id.to_string());
+                        if let Some(removed) = g.users_by_id.remove(target_id) {
+                            let before_sess = g.sessions_by_token.len();
+                            g.sessions_by_token.retain(|_, uid| uid != target_id);
+                            let inv = (before_sess - g.sessions_by_token.len()) as u32;
+                            g.friends.retain(|(a, b)| a != target_id && b != target_id);
+                            // Important: NEVER populate banned_usernames or banned_ips on delete!
+                            let resp = serde_json::to_vec(&json!({
+                                "success": true,
+                                "deletedUserId": removed.id,
+                                "username": removed.username,
+                                "invalidatedSessions": inv,
+                            }))
+                            .unwrap();
+                            g.deleted_snapshots.push(removed);
+                            (200, vec![], resp)
+                        } else {
+                            (
+                                404,
+                                vec![],
+                                r#"{"error":"Пользователь не найден"}"#.as_bytes().to_vec(),
+                            )
+                        }
+                    }
+                    ("POST", "/api/auth/verify-session") => {
+                        let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        let tok = req["token"].as_str().unwrap_or("");
+                        let g = db.lock();
+                        if let Some(uid) = g.sessions_by_token.get(tok)
+                            && let Some(u) = g.users_by_id.get(uid)
+                        {
+                            let resp = serde_json::to_vec(&json!({
+                                "success": true,
+                                "user": {
+                                    "id": u.id,
+                                    "username": u.username,
+                                    "displayName": u.display_name,
+                                    "e2eePublicKey": u.e2ee_public_key,
+                                    "totpEnabled": u.totp_enabled,
+                                    "role": "user",
+                                }
+                            }))
+                            .unwrap();
+                            return (200, vec![], resp);
+                        }
+                        (
+                            401,
+                            vec![],
+                            r#"{"success":false,"error":"Сессия недействительна"}"#
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    }
+                    ("POST", "/api/auth/register") => {
+                        let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        let uname = req["username"]
+                            .as_str()
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let disp = req["displayName"].as_str().unwrap_or("").trim().to_string();
+                        let mut g = db.lock();
+                        if g.banned_usernames.contains(&uname) || g.banned_ips.contains("127.0.0.1")
+                        {
+                            return (
+                                403,
+                                vec![],
+                                r#"{"banned":true,"error":"Аккаунт заблокирован"}"#
+                                    .as_bytes()
+                                    .to_vec(),
+                            );
+                        }
+                        if g.users_by_id.values().any(|u| u.username == uname) {
+                            return (
+                                400,
+                                vec![],
+                                r#"{"error":"Пользователь с таким логином уже существует"}"#
+                                    .as_bytes()
+                                    .to_vec(),
+                            );
+                        }
+                        g.next_seq += 1;
+                        let seq = g.next_seq;
+                        let new_id = format!("usr_{uname}_{seq}");
+                        let new_tok = format!("tok_{uname}_{seq}");
+                        let u = ServerUser {
+                            id: new_id.clone(),
+                            username: uname.clone(),
+                            display_name: disp.clone(),
+                            e2ee_public_key: None,
+                            totp_enabled: false,
+                        };
+                        g.users_by_id.insert(new_id.clone(), u);
+                        g.sessions_by_token.insert(new_tok.clone(), new_id.clone());
+                        let resp = serde_json::to_vec(&json!({
+                            "success": true,
+                            "token": new_tok,
+                            "user": {
+                                "id": new_id,
+                                "username": uname,
+                                "displayName": disp,
+                                "role": "user",
+                            }
+                        }))
+                        .unwrap();
+                        (200, vec![], resp)
+                    }
+                    _ => (404, vec![], br#"{"error":"not found"}"#.to_vec()),
+                }
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_admin".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let admin_user = NexusUser {
+            id: "usr_admin".into(),
+            username: "admin".into(),
+            display_name: "Admin".into(),
+            role: "developer".into(),
+            ..Default::default()
+        };
+        let bob_user = NexusUser {
+            id: "usr_bob_1".into(),
+            username: "bob".into(),
+            display_name: "Bob One".into(),
+            e2ee_public_key: Some("BOB_PUB_1".into()),
+            ..Default::default()
+        };
+        let mut init = crate::models::InitialDataResponse {
+            user: Some(admin_user.clone()),
+            friends_state: Some(crate::models::FriendsState {
+                friends: vec![bob_user.clone()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        init.users.push(admin_user.clone());
+        init.users.push(bob_user.clone());
+        store
+            .upsert_users(&[admin_user.clone(), bob_user.clone()])
+            .unwrap();
+        store
+            .trust_peer_key_pin("usr_admin", "usr_bob_1", "BOB_PUB_1", true, 1_000)
+            .unwrap();
+
+        let engine = AstraSessionEngine::from_bootstrap(
+            http.clone(),
+            store.clone(),
+            BootstrapBundle {
+                token: "tok_admin".into(),
+                user: admin_user,
+                e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+                initial_data: init,
+                contacts: vec![bob_user],
+                offline_cached: false,
+            },
+        );
+        let mut ui_rx = engine.subscribe_ui();
+
+        // 1. Self-deletion must be refused locally without hitting the backend.
+        let self_err = engine.admin_delete_user("usr_admin").await.unwrap_err();
+        assert!(matches!(self_err, CoreError::InvalidArgument(_)));
+        assert!(db.lock().delete_requests.is_empty());
+
+        // 2. Deleting Bob calls DELETE /api/admin/users/usr_bob_1 and cleans server + local state.
+        let del_resp = engine.admin_delete_user("usr_bob_1").await.unwrap();
+        assert!(del_resp.success);
+        assert_eq!(del_resp.deleted_user_id, "usr_bob_1");
+        assert_eq!(del_resp.username.as_deref(), Some("bob"));
+        assert_eq!(del_resp.invalidated_sessions, 2);
+
+        let snap = engine.snapshot_state();
+        assert!(!snap.users.contains_key("usr_bob_1"));
+        assert!(snap.friends_state.friends.is_empty());
+        assert!(
+            !store
+                .list_users()
+                .unwrap()
+                .into_iter()
+                .any(|u| u.id == "usr_bob_1")
+        );
+        // Old peer pin was also wiped from LocalStore.
+        let pin_after = store
+            .inspect_peer_key_pin("usr_admin", "usr_bob_1", "BOB_PUB_FRESH", 2_000)
+            .unwrap();
+        assert!(!pin_after.key_changed);
+        assert!(!pin_after.verified);
+
+        let mut saw_user_deleted_ev = false;
+        while let Ok(ev) = ui_rx.try_recv() {
+            if matches!(ev, SessionUiEvent::UserDeleted(ref uid) if uid == "usr_bob_1") {
+                saw_user_deleted_ev = true;
+            }
+        }
+        assert!(saw_user_deleted_ev);
+
+        // 3. Server sessions + 2FA + keys are gone, NOT banned: old token is InvalidToken (never Banned).
+        {
+            let g = db.lock();
+            assert!(!g.users_by_id.contains_key("usr_bob_1"));
+            assert_eq!(g.deleted_snapshots.len(), 1);
+            assert_eq!(
+                g.deleted_snapshots[0].e2ee_public_key.as_deref(),
+                Some("BOB_PUB_1")
+            );
+            assert!(g.deleted_snapshots[0].totp_enabled);
+            assert!(g.banned_usernames.is_empty());
+            assert!(g.banned_ips.is_empty());
+            assert!(!g.sessions_by_token.contains_key("tok_bob_web"));
+            assert!(!g.sessions_by_token.contains_key("tok_bob_mob"));
+            assert!(g.friends.is_empty());
+        }
+        let bob_verify_client = AstraHttpClient::new(&origin).unwrap();
+        assert!(matches!(
+            bob_verify_client.verify_session_strict("tok_bob_web").await,
+            crate::net::VerifySessionStrictResult::InvalidToken
+        ));
+
+        // 4. User can re-register cleanly from scratch with the exact same username "bob".
+        let reg = bob_verify_client
+            .register("Bob Two", "bob", "new_pass_1234", "🦊")
+            .await
+            .expect("deleted user must be allowed to re-register with same username");
+        let reg_user = reg.user.expect("new registered user");
+        assert_eq!(reg_user.username, "bob");
+        assert_ne!(reg_user.id, "usr_bob_1");
+        assert!(!reg_user.is_banned);
+        assert!(reg_user.e2ee_public_key.is_none());
+        assert!(!db.lock().users_by_id[&reg_user.id].totp_enabled);
+        assert!(reg.token.is_some());
+    }
+
+    #[tokio::test]
+    async fn admin_user_deleted_realtime_removes_peer_or_logs_out_current_user() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let secrets = Arc::new(crate::auth::MemorySecretStore::default());
+        secrets
+            .set_secret(crate::auth::SECRET_KEY_AUTH_TOKEN, b"tok_me")
+            .unwrap();
+        let me_e2ee = E2eeIdentity::generate().unwrap();
+        secrets
+            .set_secret(
+                &crate::auth::e2ee_private_key_secret_name("usr_me"),
+                &me_e2ee.to_pkcs8_der().unwrap(),
+            )
+            .unwrap();
+
+        let me = NexusUser {
+            id: "usr_me".into(),
+            username: "me".into(),
+            display_name: "Me".into(),
+            ..Default::default()
+        };
+        let peer = NexusUser {
+            id: "usr_peer".into(),
+            username: "peer".into(),
+            display_name: "Peer".into(),
+            ..Default::default()
+        };
+        store.upsert_users(&[me.clone(), peer.clone()]).unwrap();
+        store
+            .trust_peer_key_pin("usr_me", "usr_peer", "PEER_PUB", true, 1_000)
+            .unwrap();
+
+        let http = AstraHttpClient::new("http://127.0.0.1:1").unwrap();
+        let engine = AstraSessionEngine::from_bootstrap(
+            http.clone(),
+            store.clone(),
+            BootstrapBundle {
+                token: "tok_me".into(),
+                user: me.clone(),
+                e2ee_identity: Arc::new(me_e2ee),
+                initial_data: crate::models::InitialDataResponse {
+                    user: Some(me),
+                    friends_state: Some(crate::models::FriendsState {
+                        friends: vec![peer.clone()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                contacts: vec![peer],
+                offline_cached: false,
+            },
+        );
+        let mut ui_rx = engine.subscribe_ui();
+
+        // 1. Peer deletion via realtime removes peer from AppState & LocalStore and notifies UI.
+        engine
+            .handle_server_event(ServerEvent::from_wire(
+                "admin:user_deleted",
+                vec![json!({ "userId": "usr_peer" })],
+            ))
+            .await;
+
+        assert!(!engine.snapshot_state().users.contains_key("usr_peer"));
+        assert!(engine.snapshot_state().friends_state.friends.is_empty());
+        let mut saw_peer_deleted = false;
+        while let Ok(ev) = ui_rx.try_recv() {
+            if matches!(ev, SessionUiEvent::UserDeleted(ref id) if id == "usr_peer") {
+                saw_peer_deleted = true;
+            }
+        }
+        assert!(saw_peer_deleted, "expected UserDeleted for usr_peer");
+
+        // 2. Deleting the current user triggers AccountDeleted + clean local wipe of token & E2EE key.
+        engine
+            .handle_server_event(ServerEvent::from_wire(
+                "admin:user_deleted",
+                vec![json!({ "userId": "usr_me" })],
+            ))
+            .await;
+
+        let ev = loop {
+            match ui_rx.recv().await.unwrap() {
+                SessionUiEvent::StateChanged => continue,
+                other => break other,
+            }
+        };
+        assert!(
+            matches!(ev, SessionUiEvent::AccountDeleted(ref msg) if msg.contains("зарегистрироваться заново")),
+            "expected AccountDeleted, got {ev:?}"
+        );
+
+        let auth = crate::auth::AuthManager::new(http, store, secrets.clone());
+        auth.wipe_local_account_deleted(Some("usr_me"));
+        assert!(matches!(
+            secrets.get_secret_status(crate::auth::SECRET_KEY_AUTH_TOKEN),
+            crate::auth::SecretReadResult::NotFound
+        ));
+        assert!(matches!(
+            secrets.get_secret_status(&crate::auth::e2ee_private_key_secret_name("usr_me")),
+            crate::auth::SecretReadResult::NotFound
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_admin_reset_code_guards_and_recovery_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let reset_code_hits = Arc::new(AtomicUsize::new(0));
+        let reset_code_hits_srv = reset_code_hits.clone();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hits = reset_code_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let hdr_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = hdr_str.lines();
+                    let first = lines.next().unwrap_or_default();
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let path = parts.next().unwrap_or("/").to_string();
+
+                    let mut has_auth = false;
+                    let mut content_len = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                            if k.trim().eq_ignore_ascii_case("authorization") {
+                                has_auth = true;
+                            }
+                        }
+                    }
+                    let mut body = buf[header_end + 4..].to_vec();
+                    while body.len() < content_len {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(content_len);
+
+                    let (status, resp_body) = match (method.as_str(), path.as_str()) {
+                        ("POST", "/api/admin/users/usr_bob/reset-code") => {
+                            hits.fetch_add(1, AtomicOrdering::SeqCst);
+                            (
+                                200,
+                                br#"{"success":true,"userId":"usr_bob","resetCode":"RESET9988","expiresAt":1800000000000}"#.to_vec(),
+                            )
+                        }
+                        ("POST", "/api/auth/reset-password") => {
+                            assert!(!has_auth);
+                            let parsed: Value = serde_json::from_slice(&body).unwrap();
+                            assert_eq!(parsed["username"], "bob");
+                            assert_eq!(parsed["resetCode"], "RESET9988");
+                            assert_eq!(parsed["newPassword"], "FreshPass42!");
+                            (200, br#"{"success":true,"invalidatedSessions":3}"#.to_vec())
+                        }
+                        _ => (404, br#"{"error":"not found"}"#.to_vec()),
+                    };
+
+                    let out = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(out.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_admin".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+
+        let admin_user = NexusUser {
+            id: "usr_admin".into(),
+            username: "admin".into(),
+            role: "admin".into(),
+            ..Default::default()
+        };
+        let dev_user = NexusUser {
+            id: "usr_dev".into(),
+            username: "dev".into(),
+            role: "developer".into(),
+            ..Default::default()
+        };
+        let bob_user = NexusUser {
+            id: "usr_bob".into(),
+            username: "bob".into(),
+            role: "user".into(),
+            ..Default::default()
+        };
+
+        let mut init = crate::models::InitialDataResponse {
+            user: Some(admin_user.clone()),
+            ..Default::default()
+        };
+        init.users.push(admin_user.clone());
+        init.users.push(dev_user.clone());
+        init.users.push(bob_user.clone());
+
+        let engine = AstraSessionEngine::from_bootstrap(
+            http,
+            store,
+            BootstrapBundle {
+                token: "tok_admin".into(),
+                user: admin_user,
+                e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+                initial_data: init,
+                contacts: vec![dev_user, bob_user],
+                offline_cached: false,
+            },
+        );
+
+        assert!(matches!(
+            engine.admin_create_reset_code("   ").await.unwrap_err(),
+            CoreError::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            engine
+                .admin_create_reset_code("usr_admin")
+                .await
+                .unwrap_err(),
+            CoreError::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            engine.admin_create_reset_code("usr_dev").await.unwrap_err(),
+            CoreError::InvalidArgument(_)
+        ));
+        assert_eq!(reset_code_hits.load(AtomicOrdering::SeqCst), 0);
+
+        let created = engine.admin_create_reset_code("usr_bob").await.unwrap();
+        assert!(created.success);
+        assert_eq!(created.user_id, "usr_bob");
+        assert_eq!(created.reset_code, "RESET9988");
+        assert_eq!(reset_code_hits.load(AtomicOrdering::SeqCst), 1);
+
+        let reset_resp = engine
+            .reset_password_with_code("Bob", "reset 9988", "FreshPass42!")
+            .await
+            .unwrap();
+        assert!(reset_resp.success);
+        assert_eq!(reset_resp.invalidated_sessions, 3);
 
         engine.stop();
         srv.abort();

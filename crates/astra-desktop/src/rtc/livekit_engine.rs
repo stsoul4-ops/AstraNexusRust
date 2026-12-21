@@ -2357,9 +2357,14 @@ impl VoiceEngine for LiveKitVoiceEngine {
     }
 
     fn set_participant_volume(&self, identity: &str, gain: f32) {
-        self.mixer.set_participant_volume(identity, gain);
+        let clamped = if gain.is_finite() {
+            gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.mixer.set_participant_volume(identity, clamped);
         if let Some(p) = self.participants.write().get_mut(identity) {
-            p.volume = gain.clamp(0.0, 2.0);
+            p.volume = clamped;
         }
         self.emit_event(VoiceEngineEvent::ParticipantsChanged(
             self.snapshot_participants(),
@@ -2368,6 +2373,26 @@ impl VoiceEngine for LiveKitVoiceEngine {
 
     fn participant_volume(&self, identity: &str) -> f32 {
         self.mixer.participant_volume(identity)
+    }
+
+    fn seed_participant_volumes(&self, volumes_pct: &std::collections::BTreeMap<String, u8>) {
+        self.mixer.seed_participant_volumes(volumes_pct);
+        let mut changed = false;
+        {
+            let mut map = self.participants.write();
+            for p in map.values_mut() {
+                let next_vol = self.mixer.participant_volume(&p.identity);
+                if (p.volume - next_vol).abs() > 0.001 {
+                    p.volume = next_vol;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.emit_event(VoiceEngineEvent::ParticipantsChanged(
+                self.snapshot_participants(),
+            ));
+        }
     }
 
     fn is_noise_suppression_enabled(&self) -> bool {
@@ -4045,6 +4070,7 @@ mod tests {
             eq_low_db: 0,
             eq_mid_db: 0,
             eq_high_db: 0,
+            input_gain_pct: 100,
         });
         assert!(initial.echo_cancellation);
         assert!(
@@ -4066,6 +4092,7 @@ mod tests {
             eq_low_db: 3,
             eq_mid_db: 0,
             eq_high_db: 2,
+            input_gain_pct: 140,
         };
         engine.set_dsp_config(updated);
         assert_eq!(engine.dsp_config(), updated);
@@ -5169,5 +5196,55 @@ mod tests {
 
         engine.leave_room().await.unwrap();
         assert!(dropped_on_blocking_thread.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn livekit_engine_seed_and_set_participant_volume_clamps_bounds_and_syncs_views() {
+        let engine = LiveKitVoiceEngine::new();
+        {
+            let mut map = engine.participants.write();
+            map.insert(
+                "usr_1".into(),
+                VoiceParticipantView {
+                    identity: "usr_1".into(),
+                    display_name: "Alice".into(),
+                    is_speaking: false,
+                    is_muted: false,
+                    has_video: false,
+                    has_screen: false,
+                    volume: 1.0,
+                },
+            );
+            map.insert(
+                "usr_2".into(),
+                VoiceParticipantView {
+                    identity: "usr_2".into(),
+                    display_name: "Bob".into(),
+                    is_speaking: false,
+                    is_muted: false,
+                    has_video: false,
+                    has_screen: false,
+                    volume: 1.0,
+                },
+            );
+        }
+
+        let mut persisted = std::collections::BTreeMap::new();
+        persisted.insert("usr_1".to_string(), 165u8);
+        persisted.insert("usr_2".to_string(), 250u8);
+        engine.seed_participant_volumes(&persisted);
+
+        assert!((engine.participant_volume("usr_1") - 1.65).abs() < 1e-4);
+        assert_eq!(engine.participant_volume("usr_2"), 2.0);
+        let views = engine.participants();
+        let u1 = views.iter().find(|p| p.identity == "usr_1").unwrap();
+        let u2 = views.iter().find(|p| p.identity == "usr_2").unwrap();
+        assert!((u1.volume - 1.65).abs() < 1e-4);
+        assert_eq!(u2.volume, 2.0);
+
+        engine.set_participant_volume("usr_1", 0.0);
+        assert_eq!(engine.participant_volume("usr_1"), 0.0);
+        engine.set_participant_volume("usr_2", f32::NAN);
+        assert_eq!(engine.participant_volume("usr_2"), 1.0);
     }
 }

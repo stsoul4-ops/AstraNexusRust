@@ -9,13 +9,16 @@
 
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.1",
+    [string]$Version = "",
     [string]$Target = "x86_64-pc-windows-msvc",
     [string]$Ed25519KeyPath = $env:ASTRA_UPDATE_SIGNING_KEY,
     [switch]$BuildInstaller,
     [switch]$SkipInstaller,
     [switch]$SkipTests,
-    [switch]$SkipChecks
+    [switch]$SkipChecks,
+    [switch]$PublishRelease,
+    [string]$ReleaseRepo = "",
+    [string]$ReleaseNotes = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -82,7 +85,45 @@ function Find-InnoSetupCompiler {
     return $null
 }
 
+function Find-GitHubCli {
+    $Cmd = Get-Command "gh.exe" -ErrorAction SilentlyContinue
+    if ($Cmd -and (Test-Path $Cmd.Source)) {
+        return $Cmd.Source
+    }
+    foreach ($Candidate in @(
+        (Join-Path $env:ProgramFiles "GitHub CLI\gh.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\GitHub CLI\gh.exe"),
+        (Join-Path $env:USERPROFILE "scoop\shims\gh.exe")
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace($Candidate) -and (Test-Path $Candidate)) {
+            return $Candidate
+        }
+    }
+    return $null
+}
+
+function Resolve-WorkspaceVersion {
+    param([Parameter(Mandatory = $true)][string]$CargoTomlPath)
+    if (Test-Path $CargoTomlPath) {
+        $InWorkspacePackage = $false
+        foreach ($Line in (Get-Content -Path $CargoTomlPath -Encoding UTF8)) {
+            $Trimmed = $Line.Trim()
+            if ($Trimmed -match '^\[(.+)\]$') {
+                $InWorkspacePackage = ($Matches[1] -eq 'workspace.package')
+                continue
+            }
+            if ($InWorkspacePackage -and $Trimmed -match '^version\s*=\s*"([^"]+)"') {
+                return $Matches[1].Trim()
+            }
+        }
+    }
+    return "2.0.1"
+}
+
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = Resolve-WorkspaceVersion -CargoTomlPath (Join-Path $RepoRoot "Cargo.toml")
+}
 $PrevEncodedRustflags = $env:CARGO_ENCODED_RUSTFLAGS
 $PrevCflags = $env:CFLAGS
 $PrevCxxflags = $env:CXXFLAGS
@@ -322,6 +363,83 @@ releaseDate: '$ReleaseDate'
     Write-Host "       - astra-nexus-version.json"
     if (-not $SignedEd25519) {
         Write-Host "  Tip: pass -Ed25519KeyPath <seed.key> (generate via: cargo run -p astra-core --bin astra-sign-manifest -- genkey release.key) to sign latest.yml." -ForegroundColor DarkGray
+    }
+
+    if ($PublishRelease) {
+        $GhPath = Find-GitHubCli
+        if (-not $GhPath) {
+            throw "GitHub CLI (gh.exe) not found. Install via: winget install --id GitHub.cli --exact"
+        }
+
+        & $GhPath auth status *> $null
+        if ($LASTEXITCODE -ne 0) {
+            throw "GitHub CLI is not authenticated. Run 'gh auth login' first."
+        }
+
+        $ReleaseAssets = [System.Collections.Generic.List[string]]::new()
+        if ($SetupBuilt) {
+            $ReleaseAssets.Add($SetupPath)
+        }
+        $ReleaseAssets.Add($PortablePath)
+        $ReleaseAssets.Add($LatestYmlPath)
+        $ReleaseAssets.Add((Join-Path $DistDir "astra-nexus-version.json"))
+        $ReleaseAssets.Add((Join-Path $DistDir "SHA256SUMS.txt"))
+
+        $TagName = "v$Version"
+        $RepoArgs = if (-not [string]::IsNullOrWhiteSpace($ReleaseRepo)) {
+            @("--repo", $ReleaseRepo)
+        } else {
+            @()
+        }
+
+        $PrevErrPref = $ErrorActionPreference
+        $ReleaseExists = $false
+        try {
+            $ErrorActionPreference = "Continue"
+            & $GhPath release view $TagName @RepoArgs *> $null
+            $ReleaseExists = ($LASTEXITCODE -eq 0)
+        } finally {
+            $ErrorActionPreference = $PrevErrPref
+        }
+
+        if ($ReleaseExists) {
+            Write-Host ">>> Uploading Windows release assets to existing release $TagName..." -ForegroundColor Yellow
+            & $GhPath release upload $TagName @ReleaseAssets --clobber @RepoArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
+            if (-not [string]::IsNullOrWhiteSpace($ReleaseNotes)) {
+                & $GhPath release edit $TagName --notes $ReleaseNotes @RepoArgs
+                if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with exit code $LASTEXITCODE" }
+            }
+        } else {
+            $EffectiveNotes = if (-not [string]::IsNullOrWhiteSpace($ReleaseNotes)) {
+                $ReleaseNotes
+            } else {
+                $NoteLines = [System.Collections.Generic.List[string]]::new()
+                $NoteLines.Add("## Astra Nexus v$Version (Windows x86_64)")
+                $NoteLines.Add("")
+                if ($SetupBuilt) {
+                    $SetupSizeMb = [Math]::Round($SetupSizeBytes / 1MB, 2)
+                    $NoteLines.Add(('- **Installer (`{0}`)**: {1} MB | SHA-256: `{2}`' -f $SetupName, $SetupSizeMb, $SetupSha256))
+                }
+                $PortableSizeMb = [Math]::Round($PortableSizeBytes / 1MB, 2)
+                $NoteLines.Add(('- **Portable (`{0}`)**: {1} MB | SHA-256: `{2}`' -f $PortableName, $PortableSizeMb, $PortableSha256))
+                $NoteLines.Add("")
+                $NoteLines.Add('Attached manifests: `latest.yml`, `astra-nexus-version.json`, and `SHA256SUMS.txt`.')
+                $NoteLines -join "`n"
+            }
+
+            $CurrentBranch = (git rev-parse --abbrev-ref HEAD).Trim()
+            if ([string]::IsNullOrWhiteSpace($CurrentBranch) -or $CurrentBranch -eq "HEAD") {
+                $CurrentBranch = "main"
+            }
+
+            Write-Host ">>> Creating GitHub release $TagName from target branch '$CurrentBranch'..." -ForegroundColor Yellow
+            & $GhPath release create $TagName @ReleaseAssets --title "Astra Nexus v$Version (Windows)" --notes $EffectiveNotes --target $CurrentBranch --latest @RepoArgs
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+        }
+
+        $PublishedUrl = (& $GhPath release view $TagName @RepoArgs --json url --jq .url).Trim()
+        Write-Host "  Release  : $PublishedUrl" -ForegroundColor Green
     }
 } finally {
     if ($null -eq $PrevEncodedRustflags) {

@@ -413,6 +413,7 @@ version = "2.0.1"
 dependencies = [
  "astra-core",
  "parking_lot",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",

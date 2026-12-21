@@ -13,11 +13,14 @@ pub const REGISTER_AVATAR_CHOICES: [&str; 12] = [
     "🦊", "👾", "⚡", "🚀", "🐱", "🐺", "🛡️", "💎", "🔮", "👑", "🔥", "🎧",
 ];
 
+pub const RESET_PASSWORD_E2EE_WARNING: &str = "Восстановление пароля вернёт доступ к аккаунту, но не расшифрует старые E2EE-сообщения без файла резервной копии ключей.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginTab {
     Password,
     Register,
     QrCode,
+    ResetPassword,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +29,8 @@ pub enum LoginField {
     Username,
     Password,
     Totp,
+    ResetCode,
+    NewPassword,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +85,8 @@ pub struct LoginScreenState {
     pub username: String,
     pub password: String,
     pub totp_code: String,
+    pub reset_code: String,
+    pub new_password: String,
     pub temp_token: Option<String>,
     pub requires_2fa: bool,
     pub submitting: bool,
@@ -104,6 +111,8 @@ impl Default for LoginScreenState {
             username: String::new(),
             password: String::new(),
             totp_code: String::new(),
+            reset_code: String::new(),
+            new_password: String::new(),
             temp_token: None,
             requires_2fa: false,
             submitting: false,
@@ -126,6 +135,7 @@ pub enum LoginKeyOutcome {
     Changed,
     SubmitPassword,
     SubmitRegister,
+    SubmitResetPassword,
 }
 
 impl LoginScreenState {
@@ -164,12 +174,44 @@ impl LoginScreenState {
         self.totp_code.clear();
     }
 
+    pub fn switch_to_reset_password(&mut self) {
+        self.cancel_qr();
+        self.reset_2fa();
+        self.tab = LoginTab::ResetPassword;
+        self.error_message = None;
+        self.info_message = None;
+        self.active_field = if self.username.trim().is_empty() {
+            LoginField::Username
+        } else {
+            LoginField::ResetCode
+        };
+    }
+
+    pub fn switch_to_password_login(&mut self) {
+        self.cancel_qr();
+        self.tab = LoginTab::Password;
+        self.error_message = None;
+        self.info_message = None;
+        if matches!(
+            self.active_field,
+            LoginField::DisplayName | LoginField::ResetCode | LoginField::NewPassword
+        ) {
+            self.active_field = if self.username.trim().is_empty() {
+                LoginField::Username
+            } else {
+                LoginField::Password
+            };
+        }
+    }
+
     pub fn active_buffer_mut(&mut self) -> &mut String {
         match self.active_field {
             LoginField::DisplayName => &mut self.display_name,
             LoginField::Username => &mut self.username,
             LoginField::Password => &mut self.password,
             LoginField::Totp => &mut self.totp_code,
+            LoginField::ResetCode => &mut self.reset_code,
+            LoginField::NewPassword => &mut self.new_password,
         }
     }
 
@@ -177,14 +219,17 @@ impl LoginScreenState {
         self.active_field = match (self.tab, self.active_field, self.requires_2fa) {
             (LoginTab::Register, LoginField::DisplayName, _) => LoginField::Username,
             (LoginTab::Register, LoginField::Username, _) => LoginField::Password,
-            (LoginTab::Register, LoginField::Password | LoginField::Totp, _) => {
-                LoginField::DisplayName
-            }
+            (LoginTab::Register, _, _) => LoginField::DisplayName,
+            (LoginTab::ResetPassword, LoginField::Username, _) => LoginField::ResetCode,
+            (LoginTab::ResetPassword, LoginField::ResetCode, _) => LoginField::NewPassword,
+            (LoginTab::ResetPassword, _, _) => LoginField::Username,
             (_, LoginField::DisplayName, _) => LoginField::Username,
             (_, LoginField::Username, _) => LoginField::Password,
             (_, LoginField::Password, true) => LoginField::Totp,
             (_, LoginField::Password, false) => LoginField::Username,
-            (_, LoginField::Totp, _) => LoginField::Username,
+            (_, LoginField::Totp | LoginField::ResetCode | LoginField::NewPassword, _) => {
+                LoginField::Username
+            }
         };
     }
 
@@ -206,7 +251,11 @@ impl LoginScreenState {
         event: &KeyDownEvent,
         clipboard_text: Option<&str>,
     ) -> LoginKeyOutcome {
-        if !matches!(self.tab, LoginTab::Password | LoginTab::Register) || self.submitting {
+        if !matches!(
+            self.tab,
+            LoginTab::Password | LoginTab::Register | LoginTab::ResetPassword
+        ) || self.submitting
+        {
             return LoginKeyOutcome::Ignored;
         }
         let key = event.keystroke.key.as_str();
@@ -217,6 +266,8 @@ impl LoginScreenState {
                 let mut clean = clip.replace(['\r', '\n'], "");
                 if self.active_field == LoginField::Totp {
                     clean.retain(|c| !c.is_whitespace());
+                } else if self.active_field == LoginField::ResetCode {
+                    clean = astra_core::models::normalize_reset_code(&clean);
                 }
                 if !clean.is_empty() {
                     if self.tab == LoginTab::Password
@@ -268,6 +319,19 @@ impl LoginScreenState {
                     }
                     LoginKeyOutcome::SubmitRegister
                 }
+                LoginTab::ResetPassword => {
+                    if self.active_field == LoginField::Username
+                        && self.reset_code.trim().is_empty()
+                    {
+                        self.active_field = LoginField::ResetCode;
+                        return LoginKeyOutcome::Changed;
+                    }
+                    if self.active_field == LoginField::ResetCode && self.new_password.is_empty() {
+                        self.active_field = LoginField::NewPassword;
+                        return LoginKeyOutcome::Changed;
+                    }
+                    LoginKeyOutcome::SubmitResetPassword
+                }
                 LoginTab::QrCode => LoginKeyOutcome::Ignored,
             },
             "backspace" => {
@@ -300,7 +364,7 @@ impl LoginScreenState {
             "space" => {
                 if matches!(
                     self.active_field,
-                    LoginField::Password | LoginField::DisplayName
+                    LoginField::Password | LoginField::DisplayName | LoginField::NewPassword
                 ) {
                     self.active_buffer_mut().push(' ');
                     LoginKeyOutcome::Changed
@@ -317,6 +381,11 @@ impl LoginScreenState {
                         ch.chars()
                             .filter(|c| !c.is_control() && !c.is_whitespace())
                             .collect()
+                    } else if self.active_field == LoginField::ResetCode {
+                        ch.chars()
+                            .filter(|c| !c.is_control() && !c.is_whitespace())
+                            .collect::<String>()
+                            .to_ascii_uppercase()
                     } else {
                         ch.chars().filter(|c| !c.is_control()).collect()
                     };
@@ -363,11 +432,19 @@ pub fn copy_text_to_clipboard<V: 'static>(text: &str, cx: &mut Context<V>) {
 }
 
 pub fn masked_password_display(password: &str, active: bool) -> String {
+    masked_password_display_with_placeholder(password, active, "Введите пароль")
+}
+
+pub fn masked_password_display_with_placeholder(
+    password: &str,
+    active: bool,
+    placeholder: &str,
+) -> String {
     if password.is_empty() {
         return if active {
             "▌".to_string()
         } else {
-            "Введите пароль".to_string()
+            placeholder.to_string()
         };
     }
     let dots: String = std::iter::repeat_n('•', password.chars().count()).collect();
@@ -511,5 +588,59 @@ mod tests {
         // Dropping LoginScreenState guarantees pending init/polling cancellation
         drop(login);
         assert!(rx2.try_recv().is_ok());
+    }
+
+    #[test]
+    fn login_reset_password_tab_normalization_cycling_and_e2ee_warning() {
+        assert!(RESET_PASSWORD_E2EE_WARNING.contains("E2EE"));
+        assert!(RESET_PASSWORD_E2EE_WARNING.contains("резервной копии"));
+
+        let mut login = LoginScreenState::default();
+        login.switch_to_reset_password();
+        assert_eq!(login.tab, LoginTab::ResetPassword);
+        assert_eq!(login.active_field, LoginField::Username);
+
+        // If username is already present, focus jumps straight to ResetCode.
+        login.username = "alice".into();
+        login.switch_to_reset_password();
+        assert_eq!(login.active_field, LoginField::ResetCode);
+
+        // Cyrillic Ctrl+M paste normalizes reset code (strips spaces/newlines and uppercases).
+        let paste_cyr = mk_key(gpui::Modifiers::control(), "м", None);
+        assert_eq!(
+            login.handle_key_down_with_clipboard(&paste_cyr, Some("  ab 12 cd-34 \n")),
+            LoginKeyOutcome::Changed
+        );
+        assert_eq!(login.reset_code, "AB12CD-34");
+
+        // Tab cycles ResetCode -> NewPassword -> Username -> ResetCode.
+        let tab_key = mk_key(gpui::Modifiers::default(), "tab", None);
+        assert_eq!(
+            login.handle_key_down_with_clipboard(&tab_key, None),
+            LoginKeyOutcome::Changed
+        );
+        assert_eq!(login.active_field, LoginField::NewPassword);
+
+        // Enter on empty new_password submits reset only once populated; let's type a password.
+        let char_key = mk_key(gpui::Modifiers::default(), "s", Some("secret12"));
+        assert_eq!(
+            login.handle_key_down_with_clipboard(&char_key, None),
+            LoginKeyOutcome::Changed
+        );
+        assert_eq!(
+            masked_password_display_with_placeholder(&login.new_password, false, "Новый пароль"),
+            "••••••••"
+        );
+
+        let enter_key = mk_key(gpui::Modifiers::default(), "enter", None);
+        assert_eq!(
+            login.handle_key_down_with_clipboard(&enter_key, None),
+            LoginKeyOutcome::SubmitResetPassword
+        );
+
+        // Switching back to password login restores Password tab and valid active field.
+        login.switch_to_password_login();
+        assert_eq!(login.tab, LoginTab::Password);
+        assert_eq!(login.active_field, LoginField::Password);
     }
 }

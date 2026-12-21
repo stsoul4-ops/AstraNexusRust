@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
@@ -555,6 +555,10 @@ fn default_ptt_hotkey() -> String {
     DEFAULT_PTT_HOTKEY.to_string()
 }
 
+fn default_input_gain_pct() -> u8 {
+    crate::rtc::audio::DEFAULT_INPUT_GAIN_PCT
+}
+
 /// Maps a raw key name or Cyrillic ЙЦУКЕН character onto a canonical label accepted by
 /// [`astra_win32::parse_virtual_key_label`], rejecting dialog/navigation keys such as `Escape` or `Enter`.
 pub fn normalize_ptt_hotkey_label(raw: &str) -> Option<String> {
@@ -644,6 +648,10 @@ pub struct VoiceDspPrefs {
     pub ptt_mode: bool,
     #[serde(default = "default_ptt_hotkey")]
     pub ptt_hotkey: String,
+    #[serde(default = "default_input_gain_pct")]
+    pub input_gain_pct: u8,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_volumes_pct: BTreeMap<String, u8>,
 }
 
 impl Default for VoiceDspPrefs {
@@ -663,6 +671,8 @@ impl Default for VoiceDspPrefs {
             eq_high_db: 0,
             ptt_mode: false,
             ptt_hotkey: default_ptt_hotkey(),
+            input_gain_pct: default_input_gain_pct(),
+            peer_volumes_pct: BTreeMap::new(),
         }
     }
 }
@@ -671,6 +681,36 @@ impl VoiceDspPrefs {
     pub fn normalized_ptt_hotkey(&self) -> String {
         normalize_ptt_hotkey_label(&self.ptt_hotkey)
             .unwrap_or_else(|| DEFAULT_PTT_HOTKEY.to_string())
+    }
+
+    pub fn normalized_input_gain_pct(&self) -> u8 {
+        self.input_gain_pct.min(crate::rtc::audio::MAX_VOLUME_PCT)
+    }
+
+    pub fn peer_volume_pct(&self, user_id: &str) -> u8 {
+        let trimmed = user_id.trim();
+        if trimmed.is_empty() {
+            return crate::rtc::audio::DEFAULT_INPUT_GAIN_PCT;
+        }
+        self.peer_volumes_pct
+            .get(trimmed)
+            .copied()
+            .unwrap_or(crate::rtc::audio::DEFAULT_INPUT_GAIN_PCT)
+            .min(crate::rtc::audio::MAX_VOLUME_PCT)
+    }
+
+    pub fn set_peer_volume_pct(&mut self, user_id: &str, pct: u8) -> u8 {
+        let id = user_id.trim();
+        if id.is_empty() {
+            return crate::rtc::audio::DEFAULT_INPUT_GAIN_PCT;
+        }
+        let clamped = pct.min(crate::rtc::audio::MAX_VOLUME_PCT);
+        if clamped == crate::rtc::audio::DEFAULT_INPUT_GAIN_PCT {
+            self.peer_volumes_pct.remove(id);
+        } else {
+            self.peer_volumes_pct.insert(id.to_string(), clamped);
+        }
+        clamped
     }
 
     pub fn apply_eq_preset(&mut self, preset: EqPresetId) {
@@ -691,6 +731,7 @@ impl VoiceDspPrefs {
             eq_low_db: self.eq_low_db,
             eq_mid_db: self.eq_mid_db,
             eq_high_db: self.eq_high_db,
+            input_gain_pct: self.normalized_input_gain_pct(),
         }
         .sanitized()
     }
@@ -1694,7 +1735,18 @@ mod tests {
         let mut voice = VoiceDspPrefs::default();
         voice.apply_eq_preset(EqPresetId::Studio);
         voice.voice_gate_pct = 24;
+        voice.input_gain_pct = 145;
+        voice.set_peer_volume_pct("usr_peer_1", 175);
+        voice.set_peer_volume_pct("usr_peer_2", 0);
+        voice.set_peer_volume_pct("usr_peer_3", 250);
+        voice.set_peer_volume_pct("usr_peer_default", 100);
         DesktopPrefsStore::save_json(&store, KEY_VOICE_DSP, &voice).expect("save voice dsp");
+
+        // Survives wipe_sensitive_session_data (logout / account switch)
+        store
+            .wipe_sensitive_session_data()
+            .expect("wipe session data preserves global voice prefs");
+
         let loaded_voice: VoiceDspPrefs =
             DesktopPrefsStore::load_json(&store, KEY_VOICE_DSP).expect("load voice dsp");
         assert_eq!(loaded_voice.eq_preset, EqPresetId::Studio);
@@ -1707,6 +1759,19 @@ mod tests {
             (2, 1, 3)
         );
         assert_eq!(loaded_voice.voice_gate_pct, 24);
+        assert_eq!(loaded_voice.normalized_input_gain_pct(), 145);
+        assert_eq!(loaded_voice.peer_volume_pct("usr_peer_1"), 175);
+        assert_eq!(loaded_voice.peer_volume_pct("usr_peer_2"), 0);
+        assert_eq!(loaded_voice.peer_volume_pct("usr_peer_3"), 200);
+        assert_eq!(loaded_voice.peer_volume_pct("usr_peer_default"), 100);
+        assert!(
+            !loaded_voice
+                .peer_volumes_pct
+                .contains_key("usr_peer_default")
+        );
+
+        let rtc_cfg = loaded_voice.to_rtc_dsp_config();
+        assert_eq!(rtc_cfg.input_gain_pct, 145);
     }
 
     #[test]
@@ -2246,6 +2311,9 @@ mod tests {
         assert!(!parsed.ptt_mode);
         assert_eq!(parsed.ptt_hotkey, "V");
         assert_eq!(parsed.normalized_ptt_hotkey(), "V");
+        assert_eq!(parsed.normalized_input_gain_pct(), 100);
+        assert!(parsed.peer_volumes_pct.is_empty());
+        assert_eq!(parsed.peer_volume_pct("any_user"), 100);
 
         let mut ptt_enabled = parsed.clone();
         ptt_enabled.ptt_mode = true;

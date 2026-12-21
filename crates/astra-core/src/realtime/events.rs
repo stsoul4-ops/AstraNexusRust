@@ -280,6 +280,7 @@ pub enum ServerEvent {
     FriendsRequestReceived(Value),
     AdminUserUpdated(Value),
     AdminUserBanned(Value),
+    AdminUserDeleted(Value),
     AppVersionUpdated(Value),
     MirrorsUpdated(Value),
 
@@ -375,6 +376,7 @@ impl ServerEvent {
             "friends:request_received" => Self::FriendsRequestReceived(payload),
             "admin:user_updated" => Self::AdminUserUpdated(payload),
             "admin:user_banned" => Self::AdminUserBanned(payload),
+            "admin:user_deleted" => Self::AdminUserDeleted(payload),
             "app:version_updated" => Self::AppVersionUpdated(payload),
             "mirrors:updated" => Self::MirrorsUpdated(payload),
 

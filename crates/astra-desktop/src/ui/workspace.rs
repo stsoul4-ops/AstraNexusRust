@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::Path;
 use std::rc::Rc;
@@ -56,7 +56,9 @@ use crate::runtime::{
     DesktopCoreEvent, FeedbackAttachmentTarget, FeedbackMutationResult, PickedAttachmentFile,
     PickedProfileAvatar, PickedProfileBanner, TokioBridge,
 };
-use crate::ui::admin_modal::{AdminModalState, AdminTab, render_admin_modal};
+use crate::ui::admin_modal::{
+    AdminModalState, AdminResetCodeModalState, AdminTab, render_admin_modal,
+};
 use crate::ui::avatar::{
     RoleBadgeVariant, extract_trusted_upload_path, is_moderator_role, is_staff_role,
     render_custom_title_badge, render_nexus_avatar, render_role_badge, resolve_avatar_url,
@@ -73,7 +75,8 @@ use crate::ui::feedback_view::{
 use crate::ui::game_card::{render_markdown_bold_text, render_tic_tac_toe_card};
 use crate::ui::login::{
     LoginField, LoginKeyOutcome, LoginScreenState, LoginTab, QrMatrixRender,
-    REGISTER_AVATAR_CHOICES, copy_text_to_clipboard, field_border_color, masked_password_display,
+    REGISTER_AVATAR_CHOICES, RESET_PASSWORD_E2EE_WARNING, copy_text_to_clipboard,
+    field_border_color, masked_password_display, masked_password_display_with_placeholder,
     render_qr_matrix_element,
 };
 use crate::ui::media_cache::DiskMediaCache;
@@ -112,8 +115,9 @@ use crate::ui::view_once::{
     should_use_disk_cache_for_attachment,
 };
 use crate::ui::voice::{
-    ActiveCallDockProps, CallUiPreviewMode, DmCallOverlayProps, VoiceStageProps, VoiceUiState,
-    render_active_call_dock, render_dm_call_overlay, render_voice_stage_view,
+    ActiveCallDockProps, CallUiPreviewMode, DmCallOverlayProps, PeerVolumeContextMenuState,
+    VoiceStageProps, VoiceUiState, render_active_call_dock, render_dm_call_overlay,
+    render_peer_volume_context_menu, render_voice_stage_view,
 };
 use crate::ui::wallpaper::render_wallpaper_layer;
 
@@ -808,6 +812,19 @@ pub(crate) fn toast_opacity_at(elapsed_ms: u64) -> f32 {
 }
 
 const CALL_RING_TIMEOUT_SECS: u64 = 40;
+
+fn handle_peer_user_deleted(ws: &mut LiveWorkspaceState, user_id: &str) {
+    ws.admin_modal.remove_user(user_id);
+    if ws
+        .profile_modal
+        .as_ref()
+        .is_some_and(|pm| pm.user.id == user_id)
+    {
+        ws.profile_modal = None;
+    }
+    ws.dm_safety_cache.invalidate();
+    ws.snapshot = ws.engine.snapshot_state();
+}
 
 struct ShutdownCallCleanup {
     engine: AstraSessionEngine,
@@ -1889,6 +1906,15 @@ impl AstraWorkspaceView {
                         let _ = tx.send(DesktopCoreEvent::SessionRevoked(reason)).await;
                         break;
                     }
+                    Ok(SessionUiEvent::AccountDeleted(reason)) => {
+                        let _ = tx.send(DesktopCoreEvent::AccountDeleted(reason)).await;
+                        break;
+                    }
+                    Ok(SessionUiEvent::UserDeleted(user_id)) => {
+                        let _ = tx
+                            .send(DesktopCoreEvent::AdminUserDeletedRealtime(user_id))
+                            .await;
+                    }
                     Ok(SessionUiEvent::IncomingMessageNotification(notice)) => {
                         let _ = tx
                             .send(DesktopCoreEvent::IncomingMessageToast(notice))
@@ -1978,6 +2004,8 @@ impl AstraWorkspaceView {
 
         AstraTheme::apply_appearance(&appearance);
         self.voice.set_dsp_config(voice_dsp.to_rtc_dsp_config());
+        self.voice
+            .seed_participant_volumes(&voice_dsp.peer_volumes_pct);
         if voice_dsp.selected_input_id.is_some()
             || voice_dsp.selected_output_id.is_some()
             || voice_dsp.selected_camera_id.is_some()
@@ -2190,6 +2218,25 @@ impl AstraWorkspaceView {
                     }
                 }
             },
+            DesktopCoreEvent::PasswordResetFinished(res) => {
+                if let AppScreen::Login(ref mut login) = self.screen {
+                    login.submitting = false;
+                    match res {
+                        Ok(msg) => {
+                            login.switch_to_password_login();
+                            login.reset_code.clear();
+                            login.new_password.clear();
+                            login.password.clear();
+                            login.reset_2fa();
+                            login.active_field = LoginField::Password;
+                            login.info_message = Some(msg);
+                        }
+                        Err(err) => {
+                            login.error_message = Some(err);
+                        }
+                    }
+                }
+            }
             DesktopCoreEvent::QrSessionStarted { session_gen, res } => {
                 if let AppScreen::Login(ref mut login) = self.screen
                     && login.is_active_qr_generation(session_gen)
@@ -2423,57 +2470,10 @@ impl AstraWorkspaceView {
                 }
             }
             DesktopCoreEvent::SessionRevoked(reason) => {
-                self.logout_in_flight = false;
-                self.dismiss_incoming_call_toast();
-                self.call_tone.stop();
-                self.platform.set_tray_unread_count(0);
-                let _ = self.platform.set_push_to_talk_hotkey(None);
-                let disk_cache = if let AppScreen::Workspace(ref ws) = self.screen {
-                    ws.disk_cache.clone()
-                } else {
-                    Arc::new(DiskMediaCache::new(
-                        self.platform.app_data_dir().join("media_cache"),
-                    ))
-                };
-                let banners_dir = self.platform.app_data_dir().join("banners");
-                self.clear_workspace_gpu_assets(cx);
-                if let AppScreen::Workspace(ref mut ws) = self.screen {
-                    ws.voice_op_seq.fetch_add(1, Ordering::SeqCst);
-                }
-                let cleanup = extract_shutdown_call_state(&mut self.screen);
-                let voice = self.voice.clone();
-                cx.global::<TokioBridge>().spawn(async move {
-                    let _ = tokio::time::timeout(Duration::from_millis(1_500), async move {
-                        let ((), ()) = tokio::join!(
-                            async move {
-                                let _ = voice.leave_room().await;
-                            },
-                            async move {
-                                if let Some(c) = cleanup {
-                                    c.engine
-                                        .shutdown_voice_and_calls(
-                                            c.active_room,
-                                            c.dm_peer,
-                                            c.outgoing,
-                                            c.incoming,
-                                        )
-                                        .await;
-                                }
-                            }
-                        );
-                    })
-                    .await;
-                    let _ = tokio::task::spawn_blocking(move || {
-                        disk_cache.clear_all();
-                        clear_all_local_banners(&banners_dir);
-                    })
-                    .await;
-                });
-                self.auth.wipe_local_session_keep_e2ee_key();
-                self.screen = AppScreen::Login(Box::new(LoginScreenState {
-                    error_message: Some(reason),
-                    ..Default::default()
-                }));
+                self.finish_forced_logout(reason, false, cx);
+            }
+            DesktopCoreEvent::AccountDeleted(reason) => {
+                self.finish_forced_logout(reason, true, cx);
             }
             DesktopCoreEvent::AttachmentPicked(maybe_res) => match maybe_res {
                 Some(Ok(file)) => {
@@ -3438,6 +3438,78 @@ impl AstraWorkspaceView {
                 };
                 if ok_user {
                     self.schedule_avatar_loads(cx);
+                }
+            }
+            DesktopCoreEvent::AdminUserDeleted { user_id, res } => {
+                let maybe_toast = if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.admin_modal.busy_user_id = None;
+                    ws.admin_modal.confirm_delete_user = None;
+                    match res {
+                        Ok(notice) => {
+                            handle_peer_user_deleted(ws, &user_id);
+                            ws.admin_modal.action_notice = Some((false, notice.clone()));
+                            Some((notice, ToastLevel::Success))
+                        }
+                        Err(err) => {
+                            ws.admin_modal.action_notice = Some((true, err.clone()));
+                            Some((err, ToastLevel::Error))
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some((msg, level)) = maybe_toast {
+                    self.set_status_banner_with_level(msg, level, cx);
+                }
+            }
+            DesktopCoreEvent::AdminResetCodeCreated {
+                user_id,
+                display_name,
+                username,
+                res,
+            } => {
+                let maybe_toast = if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.admin_modal.busy_user_id = None;
+                    match res {
+                        Ok(resp) => {
+                            let target_uid = if resp.user_id.trim().is_empty() {
+                                user_id
+                            } else {
+                                resp.user_id
+                            };
+                            ws.admin_modal
+                                .show_reset_code_modal(AdminResetCodeModalState {
+                                    user_id: target_uid,
+                                    display_name: display_name.clone(),
+                                    username: username.clone(),
+                                    reset_code: resp.reset_code,
+                                    expires_at: resp.expires_at,
+                                    copied: false,
+                                });
+                            let who = if username.trim().is_empty() {
+                                display_name
+                            } else {
+                                format!("@{}", username.trim())
+                            };
+                            let msg = format!("Одноразовый код сброса создан для {who}.");
+                            ws.admin_modal.action_notice = Some((false, msg.clone()));
+                            Some((msg, ToastLevel::Success))
+                        }
+                        Err(err) => {
+                            ws.admin_modal.action_notice = Some((true, err.clone()));
+                            Some((err, ToastLevel::Error))
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some((msg, level)) = maybe_toast {
+                    self.set_status_banner_with_level(msg, level, cx);
+                }
+            }
+            DesktopCoreEvent::AdminUserDeletedRealtime(user_id) => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    handle_peer_user_deleted(ws, &user_id);
                 }
             }
             DesktopCoreEvent::ServerHealthLoaded(res) => {
@@ -4611,6 +4683,63 @@ impl AstraWorkspaceView {
         cx.notify();
     }
 
+    fn submit_reset_password(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Login(ref mut login) = self.screen else {
+            return;
+        };
+        if login.submitting {
+            return;
+        }
+        if let Err(err) = astra_core::models::validate_reset_password_inputs(
+            &login.username,
+            &login.reset_code,
+            &login.new_password,
+        ) {
+            if login.username.trim().is_empty() {
+                login.active_field = LoginField::Username;
+            } else if login.reset_code.trim().is_empty()
+                || err.contains("код")
+                || err.contains("Код")
+            {
+                login.active_field = LoginField::ResetCode;
+            } else {
+                login.active_field = LoginField::NewPassword;
+            }
+            login.error_message = Some(err);
+            cx.notify();
+            return;
+        }
+
+        let username = login.username.trim().to_string();
+        let reset_code = login.reset_code.clone();
+        let new_password = login.new_password.clone();
+        login.submitting = true;
+        login.error_message = None;
+        login.info_message = None;
+
+        let auth = self.auth.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = match auth
+                .reset_password_with_code(&username, &reset_code, &new_password)
+                .await
+            {
+                Ok(resp) => {
+                    let msg = resp.message.unwrap_or_else(|| {
+                        "Пароль успешно изменён. Войдите с новым паролем.".to_string()
+                    });
+                    Ok(msg)
+                }
+                Err(err) => Err(astra_core::net::format_reset_endpoint_http_error(
+                    &err,
+                    "POST /api/auth/reset-password",
+                )),
+            };
+            let _ = tx.send(DesktopCoreEvent::PasswordResetFinished(res)).await;
+        });
+        cx.notify();
+    }
+
     fn start_qr_login(&mut self, cx: &mut Context<Self>) {
         let AppScreen::Login(ref mut login) = self.screen else {
             return;
@@ -5405,6 +5534,102 @@ impl AstraWorkspaceView {
             );
         }
         cx.notify();
+    }
+
+    pub(crate) fn open_peer_volume_context_menu(
+        &mut self,
+        user_id: String,
+        display_name: String,
+        handle: String,
+        anchor_pos: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let uid = user_id.trim().to_string();
+        if uid.is_empty() {
+            return;
+        }
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            if ws.snapshot.current_user_id.as_deref() == Some(uid.as_str()) {
+                return;
+            }
+            let resolved_name = if display_name.trim().is_empty() {
+                ws.snapshot
+                    .users
+                    .get(&uid)
+                    .map(|u| u.effective_display_name().to_string())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| uid.clone())
+            } else {
+                display_name
+            };
+            let resolved_handle = if handle.trim().is_empty() {
+                ws.snapshot
+                    .users
+                    .get(&uid)
+                    .map(|u| u.username.trim())
+                    .filter(|u| !u.is_empty())
+                    .map(|u| format!("@{u}"))
+                    .unwrap_or_default()
+            } else {
+                handle
+            };
+            ws.composer_plus_menu_open = false;
+            ws.composer_games_submenu_open = false;
+            ws.media_picker.open = false;
+            ws.voice_ui.peer_volume_menu = Some(PeerVolumeContextMenuState::new(
+                uid,
+                resolved_name,
+                resolved_handle,
+                anchor_pos,
+            ));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_remote_peer_volume_pct(
+        &mut self,
+        user_id: &str,
+        pct: u8,
+        persist: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return;
+        }
+        let clamped_pct = pct.min(crate::rtc::audio::MAX_VOLUME_PCT);
+        let gain = crate::rtc::audio::volume_pct_to_gain(clamped_pct);
+        self.voice.set_participant_volume(uid, gain);
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.voice_dsp.set_peer_volume_pct(uid, clamped_pct);
+            for item in &mut ws.voice_ui.participants {
+                if item.identity == uid {
+                    item.volume = gain;
+                }
+            }
+            if persist {
+                let _ = DesktopPrefsStore::save_json(&self.store, KEY_VOICE_DSP, &ws.voice_dsp);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn finish_peer_volume_slider_drag(
+        &mut self,
+        from_backdrop: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen
+            && let Some(ref mut menu) = ws.voice_ui.peer_volume_menu
+            && menu.dragging_slider
+        {
+            menu.dragging_slider = false;
+            if from_backdrop {
+                menu.suppress_next_backdrop_close = true;
+            }
+            let _ = DesktopPrefsStore::save_json(&self.store, KEY_VOICE_DSP, &ws.voice_dsp);
+            cx.notify();
+        }
     }
 
     pub(crate) fn toggle_screen_share(&mut self, cx: &mut Context<Self>) {
@@ -7257,6 +7482,189 @@ impl AstraWorkspaceView {
                 .await;
         });
         cx.notify();
+    }
+
+    pub(crate) fn trigger_admin_delete_user(&mut self, user_id: String, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.admin_modal.busy_user_id.is_some() {
+            return;
+        }
+        let me_id = ws
+            .snapshot
+            .current_user_id
+            .as_deref()
+            .or_else(|| ws.snapshot.current_user.as_ref().map(|u| u.id.as_str()))
+            .unwrap_or("");
+        if !me_id.is_empty() && me_id == user_id {
+            ws.admin_modal.cancel_delete_user();
+            ws.admin_modal.action_notice =
+                Some((true, "Нельзя удалить собственный аккаунт.".to_string()));
+            cx.notify();
+            return;
+        }
+        ws.admin_modal.busy_user_id = Some(user_id.clone());
+        ws.admin_modal.action_notice = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = match engine.admin_delete_user(&user_id).await {
+                Ok(resp) => {
+                    let who = resp
+                        .username
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|u| format!("@{u}"))
+                        .unwrap_or_else(|| user_id.clone());
+                    let msg = if resp.invalidated_sessions > 0 {
+                        format!(
+                            "Аккаунт {who} удалён (сессий завершено: {}). Пользователь сможет зарегистрироваться заново.",
+                            resp.invalidated_sessions
+                        )
+                    } else {
+                        format!(
+                            "Аккаунт {who} удалён. Пользователь сможет зарегистрироваться заново."
+                        )
+                    };
+                    Ok(msg)
+                }
+                Err(astra_core::error::CoreError::HttpStatus { status: 404, .. }) => Err(
+                    "Эндпоинт удаления аккаунта (DELETE /api/admin/users/:id) ещё не развёрнут на сервере (HTTP 404)."
+                        .to_string(),
+                ),
+                Err(err) => Err(err.api_error_message()),
+            };
+            let _ = tx
+                .send(DesktopCoreEvent::AdminUserDeleted { user_id, res })
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_admin_create_reset_code(
+        &mut self,
+        user_id: String,
+        display_name: String,
+        username: String,
+        cx: &mut Context<Self>,
+    ) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.admin_modal.busy_user_id.is_some() {
+            return;
+        }
+        let me_id = ws
+            .snapshot
+            .current_user_id
+            .as_deref()
+            .or_else(|| ws.snapshot.current_user.as_ref().map(|u| u.id.as_str()))
+            .unwrap_or("");
+        if !me_id.is_empty() && me_id == user_id {
+            ws.admin_modal.action_notice = Some((
+                true,
+                "Для смены собственного пароля используйте раздел «Безопасность» в настройках."
+                    .to_string(),
+            ));
+            cx.notify();
+            return;
+        }
+        ws.admin_modal.busy_user_id = Some(user_id.clone());
+        ws.admin_modal.action_notice = None;
+        let engine = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .admin_create_reset_code(&user_id)
+                .await
+                .map_err(|err| {
+                    astra_core::net::format_reset_endpoint_http_error(
+                        &err,
+                        "POST /api/admin/users/:id/reset-code",
+                    )
+                });
+            let _ = tx
+                .send(DesktopCoreEvent::AdminResetCodeCreated {
+                    user_id,
+                    display_name,
+                    username,
+                    res,
+                })
+                .await;
+        });
+        cx.notify();
+    }
+
+    fn finish_forced_logout(
+        &mut self,
+        reason: String,
+        wipe_deleted_account_key: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.logout_in_flight = false;
+        self.dismiss_incoming_call_toast();
+        self.call_tone.stop();
+        self.platform.set_tray_unread_count(0);
+        let _ = self.platform.set_push_to_talk_hotkey(None);
+        let (deleted_uid, disk_cache) = if let AppScreen::Workspace(ref ws) = self.screen {
+            let uid = ws
+                .snapshot
+                .current_user_id
+                .clone()
+                .or_else(|| ws.snapshot.current_user.as_ref().map(|u| u.id.clone()));
+            (uid, ws.disk_cache.clone())
+        } else {
+            (
+                None,
+                Arc::new(DiskMediaCache::new(
+                    self.platform.app_data_dir().join("media_cache"),
+                )),
+            )
+        };
+        let banners_dir = self.platform.app_data_dir().join("banners");
+        self.clear_workspace_gpu_assets(cx);
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.voice_op_seq.fetch_add(1, Ordering::SeqCst);
+        }
+        let cleanup = extract_shutdown_call_state(&mut self.screen);
+        let voice = self.voice.clone();
+        cx.global::<TokioBridge>().spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_millis(1_500), async move {
+                let ((), ()) = tokio::join!(
+                    async move {
+                        let _ = voice.leave_room().await;
+                    },
+                    async move {
+                        if let Some(c) = cleanup {
+                            c.engine
+                                .shutdown_voice_and_calls(
+                                    c.active_room,
+                                    c.dm_peer,
+                                    c.outgoing,
+                                    c.incoming,
+                                )
+                                .await;
+                        }
+                    }
+                );
+            })
+            .await;
+            let _ = tokio::task::spawn_blocking(move || {
+                disk_cache.clear_all();
+                clear_all_local_banners(&banners_dir);
+            })
+            .await;
+        });
+        if wipe_deleted_account_key {
+            self.auth.wipe_local_account_deleted(deleted_uid.as_deref());
+        } else {
+            self.auth.wipe_local_session_keep_e2ee_key();
+        }
+        self.screen = AppScreen::Login(Box::new(LoginScreenState {
+            error_message: Some(reason),
+            ..Default::default()
+        }));
     }
 
     pub(crate) fn trigger_load_server_health(&mut self, cx: &mut Context<Self>) {
@@ -10339,6 +10747,7 @@ impl AstraWorkspaceView {
                 LoginKeyOutcome::Changed => cx.notify(),
                 LoginKeyOutcome::SubmitPassword => self.submit_password_login(cx),
                 LoginKeyOutcome::SubmitRegister => self.submit_register_account(cx),
+                LoginKeyOutcome::SubmitResetPassword => self.submit_reset_password(cx),
             },
             AppScreen::Workspace(ws) => {
                 if ws.view_once_viewer.is_some() {
@@ -10406,6 +10815,23 @@ impl AstraWorkspaceView {
                     return;
                 }
                 if ws.admin_modal.open {
+                    if let Some(ref confirm) = ws.admin_modal.confirm_delete_user {
+                        let key = event.keystroke.key.as_str();
+                        if key == "enter" {
+                            if ws.admin_modal.busy_user_id.is_none() {
+                                let uid = confirm.user_id.clone();
+                                self.trigger_admin_delete_user(uid, cx);
+                            }
+                            return;
+                        }
+                        if key == "escape" {
+                            if ws.admin_modal.busy_user_id.is_none() {
+                                ws.admin_modal.cancel_delete_user();
+                                cx.notify();
+                            }
+                            return;
+                        }
+                    }
                     if ws.admin_modal.active_tab == AdminTab::Fixes
                         && ws.feedback.active_input.is_some()
                     {
@@ -10474,6 +10900,11 @@ impl AstraWorkspaceView {
                     return;
                 }
                 if event.keystroke.key == "escape" {
+                    if ws.voice_ui.peer_volume_menu.is_some() {
+                        ws.voice_ui.peer_volume_menu = None;
+                        cx.notify();
+                        return;
+                    }
                     if ws.media_picker.open {
                         self.close_media_picker(cx);
                         return;
@@ -10669,6 +11100,24 @@ impl AstraWorkspaceView {
             login.totp_code.clone()
         };
 
+        let reset_code_display = if login.reset_code.is_empty() {
+            if login.active_field == LoginField::ResetCode {
+                "▌".to_string()
+            } else {
+                "Например, A1B2C3D4".to_string()
+            }
+        } else if login.active_field == LoginField::ResetCode {
+            format!("{}▌", login.reset_code)
+        } else {
+            login.reset_code.clone()
+        };
+
+        let new_pass_display = masked_password_display_with_placeholder(
+            &login.new_password,
+            login.active_field == LoginField::NewPassword,
+            "Минимум 6 символов",
+        );
+
         let origin_compact = compact_origin_display(&self.active_origin);
 
         div()
@@ -10835,7 +11284,12 @@ impl AstraWorkspaceView {
                                             l.tab = LoginTab::Password;
                                             l.error_message = None;
                                             l.info_message = None;
-                                            if l.active_field == LoginField::DisplayName {
+                                            if matches!(
+                                                l.active_field,
+                                                LoginField::DisplayName
+                                                    | LoginField::ResetCode
+                                                    | LoginField::NewPassword
+                                            ) {
                                                 l.active_field = LoginField::Username;
                                             }
                                             cx.notify();
@@ -11144,9 +11598,229 @@ impl AstraWorkspaceView {
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(AstraTheme::text_muted())
+                                            .child("Tab — поле • Enter — вход"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-open-reset-password")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(8.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(AstraTheme::hover_row()))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::accent_primary_light())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Login(ref mut l) = this.screen {
+                                                    l.switch_to_reset_password();
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child("🔑 Восстановление по коду"),
+                                    ),
+                            ),
+                        LoginTab::ResetPassword => div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(AstraTheme::text_primary())
+                                            .child("🔑 Восстановление по коду"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-back-to-login")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(8.0))
+                                            .cursor_pointer()
+                                            .bg(AstraTheme::pill_idle())
+                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::text_secondary())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Login(ref mut l) = this.screen {
+                                                    l.switch_to_password_login();
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child("← Назад ко входу"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .p_3()
+                                    .rounded(px(10.0))
+                                    .bg(AstraTheme::warn_soft_bg())
+                                    .border_1()
+                                    .border_color(AstraTheme::accent_tspu_warn())
+                                    .text_xs()
+                                    .text_color(AstraTheme::warn_text())
+                                    .child(RESET_PASSWORD_E2EE_WARNING),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::text_secondary())
+                                            .child("Логин"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("field-reset-username")
+                                            .px_3()
+                                            .py(px(9.0))
+                                            .rounded(px(10.0))
+                                            .cursor_text()
+                                            .bg(AstraTheme::input_recessed())
+                                            .border_1()
+                                            .border_color(field_border_color(
+                                                login.active_field == LoginField::Username,
+                                            ))
+                                            .text_sm()
+                                            .text_color(if login.username.is_empty() {
+                                                AstraTheme::text_muted()
+                                            } else {
+                                                AstraTheme::text_primary()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Login(ref mut l) = this.screen {
+                                                    l.active_field = LoginField::Username;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(user_display),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::text_secondary())
+                                            .child("Одноразовый код сброса"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("field-reset-code")
+                                            .px_3()
+                                            .py(px(9.0))
+                                            .rounded(px(10.0))
+                                            .cursor_text()
+                                            .bg(AstraTheme::input_recessed())
+                                            .border_1()
+                                            .border_color(field_border_color(
+                                                login.active_field == LoginField::ResetCode,
+                                            ))
+                                            .text_sm()
+                                            .text_color(if login.reset_code.is_empty() {
+                                                AstraTheme::text_muted()
+                                            } else {
+                                                AstraTheme::text_primary()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Login(ref mut l) = this.screen {
+                                                    l.active_field = LoginField::ResetCode;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(reset_code_display),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::text_secondary())
+                                            .child("Новый пароль"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("field-reset-new-password")
+                                            .px_3()
+                                            .py(px(9.0))
+                                            .rounded(px(10.0))
+                                            .cursor_text()
+                                            .bg(AstraTheme::input_recessed())
+                                            .border_1()
+                                            .border_color(field_border_color(
+                                                login.active_field == LoginField::NewPassword,
+                                            ))
+                                            .text_sm()
+                                            .text_color(if login.new_password.is_empty() {
+                                                AstraTheme::text_muted()
+                                            } else {
+                                                AstraTheme::text_primary()
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Login(ref mut l) = this.screen {
+                                                    l.active_field = LoginField::NewPassword;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(new_pass_display),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-reset-password-submit")
+                                    .py(px(10.0))
+                                    .rounded(px(12.0))
+                                    .cursor_pointer()
+                                    .bg(AstraTheme::accent_primary())
+                                    .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                                    .shadow(AstraTheme::active_tab_glow())
+                                    .flex()
+                                    .justify_center()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_reset_password(cx);
+                                    }))
+                                    .child(if login.submitting {
+                                        "⏳ Сброс пароля..."
+                                    } else {
+                                        "Сбросить пароль"
+                                    }),
+                            )
+                            .child(
+                                div()
                                     .text_xs()
                                     .text_color(AstraTheme::text_muted())
-                                    .child("Tab — переключить поле • Enter — войти • Ctrl+V — вставить"),
+                                    .child("Tab — переключить поле • Enter — сбросить • Ctrl+V — вставить"),
                             ),
                         LoginTab::Register => div()
                             .flex()
@@ -11454,6 +12128,8 @@ impl AstraWorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let mut slider_released_outside = false;
+        let mut peer_slider_drag_pct: Option<(String, u8)> = None;
+        let mut peer_slider_released = false;
         let mut drag_changed = false;
         let mut live_voice_dsp = None;
         if let AppScreen::Workspace(ref mut w) = self.screen {
@@ -11468,6 +12144,22 @@ impl AstraWorkspaceView {
                     }
                 } else {
                     slider_released_outside = true;
+                }
+            }
+            if let Some(ref menu) = w.voice_ui.peer_volume_menu
+                && menu.dragging_slider
+            {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    let ratio = ((f32::from(ev.position.x) - menu.track_left_px)
+                        / menu.track_width_px.max(1.0))
+                    .clamp(0.0, 1.0);
+                    let next_pct =
+                        crate::ui::settings_modal::slider_ratio_to_i32(ratio, 0, 200) as u8;
+                    if w.voice_dsp.peer_volume_pct(&menu.user_id) != next_pct {
+                        peer_slider_drag_pct = Some((menu.user_id.clone(), next_pct));
+                    }
+                } else {
+                    peer_slider_released = true;
                 }
             }
             if w.composer.dragging {
@@ -11495,11 +12187,17 @@ impl AstraWorkspaceView {
                 cx.notify();
             }
         }
+        if let Some((uid, pct)) = peer_slider_drag_pct {
+            self.set_remote_peer_volume_pct(&uid, pct, false, cx);
+        }
         if let Some(cfg) = live_voice_dsp {
             self.voice.set_dsp_config(cfg);
         }
         if slider_released_outside {
             finish_active_slider_drag(self, false, cx);
+        }
+        if peer_slider_released {
+            self.finish_peer_volume_slider_drag(false, cx);
         }
     }
 
@@ -12038,7 +12736,9 @@ impl AstraWorkspaceView {
                     is_muted: false,
                     has_video: false,
                     has_screen: false,
-                    volume: 1.0,
+                    volume: crate::rtc::audio::volume_pct_to_gain(
+                        ws.voice_dsp.peer_volume_pct(&peer.id),
+                    ),
                 }],
                 false,
                 28,
@@ -12327,6 +13027,8 @@ impl AstraWorkspaceView {
         }
         ws.banner_surface_was_visible = banner_surface_visible;
         let has_admin_modal = ws.admin_modal.open;
+        let peer_volumes_pct_snapshot = ws.voice_dsp.peer_volumes_pct.clone();
+        let has_peer_volume_menu = ws.voice_ui.peer_volume_menu.is_some();
         let appearance_snapshot = ws.appearance.clone();
         let has_reply_chip = replying_to.is_some() || is_editing;
         let has_pending_att = pending_att_info.is_some();
@@ -12383,6 +13085,10 @@ impl AstraWorkspaceView {
                             w.composer_games_submenu_open = false;
                             changed = true;
                         }
+                        if w.voice_ui.peer_volume_menu.is_some() {
+                            w.voice_ui.peer_volume_menu = None;
+                            changed = true;
+                        }
                         if w.media_picker.open {
                             close_picker = true;
                         }
@@ -12398,6 +13104,7 @@ impl AstraWorkspaceView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     finish_active_slider_drag(this, false, cx);
+                    this.finish_peer_volume_slider_drag(false, cx);
                     if let AppScreen::Workspace(ref mut w) = this.screen
                         && w.composer.dragging
                     {
@@ -12429,6 +13136,8 @@ impl AstraWorkspaceView {
                 voice_local_muted,
                 voice_local_deafened,
                 voice_local_speaking,
+                &peer_volumes_pct_snapshot,
+                &users_snapshot,
                 text_rows,
                 voice_rows,
                 group_rows,
@@ -14909,7 +15618,8 @@ impl AstraWorkspaceView {
                     || has_poll_modal
                     || has_delete_confirm_modal
                     || has_unencrypted_dm_confirm_modal
-                    || has_view_once_viewer,
+                    || has_view_once_viewer
+                    || has_peer_volume_menu,
                 |el| {
                     let mut res = el;
                     if composer_plus_open {
@@ -14958,6 +15668,18 @@ impl AstraWorkspaceView {
                         }
                         if let Some(ref pm) = ws_ref.profile_modal {
                             res = res.child(render_profile_modal(ws_ref, pm, now_ms, cx));
+                        }
+                        if let Some(ref menu) = ws_ref.voice_ui.peer_volume_menu {
+                            let cur_vol_pct = ws_ref.voice_dsp.peer_volume_pct(&menu.user_id);
+                            let has_profile_user = ws_ref.snapshot.users.contains_key(&menu.user_id);
+                            res = res.child(render_peer_volume_context_menu(
+                                menu,
+                                cur_vol_pct,
+                                has_profile_user,
+                                viewport_width,
+                                viewport_height,
+                                cx,
+                            ));
                         }
                     }
                     if media_notes_snap.video_note_modal_open {
@@ -15150,6 +15872,8 @@ impl AstraWorkspaceView {
         voice_local_muted: bool,
         voice_local_deafened: bool,
         voice_local_speaking: bool,
+        peer_volumes_pct: &BTreeMap<String, u8>,
+        users: &HashMap<String, NexusUser>,
         text_rows: Vec<SidebarChannelRow>,
         voice_rows: Vec<SidebarChannelRow>,
         group_rows: Vec<SidebarChannelRow>,
@@ -15343,6 +16067,9 @@ impl AstraWorkspaceView {
                                 "ТЕКСТОВЫЕ КАНАЛЫ",
                                 AstraTheme::text_muted(),
                                 text_rows,
+                                me_user_id,
+                                peer_volumes_pct,
+                                users,
                                 cx,
                             ))
                         })
@@ -15351,6 +16078,9 @@ impl AstraWorkspaceView {
                                 "ГОЛОСОВЫЕ КАНАЛЫ",
                                 rgba(0xa855f7d9),
                                 voice_rows,
+                                me_user_id,
+                                peer_volumes_pct,
+                                users,
                                 cx,
                             ))
                         })
@@ -15359,6 +16089,9 @@ impl AstraWorkspaceView {
                                 "ПРИВАТНЫЕ ГРУППЫ",
                                 rgba(0x38bdf8d9),
                                 group_rows,
+                                me_user_id,
+                                peer_volumes_pct,
+                                users,
                                 cx,
                             ))
                         }),
@@ -15368,6 +16101,9 @@ impl AstraWorkspaceView {
                                 "ИЗБРАННОЕ",
                                 AstraTheme::warn_text(),
                                 saved_rows,
+                                me_user_id,
+                                peer_volumes_pct,
+                                users,
                                 cx,
                             ))
                         })
@@ -15376,6 +16112,9 @@ impl AstraWorkspaceView {
                                 "ГРУППЫ",
                                 AstraTheme::accent_info(),
                                 group_rows,
+                                me_user_id,
+                                peer_volumes_pct,
+                                users,
                                 cx,
                             ))
                         })
@@ -15383,6 +16122,9 @@ impl AstraWorkspaceView {
                             "ПРЯМЫЕ СООБЩЕНИЯ",
                             AstraTheme::text_muted(),
                             dm_rows,
+                            me_user_id,
+                            peer_volumes_pct,
+                            users,
                             cx,
                         )),
                 }
@@ -15640,11 +16382,15 @@ impl AstraWorkspaceView {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_sidebar_section(
         &self,
         title: &str,
         title_color: gpui::Rgba,
         rows: Vec<SidebarChannelRow>,
+        me_user_id: &str,
+        peer_volumes_pct: &BTreeMap<String, u8>,
+        users: &HashMap<String, NexusUser>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         div()
@@ -15842,54 +16588,135 @@ impl AstraWorkspaceView {
                                         .pb_1()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(3.0))
-                                        .children(voice_peers.into_iter().map(|peer| {
-                                            let name = if peer.display_name.is_empty() {
-                                                peer.user_id
-                                            } else {
-                                                peer.display_name
-                                            };
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .text_xs()
-                                                .text_color(if peer.is_speaking {
-                                                    AstraTheme::online()
+                                        .gap(px(2.0))
+                                        .children(voice_peers.into_iter().enumerate().map(
+                                            |(peer_idx, peer)| {
+                                                let peer_user = users.get(&peer.user_id);
+                                                let name = peer_user
+                                                    .map(|u| u.effective_display_name().to_string())
+                                                    .filter(|s| !s.trim().is_empty())
+                                                    .unwrap_or_else(|| {
+                                                        if peer.display_name.is_empty() {
+                                                            peer.user_id.clone()
+                                                        } else {
+                                                            peer.display_name.clone()
+                                                        }
+                                                    });
+                                                let handle = peer_user
+                                                    .map(|u| u.username.trim())
+                                                    .filter(|u| !u.is_empty())
+                                                    .map(|u| format!("@{u}"))
+                                                    .unwrap_or_default();
+                                                let is_remote = !peer.user_id.is_empty()
+                                                    && peer.user_id != me_user_id;
+                                                let custom_vol_pct = if is_remote {
+                                                    peer_volumes_pct
+                                                        .get(&peer.user_id)
+                                                        .copied()
+                                                        .map(|v| {
+                                                            v.min(crate::rtc::audio::MAX_VOLUME_PCT)
+                                                        })
+                                                        .filter(|&v| v != 100)
                                                 } else {
-                                                    AstraTheme::text_muted()
-                                                })
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_2()
-                                                        .min_w_0()
-                                                        .flex_1()
-                                                        .child(
-                                                            div()
-                                                                .size(px(7.0))
-                                                                .flex_shrink_0()
-                                                                .rounded_full()
-                                                                .bg(if peer.is_speaking {
-                                                                    AstraTheme::online()
-                                                                } else {
-                                                                    AstraTheme::border_subtle()
-                                                                }),
-                                                        )
-                                                        .child(div().truncate().child(name)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_shrink_0()
-                                                        .gap_1()
-                                                        .when(peer.is_muted, |x| x.child("🔇"))
-                                                        .when(peer.has_screen, |x| x.child("🖥️"))
-                                                        .when(peer.has_camera, |x| x.child("📹")),
-                                                )
-                                        })),
+                                                    None
+                                                };
+                                                let ctx_uid = peer.user_id.clone();
+                                                let ctx_name = name.clone();
+                                                let ctx_handle = handle;
+
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "voice-peer-{}-{peer_idx}",
+                                                        ch.id
+                                                    )))
+                                                    .px(px(6.0))
+                                                    .py(px(2.5))
+                                                    .rounded(px(7.0))
+                                                    .when(is_remote, |row| {
+                                                        row.cursor_pointer()
+                                                            .hover(|s| s.bg(AstraTheme::hover_row()))
+                                                            .on_mouse_down(
+                                                                MouseButton::Right,
+                                                                cx.listener(
+                                                                    move |this,
+                                                                          ev: &gpui::MouseDownEvent,
+                                                                          _,
+                                                                          cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.open_peer_volume_context_menu(
+                                                                            ctx_uid.clone(),
+                                                                            ctx_name.clone(),
+                                                                            ctx_handle.clone(),
+                                                                            ev.position,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            )
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .text_xs()
+                                                    .text_color(if peer.is_speaking {
+                                                        AstraTheme::online()
+                                                    } else {
+                                                        AstraTheme::text_muted()
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .child(
+                                                                div()
+                                                                    .size(px(7.0))
+                                                                    .flex_shrink_0()
+                                                                    .rounded_full()
+                                                                    .bg(if peer.is_speaking {
+                                                                        AstraTheme::online()
+                                                                    } else {
+                                                                        AstraTheme::border_subtle()
+                                                                    }),
+                                                            )
+                                                            .child(div().truncate().child(name)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .flex_shrink_0()
+                                                            .gap_1()
+                                                            .when_some(custom_vol_pct, |x, pct| {
+                                                                x.child(
+                                                                    div()
+                                                                        .px(px(5.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded_full()
+                                                                        .bg(if pct == 0 {
+                                                                            AstraTheme::danger_soft_bg()
+                                                                        } else {
+                                                                            AstraTheme::pill_idle()
+                                                                        })
+                                                                        .text_size(px(9.5))
+                                                                        .font_weight(FontWeight::BOLD)
+                                                                        .text_color(if pct == 0 {
+                                                                            AstraTheme::danger_text()
+                                                                        } else {
+                                                                            AstraTheme::accent_primary_light()
+                                                                        })
+                                                                        .child(format!("{pct}%")),
+                                                                )
+                                                            })
+                                                            .when(peer.is_muted, |x| x.child("🔇"))
+                                                            .when(peer.has_screen, |x| x.child("🖥️"))
+                                                            .when(peer.has_camera, |x| x.child("📹")),
+                                                    )
+                                            },
+                                        )),
                                 )
                             })
                     })),
