@@ -371,8 +371,26 @@ releaseDate: '$ReleaseDate'
             throw "GitHub CLI (gh.exe) not found. Install via: winget install --id GitHub.cli --exact"
         }
 
-        & $GhPath auth status *> $null
-        if ($LASTEXITCODE -ne 0) {
+        function Invoke-GhCli {
+            param(
+                [Parameter(Mandatory = $true)][string[]]$Arguments,
+                [switch]$Quiet
+            )
+            $PrevPref = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                if ($Quiet) {
+                    & $GhPath @Arguments 2>&1 | Out-Null
+                } else {
+                    & $GhPath @Arguments
+                }
+                return $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $PrevPref
+            }
+        }
+
+        if ((Invoke-GhCli -Arguments @("auth", "status") -Quiet) -ne 0) {
             throw "GitHub CLI is not authenticated. Run 'gh auth login' first."
         }
 
@@ -392,23 +410,18 @@ releaseDate: '$ReleaseDate'
             @()
         }
 
-        $PrevErrPref = $ErrorActionPreference
-        $ReleaseExists = $false
-        try {
-            $ErrorActionPreference = "Continue"
-            & $GhPath release view $TagName @RepoArgs *> $null
-            $ReleaseExists = ($LASTEXITCODE -eq 0)
-        } finally {
-            $ErrorActionPreference = $PrevErrPref
-        }
+        $ViewArgs = @("release", "view", $TagName) + $RepoArgs
+        $ReleaseExists = ((Invoke-GhCli -Arguments $ViewArgs -Quiet) -eq 0)
 
         if ($ReleaseExists) {
             Write-Host ">>> Uploading Windows release assets to existing release $TagName..." -ForegroundColor Yellow
-            & $GhPath release upload $TagName @ReleaseAssets --clobber @RepoArgs
-            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
+            $UploadArgs = @("release", "upload", $TagName) + $ReleaseAssets + @("--clobber") + $RepoArgs
+            $UploadRc = Invoke-GhCli -Arguments $UploadArgs
+            if ($UploadRc -ne 0) { throw "gh release upload failed with exit code $UploadRc" }
             if (-not [string]::IsNullOrWhiteSpace($ReleaseNotes)) {
-                & $GhPath release edit $TagName --notes $ReleaseNotes @RepoArgs
-                if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with exit code $LASTEXITCODE" }
+                $EditArgs = @("release", "edit", $TagName, "--notes", $ReleaseNotes) + $RepoArgs
+                $EditRc = Invoke-GhCli -Arguments $EditArgs
+                if ($EditRc -ne 0) { throw "gh release edit failed with exit code $EditRc" }
             }
         } else {
             $EffectiveNotes = if (-not [string]::IsNullOrWhiteSpace($ReleaseNotes)) {
@@ -434,11 +447,19 @@ releaseDate: '$ReleaseDate'
             }
 
             Write-Host ">>> Creating GitHub release $TagName from target branch '$CurrentBranch'..." -ForegroundColor Yellow
-            & $GhPath release create $TagName @ReleaseAssets --title "Astra Nexus v$Version (Windows)" --notes $EffectiveNotes --target $CurrentBranch --latest @RepoArgs
-            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+            $CreateArgs = @("release", "create", $TagName) + $ReleaseAssets + @("--title", "Astra Nexus v$Version (Windows)", "--notes", $EffectiveNotes, "--target", $CurrentBranch, "--latest") + $RepoArgs
+            $CreateRc = Invoke-GhCli -Arguments $CreateArgs
+            if ($CreateRc -ne 0) { throw "gh release create failed with exit code $CreateRc" }
         }
 
-        $PublishedUrl = (& $GhPath release view $TagName @RepoArgs --json url --jq .url).Trim()
+        $UrlArgs = @("release", "view", $TagName) + $RepoArgs + @("--json", "url", "--jq", ".url")
+        $PrevPrefUrl = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $PublishedUrl = ((& $GhPath @UrlArgs) | Out-String).Trim()
+        } finally {
+            $ErrorActionPreference = $PrevPrefUrl
+        }
         Write-Host "  Release  : $PublishedUrl" -ForegroundColor Green
     }
 } finally {
