@@ -134,11 +134,15 @@ impl Default for ApmReverseRingBuffer {
     }
 }
 
-/// Real-time 48 kHz mono WebRTC AudioProcessingModule wrapper managing AEC3 + AGC2 (+ HPF)
-/// with live flag reconfiguration and bit-exact bypass when both features are turned off.
+/// Real-time 48 kHz mono WebRTC AudioProcessingModule manager splitting:
+/// - `pre_inner`: HPF + AEC3 (runs BEFORE RNNoise so AEC subtracts speaker echo without AGC2 boosting noise);
+/// - `agc_inner`: AGC2 AdaptiveDigital (runs strictly AFTER RNNoise + Voice Gate + EQ so gain control
+///   levels clean speech instead of amplifying pause noise floor).
 pub struct WebRtcApmProcessor {
     #[cfg(feature = "livekit-rtc")]
-    inner: Option<AudioProcessingModule>,
+    pre_inner: Option<AudioProcessingModule>,
+    #[cfg(feature = "livekit-rtc")]
+    agc_inner: Option<AudioProcessingModule>,
     active_aec: bool,
     active_agc: bool,
     stream_delay_ms: i32,
@@ -148,7 +152,9 @@ impl WebRtcApmProcessor {
     pub fn new() -> Self {
         Self {
             #[cfg(feature = "livekit-rtc")]
-            inner: None,
+            pre_inner: None,
+            #[cfg(feature = "livekit-rtc")]
+            agc_inner: None,
             active_aec: false,
             active_agc: false,
             stream_delay_ms: DEFAULT_APM_STREAM_DELAY_MS,
@@ -158,36 +164,31 @@ impl WebRtcApmProcessor {
     pub fn sync_config(&mut self, cfg: VoiceDspConfig) {
         let want_aec = cfg.echo_cancellation;
         let want_agc = cfg.auto_gain_control;
-        if !want_aec && !want_agc {
-            #[cfg(feature = "livekit-rtc")]
-            {
-                self.inner = None;
-            }
-            self.active_aec = false;
-            self.active_agc = false;
-            return;
-        }
 
         #[cfg(feature = "livekit-rtc")]
-        let needs_rebuild =
-            self.inner.is_none() || self.active_aec != want_aec || self.active_agc != want_agc;
-        #[cfg(not(feature = "livekit-rtc"))]
-        let needs_rebuild = self.active_aec != want_aec || self.active_agc != want_agc;
-
-        if needs_rebuild {
-            #[cfg(feature = "livekit-rtc")]
-            {
-                // Disable libwebrtc NS because `RnnoiseVadProcessor` (`nnnoiseless`) handles NS
-                // with user-adjustable wet/dry strength downstream.
-                let mut apm = AudioProcessingModule::new(want_aec, want_agc, true, false);
-                if want_aec {
+        {
+            if want_aec {
+                if self.pre_inner.is_none() || !self.active_aec {
+                    let mut apm = AudioProcessingModule::new(true, false, true, false);
                     let _ = apm.set_stream_delay_ms(self.stream_delay_ms);
+                    self.pre_inner = Some(apm);
                 }
-                self.inner = Some(apm);
+            } else {
+                self.pre_inner = None;
             }
-            self.active_aec = want_aec;
-            self.active_agc = want_agc;
+
+            if want_agc {
+                if self.agc_inner.is_none() || !self.active_agc {
+                    let apm = AudioProcessingModule::new(false, true, false, false);
+                    self.agc_inner = Some(apm);
+                }
+            } else {
+                self.agc_inner = None;
+            }
         }
+
+        self.active_aec = want_aec;
+        self.active_agc = want_agc;
     }
 
     #[cfg(test)]
@@ -195,12 +196,13 @@ impl WebRtcApmProcessor {
         self.stream_delay_ms = delay_ms.clamp(0, 500);
         #[cfg(feature = "livekit-rtc")]
         if self.active_aec
-            && let Some(ref mut apm) = self.inner
+            && let Some(ref mut apm) = self.pre_inner
         {
             let _ = apm.set_stream_delay_ms(self.stream_delay_ms);
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_active(&self) -> bool {
         self.active_aec || self.active_agc
     }
@@ -219,7 +221,7 @@ impl WebRtcApmProcessor {
         }
         #[cfg(feature = "livekit-rtc")]
         {
-            if let Some(ref mut apm) = self.inner {
+            if let Some(ref mut apm) = self.pre_inner {
                 apm.process_reverse_stream(frame, APM_SAMPLE_RATE as i32, 1)
                     .map_err(|e| format!("APM process_reverse_stream failed: {e}"))?;
                 return Ok(true);
@@ -249,31 +251,66 @@ impl WebRtcApmProcessor {
         count
     }
 
-    /// Processes one 10 ms 48 kHz mono capture frame with live AEC3 / AGC2 settings.
-    /// Returns `Ok(false)` and leaves `frame` bit-identical when both flags are disabled.
-    pub fn process_capture_frame(
+    /// Stage 1 (pre-RNNoise): runs HPF + AEC3 only (without AGC2).
+    /// Returns `Ok(false)` and leaves `frame` bit-identical when AEC is disabled.
+    pub fn process_pre_frame(
         &mut self,
         frame: &mut [i16; APM_FRAME_SAMPLES],
         cfg: VoiceDspConfig,
     ) -> Result<bool, String> {
         self.sync_config(cfg);
-        if !self.is_active() {
+        if !self.active_aec {
             return Ok(false);
         }
         #[cfg(feature = "livekit-rtc")]
         {
-            if let Some(ref mut apm) = self.inner {
-                if self.active_aec {
-                    let _ = apm.set_stream_delay_ms(self.stream_delay_ms);
-                }
+            if let Some(ref mut apm) = self.pre_inner {
+                let _ = apm.set_stream_delay_ms(self.stream_delay_ms);
                 apm.process_stream(frame, APM_SAMPLE_RATE as i32, 1)
-                    .map_err(|e| format!("APM process_stream failed: {e}"))?;
+                    .map_err(|e| format!("APM pre process_stream failed: {e}"))?;
                 return Ok(true);
             }
         }
         #[cfg(not(feature = "livekit-rtc"))]
         let _ = frame;
         Ok(false)
+    }
+
+    /// Stage 3 (post-RNNoise & post-Gate): runs AGC2 only on denoised speech frames.
+    /// Returns `Ok(false)` and leaves `frame` bit-identical when AGC is disabled.
+    pub fn process_post_agc_frame(
+        &mut self,
+        frame: &mut [i16; APM_FRAME_SAMPLES],
+        cfg: VoiceDspConfig,
+    ) -> Result<bool, String> {
+        self.sync_config(cfg);
+        if !self.active_agc {
+            return Ok(false);
+        }
+        #[cfg(feature = "livekit-rtc")]
+        {
+            if let Some(ref mut apm) = self.agc_inner {
+                apm.process_stream(frame, APM_SAMPLE_RATE as i32, 1)
+                    .map_err(|e| format!("APM post AGC process_stream failed: {e}"))?;
+                return Ok(true);
+            }
+        }
+        #[cfg(not(feature = "livekit-rtc"))]
+        let _ = frame;
+        Ok(false)
+    }
+
+    /// Processes one 10 ms 48 kHz mono capture frame sequentially through pre (HPF+AEC3) and post (AGC2).
+    /// Returns `Ok(false)` and leaves `frame` bit-identical when both flags are disabled.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn process_capture_frame(
+        &mut self,
+        frame: &mut [i16; APM_FRAME_SAMPLES],
+        cfg: VoiceDspConfig,
+    ) -> Result<bool, String> {
+        let ran_pre = self.process_pre_frame(frame, cfg)?;
+        let ran_agc = self.process_post_agc_frame(frame, cfg)?;
+        Ok(ran_pre || ran_agc)
     }
 }
 

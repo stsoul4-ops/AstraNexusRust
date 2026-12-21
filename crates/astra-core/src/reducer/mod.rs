@@ -1883,6 +1883,18 @@ fn apply_incoming_friend_request_to_app(state: &mut AppState, req: FriendRequest
 }
 
 fn merge_partial_user(existing: &NexusUser, mut incoming: NexusUser) -> NexusUser {
+    if incoming.username.trim().is_empty() && !existing.username.trim().is_empty() {
+        incoming.username = existing.username.clone();
+    }
+    if incoming.display_name.trim().is_empty() && !existing.display_name.trim().is_empty() {
+        incoming.display_name = existing.display_name.clone();
+    }
+    if incoming.avatar.trim().is_empty() && !existing.avatar.trim().is_empty() {
+        incoming.avatar = existing.avatar.clone();
+    }
+    if incoming.role.trim().is_empty() && !existing.role.trim().is_empty() {
+        incoming.role = existing.role.clone();
+    }
     if incoming.banner_preset_id.is_none() {
         incoming.banner_preset_id = existing.banner_preset_id.clone();
     }

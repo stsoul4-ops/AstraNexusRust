@@ -17,12 +17,65 @@ use crate::ui::AstraWorkspaceView;
 
 const APP_WINDOW_TITLE: &str = "Astra Nexus";
 
+fn panic_log_path() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("AstraNexusRust");
+    #[cfg(not(target_os = "windows"))]
+    let base = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".astra-nexus-rust"))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("astra-panic.log")
+}
+
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("<unnamed>")
+            .to_string();
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        let bt = std::backtrace::Backtrace::force_capture();
+        tracing::error!(thread = %thread, location = %location, payload = %payload, "Unhandled panic\n{bt}");
+        let log_path = panic_log_path();
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                file,
+                "[thread={thread} location={location}] {payload}\n{bt}\n---"
+            );
+        }
+        prev(info);
+    }));
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    install_panic_hook();
 
     #[cfg(target_os = "windows")]
     let _single_instance_guard = match astra_win32::single_instance::acquire_or_focus_existing(

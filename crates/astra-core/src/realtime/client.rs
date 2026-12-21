@@ -26,7 +26,12 @@ use crate::realtime::protocol::{
 
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const WS_SIO_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(750);
+const WS_CLIENT_PING_INTERVAL: Duration = Duration::from_secs(15);
+const WS_CLIENT_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_AUTO_COOLDOWN: Duration = Duration::from_secs(60);
+const WS_EARLY_DROP_COOLDOWN_WINDOW: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RealtimeTransportMode {
@@ -138,9 +143,19 @@ pub struct RealtimeClient {
     session_gen: Arc<AtomicU64>,
     ws_cooldown_until: Arc<RwLock<Option<Instant>>>,
     ws_cooldown_duration: Arc<RwLock<Duration>>,
+    last_inbound_at: Arc<Mutex<Option<Instant>>>,
+    in_active_voice: Arc<AtomicBool>,
     shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     #[cfg(test)]
     test_proxy_override: Arc<RwLock<Option<String>>>,
+    #[cfg(test)]
+    ws_ping_interval_override: Arc<RwLock<Option<Duration>>>,
+    #[cfg(test)]
+    ws_pong_timeout_override: Arc<RwLock<Option<Duration>>>,
+    #[cfg(test)]
+    ws_heartbeat_timeout_override: Arc<RwLock<Option<Duration>>>,
+    #[cfg(test)]
+    ws_write_timeout_override: Arc<RwLock<Option<Duration>>>,
 }
 
 impl RealtimeClient {
@@ -157,9 +172,19 @@ impl RealtimeClient {
             session_gen: Arc::new(AtomicU64::new(0)),
             ws_cooldown_until: Arc::new(RwLock::new(None)),
             ws_cooldown_duration: Arc::new(RwLock::new(WS_AUTO_COOLDOWN)),
+            last_inbound_at: Arc::new(Mutex::new(None)),
+            in_active_voice: Arc::new(AtomicBool::new(false)),
             shutdown_tx: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             test_proxy_override: Arc::new(RwLock::new(None)),
+            #[cfg(test)]
+            ws_ping_interval_override: Arc::new(RwLock::new(None)),
+            #[cfg(test)]
+            ws_pong_timeout_override: Arc::new(RwLock::new(None)),
+            #[cfg(test)]
+            ws_heartbeat_timeout_override: Arc::new(RwLock::new(None)),
+            #[cfg(test)]
+            ws_write_timeout_override: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -171,6 +196,81 @@ impl RealtimeClient {
     #[cfg(test)]
     pub(crate) fn set_test_proxy_override(&self, proxy: Option<String>) {
         *self.test_proxy_override.write() = proxy;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ws_heartbeat_timings(
+        &self,
+        ping_interval: Option<Duration>,
+        pong_timeout: Option<Duration>,
+        heartbeat_timeout: Option<Duration>,
+        write_timeout: Option<Duration>,
+    ) {
+        *self.ws_ping_interval_override.write() = ping_interval;
+        *self.ws_pong_timeout_override.write() = pong_timeout;
+        *self.ws_heartbeat_timeout_override.write() = heartbeat_timeout;
+        *self.ws_write_timeout_override.write() = write_timeout;
+    }
+
+    fn effective_ws_timings(
+        &self,
+        open_ping_interval_ms: u64,
+        open_ping_timeout_ms: u64,
+    ) -> (Duration, Duration, Duration, Duration) {
+        let heartbeat_default = Duration::from_millis(
+            (open_ping_interval_ms + open_ping_timeout_ms + 5_000).clamp(20_000, 70_000),
+        );
+        #[cfg(test)]
+        {
+            let ping_iv = self
+                .ws_ping_interval_override
+                .read()
+                .unwrap_or(WS_CLIENT_PING_INTERVAL);
+            let pong_to = self
+                .ws_pong_timeout_override
+                .read()
+                .unwrap_or(WS_CLIENT_PONG_TIMEOUT);
+            let hb_to = self
+                .ws_heartbeat_timeout_override
+                .read()
+                .unwrap_or(heartbeat_default);
+            let wr_to = self
+                .ws_write_timeout_override
+                .read()
+                .unwrap_or(WS_WRITE_TIMEOUT);
+            (ping_iv, pong_to, hb_to, wr_to)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = self;
+            (
+                WS_CLIENT_PING_INTERVAL,
+                WS_CLIENT_PONG_TIMEOUT,
+                heartbeat_default,
+                WS_WRITE_TIMEOUT,
+            )
+        }
+    }
+
+    fn record_inbound_activity(&self) {
+        *self.last_inbound_at.lock() = Some(Instant::now());
+    }
+
+    fn clear_inbound_activity(&self) {
+        *self.last_inbound_at.lock() = None;
+    }
+
+    pub fn last_inbound_age(&self) -> Option<Duration> {
+        self.last_inbound_at.lock().map(|t| t.elapsed())
+    }
+
+    pub fn set_active_voice(&self, active: bool) {
+        self.in_active_voice.store(active, Ordering::Release);
+    }
+
+    pub fn force_reconnect_on(&self, handle: &tokio::runtime::Handle) {
+        let _ = self.http.refresh_connections_on_reconnect();
+        self.start_on(handle);
     }
 
     fn effective_proxy_url(&self, target_url: &str) -> Option<String> {
@@ -262,6 +362,7 @@ impl RealtimeClient {
         }
         *self.outbound_tx.write() = None;
         self.pending_acks.lock().clear();
+        self.clear_inbound_activity();
         if emit_disconnected {
             self.set_status(RealtimeStatus::Disconnected);
         }
@@ -434,7 +535,14 @@ impl RealtimeClient {
                             Ok(()) => Ok(PollingExitReason::Stopped),
                             Err(err @ (CoreError::Unauthorized | CoreError::Banned(_))) => Err(err),
                             Err(err) => {
-                                if ws_start.elapsed() < Duration::from_secs(15) {
+                                if self.session_gen.load(Ordering::Acquire) == my_gen {
+                                    *self.outbound_tx.write() = None;
+                                    self.pending_acks.lock().clear();
+                                    self.clear_inbound_activity();
+                                } else {
+                                    break;
+                                }
+                                if ws_start.elapsed() < WS_EARLY_DROP_COOLDOWN_WINDOW {
                                     let cooldown = *self.ws_cooldown_duration.read();
                                     tracing::warn!(
                                         %err,
@@ -454,6 +562,7 @@ impl RealtimeClient {
             if self.session_gen.load(Ordering::Acquire) == my_gen {
                 *self.outbound_tx.write() = None;
                 self.pending_acks.lock().clear();
+                self.clear_inbound_activity();
             } else {
                 break;
             }
@@ -512,6 +621,7 @@ impl RealtimeClient {
         if self.session_gen.load(Ordering::Acquire) == my_gen {
             *self.outbound_tx.write() = None;
             self.pending_acks.lock().clear();
+            self.clear_inbound_activity();
             self.set_status(RealtimeStatus::Disconnected);
         }
     }
@@ -592,6 +702,7 @@ impl RealtimeClient {
             return Ok(PollingExitReason::Stopped);
         }
 
+        self.record_inbound_activity();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutboundFrame>();
         *self.outbound_tx.write() = Some(out_tx.clone());
         self.set_status(RealtimeStatus::Connected {
@@ -691,6 +802,10 @@ impl RealtimeClient {
         let mut consecutive_empty_polls = 0u32;
         let mut get_net_retries = 0u8;
         let mut last_server_activity = Instant::now();
+        let mut last_meaningful_activity = Instant::now();
+        let noop_only_timeout = Duration::from_millis(
+            (open_info.ping_interval + open_info.ping_timeout + 10_000).clamp(30_000, 75_000),
+        );
         let result: CoreResult<PollingExitReason> = loop {
             if let Some(err) = fatal_err.take() {
                 break Err(err);
@@ -717,6 +832,11 @@ impl RealtimeClient {
                 _ = upgrade_sleep => {
                     if *self.mode.read() != RealtimeTransportMode::Auto {
                         next_upgrade_check_at = None;
+                        continue;
+                    }
+                    if self.in_active_voice.load(Ordering::Acquire) {
+                        next_upgrade_check_at =
+                            Some(tokio::time::Instant::now() + *self.ws_cooldown_duration.read());
                         continue;
                     }
                     if !self.http.is_route_16k_capped() {
@@ -774,7 +894,14 @@ impl RealtimeClient {
                             .and_then(|s| s.trim().parse::<u64>().ok())
                             .unwrap_or(2)
                             .clamp(1, 15);
-                        tokio::time::sleep(Duration::from_secs(ra)).await;
+                        tokio::select! {
+                            _ = &mut *stop_rx => break Ok(PollingExitReason::Stopped),
+                            post_err = &mut post_err_rx => match post_err {
+                                Ok(pe) => break Err(pe),
+                                Err(_) => break Err(CoreError::Network("polling POST task stopped".into())),
+                            },
+                            _ = tokio::time::sleep(Duration::from_secs(ra)) => {}
+                        }
                         continue;
                     }
                     if !(200..300).contains(&status) {
@@ -823,14 +950,23 @@ impl RealtimeClient {
                                 "polling received 5 consecutive empty 200 OK responses".into(),
                             ));
                         }
-                        tokio::time::sleep(Duration::from_millis(
-                            150 * u64::from(consecutive_empty_polls),
-                        ))
-                        .await;
+                        let wait_ms = 150 * u64::from(consecutive_empty_polls);
+                        tokio::select! {
+                            _ = &mut *stop_rx => break Ok(PollingExitReason::Stopped),
+                            post_err = &mut post_err_rx => match post_err {
+                                Ok(pe) => break Err(pe),
+                                Err(_) => break Err(CoreError::Network("polling POST task stopped".into())),
+                            },
+                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                        }
                         continue;
                     }
                     consecutive_empty_polls = 0;
+                    let mut saw_meaningful = false;
                     for pkt in pkts {
+                        if !matches!(pkt, EngineIoPacket::Noop) {
+                            saw_meaningful = true;
+                        }
                         match self.dispatch_incoming_packet(pkt, &out_tx) {
                             PacketDispatchOutcome::Continue => {}
                             PacketDispatchOutcome::Close => {
@@ -843,6 +979,17 @@ impl RealtimeClient {
                                 break;
                             }
                         }
+                    }
+                    if saw_meaningful {
+                        self.record_inbound_activity();
+                        last_meaningful_activity = Instant::now();
+                    } else if alive
+                        && fatal_err.is_none()
+                        && last_meaningful_activity.elapsed() >= noop_only_timeout
+                    {
+                        break Err(CoreError::Network(
+                            "polling heartbeat timeout (noop-only)".into(),
+                        ));
                     }
                 }
             }
@@ -950,7 +1097,7 @@ impl RealtimeClient {
         // 1. Expect Engine.IO Open `0{...}`
         let first_msg = tokio::select! {
             _ = &mut *stop_rx => {
-                let _ = ws_stream.close(None).await;
+                ws_close_bounded(&mut ws_stream).await;
                 return Ok(());
             }
             res = tokio::time::timeout(Duration::from_secs(10), ws_stream.next()) => res,
@@ -970,29 +1117,31 @@ impl RealtimeClient {
             }
         };
         let sid = open_info.sid;
-        // Engine.IO v4 heartbeat watchdog: server MUST send a packet within ping_interval + ping_timeout.
-        let heartbeat_timeout = Duration::from_millis(
-            (open_info.ping_interval + open_info.ping_timeout + 5_000).clamp(20_000, 70_000),
-        );
+        // Engine.IO v4 heartbeat watchdog + active RFC 6455 client ping/pong timings.
+        let (client_ping_interval, client_pong_timeout, heartbeat_timeout, write_timeout) =
+            self.effective_ws_timings(open_info.ping_interval, open_info.ping_timeout);
 
         // 2. Send Socket.IO Connect `40{"token":"..."}` and wait for server ack `40{...}`
         let auth_val = self.http.bearer_token().map(|t| json!({ "token": t }));
         let connect_wire = EngineIoPacket::Message(SocketIoPacket::Connect(auth_val)).encode();
-        ws_stream
-            .send(WsMessage::Text(connect_wire.into()))
-            .await
-            .map_err(|e| CoreError::Network(e.to_string()))?;
+        tokio::select! {
+            _ = &mut *stop_rx => {
+                drop(ws_stream);
+                return Ok(());
+            }
+            res = ws_send_bounded(&mut ws_stream, WsMessage::Text(connect_wire.into()), write_timeout) => res?,
+        }
 
         let connect_deadline = tokio::time::Instant::now() + WS_SIO_CONNECT_TIMEOUT;
         let mut early_packets = Vec::new();
         loop {
             tokio::select! {
                 _ = &mut *stop_rx => {
-                    let _ = ws_stream.close(None).await;
+                    ws_close_bounded(&mut ws_stream).await;
                     return Ok(());
                 }
                 _ = tokio::time::sleep_until(connect_deadline) => {
-                    let _ = ws_stream.close(None).await;
+                    drop(ws_stream);
                     return Err(CoreError::Network(
                         "Socket.IO Connect ack timed out after 8s".into(),
                     ));
@@ -1015,7 +1164,7 @@ impl RealtimeClient {
                                         ?val,
                                         "Socket.IO WS ConnectError during handshake"
                                     );
-                                    let _ = ws_stream.close(None).await;
+                                    ws_close_bounded(&mut ws_stream).await;
                                     if let Some(auth_err) = classify_connect_error(&val) {
                                         return Err(auth_err);
                                     }
@@ -1029,10 +1178,13 @@ impl RealtimeClient {
                                         "Engine.IO WS handshake Ping -> Pong"
                                     );
                                     let pong = EngineIoPacket::Pong(data).encode();
-                                    ws_stream
-                                        .send(WsMessage::Text(pong.into()))
-                                        .await
-                                        .map_err(|e| CoreError::Network(e.to_string()))?;
+                                    tokio::select! {
+                                        _ = &mut *stop_rx => {
+                                            drop(ws_stream);
+                                            return Ok(());
+                                        }
+                                        res = ws_send_bounded(&mut ws_stream, WsMessage::Text(pong.into()), write_timeout) => res?,
+                                    }
                                 }
                                 EngineIoPacket::Close
                                 | EngineIoPacket::Message(SocketIoPacket::Disconnect) => {
@@ -1046,10 +1198,13 @@ impl RealtimeClient {
                             }
                         }
                         Some(Ok(WsMessage::Ping(p))) => {
-                            ws_stream
-                                .send(WsMessage::Pong(p))
-                                .await
-                                .map_err(|e| CoreError::Network(e.to_string()))?;
+                            tokio::select! {
+                                _ = &mut *stop_rx => {
+                                    drop(ws_stream);
+                                    return Ok(());
+                                }
+                                res = ws_send_bounded(&mut ws_stream, WsMessage::Pong(p), write_timeout) => res?,
+                            }
                         }
                         Some(Ok(WsMessage::Pong(_))) => {}
                         Some(Ok(WsMessage::Close(frame))) => {
@@ -1078,10 +1233,11 @@ impl RealtimeClient {
         }
 
         if self.session_gen.load(Ordering::Acquire) != my_gen {
-            let _ = ws_stream.close(None).await;
+            ws_close_bounded(&mut ws_stream).await;
             return Ok(());
         }
 
+        self.record_inbound_activity();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<OutboundFrame>();
         *self.outbound_tx.write() = Some(out_tx.clone());
         self.set_status(RealtimeStatus::Connected {
@@ -1092,68 +1248,142 @@ impl RealtimeClient {
             match self.dispatch_incoming_packet(pkt, &out_tx) {
                 PacketDispatchOutcome::Continue => {}
                 PacketDispatchOutcome::Close => {
+                    ws_close_bounded(&mut ws_stream).await;
                     return Err(CoreError::Network("WS session closed by server".into()));
                 }
-                PacketDispatchOutcome::FatalAuth(err) => return Err(err),
+                PacketDispatchOutcome::FatalAuth(err) => {
+                    ws_close_bounded(&mut ws_stream).await;
+                    return Err(err);
+                }
             }
         }
 
-        // Watchdog lives OUTSIDE the loop and ONLY resets on valid incoming server frames!
+        // Watchdog & client ping timers live OUTSIDE the loop and ONLY reset on valid inbound server frames!
         let watchdog = tokio::time::sleep(heartbeat_timeout);
         tokio::pin!(watchdog);
+        let client_ping_timer = tokio::time::sleep(client_ping_interval);
+        tokio::pin!(client_ping_timer);
+        let mut awaiting_pong = false;
 
         loop {
             tokio::select! {
                 _ = &mut *stop_rx => {
-                    let _ = ws_stream.close(None).await;
+                    ws_close_bounded(&mut ws_stream).await;
                     return Ok(());
                 }
                 _ = &mut watchdog => {
                     tracing::warn!("Engine.IO WS heartbeat timeout exceeded; forcing reconnect");
-                    let _ = ws_stream.close(None).await;
+                    drop(ws_stream);
                     return Err(CoreError::Network("WS heartbeat timeout".into()));
+                }
+                _ = &mut client_ping_timer => {
+                    if awaiting_pong {
+                        tracing::warn!("WS client Ping/Pong timeout exceeded; forcing reconnect");
+                        drop(ws_stream);
+                        return Err(CoreError::Network("WS ping/pong timeout".into()));
+                    }
+                    let ping_res = tokio::select! {
+                        _ = &mut *stop_rx => {
+                            drop(ws_stream);
+                            return Ok(());
+                        }
+                        res = ws_send_bounded(
+                            &mut ws_stream,
+                            WsMessage::Ping(b"astra-hb".to_vec().into()),
+                            write_timeout,
+                        ) => res,
+                    };
+                    if let Err(err) = ping_res {
+                        tracing::warn!(%err, "WS client Ping send failed; dropping socket");
+                        drop(ws_stream);
+                        return Err(err);
+                    }
+                    awaiting_pong = true;
+                    client_ping_timer
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + client_pong_timeout);
                 }
                 maybe_out = out_rx.recv() => {
                     match maybe_out {
                         Some(frame) => {
                             let wire = frame.packet.encode();
                             tracing::trace!(wire = %wire, "WS outbound frame sent");
-                            ws_stream
-                                .send(WsMessage::Text(wire.into()))
-                                .await
-                                .map_err(|e| CoreError::Network(e.to_string()))?;
+                            let send_res = tokio::select! {
+                                _ = &mut *stop_rx => {
+                                    drop(ws_stream);
+                                    return Ok(());
+                                }
+                                res = ws_send_bounded(
+                                    &mut ws_stream,
+                                    WsMessage::Text(wire.into()),
+                                    write_timeout,
+                                ) => res,
+                            };
+                            if let Err(err) = send_res {
+                                tracing::warn!(%err, "WS outbound send failed; dropping socket");
+                                drop(ws_stream);
+                                return Err(err);
+                            }
                         }
-                        None => return Ok(()),
+                        None => {
+                            drop(ws_stream);
+                            return Err(CoreError::Network("WS outbound channel closed".into()));
+                        }
                     }
                 }
                 maybe_in = ws_stream.next() => {
                     match maybe_in {
                         Some(Ok(WsMessage::Text(txt))) => {
-                            watchdog
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + heartbeat_timeout);
+                            let now = tokio::time::Instant::now();
+                            self.record_inbound_activity();
+                            watchdog.as_mut().reset(now + heartbeat_timeout);
+                            awaiting_pong = false;
+                            client_ping_timer.as_mut().reset(now + client_ping_interval);
                             if let Ok(pkt) = EngineIoPacket::decode(&txt) {
                                 match self.dispatch_incoming_packet(pkt, &out_tx) {
                                     PacketDispatchOutcome::Continue => {}
                                     PacketDispatchOutcome::Close => {
+                                        ws_close_bounded(&mut ws_stream).await;
                                         return Err(CoreError::Network(
                                             "WS session closed by server".into(),
                                         ));
                                     }
-                                    PacketDispatchOutcome::FatalAuth(err) => return Err(err),
+                                    PacketDispatchOutcome::FatalAuth(err) => {
+                                        ws_close_bounded(&mut ws_stream).await;
+                                        return Err(err);
+                                    }
                                 }
                             }
                         }
                         Some(Ok(WsMessage::Ping(p))) => {
-                            watchdog
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + heartbeat_timeout);
-                            let _ = ws_stream.send(WsMessage::Pong(p)).await;
+                            let now = tokio::time::Instant::now();
+                            self.record_inbound_activity();
+                            watchdog.as_mut().reset(now + heartbeat_timeout);
+                            awaiting_pong = false;
+                            client_ping_timer.as_mut().reset(now + client_ping_interval);
+                            let pong_res = tokio::select! {
+                                _ = &mut *stop_rx => {
+                                    drop(ws_stream);
+                                    return Ok(());
+                                }
+                                res = ws_send_bounded(
+                                    &mut ws_stream,
+                                    WsMessage::Pong(p),
+                                    write_timeout,
+                                ) => res,
+                            };
+                            if let Err(err) = pong_res {
+                                tracing::warn!(%err, "WS Pong send failed; dropping socket");
+                                drop(ws_stream);
+                                return Err(err);
+                            }
                         }
                         Some(Ok(WsMessage::Pong(_))) => {
-                            watchdog
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + heartbeat_timeout);
+                            let now = tokio::time::Instant::now();
+                            self.record_inbound_activity();
+                            watchdog.as_mut().reset(now + heartbeat_timeout);
+                            awaiting_pong = false;
+                            client_ping_timer.as_mut().reset(now + client_ping_interval);
                         }
                         Some(Ok(WsMessage::Close(frame))) => {
                             let detail = format_ws_close_error(frame.as_ref());
@@ -1173,6 +1403,27 @@ impl RealtimeClient {
             }
         }
     }
+}
+
+async fn ws_send_bounded<S>(ws_stream: &mut S, msg: WsMessage, timeout: Duration) -> CoreResult<()>
+where
+    S: futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    match tokio::time::timeout(timeout, ws_stream.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(CoreError::Network(format!("WS write failed: {e}"))),
+        Err(_) => Err(CoreError::Network(format!(
+            "WS write timed out after {}ms",
+            timeout.as_millis()
+        ))),
+    }
+}
+
+async fn ws_close_bounded<S>(ws_stream: &mut tokio_tungstenite::WebSocketStream<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_stream.close(None)).await;
 }
 
 fn maybe_connection_close(req: reqwest::RequestBuilder, capped: bool) -> reqwest::RequestBuilder {
@@ -2398,6 +2649,353 @@ mod tests {
         assert!(
             !http.is_route_16k_capped(),
             "consecutive realtime drops must not permanently latch route_16k_capped"
+        );
+        rt.stop();
+    }
+
+    async fn read_http_head(sock: &mut tokio::net::TcpStream) -> Option<(String, String, String)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let hdr_end = loop {
+            let n = match sock.read(&mut tmp).await {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p;
+            }
+        };
+        let hdr = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+        let mut first = hdr.lines().next().unwrap_or_default().split_whitespace();
+        let method = first.next().unwrap_or("GET").to_string();
+        let path = first.next().unwrap_or("/").to_string();
+        Some((method, path, hdr))
+    }
+
+    async fn upgrade_test_ws(
+        mut sock: tokio::net::TcpStream,
+        hdr: &str,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let sec_key = hdr
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap_or_default();
+        let accept =
+            tokio_tungstenite::tungstenite::handshake::derive_accept_key(sec_key.as_bytes());
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        tokio_tungstenite::WebSocketStream::from_raw_socket(
+            sock,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn ws_watchdog_drops_half_open_socket_without_blocking_on_close_and_reconnects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_attempts = Arc::new(AtomicUsize::new(0));
+        let ws_c = ws_attempts.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let ws_num = ws_c.clone();
+                tokio::spawn(async move {
+                    let Some((_method, _path, hdr)) = read_http_head(&mut sock).await else {
+                        return;
+                    };
+                    if !hdr.to_ascii_lowercase().contains("upgrade: websocket") {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let attempt = ws_num.fetch_add(1, Ordering::SeqCst);
+                    let mut ws = upgrade_test_ws(sock, &hdr).await;
+                    let sid = if attempt == 0 { "ws_half" } else { "ws_rec" };
+                    let ns_sid = if attempt == 0 { "ns_half" } else { "ns_rec" };
+                    let _ = ws
+                        .send(WsMessage::Text(
+                            format!(
+                                r#"0{{"sid":"{sid}","upgrades":[],"pingInterval":25000,"pingTimeout":20000}}"#
+                            )
+                            .into(),
+                        ))
+                        .await;
+                    let _ = ws.next().await;
+                    let _ = ws
+                        .send(WsMessage::Text(format!(r#"40{{"sid":"{ns_sid}"}}"#).into()))
+                        .await;
+
+                    if attempt == 0 {
+                        // Blackhole the socket: do not read pings/closes so an unbounded close(None)
+                        // would stall forever waiting for a Close frame.
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        return;
+                    }
+                    while let Some(Ok(_)) = ws.next().await {}
+                });
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let rt = RealtimeClient::new(http, RealtimeTransportMode::WebSocket);
+        rt.set_ws_heartbeat_timings(
+            Some(Duration::from_millis(80)),
+            Some(Duration::from_millis(80)),
+            Some(Duration::from_millis(120)),
+            Some(Duration::from_millis(120)),
+        );
+        let mut rx = rt.subscribe();
+        rt.start();
+
+        let mut saw_first = false;
+        let mut saw_reconnecting = false;
+        let mut saw_reconnected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(RealtimeNotification::StatusChanged(st))) =
+                tokio::time::timeout(Duration::from_millis(150), rx.recv()).await
+            {
+                match st {
+                    RealtimeStatus::Connected {
+                        transport: "websocket",
+                        sid,
+                    } if sid == "ws_half" => saw_first = true,
+                    RealtimeStatus::Reconnecting { .. } if saw_first => {
+                        saw_reconnecting = true;
+                    }
+                    RealtimeStatus::Connected {
+                        transport: "websocket",
+                        sid,
+                    } if sid == "ws_rec" && saw_reconnecting => {
+                        saw_reconnected = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_first, "expected initial websocket connection");
+        assert!(
+            saw_reconnecting,
+            "stalled half-open websocket must trigger bounded reconnect"
+        );
+        assert!(
+            saw_reconnected,
+            "client must reconnect after dropping stalled half-open socket"
+        );
+        rt.stop();
+    }
+
+    #[tokio::test]
+    async fn ws_client_ping_keeps_connection_alive_when_server_replies_pong() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_attempts = Arc::new(AtomicUsize::new(0));
+        let ws_pings = Arc::new(AtomicUsize::new(0));
+        let ws_c = ws_attempts.clone();
+        let ping_c = ws_pings.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let ws_num = ws_c.clone();
+                let ping_ref = ping_c.clone();
+                tokio::spawn(async move {
+                    let Some((_m, _p, hdr)) = read_http_head(&mut sock).await else {
+                        return;
+                    };
+                    if !hdr.to_ascii_lowercase().contains("upgrade: websocket") {
+                        return;
+                    }
+                    ws_num.fetch_add(1, Ordering::SeqCst);
+                    let mut ws = upgrade_test_ws(sock, &hdr).await;
+                    let _ = ws
+                        .send(WsMessage::Text(
+                            r#"0{"sid":"ws_ka","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#
+                                .into(),
+                        ))
+                        .await;
+                    let _ = ws.next().await;
+                    let _ = ws
+                        .send(WsMessage::Text(r#"40{"sid":"ns_ka"}"#.into()))
+                        .await;
+                    // Poll ws.next() so tungstenite auto-replies Pong to client WS Pings,
+                    // without sending any Socket.IO/Engine.IO packets.
+                    while let Some(Ok(frame)) = ws.next().await {
+                        if matches!(frame, WsMessage::Ping(_)) {
+                            ping_ref.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let rt = RealtimeClient::new(http, RealtimeTransportMode::WebSocket);
+        rt.set_ws_heartbeat_timings(
+            Some(Duration::from_millis(60)),
+            Some(Duration::from_millis(90)),
+            Some(Duration::from_millis(180)),
+            Some(Duration::from_millis(180)),
+        );
+        let mut rx = rt.subscribe();
+        rt.start();
+
+        let mut connected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Connected {
+                transport: "websocket",
+                ..
+            }))) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+            {
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected, "expected websocket connection");
+
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        while let Ok(ev) = rx.try_recv() {
+            if let RealtimeNotification::StatusChanged(st) = ev {
+                assert!(
+                    !matches!(st, RealtimeStatus::Reconnecting { .. }),
+                    "RFC 6455 Pong replies must keep connection alive without reconnects: {st:?}"
+                );
+            }
+        }
+        assert_eq!(ws_attempts.load(Ordering::SeqCst), 1);
+        assert!(
+            ws_pings.load(Ordering::SeqCst) >= 2,
+            "expected client RFC 6455 Ping frames"
+        );
+        assert!(rt.last_inbound_age().is_some());
+        rt.stop();
+    }
+
+    #[tokio::test]
+    async fn polling_defers_ws_upgrade_during_active_voice_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_attempts = Arc::new(AtomicUsize::new(0));
+        let ws_c = ws_attempts.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let ws_num = ws_c.clone();
+                tokio::spawn(async move {
+                    let Some((method, path, hdr)) = read_http_head(&mut sock).await else {
+                        return;
+                    };
+                    if hdr.to_ascii_lowercase().contains("upgrade: websocket") {
+                        let n = ws_num.fetch_add(1, Ordering::SeqCst);
+                        if n < 2 {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                        let mut ws = upgrade_test_ws(sock, &hdr).await;
+                        let _ = ws
+                            .send(WsMessage::Text(
+                                r#"0{"sid":"ws_voice_up","upgrades":[],"pingInterval":25000,"pingTimeout":20000}"#
+                                    .into(),
+                            ))
+                            .await;
+                        let _ = ws.next().await;
+                        let _ = ws
+                            .send(WsMessage::Text(r#"40{"sid":"ns_voice_up"}"#.into()))
+                            .await;
+                        while let Some(Ok(_)) = ws.next().await {}
+                        return;
+                    }
+                    if method == "GET" && !path.contains("sid=") {
+                        let body = br#"0{"sid":"poll_voice_1","upgrades":["websocket"],"pingInterval":25000,"pingTimeout":20000}"#;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                        return;
+                    }
+                    if method == "POST" {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n6",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let rt = RealtimeClient::new(http, RealtimeTransportMode::Auto);
+        rt.set_ws_cooldown_duration(Duration::from_millis(150));
+        rt.set_active_voice(true);
+        let mut rx = rt.subscribe();
+        rt.start();
+
+        let mut saw_polling = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Connected {
+                transport: "polling",
+                ..
+            }))) = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await
+            {
+                saw_polling = true;
+                break;
+            }
+        }
+        assert!(saw_polling, "expected initial polling fallback");
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            ws_attempts.load(Ordering::SeqCst),
+            2,
+            "WS upgrade attempts must stay paused while active voice call is running"
+        );
+
+        rt.set_active_voice(false);
+        let mut saw_ws_upgrade = false;
+        let up_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < up_deadline {
+            if let Ok(Ok(RealtimeNotification::StatusChanged(RealtimeStatus::Connected {
+                transport: "websocket",
+                sid,
+            }))) = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await
+                && sid == "ws_voice_up"
+            {
+                saw_ws_upgrade = true;
+                break;
+            }
+        }
+        assert!(
+            saw_ws_upgrade,
+            "expected WS upgrade to resume after active voice ends"
         );
         rt.stop();
     }

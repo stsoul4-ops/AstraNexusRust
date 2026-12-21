@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
 use tokio::sync::broadcast;
 
@@ -20,6 +21,11 @@ use crate::rtc::audio::{AudioDevicesSnapshot, ParticipantAudioMixer, enumerate_a
 
 #[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
 pub const LOCAL_CAMERA_PREVIEW_IDENTITY: &str = "__local__";
+
+#[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
+pub fn is_local_video_identity(identity: &str, me_user_id: &str) -> bool {
+    (!me_user_id.is_empty() && identity == me_user_id) || identity == LOCAL_CAMERA_PREVIEW_IDENTITY
+}
 
 #[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +112,212 @@ pub enum VoiceEngineEvent {
         new_device: Option<String>,
         reason: String,
     },
+    CameraStreamInfoChanged(Option<ActiveCameraStreamInfo>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScreenShareResolution {
+    #[default]
+    #[serde(alias = "1080p", alias = "fullHd", alias = "1920x1080")]
+    FullHd1080,
+    #[serde(alias = "1440p", alias = "2k", alias = "2K", alias = "2560x1440")]
+    Qhd1440,
+    #[serde(alias = "2160p", alias = "4k", alias = "4K", alias = "3840x2160")]
+    Uhd2160,
+}
+
+impl ScreenShareResolution {
+    pub const ALL: [Self; 3] = [Self::FullHd1080, Self::Qhd1440, Self::Uhd2160];
+
+    pub const fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::FullHd1080 => (1920, 1080),
+            Self::Qhd1440 => (2560, 1440),
+            Self::Uhd2160 => (3840, 2160),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FullHd1080 => "Full HD (1920×1080)",
+            Self::Qhd1440 => "2K (2560×1440)",
+            Self::Uhd2160 => "4K (3840×2160)",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::FullHd1080 => "Full HD",
+            Self::Qhd1440 => "2K",
+            Self::Uhd2160 => "4K",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScreenShareFps {
+    #[serde(alias = "30")]
+    Fps30,
+    #[default]
+    #[serde(alias = "60")]
+    Fps60,
+    #[serde(alias = "120")]
+    Fps120,
+    #[serde(alias = "180")]
+    Fps180,
+}
+
+impl ScreenShareFps {
+    pub const ALL: [Self; 4] = [Self::Fps30, Self::Fps60, Self::Fps120, Self::Fps180];
+
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Fps30 => 30,
+            Self::Fps60 => 60,
+            Self::Fps120 => 120,
+            Self::Fps180 => 180,
+        }
+    }
+
+    pub const fn as_f64(self) -> f64 {
+        match self {
+            Self::Fps30 => 30.0,
+            Self::Fps60 => 60.0,
+            Self::Fps120 => 120.0,
+            Self::Fps180 => 180.0,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fps30 => "30 FPS",
+            Self::Fps60 => "60 FPS",
+            Self::Fps120 => "120 FPS",
+            Self::Fps180 => "180 FPS",
+        }
+    }
+}
+
+pub const fn screen_share_max_bitrate_bps(
+    resolution: ScreenShareResolution,
+    fps: ScreenShareFps,
+) -> u64 {
+    match (resolution, fps) {
+        (ScreenShareResolution::FullHd1080, ScreenShareFps::Fps30) => 5_000_000,
+        (ScreenShareResolution::FullHd1080, ScreenShareFps::Fps60) => 8_000_000,
+        (ScreenShareResolution::FullHd1080, ScreenShareFps::Fps120) => 12_000_000,
+        (ScreenShareResolution::FullHd1080, ScreenShareFps::Fps180) => 16_000_000,
+        (ScreenShareResolution::Qhd1440, ScreenShareFps::Fps30) => 8_000_000,
+        (ScreenShareResolution::Qhd1440, ScreenShareFps::Fps60) => 14_000_000,
+        (ScreenShareResolution::Qhd1440, ScreenShareFps::Fps120) => 20_000_000,
+        (ScreenShareResolution::Qhd1440, ScreenShareFps::Fps180) => 26_000_000,
+        (ScreenShareResolution::Uhd2160, ScreenShareFps::Fps30) => 14_000_000,
+        (ScreenShareResolution::Uhd2160, ScreenShareFps::Fps60) => 24_000_000,
+        (ScreenShareResolution::Uhd2160, ScreenShareFps::Fps120) => 35_000_000,
+        (ScreenShareResolution::Uhd2160, ScreenShareFps::Fps180) => 45_000_000,
+    }
+}
+
+/// Computes capture loop pacing interval from target FPS.
+/// Uses 85% of the nominal frame period so DWM vsync jitter at 60/120/180 Hz does not drop alternating frames.
+pub fn screen_share_frame_pacing_interval(fps: u32) -> std::time::Duration {
+    let clamped = u64::from(fps.clamp(1, 240));
+    let nominal_ns = 1_000_000_000u64 / clamped;
+    let paced_ns = ((nominal_ns as u128 * 85) / 100) as u64;
+    std::time::Duration::from_nanos(paced_ns.max(1_000_000))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CameraFps {
+    #[default]
+    #[serde(alias = "30")]
+    Fps30,
+    #[serde(alias = "60")]
+    Fps60,
+    #[serde(alias = "120")]
+    Fps120,
+}
+
+impl CameraFps {
+    pub const ALL: [Self; 3] = [Self::Fps30, Self::Fps60, Self::Fps120];
+
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Fps30 => 30,
+            Self::Fps60 => 60,
+            Self::Fps120 => 120,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fps30 => "30 FPS",
+            Self::Fps60 => "60 FPS",
+            Self::Fps120 => "120 FPS",
+        }
+    }
+}
+
+pub const fn camera_max_bitrate_bps_for_fps(effective_fps: u32) -> u64 {
+    if effective_fps <= 35 {
+        2_000_000
+    } else if effective_fps <= 75 {
+        4_000_000
+    } else {
+        7_500_000
+    }
+}
+
+pub const fn camera_max_bitrate_bps(fps: CameraFps) -> u64 {
+    camera_max_bitrate_bps_for_fps(fps.as_u32())
+}
+
+/// Computes camera pump pacing interval from target FPS.
+/// Uses 85% of the nominal frame period so capture jitter never drops alternating frames.
+pub fn camera_frame_pacing_interval(fps: u32) -> std::time::Duration {
+    screen_share_frame_pacing_interval(fps)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveCameraStreamInfo {
+    pub width: u32,
+    pub height: u32,
+    pub requested_fps: u32,
+    pub actual_fps: u32,
+}
+
+/// Computes aspect-preserving even dimensions bounded by `(max_w, max_h)` (orientation-aware for portrait screens)
+/// without upscaling or downscaling frames that already fit inside the selected resolution profile.
+#[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
+pub fn compute_screen_share_frame_dimensions(
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32)> {
+    if src_w < 2 || src_h < 2 || max_w < 2 || max_h < 2 {
+        return None;
+    }
+    let (box_w, box_h) = if src_h > src_w {
+        (max_w.min(max_h) & !1, max_w.max(max_h) & !1)
+    } else {
+        (max_w.max(max_h) & !1, max_w.min(max_h) & !1)
+    };
+    if box_w < 2 || box_h < 2 {
+        return None;
+    }
+    if src_w <= box_w && src_h <= box_h {
+        return Some(((src_w & !1).max(2), (src_h & !1).max(2)));
+    }
+    let scale = (f64::from(box_w) / f64::from(src_w))
+        .min(f64::from(box_h) / f64::from(src_h))
+        .min(1.0);
+    let dst_w = (((f64::from(src_w) * scale).round() as u32) & !1).clamp(2, box_w);
+    let dst_h = (((f64::from(src_h) * scale).round() as u32) & !1).clamp(2, box_h);
+    Some((dst_w, dst_h))
 }
 
 #[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
@@ -115,6 +327,8 @@ pub struct ScreenShareTarget {
     pub handle_raw: isize,
     pub process_id: u32,
     pub capture_process_audio: bool,
+    pub resolution: ScreenShareResolution,
+    pub fps: ScreenShareFps,
 }
 
 #[cfg_attr(not(feature = "livekit-rtc"), allow(dead_code))]
@@ -155,6 +369,49 @@ impl VoiceJoinConfig {
             start_muted: false,
         })
     }
+
+    /// Reorders `urls` and `ws_url` so the active working direct backend origin is tried first
+    /// for LiveKit WebSocket signaling (avoiding wasted timeouts on blocked ports), while keeping
+    /// Cloudflare-proxied origins at the end as a last-resort fallback.
+    pub fn prioritize_ws_urls_for_origin(&mut self, active_origin: &str) {
+        let mut normalized = Vec::new();
+        for raw in std::iter::once(self.ws_url.as_str()).chain(self.urls.iter().map(String::as_str))
+        {
+            let clean = raw.trim().trim_end_matches('/').to_string();
+            if !clean.is_empty()
+                && !normalized
+                    .iter()
+                    .any(|e: &String| e.eq_ignore_ascii_case(&clean))
+            {
+                normalized.push(clean);
+            }
+        }
+        if let Ok(parsed) = url::Url::parse(active_origin.trim())
+            && parsed.scheme().eq_ignore_ascii_case("https")
+            && let Some(host) = parsed.host_str()
+        {
+            let host_lower = host.trim().to_ascii_lowercase();
+            let candidate = match parsed.port() {
+                Some(port) => format!("wss://{host_lower}:{port}/livekit"),
+                None => format!("wss://{host_lower}/livekit"),
+            };
+            let is_direct_static = host_lower == "arlekin.com.ru"
+                || host_lower == "pampuganaramon.twilightparadox.com";
+            if is_direct_static {
+                normalized.retain(|u| !u.eq_ignore_ascii_case(&candidate));
+                normalized.insert(0, candidate);
+            } else if !normalized
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(&candidate))
+            {
+                normalized.push(candidate);
+            }
+        }
+        if let Some(first) = normalized.first() {
+            self.ws_url = first.clone();
+        }
+        self.urls = normalized;
+    }
 }
 
 /// Converts raw BGRA pixels (e.g. from LiveKit `to_argb(VideoFormatType::BGRA)` or Windows WGC)
@@ -191,6 +448,28 @@ pub trait VoiceEngine: Send + Sync {
     fn dsp_config(&self) -> VoiceDspConfig;
     fn set_dsp_config(&self, config: VoiceDspConfig);
 
+    fn camera_fps(&self) -> CameraFps {
+        CameraFps::default()
+    }
+    async fn set_camera_fps(&self, _fps: CameraFps) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Passively warms the audio device list and RTC runtime without opening capture hardware.
+    fn prewarm_passive(&self) {}
+    /// Returns a recently cached snapshot of system microphones and speakers, if available.
+    fn cached_audio_devices(&self) -> Option<AudioDevicesSnapshot> {
+        None
+    }
+    /// Starts opening local audio input/output streams concurrently with token fetch and room connect.
+    fn begin_join_audio_warmup(&self, _room_id: &str, _click_started_at: std::time::Instant) {}
+    /// Stops and discards any in-flight local audio warmup streams when a join is cancelled or fails.
+    fn cancel_join_audio_warmup(&self) {}
+
+    /// Enables or pauses emitting local screen-share preview frames to the UI
+    /// directly from the active local capture pump (without affecting LiveKit publication).
+    fn set_local_screen_preview_enabled(&self, _enabled: bool) {}
+
     async fn prepare_room_switch(&self, _next_room_id: &str) -> Result<(), String> {
         self.leave_room().await
     }
@@ -218,6 +497,7 @@ pub struct StubVoiceEngine {
     mixer: ParticipantAudioMixer,
     dsp_config: RwLock<VoiceDspConfig>,
     selected_camera: RwLock<Option<String>>,
+    camera_fps: RwLock<CameraFps>,
     events_tx: broadcast::Sender<VoiceEngineEvent>,
 }
 
@@ -230,6 +510,7 @@ impl StubVoiceEngine {
             mixer: ParticipantAudioMixer::new(),
             dsp_config: RwLock::new(VoiceDspConfig::default()),
             selected_camera: RwLock::new(None),
+            camera_fps: RwLock::new(CameraFps::default()),
             events_tx,
         }
     }
@@ -319,6 +600,9 @@ impl VoiceEngine for StubVoiceEngine {
     fn set_noise_suppression_enabled(&self, enabled: bool) {
         let mut cfg = self.dsp_config();
         cfg.noise_suppression = enabled;
+        if enabled && cfg.ns_strength_pct == 0 {
+            cfg.ns_strength_pct = 85;
+        }
         self.set_dsp_config(cfg);
     }
 
@@ -346,6 +630,15 @@ impl VoiceEngine for StubVoiceEngine {
                 .events_tx
                 .send(VoiceEngineEvent::StateChanged(self.state()));
         }
+    }
+
+    fn camera_fps(&self) -> CameraFps {
+        *self.camera_fps.read()
+    }
+
+    async fn set_camera_fps(&self, fps: CameraFps) -> Result<(), String> {
+        *self.camera_fps.write() = fps;
+        Ok(())
     }
 
     async fn prepare_room_switch(&self, next_room_id: &str) -> Result<(), String> {
@@ -596,5 +889,140 @@ mod tests {
                 "wss://www.arlekin.com.ru/livekit".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn screen_share_profiles_bitrates_pacing_and_dimensions_do_not_clamp_high_fps() {
+        assert_eq!(ScreenShareResolution::FullHd1080.dimensions(), (1920, 1080));
+        assert_eq!(ScreenShareResolution::Qhd1440.dimensions(), (2560, 1440));
+        assert_eq!(ScreenShareResolution::Uhd2160.dimensions(), (3840, 2160));
+
+        // Bitrates scale monotonically across both FPS and resolution, starting >= 5 Mbps for 1080p30.
+        assert!(
+            screen_share_max_bitrate_bps(ScreenShareResolution::FullHd1080, ScreenShareFps::Fps30,)
+                >= 5_000_000
+        );
+        for res in ScreenShareResolution::ALL {
+            let b30 = screen_share_max_bitrate_bps(res, ScreenShareFps::Fps30);
+            let b60 = screen_share_max_bitrate_bps(res, ScreenShareFps::Fps60);
+            let b120 = screen_share_max_bitrate_bps(res, ScreenShareFps::Fps120);
+            let b180 = screen_share_max_bitrate_bps(res, ScreenShareFps::Fps180);
+            assert!(
+                b30 < b60 && b60 < b120 && b120 < b180,
+                "non-monotonic FPS bitrates for {res:?}"
+            );
+        }
+        for fps in ScreenShareFps::ALL {
+            let hd = screen_share_max_bitrate_bps(ScreenShareResolution::FullHd1080, fps);
+            let qhd = screen_share_max_bitrate_bps(ScreenShareResolution::Qhd1440, fps);
+            let uhd = screen_share_max_bitrate_bps(ScreenShareResolution::Uhd2160, fps);
+            assert!(
+                hd < qhd && qhd < uhd,
+                "non-monotonic resolution bitrates for {fps:?}"
+            );
+        }
+
+        // Capture pacing interval must NOT clamp 120/180 FPS down to 30/60 FPS (~16.6ms / ~32ms).
+        let p30 = screen_share_frame_pacing_interval(30);
+        let p60 = screen_share_frame_pacing_interval(60);
+        let p120 = screen_share_frame_pacing_interval(120);
+        let p180 = screen_share_frame_pacing_interval(180);
+        assert!(p30 > p60 && p60 > p120 && p120 > p180);
+        assert!(
+            p120 <= std::time::Duration::from_millis(8),
+            "120 FPS interval too slow: {p120:?}"
+        );
+        assert!(
+            p180 <= std::time::Duration::from_millis(5),
+            "180 FPS interval too slow: {p180:?}"
+        );
+
+        // No hidden downscale when source already fits chosen profile; no fake upscaling.
+        assert_eq!(
+            compute_screen_share_frame_dimensions(1920, 1080, 1920, 1080),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            compute_screen_share_frame_dimensions(2560, 1440, 2560, 1440),
+            Some((2560, 1440))
+        );
+        assert_eq!(
+            compute_screen_share_frame_dimensions(2560, 1440, 3840, 2160),
+            Some((2560, 1440))
+        );
+        assert_eq!(
+            compute_screen_share_frame_dimensions(3840, 2160, 2560, 1440),
+            Some((2560, 1440))
+        );
+        assert_eq!(
+            compute_screen_share_frame_dimensions(3840, 2160, 1920, 1080),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            compute_screen_share_frame_dimensions(1080, 1920, 1920, 1080),
+            Some((1080, 1920))
+        );
+    }
+
+    #[test]
+    fn voice_join_config_prioritize_ws_urls_prefers_direct_active_origin_and_defers_cloudflare() {
+        let resp = LivekitTokenResponse {
+            token: "jwt_1".into(),
+            url: Some("wss://arlekin.com.ru:8443/livekit".into()),
+            urls: vec![
+                "wss://arlekin.com.ru:2053/livekit".into(),
+                "wss://arlekin.com.ru/livekit".into(),
+                "wss://pampuganaramon.twilightparadox.com:8443/livekit".into(),
+            ],
+            ..Default::default()
+        };
+
+        let mut cfg_alt = VoiceJoinConfig::from_token_response("room_1".into(), &resp).unwrap();
+        cfg_alt.prioritize_ws_urls_for_origin("https://arlekin.com.ru:2053");
+        assert_eq!(cfg_alt.ws_url, "wss://arlekin.com.ru:2053/livekit");
+        assert_eq!(cfg_alt.urls[0], "wss://arlekin.com.ru:2053/livekit");
+        assert_eq!(cfg_alt.urls.len(), 4);
+
+        let mut cfg_443 = VoiceJoinConfig::from_token_response("room_1".into(), &resp).unwrap();
+        cfg_443.prioritize_ws_urls_for_origin("https://arlekin.com.ru");
+        assert_eq!(cfg_443.ws_url, "wss://arlekin.com.ru/livekit");
+        assert_eq!(cfg_443.urls[0], "wss://arlekin.com.ru/livekit");
+
+        let mut cfg_cf = VoiceJoinConfig::from_token_response("room_1".into(), &resp).unwrap();
+        cfg_cf.prioritize_ws_urls_for_origin("https://www.arlekin.com.ru");
+        assert_eq!(cfg_cf.ws_url, "wss://arlekin.com.ru:8443/livekit");
+        assert_eq!(
+            cfg_cf.urls.last().map(String::as_str),
+            Some("wss://www.arlekin.com.ru/livekit")
+        );
+    }
+
+    #[test]
+    fn camera_fps_profiles_bitrates_and_pacing_work_for_30_60_120() {
+        assert_eq!(CameraFps::default(), CameraFps::Fps30);
+        assert_eq!(CameraFps::Fps30.as_u32(), 30);
+        assert_eq!(CameraFps::Fps60.as_u32(), 60);
+        assert_eq!(CameraFps::Fps120.as_u32(), 120);
+
+        assert_eq!(camera_max_bitrate_bps(CameraFps::Fps30), 2_000_000);
+        assert_eq!(camera_max_bitrate_bps(CameraFps::Fps60), 4_000_000);
+        assert_eq!(camera_max_bitrate_bps(CameraFps::Fps120), 7_500_000);
+
+        for (raw, expected) in [
+            ("\"30\"", CameraFps::Fps30),
+            ("\"60\"", CameraFps::Fps60),
+            ("\"120\"", CameraFps::Fps120),
+            ("\"fps60\"", CameraFps::Fps60),
+        ] {
+            let parsed: CameraFps = serde_json::from_str(raw).expect("parse CameraFps");
+            assert_eq!(parsed, expected);
+            let rt: CameraFps =
+                serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+            assert_eq!(rt, expected);
+        }
+
+        assert!(camera_frame_pacing_interval(120) < std::time::Duration::from_millis(8));
+        assert!(camera_frame_pacing_interval(60) < std::time::Duration::from_millis(16));
+        assert!(camera_frame_pacing_interval(30) < std::time::Duration::from_millis(32));
     }
 }

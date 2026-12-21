@@ -478,11 +478,8 @@ impl AuthManager {
         temp_token: Option<&str>,
     ) -> CoreResult<PasswordLoginOutcome> {
         let clean_user = username.trim().to_ascii_lowercase();
-        if clean_user.is_empty() || password.is_empty() {
-            return Err(CoreError::InvalidArgument(
-                "Введите логин и пароль".to_string(),
-            ));
-        }
+        let (eff_totp, eff_backup) = split_2fa_code(totp_code, backup_code);
+        let has_2fa_code = eff_totp.is_some() || eff_backup.is_some();
 
         let explicit_temp = temp_token
             .map(str::trim)
@@ -491,18 +488,26 @@ impl AuthManager {
         let cached_temp = {
             let mut guard = self.pending_2fa_temp_token.lock();
             match guard.as_ref() {
-                Some((u, t)) if u == &clean_user && !t.trim().is_empty() => Some(t.clone()),
-                Some(_) => {
+                Some((u, t))
+                    if (clean_user.is_empty() || u == &clean_user) && !t.trim().is_empty() =>
+                {
+                    Some(t.clone())
+                }
+                Some(_) if !clean_user.is_empty() => {
                     *guard = None;
                     None
                 }
-                None => None,
+                _ => None,
             }
         };
         let effective_temp_token = explicit_temp.or(cached_temp);
 
-        let (eff_totp, eff_backup) = split_2fa_code(totp_code, backup_code);
-        let has_2fa_code = eff_totp.is_some() || eff_backup.is_some();
+        let is_2fa_step2_only = effective_temp_token.is_some() && has_2fa_code;
+        if !is_2fa_step2_only && (clean_user.is_empty() || password.is_empty()) {
+            return Err(CoreError::InvalidArgument(
+                "Введите логин и пароль".to_string(),
+            ));
+        }
 
         let req = AuthLoginRequest {
             username: clean_user.clone(),
@@ -599,22 +604,22 @@ impl AuthManager {
         password: &str,
         avatar: &str,
     ) -> CoreResult<BootstrapBundle> {
-        let clean_user = username.trim().to_ascii_lowercase();
-        if clean_user.is_empty() {
-            return Err(CoreError::InvalidArgument(
-                "Введите имя пользователя".to_string(),
-            ));
-        }
-        if password.chars().count() < 4 {
-            return Err(CoreError::InvalidArgument(
-                "Пароль должен содержать минимум 4 символа".to_string(),
-            ));
-        }
-        let effective_display = if display_name.trim().is_empty() {
-            clean_user.as_str()
-        } else {
-            display_name.trim()
-        };
+        self.register_account_with_tg(display_name, username, password, avatar, None)
+            .await
+    }
+
+    /// Registers a new user with an optional verified Telegram registration challenge token.
+    pub async fn register_account_with_tg(
+        &self,
+        display_name: &str,
+        username: &str,
+        password: &str,
+        avatar: &str,
+        tg_verification_token: Option<&str>,
+    ) -> CoreResult<BootstrapBundle> {
+        let (effective_display, clean_user) =
+            crate::models::validate_register_inputs(display_name, username, password)
+                .map_err(CoreError::InvalidArgument)?;
         let effective_avatar = if avatar.trim().is_empty() {
             "🦊"
         } else {
@@ -624,7 +629,13 @@ impl AuthManager {
         let prev_bearer = self.http.bearer_token();
         let resp = match self
             .http
-            .register(effective_display, &clean_user, password, effective_avatar)
+            .register_with_tg(
+                &effective_display,
+                &clean_user,
+                password,
+                effective_avatar,
+                tg_verification_token,
+            )
             .await
         {
             Ok(r) => r,
@@ -656,7 +667,15 @@ impl AuthManager {
         Ok(bundle)
     }
 
-    /// Resets a forgotten account password using a one-time admin reset code
+    /// Checks username format, reserved words, conflicts, and quarantine (`GET /api/auth/check-username`).
+    pub async fn check_username_availability(
+        &self,
+        username: &str,
+    ) -> CoreResult<crate::models::UsernameAvailabilityResponse> {
+        self.http.check_username_availability(username).await
+    }
+
+    /// Resets a forgotten account password using a one-time admin reset code or account recovery code
     /// (`POST /api/auth/reset-password`). Does not touch existing local E2EE private keys.
     pub async fn reset_password_with_code(
         &self,
@@ -1076,7 +1095,7 @@ fn split_2fa_code(
     backup_code: Option<&str>,
 ) -> (Option<String>, Option<String>) {
     let explicit_backup = backup_code
-        .map(|s| s.trim().replace(' ', ""))
+        .map(|s| s.trim().replace([' ', '-'], ""))
         .filter(|s| !s.is_empty());
     if let Some(bk) = explicit_backup {
         let clean_totp = totp_code
@@ -1091,7 +1110,7 @@ fn split_2fa_code(
     if compact.len() == 6 && compact.chars().all(|c| c.is_ascii_digit()) {
         (Some(compact), None)
     } else {
-        (None, Some(raw.replace(' ', "")))
+        (None, Some(compact))
     }
 }
 
@@ -1955,7 +1974,7 @@ mod tests {
                         }
                     }
                     if let Some(bk) = v.get("backupCode").and_then(|s| s.as_str())
-                        && bk == "ABCD-1234"
+                        && bk == "ABCD1234"
                     {
                         return (
                             200,
@@ -2018,11 +2037,11 @@ mod tests {
             other => panic!("expected Invalid2FA, got {other:?}"),
         };
 
-        // Step 3: valid 6-digit TOTP succeeds via /api/auth/2fa/verify-login
+        // Step 3: valid 6-digit TOTP succeeds via /api/auth/2fa/verify-login EVEN with empty password
         let step3 = auth
             .login_password(
                 "Alice",
-                "pw",
+                "",
                 Some("654 321"),
                 None,
                 temp_after_err.as_deref(),
@@ -2055,9 +2074,22 @@ mod tests {
         let sent = seen_verify_bodies.lock();
         assert_eq!(sent.len(), 3);
         assert_eq!(sent[1]["totpCode"], "654321");
-        assert_eq!(sent[2]["backupCode"], "ABCD-1234");
-        assert_eq!(sent[2]["code"], "ABCD-1234");
+        assert_eq!(sent[2]["backupCode"], "ABCD1234");
+        assert_eq!(sent[2]["code"], "ABCD1234");
         assert!(sent[2].get("totpCode").is_none());
+
+        assert_eq!(
+            split_2fa_code(Some(" abcd-1234 "), None),
+            (None, Some("abcd1234".to_string()))
+        );
+        assert_eq!(
+            split_2fa_code(Some(" 123-456 "), None),
+            (Some("123456".to_string()), None)
+        );
+        assert_eq!(
+            split_2fa_code(None, Some(" EFGH-5678 ")),
+            (None, Some("EFGH5678".to_string()))
+        );
     }
 
     #[tokio::test]
@@ -2108,12 +2140,38 @@ mod tests {
         let auth = AuthManager::new(http, store, secrets.clone());
 
         let short_pw_err = auth
-            .register_account("Ольга", "olga77", "123", "🚀")
+            .register_account("Ольга", "olga77", "1234567", "🚀")
             .await
             .expect_err("short password must fail");
         assert_eq!(
             short_pw_err.api_error_message(),
-            "Пароль должен содержать минимум 4 символа"
+            "Пароль должен содержать минимум 8 символов"
+        );
+
+        let reserved_user_err = auth
+            .register_account("Admin", "admin", "pass1234", "🚀")
+            .await
+            .expect_err("reserved username must fail");
+        assert!(
+            reserved_user_err
+                .api_error_message()
+                .contains("зарезервирован")
+        );
+
+        let bad_syntax_err = auth
+            .register_account("Bad", "al..ice", "pass1234", "🚀")
+            .await
+            .expect_err("double-dot username must fail");
+        assert!(matches!(bad_syntax_err, CoreError::InvalidArgument(_)));
+
+        let space_pw_err = auth
+            .register_account("Space", "olga78", "        ", "🚀")
+            .await
+            .expect_err("whitespace-only password must fail");
+        assert!(
+            space_pw_err
+                .api_error_message()
+                .contains("только из пробелов")
         );
 
         let dup_err = auth

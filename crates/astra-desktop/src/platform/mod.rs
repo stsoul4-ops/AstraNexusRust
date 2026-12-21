@@ -132,6 +132,9 @@ pub trait DesktopPlatformHooks: Send + Sync {
     fn is_app_window_focused(&self) -> Option<bool> {
         None
     }
+
+    /// Opens an allow-listed external Telegram URL (`https://t.me/...` or `tg://proxy?...`).
+    fn open_external_url(&self, url: &str) -> Result<(), String>;
 }
 
 pub fn create_platform_hooks() -> Arc<dyn DesktopPlatformHooks> {

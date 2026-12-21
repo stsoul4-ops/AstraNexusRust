@@ -93,4 +93,9 @@ impl DesktopPlatformHooks for StubPlatformHooks {
     fn show_desktop_notification(&self, title: &str, body: &str) {
         tracing::info!(title, body, "Desktop notification (stub)");
     }
+
+    fn open_external_url(&self, url: &str) -> Result<(), String> {
+        let _ = astra_win32::validate_external_telegram_url(url)?;
+        Err("Открытие ссылок Telegram поддерживается на Windows/macOS".into())
+    }
 }

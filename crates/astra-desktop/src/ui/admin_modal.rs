@@ -24,10 +24,24 @@ const ADMIN_TITLE_SWATCHES: &[&str] = &[
     "#A855F7", "#38BDF8", "#10B981", "#F59E0B", "#EF4444", "#EC4899",
 ];
 
-pub const ADMIN_DELETE_CONFIRM_TEXT: &str = "Аккаунт, сессии и E2EE-ключи будут удалены без возможности восстановления. Это не бан — пользователь сможет зарегистрироваться заново.";
+pub const ADMIN_DELETE_CONFIRM_TEXT: &str = "Аккаунт, сессии и E2EE-ключи будут удалены без возможности восстановления. По умолчанию логин блокируется на 30 дней (если не включено немедленное освобождение). Это не бан — пользователь сможет зарегистрироваться заново.";
+
+pub const ADMIN_RESET_2FA_CONFIRM_TEXT: &str = "Двухфакторная аутентификация (2FA TOTP) и все активные сессии пользователя будут сброшены. Пользователь сможет войти по паролю и при желании настроить 2FA заново.";
+
+pub fn is_strict_developer_role(role: &str) -> bool {
+    role.trim().eq_ignore_ascii_case("developer")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmDeleteUserState {
+    pub user_id: String,
+    pub display_name: String,
+    pub username: String,
+    pub release_username_immediately: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmReset2faState {
     pub user_id: String,
     pub display_name: String,
     pub username: String,
@@ -87,6 +101,7 @@ pub struct AdminModalState {
     pub admin_users_error: Option<String>,
     pub busy_user_id: Option<String>,
     pub confirm_delete_user: Option<ConfirmDeleteUserState>,
+    pub confirm_reset_2fa: Option<ConfirmReset2faState>,
     pub reset_code_modal: Option<AdminResetCodeModalState>,
 }
 
@@ -103,6 +118,7 @@ impl AdminModalState {
         self.active_input = None;
         self.title_editing_user_id = None;
         self.confirm_delete_user = None;
+        self.confirm_reset_2fa = None;
         self.reset_code_modal = None;
     }
 
@@ -127,11 +143,25 @@ impl AdminModalState {
             user_id: user.id.clone(),
             display_name: user.effective_display_name().to_string(),
             username: user.username.clone(),
+            release_username_immediately: false,
         });
     }
 
     pub fn cancel_delete_user(&mut self) {
         self.confirm_delete_user = None;
+    }
+
+    pub fn request_reset_2fa(&mut self, user: &NexusUser) {
+        self.active_input = None;
+        self.confirm_reset_2fa = Some(ConfirmReset2faState {
+            user_id: user.id.clone(),
+            display_name: user.effective_display_name().to_string(),
+            username: user.username.clone(),
+        });
+    }
+
+    pub fn cancel_reset_2fa(&mut self) {
+        self.confirm_reset_2fa = None;
     }
 
     pub fn remove_user(&mut self, user_id: &str) {
@@ -157,6 +187,13 @@ impl AdminModalState {
             .is_some_and(|c| c.user_id == user_id)
         {
             self.confirm_delete_user = None;
+        }
+        if self
+            .confirm_reset_2fa
+            .as_ref()
+            .is_some_and(|c| c.user_id == user_id)
+        {
+            self.confirm_reset_2fa = None;
         }
         if self
             .reset_code_modal
@@ -199,7 +236,7 @@ impl AdminModalState {
     pub fn filtered_members<'a>(
         &'a self,
         ws: &'a LiveWorkspaceState,
-    ) -> Vec<(&'a NexusUser, &'a [AdminUserSessionRecord])> {
+    ) -> Vec<(&'a NexusUser, &'a [AdminUserSessionRecord], bool)> {
         let q = self.search.trim().to_lowercase();
         let me_id = ws
             .snapshot
@@ -218,22 +255,22 @@ impl AdminModalState {
                     .to_lowercase()
                     .contains(&q)
         };
-        let mut users: Vec<(&NexusUser, &[AdminUserSessionRecord])> =
+        let mut users: Vec<(&NexusUser, &[AdminUserSessionRecord], bool)> =
             if !self.admin_users.is_empty() {
                 self.admin_users
                     .iter()
                     .filter(|r| matches_query(&r.user))
-                    .map(|r| (&r.user, r.sessions.as_slice()))
+                    .map(|r| (&r.user, r.sessions.as_slice(), r.totp_enabled))
                     .collect()
             } else {
                 ws.snapshot
                     .users
                     .values()
                     .filter(|u| matches_query(u))
-                    .map(|u| (u, &[][..]))
+                    .map(|u| (u, &[][..], false))
                     .collect()
             };
-        users.sort_by(|(a, _), (b, _)| {
+        users.sort_by(|(a, _, _), (b, _, _)| {
             let a_staff = is_staff_role(&a.role);
             let b_staff = is_staff_role(&b.role);
             let a_on = a.id == me_id || ws.snapshot.is_user_online(&a.id);
@@ -263,6 +300,8 @@ impl AdminModalState {
                 self.dismiss_reset_code_modal();
             } else if self.confirm_delete_user.is_some() {
                 self.cancel_delete_user();
+            } else if self.confirm_reset_2fa.is_some() {
+                self.cancel_reset_2fa();
             } else if self.active_input.is_some() {
                 self.active_input = None;
             } else if self.title_editing_user_id.is_some() {
@@ -324,7 +363,7 @@ pub fn render_admin_modal(
         let dev_unread = ws.feedback.unread_for_developer();
 
         let body: gpui::AnyElement = match st.active_tab {
-            AdminTab::Members => render_members_tab(ws, me_id, cx).into_any_element(),
+            AdminTab::Members => render_members_tab(ws, me_id, me_role, cx).into_any_element(),
             AdminTab::Fixes => render_feedback_hub(ws, FeedbackMode::Developer, true, cx),
             AdminTab::Server => render_server_tab(view, ws, cx).into_any_element(),
         };
@@ -519,6 +558,14 @@ pub fn render_admin_modal(
     if let Some(ref confirm) = st.confirm_delete_user {
         let confirm_busy = st.busy_user_id.as_deref() == Some(confirm.user_id.as_str());
         root = root.child(render_delete_user_confirm_modal(confirm, confirm_busy, cx));
+    }
+    if let Some(ref confirm_2fa) = st.confirm_reset_2fa {
+        let confirm_busy = st.busy_user_id.as_deref() == Some(confirm_2fa.user_id.as_str());
+        root = root.child(render_reset_2fa_confirm_modal(
+            confirm_2fa,
+            confirm_busy,
+            cx,
+        ));
     }
     if let Some(ref reset_modal) = st.reset_code_modal {
         root = root.child(render_reset_code_modal(reset_modal, unix_now_ms(), cx));
@@ -761,6 +808,7 @@ fn render_delete_user_confirm_modal(
     cx: &mut Context<AstraWorkspaceView>,
 ) -> gpui::AnyElement {
     let target_uid = confirm.user_id.clone();
+    let release_now = confirm.release_username_immediately;
     let user_line = if confirm.username.trim().is_empty() {
         format!("{} • ID: {}", confirm.display_name, confirm.user_id)
     } else {
@@ -883,6 +931,66 @@ fn render_delete_user_confirm_modal(
                 )
                 .child(
                     div()
+                        .id("btn-toggle-delete-release-username")
+                        .px_3()
+                        .py_2()
+                        .rounded(px(10.0))
+                        .cursor_pointer()
+                        .bg(AstraTheme::input_recessed())
+                        .hover(|s| s.bg(AstraTheme::hover_row()))
+                        .border_1()
+                        .border_color(if release_now {
+                            AstraTheme::accent_danger()
+                        } else {
+                            AstraTheme::divider()
+                        })
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if is_busy {
+                                return;
+                            }
+                            if let AppScreen::Workspace(ref mut w) = this.screen
+                                && let Some(ref mut c) = w.admin_modal.confirm_delete_user
+                            {
+                                c.release_username_immediately = !c.release_username_immediately;
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(if release_now {
+                                    AstraTheme::accent_danger()
+                                } else {
+                                    AstraTheme::text_muted()
+                                })
+                                .bg(if release_now {
+                                    AstraTheme::accent_danger()
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .child(if release_now { "✓" } else { "" }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(AstraTheme::text_secondary())
+                                .child("Освободить логин сразу (без 30-дневного карантина)"),
+                        ),
+                )
+                .child(
+                    div()
                         .text_size(px(11.0))
                         .text_color(AstraTheme::text_muted())
                         .child("Enter — удалить • Esc — отмена"),
@@ -934,13 +1042,210 @@ fn render_delete_user_confirm_modal(
                                 .text_color(AstraTheme::text_primary())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !is_busy {
-                                        this.trigger_admin_delete_user(target_uid.clone(), cx);
+                                        this.trigger_admin_delete_user(
+                                            target_uid.clone(),
+                                            release_now,
+                                            cx,
+                                        );
                                     }
                                 }))
                                 .child(if is_busy {
                                     "⏳ Удаление..."
                                 } else {
                                     "Удалить аккаунт"
+                                }),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_reset_2fa_confirm_modal(
+    confirm: &ConfirmReset2faState,
+    is_busy: bool,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::AnyElement {
+    let target_uid = confirm.user_id.clone();
+    let user_line = if confirm.username.trim().is_empty() {
+        format!("{} • ID: {}", confirm.display_name, confirm.user_id)
+    } else {
+        format!(
+            "{} (@{}) • ID: {}",
+            confirm.display_name,
+            confirm.username.trim(),
+            confirm.user_id
+        )
+    };
+
+    div()
+        .id("admin-reset-2fa-confirm-overlay")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .id("admin-reset-2fa-confirm-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(AstraTheme::modal_backdrop())
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if is_busy {
+                        return;
+                    }
+                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                        w.admin_modal.cancel_reset_2fa();
+                        cx.notify();
+                    }
+                })),
+        )
+        .child(
+            div()
+                .id("admin-reset-2fa-confirm-card")
+                .relative()
+                .occlude()
+                .w(px(460.0))
+                .max_w(px(520.0))
+                .p_5()
+                .rounded(px(22.0))
+                .shadow(AstraTheme::center_island_shadows())
+                .overflow_hidden()
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(AstraTheme::glass_backdrop_layer(
+                    gpui::Corners::all(px(22.0)),
+                    AstraTheme::modal_glass_params(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_sm()
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .child("🔓")
+                                .child("Сбросить 2FA пользователя?"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-close-admin-reset-2fa-confirm")
+                                .size(px(28.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(AstraTheme::text_secondary())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_busy {
+                                        return;
+                                    }
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.admin_modal.cancel_reset_2fa();
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("✕"),
+                        ),
+                )
+                .child(
+                    div()
+                        .p_3()
+                        .rounded(px(12.0))
+                        .bg(AstraTheme::input_recessed())
+                        .border_1()
+                        .border_color(AstraTheme::divider())
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(AstraTheme::text_primary())
+                        .child(user_line),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(AstraTheme::text_light())
+                        .child(ADMIN_RESET_2FA_CONFIRM_TEXT),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(AstraTheme::text_muted())
+                        .child("Enter — сбросить 2FA • Esc — отмена"),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("btn-cancel-admin-reset-2fa-confirm")
+                                .px_4()
+                                .py(px(7.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::pill_idle())
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .border_1()
+                                .border_color(AstraTheme::glass_contour())
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(AstraTheme::text_secondary())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_busy {
+                                        return;
+                                    }
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.admin_modal.cancel_reset_2fa();
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("Отмена"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-submit-admin-reset-2fa-confirm")
+                                .px_4()
+                                .py(px(7.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(AstraTheme::accent_danger())
+                                .when(is_busy, |el| el.opacity(0.65))
+                                .when(!is_busy, |el| el.hover(|s| s.opacity(0.9)))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !is_busy {
+                                        this.trigger_admin_reset_user_2fa(target_uid.clone(), cx);
+                                    }
+                                }))
+                                .child(if is_busy {
+                                    "⏳ Сброс..."
+                                } else {
+                                    "Сбросить 2FA"
                                 }),
                         ),
                 ),
@@ -1018,8 +1323,10 @@ fn render_admin_tab_btn(
 fn render_members_tab(
     ws: &LiveWorkspaceState,
     me_id: &str,
+    me_role: &str,
     cx: &mut Context<AstraWorkspaceView>,
 ) -> gpui::Div {
+    let me_is_strict_dev = is_strict_developer_role(me_role);
     let st = &ws.admin_modal;
     let is_search_active = st.active_input == Some(AdminInputField::Search);
     let members = st.filtered_members(ws);
@@ -1150,7 +1457,7 @@ fn render_members_tab(
         return root.child(list);
     }
 
-    for (idx, (user, sessions)) in members.into_iter().enumerate() {
+    for (idx, (user, sessions, totp_enabled)) in members.into_iter().enumerate() {
         let is_self = !me_id.is_empty() && user.id == me_id;
         let is_busy = st.busy_user_id.as_deref() == Some(user.id.as_str());
         let online = is_self || ws.snapshot.is_user_online(&user.id);
@@ -1167,6 +1474,7 @@ fn render_members_tab(
 
         let prof_user = user.clone();
         let del_user = user.clone();
+        let reset2fa_user = user.clone();
         let uid_ips = user.id.clone();
         let uid_title = user.id.clone();
         let existing_title = user.custom_title.clone();
@@ -1238,6 +1546,21 @@ fn render_members_tab(
                     .font_weight(FontWeight::BOLD)
                     .text_color(AstraTheme::danger_text())
                     .child("🚫 Забанен"),
+            );
+        }
+        if totp_enabled {
+            name_line = name_line.child(
+                div()
+                    .px_2()
+                    .py(px(1.5))
+                    .rounded_full()
+                    .bg(AstraTheme::emerald_soft_bg())
+                    .border_1()
+                    .border_color(rgba(0x10b98155))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(AstraTheme::emerald_text())
+                    .child("🔐 2FA"),
             );
         }
 
@@ -1389,6 +1712,37 @@ fn render_members_tab(
                     }),
             );
             if !is_dev_target {
+                if me_is_strict_dev && totp_enabled {
+                    actions = actions.child(
+                        div()
+                            .id(SharedString::from(format!("adm-reset-2fa-{idx}")))
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(AstraTheme::warn_soft_bg())
+                            .hover(|s| s.bg(rgba(0xf59e0b38)))
+                            .border_1()
+                            .border_color(rgba(0xf59e0b55))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(AstraTheme::warn_text())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_busy {
+                                    return;
+                                }
+                                if let AppScreen::Workspace(ref mut w) = this.screen {
+                                    w.admin_modal.request_reset_2fa(&reset2fa_user);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(if is_busy {
+                                "⏳..."
+                            } else {
+                                "🔓 Сбросить 2FA"
+                            }),
+                    );
+                }
                 actions = actions.child(
                     div()
                         .id(SharedString::from(format!("adm-reset-code-{idx}")))
@@ -2216,6 +2570,7 @@ mod tests {
         adm.admin_users.push(AdminUserRecord {
             user: bob.clone(),
             sessions: vec![],
+            totp_enabled: false,
         });
         adm.request_delete_user(&bob);
         assert_eq!(
@@ -2301,5 +2656,45 @@ mod tests {
         adm.close();
         assert!(!adm.open);
         assert!(adm.reset_code_modal.is_none());
+    }
+
+    #[test]
+    fn strict_developer_role_and_reset_2fa_modal_work() {
+        assert!(is_strict_developer_role("developer"));
+        assert!(is_strict_developer_role(" Developer "));
+        assert!(!is_strict_developer_role("admin"));
+        assert!(!is_strict_developer_role("creator"));
+        assert!(!is_strict_developer_role("moderator"));
+        assert!(!is_strict_developer_role("user"));
+
+        let target = NexusUser {
+            id: "usr_2fa".into(),
+            username: "target".into(),
+            display_name: "Target".into(),
+            ..Default::default()
+        };
+        let mut adm = AdminModalState::default();
+        adm.admin_users.push(AdminUserRecord {
+            user: target.clone(),
+            sessions: vec![],
+            totp_enabled: true,
+        });
+        assert!(adm.admin_users[0].totp_enabled);
+
+        adm.request_reset_2fa(&target);
+        assert_eq!(
+            adm.confirm_reset_2fa.as_ref().map(|c| c.user_id.as_str()),
+            Some("usr_2fa")
+        );
+        adm.cancel_reset_2fa();
+        assert!(adm.confirm_reset_2fa.is_none());
+
+        adm.request_reset_2fa(&target);
+        adm.remove_user("usr_2fa");
+        assert!(adm.confirm_reset_2fa.is_none());
+
+        adm.request_reset_2fa(&target);
+        adm.close();
+        assert!(adm.confirm_reset_2fa.is_none());
     }
 }

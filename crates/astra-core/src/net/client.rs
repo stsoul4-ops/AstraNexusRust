@@ -592,6 +592,7 @@ pub struct AstraHttpClient {
     failover_cooldown: Arc<RwLock<Duration>>,
     failover_lock: Arc<tokio::sync::Mutex<()>>,
     last_failover_attempt: Arc<Mutex<Option<Instant>>>,
+    last_voice_prewarm: Arc<Mutex<Option<Instant>>>,
     failover_candidates_override: Arc<RwLock<Option<Vec<MirrorCandidate>>>>,
     origin_changed_tx: broadcast::Sender<MirrorDiscoveryResult>,
 }
@@ -671,6 +672,7 @@ impl AstraHttpClient {
             failover_cooldown: Arc::new(RwLock::new(Duration::from_secs(15))),
             failover_lock: Arc::new(tokio::sync::Mutex::new(())),
             last_failover_attempt: Arc::new(Mutex::new(None)),
+            last_voice_prewarm: Arc::new(Mutex::new(None)),
             failover_candidates_override: Arc::new(RwLock::new(None)),
             origin_changed_tx,
         })
@@ -762,6 +764,77 @@ impl AstraHttpClient {
 
     pub fn pooled_client(&self) -> reqwest::Client {
         self.pooled.read().clone()
+    }
+
+    /// Passively warms DNS cache and the pooled HTTP/TLS keep-alive socket before a voice call,
+    /// throttled to once per 25s and isolated from origin failure/failover counters.
+    pub async fn prewarm_voice_connections(&self) {
+        const VOICE_PREWARM_COOLDOWN: Duration = Duration::from_secs(25);
+        {
+            let mut last = self.last_voice_prewarm.lock();
+            if last.is_some_and(|t| t.elapsed() < VOICE_PREWARM_COOLDOWN) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+
+        let started = Instant::now();
+        let (origin, capped) = {
+            let st = self.state.read();
+            (st.active_origin.clone(), st.route_16k_capped)
+        };
+        let origin_host = url::Url::parse(&origin)
+            .ok()
+            .and_then(|u| u.host_str().map(ToOwned::to_owned));
+        let origin_is_loopback = origin_host.as_deref().is_some_and(is_loopback_host);
+        let will_http_ping = !capped && !is_port_443_or_cloudflare_url(&origin);
+
+        let dns_fut = async {
+            if !will_http_ping
+                && let Some(ref host) = origin_host
+                && !is_loopback_host(host)
+            {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.dns_resolver.resolve_host(host),
+                )
+                .await;
+            }
+            if !self.force_no_proxy
+                && !origin_is_loopback
+                && origin_host
+                    .as_deref()
+                    .is_none_or(|h| !h.eq_ignore_ascii_case("arlekin.com.ru"))
+            {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.dns_resolver.resolve_host("arlekin.com.ru"),
+                )
+                .await;
+            }
+        };
+
+        let http_fut = async {
+            if will_http_ping {
+                let ping_url = format!("{origin}/api/ping");
+                let _ = self
+                    .pooled_client()
+                    .get(&ping_url)
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await;
+            }
+        };
+
+        tokio::join!(dns_fut, http_fut);
+        tracing::debug!(
+            target: "astra_voice_perf",
+            stage = "prewarm_voice_connections",
+            origin = %origin,
+            pooled = will_http_ping,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Pre-warmed voice DNS and HTTP keep-alive"
+        );
     }
 
     pub fn ephemeral_client(&self) -> &reqwest::Client {
@@ -1648,13 +1721,39 @@ impl AstraHttpClient {
             if use_anti_tspu {
                 vb = vb.header("Connection", "close");
             }
-            if let Ok(vresp) = vb.send().await {
-                let vstatus = vresp.status().as_u16();
-                if vstatus != 404 {
-                    let vbytes = vresp.bytes().await?.to_vec();
-                    return self.parse_auth_response(vstatus, &vbytes, false, false);
+            match vb.send().await {
+                Ok(vresp) => {
+                    let vstatus = vresp.status().as_u16();
+                    if vstatus == 429 {
+                        let retry_hdr = vresp
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.trim().to_string());
+                        let vbytes = vresp.bytes().await?.to_vec();
+                        let err_text = String::from_utf8_lossy(&vbytes).to_string();
+                        return Err(CoreError::RateLimited {
+                            retry_after_secs: parse_retry_after_secs(
+                                retry_hdr.as_deref(),
+                                &err_text,
+                            ),
+                            body: err_text,
+                        });
+                    }
+                    if vstatus != 404 {
+                        let vbytes = vresp.bytes().await?.to_vec();
+                        return self.parse_auth_response(vstatus, &vbytes, false, false);
+                    }
                 }
+                Err(err) if req.password.is_empty() => return Err(err.into()),
+                Err(_) => {}
             }
+        }
+
+        if req.password.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Сессия подтверждения 2FA истекла. Введите пароль заново.".to_string(),
+            ));
         }
 
         let url = format!("{origin}/api/auth/login");
@@ -1675,12 +1774,33 @@ impl AstraHttpClient {
         password: &str,
         avatar: &str,
     ) -> CoreResult<AuthResponse> {
-        let body = json!({
-            "displayName": display_name.trim(),
-            "username": username.trim().to_ascii_lowercase(),
+        self.register_with_tg(display_name, username, password, avatar, None)
+            .await
+    }
+
+    pub async fn register_with_tg(
+        &self,
+        display_name: &str,
+        username: &str,
+        password: &str,
+        avatar: &str,
+        tg_verification_token: Option<&str>,
+    ) -> CoreResult<AuthResponse> {
+        let (clean_display, clean_user) =
+            crate::models::validate_register_inputs(display_name, username, password)
+                .map_err(CoreError::InvalidArgument)?;
+        let mut body = json!({
+            "displayName": clean_display,
+            "username": clean_user,
             "password": password,
             "avatar": avatar,
         });
+        if let Some(tg_tok) = tg_verification_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body["tgVerificationToken"] = Value::String(tg_tok.to_string());
+        }
         let raw = self
             .request_raw(
                 Method::POST,
@@ -1691,6 +1811,172 @@ impl AstraHttpClient {
             )
             .await?;
         self.parse_auth_response(raw.status, &raw.bytes, true, false)
+    }
+
+    async fn request_raw_json<T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        include_auth: bool,
+    ) -> CoreResult<T> {
+        let body_str = body.map(|v| v.to_string());
+        let raw = self
+            .request_raw(method, path, body_str.as_deref(), include_auth, &[])
+            .await?;
+        let status = raw.status;
+        if status == 429 {
+            let err_text = String::from_utf8_lossy(&raw.bytes).to_string();
+            let retry_after_secs = parse_retry_after_secs(raw.retry_after.as_deref(), &err_text);
+            return Err(CoreError::RateLimited {
+                retry_after_secs,
+                body: err_text,
+            });
+        }
+        if !(200..300).contains(&status) {
+            return Err(CoreError::HttpStatus {
+                status,
+                body: String::from_utf8_lossy(&raw.bytes).to_string(),
+            });
+        }
+        serde_json::from_slice(&raw.bytes).map_err(|e| CoreError::Serialization(e.to_string()))
+    }
+
+    /// Public Telegram bot + MTProto proxy availability config (`GET /api/auth/tg-config`).
+    pub async fn fetch_tg_auth_config(&self) -> CoreResult<crate::models::TgAuthConfigResponse> {
+        self.request_raw_json(Method::GET, "/api/auth/tg-config", None, false)
+            .await
+    }
+
+    /// Starts a registration Telegram phone-verification session (`POST /api/auth/tg-verify/start`).
+    pub async fn start_tg_register_verify(
+        &self,
+        username: Option<&str>,
+        with_proxy: bool,
+    ) -> CoreResult<crate::models::TgVerifyStartResponse> {
+        let mut body = json!({ "withProxy": with_proxy });
+        if let Some(u) = username.map(str::trim).filter(|s| !s.is_empty()) {
+            body["username"] = Value::String(u.to_ascii_lowercase());
+        }
+        self.request_raw_json(
+            Method::POST,
+            "/api/auth/tg-verify/start",
+            Some(&body),
+            false,
+        )
+        .await
+    }
+
+    /// Polls registration Telegram verification status (`GET /api/auth/tg-verify/status?token=...`).
+    pub async fn poll_tg_register_verify_status(
+        &self,
+        token: &str,
+    ) -> CoreResult<crate::models::TgVerifyStatusResponse> {
+        let clean = token.trim();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Токен проверки Telegram не может быть пустым".into(),
+            ));
+        }
+        let path = format!(
+            "/api/auth/tg-verify/status?token={}",
+            urlencoding_component(clean)
+        );
+        self.request_raw_json(Method::GET, &path, None, false).await
+    }
+
+    /// Issues or rotates a 10-minute dynamic MTProto Fake-TLS secret (`POST /api/auth/tg-proxy`).
+    pub async fn request_tg_temp_proxy(
+        &self,
+        token: Option<&str>,
+        rotate: bool,
+    ) -> CoreResult<crate::models::TgProxyInfo> {
+        let mut body = json!({ "rotate": rotate });
+        if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+            body["token"] = Value::String(tok.to_string());
+        }
+        let has_auth = self.bearer_token().is_some();
+        self.request_raw_json(Method::POST, "/api/auth/tg-proxy", Some(&body), has_auth)
+            .await
+    }
+
+    /// Requests a 6-digit password reset code sent to the user's linked Telegram DM (`POST /api/auth/tg-reset/request`).
+    pub async fn request_tg_password_reset(
+        &self,
+        username: &str,
+    ) -> CoreResult<crate::models::TgResetRequestResponse> {
+        let clean = username.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidArgument("Укажите логин аккаунта".into()));
+        }
+        let body = json!({ "username": clean });
+        self.request_raw_json(
+            Method::POST,
+            "/api/auth/tg-reset/request",
+            Some(&body),
+            false,
+        )
+        .await
+    }
+
+    /// Fetches Telegram link status for the authenticated user (`GET /api/user/telegram/status`).
+    pub async fn fetch_user_telegram_status(
+        &self,
+    ) -> CoreResult<crate::models::UserTelegramStatus> {
+        self.request_json(
+            Method::GET,
+            "/api/user/telegram/status",
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// Starts linking Telegram to the authenticated account (`POST /api/user/telegram/link/start`).
+    pub async fn start_user_telegram_link(
+        &self,
+        with_proxy: bool,
+    ) -> CoreResult<crate::models::TgVerifyStartResponse> {
+        let body = json!({ "withProxy": with_proxy });
+        self.request_json(Method::POST, "/api/user/telegram/link/start", Some(&body))
+            .await
+    }
+
+    /// Polls link challenge status for the authenticated account (`GET /api/user/telegram/link/status`).
+    pub async fn poll_user_telegram_link_status(
+        &self,
+        token: &str,
+    ) -> CoreResult<crate::models::UserTelegramLinkStatusResponse> {
+        let clean = token.trim();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Токен привязки Telegram не может быть пустым".into(),
+            ));
+        }
+        let path = format!(
+            "/api/user/telegram/link/status?token={}",
+            urlencoding_component(clean)
+        );
+        self.request_json(Method::GET, &path, Option::<&()>::None)
+            .await
+    }
+
+    /// Unlinks Telegram after verifying password (and 2FA code if enabled) (`POST /api/user/telegram/unlink`).
+    pub async fn unlink_user_telegram(
+        &self,
+        current_password: &str,
+        totp_code: Option<&str>,
+    ) -> CoreResult<crate::models::UnlinkTelegramResponse> {
+        if current_password.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Введите текущий пароль для отвязки Telegram".into(),
+            ));
+        }
+        let mut body = json!({ "currentPassword": current_password });
+        if let Some(code) = totp_code.map(str::trim).filter(|s| !s.is_empty()) {
+            body["totpCode"] = Value::String(code.to_string());
+        }
+        self.request_json(Method::POST, "/api/user/telegram/unlink", Some(&body))
+            .await
     }
 
     /// Public password recovery endpoint (`POST /api/auth/reset-password`).
@@ -1907,18 +2193,45 @@ impl AstraHttpClient {
         })
     }
 
-    pub async fn approve_qr_login(&self, raw_qr_input: &str) -> CoreResult<String> {
+    fn parse_qr_token_parts(raw_qr_input: &str) -> CoreResult<(String, Option<String>)> {
         let trimmed = raw_qr_input.trim();
         let stripped = trimmed
             .strip_prefix("astra-qr:")
+            .or_else(|| trimmed.strip_prefix("astra://qr-login/"))
             .or_else(|| trimmed.strip_prefix("astranexus://qr/"))
             .unwrap_or(trimmed);
         let mut parts = stripped.splitn(2, ':');
         let first = parts.next().unwrap_or("").trim();
-        let second = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        let second = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         if first.is_empty() {
             return Err(CoreError::InvalidArgument("Некорректный QR-код".into()));
         }
+        Ok((first.to_string(), second))
+    }
+
+    pub async fn preview_qr_login(
+        &self,
+        raw_qr_input: &str,
+    ) -> CoreResult<crate::models::QrPreviewResponse> {
+        let (qr_id, secret) = Self::parse_qr_token_parts(raw_qr_input)?;
+        let mut path = format!(
+            "/api/auth/qr/preview?qrId={}",
+            urlencoding_component(&qr_id)
+        );
+        if let Some(sec) = secret {
+            path.push_str("&secret=");
+            path.push_str(&urlencoding_component(&sec));
+        }
+        self.request_json(Method::GET, &path, Option::<&()>::None)
+            .await
+    }
+
+    pub async fn approve_qr_login(&self, raw_qr_input: &str) -> CoreResult<String> {
+        let (first, second) = Self::parse_qr_token_parts(raw_qr_input)?;
         let mut body = json!({
             "token": first,
             "qrToken": first,
@@ -1926,7 +2239,7 @@ impl AstraHttpClient {
             "code": first,
         });
         if let Some(sec) = second {
-            body["secret"] = Value::String(sec.to_string());
+            body["secret"] = Value::String(sec);
         }
         let val: Value = self
             .request_json_or_empty(Method::POST, "/api/auth/qr/approve", Some(&body))
@@ -1938,6 +2251,36 @@ impl AstraHttpClient {
             .filter(|s| !s.is_empty())
             .unwrap_or("Вход на устройстве подтверждён!")
             .to_string())
+    }
+
+    /// Checks live username availability before registration (`GET /api/auth/check-username?username=...`).
+    pub async fn check_username_availability(
+        &self,
+        username: &str,
+    ) -> CoreResult<crate::models::UsernameAvailabilityResponse> {
+        let clean = username.trim().to_ascii_lowercase();
+        let path = format!(
+            "/api/auth/check-username?username={}",
+            urlencoding_component(&clean)
+        );
+        let extra = vec![("Accept".to_string(), "application/json".to_string())];
+        let raw = self
+            .request_raw(Method::GET, &path, None, false, &extra)
+            .await?;
+        if raw.status == 429 {
+            let err_text = String::from_utf8_lossy(&raw.bytes).to_string();
+            return Err(CoreError::RateLimited {
+                retry_after_secs: parse_retry_after_secs(raw.retry_after.as_deref(), &err_text),
+                body: err_text,
+            });
+        }
+        if !(200..300).contains(&raw.status) {
+            return Err(CoreError::HttpStatus {
+                status: raw.status,
+                body: String::from_utf8_lossy(&raw.bytes).to_string(),
+            });
+        }
+        serde_json::from_slice(&raw.bytes).map_err(|e| CoreError::Serialization(e.to_string()))
     }
 
     pub async fn fetch_initial_data(&self) -> CoreResult<InitialDataResponse> {
@@ -2122,9 +2465,42 @@ impl AstraHttpClient {
     }
 
     pub async fn fetch_livekit_token(&self, channel_id: &str) -> CoreResult<LivekitTokenResponse> {
+        let started = Instant::now();
+        let origin = self.active_origin();
+        let pooled = !self.is_route_16k_capped();
         let body = json!({ "channelId": channel_id });
-        self.request_json(Method::POST, "/api/livekit/token", Some(&body))
-            .await
+        let res: CoreResult<LivekitTokenResponse> = self
+            .request_json(Method::POST, "/api/livekit/token", Some(&body))
+            .await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match &res {
+            Ok(tok) => {
+                tracing::info!(
+                    target: "astra_voice_perf",
+                    stage = "http_livekit_token",
+                    channel_id = %channel_id,
+                    elapsed_ms,
+                    origin = %origin,
+                    pooled,
+                    urls_count = tok.all_ws_urls().len(),
+                    ice_servers_count = tok.ice_servers.len(),
+                    "Fetched LiveKit token via HTTP"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "astra_voice_perf",
+                    stage = "http_livekit_token",
+                    channel_id = %channel_id,
+                    elapsed_ms,
+                    origin = %origin,
+                    pooled,
+                    %err,
+                    "Failed to fetch LiveKit token via HTTP"
+                );
+            }
+        }
+        res
     }
 
     pub async fn refresh_livekit_token(
@@ -2392,6 +2768,15 @@ impl AstraHttpClient {
         &self,
         user_id: &str,
     ) -> CoreResult<crate::models::AdminDeleteUserResponse> {
+        self.admin_delete_user_with_options(user_id, false).await
+    }
+
+    /// Permanently deletes a user account (non-ban), optionally bypassing the 30-day username quarantine.
+    pub async fn admin_delete_user_with_options(
+        &self,
+        user_id: &str,
+        release_username_immediately: bool,
+    ) -> CoreResult<crate::models::AdminDeleteUserResponse> {
         let id = Self::require_path_id(user_id, "user_id")?;
         if id.contains('/')
             || id.contains('\\')
@@ -2403,7 +2788,10 @@ impl AstraHttpClient {
                 "user_id contains invalid path characters".into(),
             ));
         }
-        let path = format!("/api/admin/users/{}", urlencoding_component(id));
+        let mut path = format!("/api/admin/users/{}", urlencoding_component(id));
+        if release_username_immediately {
+            path.push_str("?releaseUsernameImmediately=1");
+        }
         let mut resp: crate::models::AdminDeleteUserResponse = self
             .request_json_or_empty(Method::DELETE, &path, Option::<&()>::None)
             .await?;
@@ -2448,7 +2836,32 @@ impl AstraHttpClient {
         Ok(resp)
     }
 
-    /// Fetches server host/runtime metrics and backups (`GET /api/admin/server-health`).
+    /// Resets a user's TOTP 2FA and revokes all of their sessions (`POST /api/admin/users/:id/reset-2fa`, developer-only).
+    pub async fn admin_reset_user_2fa(
+        &self,
+        user_id: &str,
+    ) -> CoreResult<crate::models::AdminReset2faResponse> {
+        let id = Self::require_path_id(user_id, "user_id")?;
+        if id.contains('/')
+            || id.contains('\\')
+            || id.contains("..")
+            || id.contains('?')
+            || id.contains('#')
+        {
+            return Err(CoreError::InvalidArgument(
+                "user_id contains invalid path characters".into(),
+            ));
+        }
+        let path = format!("/api/admin/users/{}/reset-2fa", urlencoding_component(id));
+        let mut resp: crate::models::AdminReset2faResponse = self
+            .request_json(Method::POST, &path, Some(&serde_json::json!({})))
+            .await?;
+        if resp.user_id.trim().is_empty() {
+            resp.user_id = id.to_string();
+        }
+        resp.success = true;
+        Ok(resp)
+    }
     pub async fn fetch_server_health(&self) -> CoreResult<crate::models::ServerHealthReport> {
         self.request_json(Method::GET, "/api/admin/server-health", Option::<&()>::None)
             .await
@@ -2537,6 +2950,8 @@ impl AstraHttpClient {
         current_password: &str,
         new_password: &str,
     ) -> CoreResult<()> {
+        crate::models::validate_password_with_label(new_password, "Новый пароль")
+            .map_err(CoreError::InvalidArgument)?;
         let body = serde_json::json!({
             "currentPassword": current_password,
             "newPassword": new_password,
@@ -2604,6 +3019,64 @@ impl AstraHttpClient {
         });
         self.request_json(Method::POST, "/api/user/2fa/disable", Some(&body))
             .await
+    }
+
+    /// Regenerates 8 new single-use 2FA backup codes (`POST /api/user/2fa/backup-codes/regenerate`).
+    pub async fn regenerate_2fa_backup_codes(
+        &self,
+        password: &str,
+        code: &str,
+    ) -> CoreResult<crate::models::TwoFactorBackupCodesRegenResponse> {
+        if password.is_empty() || code.trim().is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Введите текущий пароль и 6-значный код 2FA".into(),
+            ));
+        }
+        let body = serde_json::json!({
+            "password": password,
+            "code": code.trim(),
+        });
+        self.request_json(
+            Method::POST,
+            "/api/user/2fa/backup-codes/regenerate",
+            Some(&body),
+        )
+        .await
+    }
+
+    /// Fetches status of self-service account recovery codes (`GET /api/user/recovery-codes/status`).
+    pub async fn fetch_recovery_codes_status(
+        &self,
+    ) -> CoreResult<crate::models::RecoveryCodesStatus> {
+        self.request_json(
+            Method::GET,
+            "/api/user/recovery-codes/status",
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// Generates 8 single-use account recovery codes (`POST /api/user/recovery-codes/generate`).
+    pub async fn generate_recovery_codes(
+        &self,
+        password: &str,
+        totp_code: Option<&str>,
+    ) -> CoreResult<crate::models::RecoveryCodesGenerateResponse> {
+        if password.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Введите текущий пароль аккаунта".into(),
+            ));
+        }
+        let mut body = serde_json::json!({ "password": password });
+        if let Some(code) = totp_code.map(str::trim).filter(|s| !s.is_empty()) {
+            body["totpCode"] = serde_json::Value::String(code.to_string());
+        }
+        self.request_json(
+            Method::POST,
+            "/api/user/recovery-codes/generate",
+            Some(&body),
+        )
+        .await
     }
 
     /// Fetches `/api/app-versions` ONLY from a static trusted origin (NEVER `*.trycloudflare.com`,
@@ -5127,6 +5600,72 @@ mod tests {
 
         let traversal_err = client.admin_delete_user("../admin").await.unwrap_err();
         assert!(matches!(traversal_err, CoreError::InvalidArgument(_)));
+
+        let short_change_pw = client
+            .change_password("old_pass_123", "short7")
+            .await
+            .unwrap_err();
+        assert!(matches!(short_change_pw, CoreError::InvalidArgument(_)));
+
+        let space_change_pw = client
+            .change_password("old_pass_123", "        ")
+            .await
+            .unwrap_err();
+        assert!(matches!(space_change_pw, CoreError::InvalidArgument(_)));
+    }
+
+    #[tokio::test]
+    async fn admin_delete_user_with_options_and_2fa_verify_login_rate_limit_work() {
+        let origin = spawn_mock_server(|method, path, _hdrs, _body| async move {
+            match (method.as_str(), path.as_str()) {
+                ("DELETE", "/api/admin/users/usr_rel?releaseUsernameImmediately=1") => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"success":true,"deletedUserId":"usr_rel","username":"bob","invalidatedSessions":1,"usernameQuarantinedUntil":null}"#.to_vec(),
+                ),
+                ("POST", "/api/auth/2fa/verify-login") => (
+                    429,
+                    vec![
+                        ("Content-Type".into(), "application/json".into()),
+                        ("Retry-After".into(), "42".into()),
+                    ],
+                    br#"{"error":"Too many attempts"}"#.to_vec(),
+                ),
+                _ => (404, vec![], br#"{"error":"not found"}"#.to_vec()),
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).expect("http client");
+        client.set_bearer_token(Some("tok_admin".into()));
+
+        let del = client
+            .admin_delete_user_with_options("usr_rel", true)
+            .await
+            .unwrap();
+        assert!(del.success);
+        assert_eq!(del.username_quarantined_until, None);
+
+        let rl = client
+            .login(&AuthLoginRequest {
+                username: String::new(),
+                password: String::new(),
+                totp_code: Some("123456".into()),
+                totp: None,
+                code: None,
+                backup_code: None,
+                temp_token: Some("tfa_123".into()),
+                device_info: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            rl,
+            CoreError::RateLimited {
+                retry_after_secs: Some(42),
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -5307,5 +5846,256 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(local_invalid, CoreError::InvalidArgument(_)));
+    }
+
+    #[tokio::test]
+    async fn p1p2_recovery_2fa_regen_qr_preview_check_username_and_reset_2fa_contracts() {
+        let origin = spawn_mock_server(|method, path, _hdrs, body| async move {
+            let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+            match (method.as_str(), path.as_str()) {
+                ("GET", "/api/auth/check-username?username=alice_1") => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    r#"{"ok":true,"available":true,"status":"available","username":"alice_1","reason":"Логин свободен"}"#.as_bytes().to_vec(),
+                ),
+                ("GET", "/api/auth/check-username?username=rate_me") => (
+                    429,
+                    vec![("Retry-After".into(), "15".into())],
+                    br#"{"error":"Too many checks"}"#.to_vec(),
+                ),
+                ("GET", "/api/auth/qr/preview?qrId=qr_123&secret=sec_abc") => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"ok":true,"qrId":"qr_123","status":"pending","deviceInfo":"Windows PC","ip":"198.51.100.7","createdAt":1000,"expiresAt":151000}"#.to_vec(),
+                ),
+                ("GET", "/api/user/recovery-codes/status") => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"ok":true,"remaining":6,"total":8,"createdAt":1790000000000}"#.to_vec(),
+                ),
+                ("POST", "/api/user/recovery-codes/generate") => {
+                    assert_eq!(v["password"], "Pass1234!");
+                    assert_eq!(v["totpCode"], "123456");
+                    (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true,"codes":["ABCD-EFGH-JKMN"],"remaining":8,"total":8,"createdAt":1790000000000}"#.to_vec(),
+                    )
+                }
+                ("POST", "/api/user/2fa/backup-codes/regenerate") => {
+                    assert_eq!(v["password"], "Pass1234!");
+                    assert_eq!(v["code"], "654321");
+                    (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true,"enabled":true,"backupCodes":["A1B2C3D4"],"backupCodesLeft":8}"#.to_vec(),
+                    )
+                }
+                ("POST", "/api/admin/users/usr_target/reset-2fa") => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"success":true,"userId":"usr_target","username":"bob","invalidatedSessions":3,"totpEnabled":false}"#.to_vec(),
+                ),
+                ("GET", "/api/auth/tg-config") => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"ok":true,"botUsername":"astra_test_bot","botUrl":"https://t.me/astra_test_bot","requireTgVerification":true,"proxyEnabled":true,"proxyHost":"31.57.13.130","proxyPort":4443}"#.to_vec(),
+                ),
+                ("POST", "/api/auth/tg-verify/start") => {
+                    assert_eq!(v["withProxy"], true);
+                    assert_eq!(v["username"], "alice_7");
+                    (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true,"token":"tg_tok_1","botUsername":"astra_test_bot","deepLink":"https://t.me/astra_test_bot?start=reg_tg_tok_1","expiresAt":1800000000000,"ttlSec":600,"status":"pending","proxy":{"ok":true,"server":"31.57.13.130","port":4443,"secret":"ee1234","proxyUrl":"tg://proxy?server=31.57.13.130&port=4443&secret=ee1234","domain":"www.cloudflare.com","expiresAt":1800000000000,"ttlSec":600,"reused":false}}"#.to_vec(),
+                    )
+                }
+                ("GET", "/api/auth/tg-verify/status?token=tg_tok_1") => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"ok":true,"status":"verified","verified":true,"expiresAt":1800000000000,"errorMessage":null}"#.to_vec(),
+                ),
+                ("POST", "/api/auth/register") => {
+                    assert_eq!(v["tgVerificationToken"], "tg_tok_1");
+                    (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        r#"{"success":true,"token":"tok_new","user":{"id":"usr_new","username":"alice_7","displayName":"Alice","avatar":"🦊","role":"user"}}"#.as_bytes().to_vec(),
+                    )
+                }
+                ("POST", "/api/auth/tg-proxy") => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"ok":true,"server":"31.57.13.130","port":4443,"secret":"ee5678","proxyUrl":"tg://proxy?server=31.57.13.130&port=4443&secret=ee5678","domain":"www.cloudflare.com","expiresAt":1800000600000,"ttlSec":600,"reused":false}"#.to_vec(),
+                ),
+                ("POST", "/api/auth/tg-reset/request") => {
+                    assert_eq!(v["username"], "alice_7");
+                    (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        r#"{"ok":true,"sent":true,"message":"Код отправлен"}"#.as_bytes().to_vec(),
+                    )
+                }
+                ("GET", "/api/user/telegram/status") => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"ok":true,"linked":false,"linkedAt":null,"botUsername":"astra_test_bot","requireTgVerification":false,"proxyEnabled":true}"#.to_vec(),
+                ),
+                ("POST", "/api/user/telegram/link/start") => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"ok":true,"token":"tg_link_1","botUsername":"astra_test_bot","deepLink":"https://t.me/astra_test_bot?start=link_tg_link_1","expiresAt":1800000600000,"ttlSec":600,"status":"pending","proxy":null}"#.to_vec(),
+                ),
+                ("GET", "/api/user/telegram/link/status?token=tg_link_1") => (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"ok":true,"status":"consumed","linked":true,"verified":true,"expiresAt":1800000600000,"errorMessage":null}"#.to_vec(),
+                ),
+                ("POST", "/api/user/telegram/unlink") => {
+                    assert_eq!(v["currentPassword"], "Pass1234!");
+                    assert_eq!(v["totpCode"], "123456");
+                    (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true,"linked":false}"#.to_vec(),
+                    )
+                }
+                _ => (404, vec![], br#"{"error":"not found"}"#.to_vec()),
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).unwrap();
+        let avail = client
+            .check_username_availability("  Alice_1 ")
+            .await
+            .unwrap();
+        assert!(avail.available);
+        assert_eq!(avail.status, "available");
+
+        let rl = client
+            .check_username_availability("rate_me")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            rl,
+            CoreError::RateLimited {
+                retry_after_secs: Some(15),
+                ..
+            }
+        ));
+
+        client.set_bearer_token(Some("tok_user".into()));
+        let preview = client
+            .preview_qr_login("astra-qr:qr_123:sec_abc")
+            .await
+            .unwrap();
+        assert_eq!(preview.device_info, "Windows PC");
+        assert_eq!(preview.ip, "198.51.100.7");
+
+        let rec_st = client.fetch_recovery_codes_status().await.unwrap();
+        assert_eq!(rec_st.remaining, 6);
+        let rec_gen = client
+            .generate_recovery_codes("Pass1234!", Some("123456"))
+            .await
+            .unwrap();
+        assert_eq!(rec_gen.codes, vec!["ABCD-EFGH-JKMN"]);
+
+        let bk_regen = client
+            .regenerate_2fa_backup_codes("Pass1234!", "654321")
+            .await
+            .unwrap();
+        assert_eq!(bk_regen.backup_codes_left, 8);
+
+        let r2fa = client.admin_reset_user_2fa("usr_target").await.unwrap();
+        assert!(r2fa.success);
+        assert_eq!(r2fa.invalidated_sessions, 3);
+        assert!(!r2fa.totp_enabled);
+
+        let tg_cfg = client.fetch_tg_auth_config().await.unwrap();
+        assert!(tg_cfg.require_tg_verification);
+        assert_eq!(tg_cfg.bot_username, "astra_test_bot");
+
+        let verify_start = client
+            .start_tg_register_verify(Some("  Alice_7 "), true)
+            .await
+            .unwrap();
+        assert_eq!(verify_start.token, "tg_tok_1");
+        assert!(verify_start.proxy.is_some());
+
+        let verify_poll = client
+            .poll_tg_register_verify_status("tg_tok_1")
+            .await
+            .unwrap();
+        assert!(verify_poll.verified);
+
+        let reg = client
+            .register_with_tg("Alice", "alice_7", "Secret123!", "🦊", Some("tg_tok_1"))
+            .await
+            .unwrap();
+        assert_eq!(reg.token.as_deref(), Some("tok_new"));
+
+        let proxy = client
+            .request_tg_temp_proxy(Some("tg_tok_1"), false)
+            .await
+            .unwrap();
+        assert_eq!(proxy.secret, "ee5678");
+
+        let reset_req = client.request_tg_password_reset("Alice_7").await.unwrap();
+        assert!(reset_req.sent);
+
+        let tg_status = client.fetch_user_telegram_status().await.unwrap();
+        assert!(!tg_status.linked);
+        let link_start = client.start_user_telegram_link(false).await.unwrap();
+        assert_eq!(link_start.token, "tg_link_1");
+        let link_poll = client
+            .poll_user_telegram_link_status("tg_link_1")
+            .await
+            .unwrap();
+        assert!(link_poll.linked);
+        let unlinked = client
+            .unlink_user_telegram("Pass1234!", Some("123456"))
+            .await
+            .unwrap();
+        assert!(!unlinked.linked);
+    }
+
+    #[tokio::test]
+    async fn prewarm_voice_connections_warms_pooled_origin_and_throttles_without_failure_count() {
+        let ping_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = ping_hits.clone();
+        let origin = spawn_mock_server(move |method, path, _headers, _body| {
+            let hits = hits_srv.clone();
+            async move {
+                if method == "GET" && path == "/api/ping" {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true}"#.to_vec(),
+                    );
+                }
+                (404, vec![], br#"{"error":"not found"}"#.to_vec())
+            }
+        })
+        .await;
+
+        let client = AstraHttpClient::new(&origin).unwrap();
+        assert!(!client.is_route_16k_capped());
+        client.prewarm_voice_connections().await;
+        assert_eq!(ping_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(client.consecutive_origin_failures(), 0);
+
+        // Repeated calls inside the 25s cooldown must be throttled no-ops.
+        client.prewarm_voice_connections().await;
+        assert_eq!(ping_hits.load(Ordering::SeqCst), 1);
+
+        // Unreachable origin prewarm must never bump consecutive_origin_failures.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let dead_client = AstraHttpClient::new(format!("http://{dead_addr}")).unwrap();
+        dead_client.prewarm_voice_connections().await;
+        assert_eq!(dead_client.consecutive_origin_failures(), 0);
     }
 }

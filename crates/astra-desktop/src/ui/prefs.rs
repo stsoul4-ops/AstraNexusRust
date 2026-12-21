@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 use astra_core::models::NexusUser;
 use astra_core::store::LocalStore;
 
+pub use crate::rtc::{
+    CameraFps, ScreenShareFps, ScreenShareResolution, camera_max_bitrate_bps,
+    screen_share_max_bitrate_bps,
+};
 use crate::ui::avatar::is_staff_role;
 
 pub const KEY_APPEARANCE: &str = "desktop.appearance.v1";
@@ -652,6 +656,12 @@ pub struct VoiceDspPrefs {
     pub input_gain_pct: u8,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_volumes_pct: BTreeMap<String, u8>,
+    #[serde(default)]
+    pub screen_share_resolution: ScreenShareResolution,
+    #[serde(default)]
+    pub screen_share_fps: ScreenShareFps,
+    #[serde(default)]
+    pub camera_fps: CameraFps,
 }
 
 impl Default for VoiceDspPrefs {
@@ -661,8 +671,8 @@ impl Default for VoiceDspPrefs {
             selected_output_id: None,
             selected_camera_id: None,
             noise_suppression: true,
-            ns_strength_pct: 65,
-            voice_gate_pct: 10,
+            ns_strength_pct: 90,
+            voice_gate_pct: 20,
             echo_cancellation: true,
             auto_gain_control: true,
             eq_preset: EqPresetId::Flat,
@@ -673,6 +683,9 @@ impl Default for VoiceDspPrefs {
             ptt_hotkey: default_ptt_hotkey(),
             input_gain_pct: default_input_gain_pct(),
             peer_volumes_pct: BTreeMap::new(),
+            screen_share_resolution: ScreenShareResolution::default(),
+            screen_share_fps: ScreenShareFps::default(),
+            camera_fps: CameraFps::default(),
         }
     }
 }
@@ -2323,6 +2336,53 @@ mod tests {
             serde_json::from_str(&roundtrip_json).expect("deserialize VoiceDspPrefs with ptt_mode");
         assert!(roundtrip.ptt_mode);
         assert_eq!(roundtrip.ptt_hotkey, "V");
+        assert_eq!(
+            roundtrip.screen_share_resolution,
+            ScreenShareResolution::FullHd1080
+        );
+        assert_eq!(roundtrip.screen_share_fps, ScreenShareFps::Fps60);
+        assert_eq!(roundtrip.camera_fps, CameraFps::Fps30);
+
+        let mut uhd_prefs = parsed.clone();
+        uhd_prefs.screen_share_resolution = ScreenShareResolution::Uhd2160;
+        uhd_prefs.screen_share_fps = ScreenShareFps::Fps180;
+        uhd_prefs.camera_fps = CameraFps::Fps120;
+        let uhd_json = serde_json::to_string(&uhd_prefs)
+            .expect("serialize VoiceDspPrefs with screen share profile");
+        let uhd_back: VoiceDspPrefs = serde_json::from_str(&uhd_json)
+            .expect("deserialize VoiceDspPrefs with screen share profile");
+        assert_eq!(
+            uhd_back.screen_share_resolution,
+            ScreenShareResolution::Uhd2160
+        );
+        assert_eq!(uhd_back.screen_share_fps, ScreenShareFps::Fps180);
+        assert_eq!(uhd_back.camera_fps, CameraFps::Fps120);
+
+        let alias_json = r#"{
+            "selectedInputId": null,
+            "selectedOutputId": null,
+            "selectedCameraId": null,
+            "noiseSuppression": true,
+            "nsStrengthPct": 90,
+            "voiceGatePct": 20,
+            "echoCancellation": true,
+            "autoGainControl": true,
+            "eqPreset": "flat",
+            "eqLowDb": 0,
+            "eqMidDb": 0,
+            "eqHighDb": 0,
+            "screenShareResolution": "2k",
+            "screenShareFps": "120",
+            "cameraFps": "60"
+        }"#;
+        let alias_parsed: VoiceDspPrefs =
+            serde_json::from_str(alias_json).expect("alias deserialize screen share profile");
+        assert_eq!(
+            alias_parsed.screen_share_resolution,
+            ScreenShareResolution::Qhd1440
+        );
+        assert_eq!(alias_parsed.screen_share_fps, ScreenShareFps::Fps120);
+        assert_eq!(alias_parsed.camera_fps, CameraFps::Fps60);
 
         assert_eq!(normalize_ptt_hotkey_label("v").as_deref(), Some("V"));
         assert_eq!(normalize_ptt_hotkey_label("м").as_deref(), Some("V"));

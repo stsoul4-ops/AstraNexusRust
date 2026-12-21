@@ -12,9 +12,13 @@ use astra_core::auth::{
     BootstrapBundle, PasswordLoginOutcome, QrApprovalOutcome, QrCancelGuard, SessionRestoreOutcome,
 };
 use astra_core::models::{
-    ActiveSessionRecord, AdminResetCodeResponse, AdminUserRecord, CustomEmojiItem, DmCallBanner,
-    GifItem, NexusMessage, NexusUser, QrInitResponse, ServerBackupItem, ServerHealthReport,
-    StickerPack, TwoFactorSetupPayload, TwoFactorStatus,
+    ActiveSessionRecord, AdminReset2faResponse, AdminResetCodeResponse, AdminUserRecord,
+    CustomEmojiItem, DmCallBanner, GifItem, NexusMessage, NexusUser, QrInitResponse,
+    RecoveryCodesGenerateResponse, RecoveryCodesStatus, ServerBackupItem, ServerHealthReport,
+    StickerPack, TgAuthConfigResponse, TgProxyInfo, TgResetRequestResponse, TgVerifyStartResponse,
+    TgVerifyStatusResponse, TwoFactorBackupCodesRegenResponse, TwoFactorSetupPayload,
+    TwoFactorStatus, UserTelegramLinkStatusResponse, UserTelegramStatus,
+    UsernameAvailabilityResponse,
 };
 use astra_core::net::MirrorDiscoveryResult;
 use astra_core::session::{E2eeBackupImportSummary, IncomingMessageNotice};
@@ -24,8 +28,10 @@ use crate::platform::PlatformEvent;
 use crate::rtc::audio::AudioDevicesSnapshot;
 use crate::rtc::voice_notes::{CameraDeviceEntry, MediaAudioPcm, VideoNoteRecorder};
 use crate::rtc::{
-    AudioDeviceDirection, VideoTrackKind, VoiceConnectionState, VoiceParticipantView,
+    ActiveCameraStreamInfo, AudioDeviceDirection, VideoTrackKind, VoiceConnectionState,
+    VoiceParticipantView,
 };
+use crate::ui::clipboard_image::{PreparedAttachmentPreview, PreparedClipboardAttachment};
 use crate::ui::prefs::LocalFeedbackTicket;
 
 #[derive(Debug, Clone)]
@@ -88,7 +94,10 @@ pub enum DesktopCoreEvent {
     AccountDeleted(String),
     IncomingMessageToast(Box<IncomingMessageNotice>),
     MirrorSwitched(MirrorDiscoveryResult),
-    AttachmentPicked(Option<Result<PickedAttachmentFile, String>>),
+    AttachmentPicked(
+        Option<Result<(PickedAttachmentFile, Option<PreparedAttachmentPreview>), String>>,
+    ),
+    ClipboardImagePrepared(Result<PreparedClipboardAttachment, String>),
     AttachmentUploadFinished(Result<(), String>),
     ImagePreviewReady {
         cache_key: String,
@@ -134,6 +143,7 @@ pub enum DesktopCoreEvent {
         message: String,
         is_error: bool,
     },
+    VoiceCameraStreamInfoChanged(Option<ActiveCameraStreamInfo>),
     VoiceMicrophoneStatusChanged(Option<String>),
     VoiceAudioDeviceFallback {
         direction: AudioDeviceDirection,
@@ -238,6 +248,10 @@ pub enum DesktopCoreEvent {
         username: String,
         res: Result<AdminResetCodeResponse, String>,
     },
+    AdminUser2faReset {
+        user_id: String,
+        res: Result<AdminReset2faResponse, String>,
+    },
     AdminUserDeletedRealtime(String),
     ServerHealthLoaded(Result<ServerHealthReport, String>),
     ServerBackupFinished(Result<Vec<ServerBackupItem>, String>),
@@ -254,10 +268,25 @@ pub enum DesktopCoreEvent {
     PasswordChanged(Result<String, String>),
     UserSessionsLoaded(Result<Vec<ActiveSessionRecord>, String>),
     UserSessionRevoked(Result<Vec<ActiveSessionRecord>, String>),
+    UsernameCheckFinished {
+        check_gen: u64,
+        username: String,
+        res: Result<UsernameAvailabilityResponse, String>,
+    },
+    QrCountdownTick {
+        session_gen: u64,
+    },
     TwoFaStatusLoaded(Result<TwoFactorStatus, String>),
     TwoFaSetupReady(Result<TwoFactorSetupPayload, String>),
     TwoFaEnabled(Result<TwoFactorStatus, String>),
     TwoFaDisabled(Result<String, String>),
+    TwoFaBackupRegenerated(Result<TwoFactorBackupCodesRegenResponse, String>),
+    RecoveryCodesStatusLoaded(Result<RecoveryCodesStatus, String>),
+    RecoveryCodesGenerated(Result<RecoveryCodesGenerateResponse, String>),
+    CodesTextFileSaved {
+        context: &'static str,
+        res: Option<Result<String, String>>,
+    },
     E2eeBackupExportFinished(Option<Result<String, String>>),
     E2eeBackupFilePicked(Option<Result<(String, Vec<u8>), String>>),
     E2eeBackupImportFinished(Result<E2eeBackupImportSummary, String>),
@@ -284,6 +313,31 @@ pub enum DesktopCoreEvent {
         res: Result<(), String>,
     },
     FailedMessageRetryFinished(Result<(), String>),
+    TgAuthConfigLoaded(Result<TgAuthConfigResponse, String>),
+    TgVerifyStarted {
+        verify_gen: u64,
+        res: Result<TgVerifyStartResponse, String>,
+    },
+    TgVerifyPolled {
+        verify_gen: u64,
+        res: Result<TgVerifyStatusResponse, String>,
+    },
+    TgProxyIssued {
+        for_settings: bool,
+        res: Result<TgProxyInfo, String>,
+    },
+    TgResetRequested(Result<TgResetRequestResponse, String>),
+    UserTelegramStatusLoaded(Result<UserTelegramStatus, String>),
+    UserTelegramLinkStarted {
+        link_gen: u64,
+        res: Result<TgVerifyStartResponse, String>,
+    },
+    UserTelegramLinkPolled {
+        link_gen: u64,
+        res: Result<UserTelegramLinkStatusResponse, String>,
+    },
+    UserTelegramUnlinked(Result<bool, String>),
+    TgCountdownTick,
     LoggedOut,
     StatusNotice(String),
 }
@@ -361,6 +415,25 @@ impl TokioBridge {
             .drain()
             .map(|((id, kind), frame)| (id, kind, frame))
             .collect()
+    }
+
+    pub fn drop_pending_video_frames_where<F>(&self, mut pred: F) -> Vec<Arc<RenderImage>>
+    where
+        F: FnMut(&str, VideoTrackKind) -> bool,
+    {
+        let mut guard = self.latest_video_frames.lock();
+        let keys: Vec<(String, VideoTrackKind)> = guard
+            .keys()
+            .filter(|(id, kind)| pred(id, *kind))
+            .cloned()
+            .collect();
+        let mut removed = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(frame) = guard.remove(&key) {
+                removed.push(frame);
+            }
+        }
+        removed
     }
 
     pub fn spawn<F>(&self, fut: F)

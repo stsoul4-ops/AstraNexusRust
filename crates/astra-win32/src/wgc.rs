@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -164,6 +164,9 @@ pub struct WgcWindowCapture {
     frame_token: i64,
     closed_token: i64,
     running: Arc<AtomicBool>,
+    stopped: AtomicBool,
+    callback_gate: Arc<Mutex<()>>,
+    staging_cache: Arc<Mutex<Option<CachedStagingTexture>>>,
     tx_slot: crate::FrameSenderSlot<CapturedVideoFrame>,
     // MUST remain the LAST field so Rust drops all WinRT/COM objects before `CoUninitialize()`.
     _com_guard: Win32ComGuard,
@@ -192,6 +195,13 @@ impl WgcWindowCapture {
     pub fn start_for_window(
         hwnd_raw: isize,
     ) -> Result<(Self, Receiver<CapturedVideoFrame>), String> {
+        Self::start_for_window_with_fps(hwnd_raw, 60)
+    }
+
+    pub fn start_for_window_with_fps(
+        hwnd_raw: isize,
+        target_fps: u32,
+    ) -> Result<(Self, Receiver<CapturedVideoFrame>), String> {
         let com_guard = init_wgc_com_mta()?;
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|e| format!("IGraphicsCaptureItemInterop factory failed: {e}"))?;
@@ -200,11 +210,18 @@ impl WgcWindowCapture {
                 .CreateForWindow(HWND(hwnd_raw as *mut _))
                 .map_err(|e| format!("WGC CreateForWindow failed: {e}"))?
         };
-        Self::start_for_item(com_guard, item)
+        Self::start_for_item(com_guard, item, target_fps)
     }
 
     pub fn start_for_monitor(
         hmonitor_raw: isize,
+    ) -> Result<(Self, Receiver<CapturedVideoFrame>), String> {
+        Self::start_for_monitor_with_fps(hmonitor_raw, 60)
+    }
+
+    pub fn start_for_monitor_with_fps(
+        hmonitor_raw: isize,
+        target_fps: u32,
     ) -> Result<(Self, Receiver<CapturedVideoFrame>), String> {
         let com_guard = init_wgc_com_mta()?;
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
@@ -214,13 +231,14 @@ impl WgcWindowCapture {
                 .CreateForMonitor(HMONITOR(hmonitor_raw as *mut _))
                 .map_err(|e| format!("WGC CreateForMonitor failed: {e}"))?
         };
-        Self::start_for_item(com_guard, item)
+        Self::start_for_item(com_guard, item, target_fps)
     }
 
     // `com_guard` is declared FIRST so on early `?` error it drops LAST (after `item` and locals).
     fn start_for_item(
         com_guard: Win32ComGuard,
         item: GraphicsCaptureItem,
+        target_fps: u32,
     ) -> Result<(Self, Receiver<CapturedVideoFrame>), String> {
         let (d3d_device, d3d_ctx) = create_d3d11_device()?;
         let dxgi_device: IDXGIDevice = d3d_device
@@ -238,10 +256,11 @@ impl WgcWindowCapture {
             .Size()
             .map_err(|e| format!("WGC item.Size failed: {e}"))?;
         let init_size = crate::clamp_wgc_pool_size(raw_size.Width, raw_size.Height);
+        let pool_buffers: i32 = if target_fps >= 120 { 4 } else { 3 };
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            pool_buffers,
             SizeInt32 {
                 Width: init_size.width,
                 Height: init_size.height,
@@ -252,22 +271,36 @@ impl WgcWindowCapture {
         let session = frame_pool
             .CreateCaptureSession(&item)
             .map_err(|e| format!("CreateCaptureSession failed: {e}"))?;
+        if target_fps > 60 {
+            // Unlock high refresh rate capture (120-180 Hz) on Windows 11 24H2+ where WGC defaults to 60 Hz pacing.
+            let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 });
+        }
 
-        // Bounded sync_channel(2) prevents 1080p/4K BGRA frames from piling up under consumer backpressure!
-        let (tx, rx) = mpsc::sync_channel(2);
+        // Bounded sync_channel prevents 1080p/4K BGRA frames from piling up under consumer backpressure.
+        let (tx, rx) = mpsc::sync_channel(if target_fps >= 120 { 4 } else { 2 });
         let tx_slot = crate::new_frame_tx_slot(tx);
         let tx_slot_cb = tx_slot.clone();
         let running = Arc::new(AtomicBool::new(true));
         let running_cb = running.clone();
+        let callback_gate = Arc::new(Mutex::new(()));
+        let callback_gate_cb = callback_gate.clone();
         let staging_cache: Arc<Mutex<Option<CachedStagingTexture>>> = Arc::new(Mutex::new(None));
+        let staging_cache_cb = staging_cache.clone();
         let last_size = Arc::new(Mutex::new(init_size));
         let winrt_device_cb = SendDirect3DDevice(winrt_device);
-        let session_for_cb = session.clone();
 
         let frame_token = frame_pool
             .FrameArrived(&TypedEventHandler::new(
                 move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
-                    if !running_cb.load(Ordering::Relaxed) {
+                    if !running_cb.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    // Non-blocking try_lock prevents deadlocking with WinRT RemoveFrameArrived/Close
+                    // while stop() waits for an already-executing callback to drain.
+                    let Ok(_gate) = callback_gate_cb.try_lock() else {
+                        return Ok(());
+                    };
+                    if !running_cb.load(Ordering::Acquire) {
                         return Ok(());
                     }
                     let Some(pool) = pool.as_ref() else {
@@ -294,24 +327,22 @@ impl WgcWindowCapture {
                                 &d3d_ctx,
                                 &tex,
                                 content_size,
-                                &staging_cache,
+                                &staging_cache_cb,
                             )
                             && !crate::try_send_frame_on_slot(&tx_slot_cb, captured)
                         {
                             running_cb.store(false, Ordering::SeqCst);
                             crate::close_frame_tx_slot(&tx_slot_cb);
-                            let _ = session_for_cb.Close();
-                            let _ = pool.Close();
                         }
                         // Release frame surface before recreating pool buffers at the new dimensions.
                         drop(frame);
-                        if running_cb.load(Ordering::Relaxed)
+                        if running_cb.load(Ordering::Acquire)
                             && let Some(new_size) = recreate_to
                             && pool
                                 .Recreate(
                                     winrt_device_cb.as_device(),
                                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                                    2,
+                                    pool_buffers,
                                     SizeInt32 {
                                         Width: new_size.width,
                                         Height: new_size.height,
@@ -329,16 +360,11 @@ impl WgcWindowCapture {
             .map_err(|e| format!("FrameArrived subscribe failed: {e}"))?;
 
         let running_closed = running.clone();
-        let session_closed = session.clone();
-        let pool_closed = frame_pool.clone();
         let tx_slot_closed = tx_slot.clone();
         let closed_token = item
             .Closed(&TypedEventHandler::new(move |_, _| {
                 running_closed.store(false, Ordering::SeqCst);
                 crate::close_frame_tx_slot(&tx_slot_closed);
-                let _ = session_closed.Close();
-                let _ = pool_closed.RemoveFrameArrived(frame_token);
-                let _ = pool_closed.Close();
                 Ok(())
             }))
             .map_err(|e| {
@@ -367,6 +393,9 @@ impl WgcWindowCapture {
                 frame_token,
                 closed_token,
                 running,
+                stopped: AtomicBool::new(false),
+                callback_gate,
+                staging_cache,
                 tx_slot,
                 _com_guard: com_guard,
             },
@@ -375,12 +404,19 @@ impl WgcWindowCapture {
     }
 
     pub fn stop(&self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
         self.running.store(false, Ordering::SeqCst);
         crate::close_frame_tx_slot(&self.tx_slot);
-        let _ = self.session.Close();
-        let _ = self.item.RemoveClosed(self.closed_token);
+        let _gate = self.callback_gate.lock();
         let _ = self.frame_pool.RemoveFrameArrived(self.frame_token);
+        let _ = self.item.RemoveClosed(self.closed_token);
+        let _ = self.session.Close();
         let _ = self.frame_pool.Close();
+        if let Ok(mut cache) = self.staging_cache.lock() {
+            *cache = None;
+        }
     }
 }
 
@@ -467,7 +503,10 @@ fn copy_texture_to_bgra(
             texture,
         });
     }
-    let staging = &cache_guard.as_ref().unwrap().texture;
+    let Some(cached) = cache_guard.as_ref() else {
+        return Err("missing staging texture".into());
+    };
+    let staging = &cached.texture;
 
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe {

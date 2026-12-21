@@ -408,4 +408,8 @@ impl DesktopPlatformHooks for WindowsPlatformHooks {
     fn is_app_window_focused(&self) -> Option<bool> {
         Some(astra_win32::single_instance::is_current_process_window_foreground_and_visible())
     }
+
+    fn open_external_url(&self, url: &str) -> Result<(), String> {
+        astra_win32::open_external_url(url)
+    }
 }

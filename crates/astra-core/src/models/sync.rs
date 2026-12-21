@@ -256,6 +256,27 @@ impl From<InitialDataResponseWire> for InitialDataResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCallSignal {
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub channel_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default)]
+    pub accepted_by_user_id: Option<String>,
+    #[serde(default)]
+    pub glare_resolved: Option<bool>,
+    #[serde(default)]
+    pub with_video: Option<bool>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "BackgroundSyncPayloadWire")]
 pub struct BackgroundSyncPayload {
     pub server_time: i64,
@@ -270,6 +291,7 @@ pub struct BackgroundSyncPayload {
     pub drafts: HashMap<String, CloudDraftRecord>,
     pub incoming_requests: Option<Vec<FriendRequestItem>>,
     pub incoming_call: Option<Value>,
+    pub call_signals: Vec<SyncCallSignal>,
 }
 
 #[derive(Deserialize)]
@@ -301,6 +323,8 @@ struct BackgroundSyncPayloadWire {
     incoming_requests: Option<Vec<FriendRequestItem>>,
     #[serde(default)]
     incoming_call: Option<Value>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    call_signals: Vec<SyncCallSignal>,
 }
 
 impl From<BackgroundSyncPayloadWire> for BackgroundSyncPayload {
@@ -318,6 +342,7 @@ impl From<BackgroundSyncPayloadWire> for BackgroundSyncPayload {
             drafts: w.drafts,
             incoming_requests: w.incoming_requests,
             incoming_call: w.incoming_call,
+            call_signals: w.call_signals,
         }
     }
 }

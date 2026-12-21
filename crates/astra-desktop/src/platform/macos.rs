@@ -188,4 +188,13 @@ impl DesktopPlatformHooks for MacOsPlatformHooks {
     fn show_desktop_notification(&self, title: &str, body: &str) {
         tracing::info!(title, body, "macOS desktop notification");
     }
+
+    fn open_external_url(&self, url: &str) -> Result<(), String> {
+        let clean = astra_win32::validate_external_telegram_url(url)?;
+        std::process::Command::new("open")
+            .arg(&clean)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("open failed: {e}"))
+    }
 }

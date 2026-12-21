@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
@@ -23,8 +23,8 @@ use crate::models::{
     CustomEmojiItem, DmCallBanner, E2eeAttachmentMetaItem, E2eeEnvelope, FriendActionResponse,
     FriendRequestItem, FriendsState, GifItem, LivekitTokenResponse, NexusAttachment, NexusChannel,
     NexusMessage, NexusPoll, NexusUser, OutboxState, PinnedMessageRecord, ReplyToInfo,
-    SendMessageRequest, StickerPack, TicTacToeGame, UserCustomMeta, VIEW_ONCE_CONSUMED_TEXT,
-    VoicePeerState, canonicalize_channel_id,
+    SendMessageRequest, StickerPack, SyncCallSignal, TicTacToeGame, UserCustomMeta,
+    VIEW_ONCE_CONSUMED_TEXT, VoicePeerState, canonicalize_channel_id,
 };
 use crate::net::{AstraHttpClient, ChunkedUploadRequest, MirrorDiscoveryResult};
 use crate::realtime::{
@@ -33,6 +33,17 @@ use crate::realtime::{
 };
 use crate::reducer::{AppState, CoreAction, CoreEffect, reduce};
 use crate::store::{LocalStore, PeerKeyPinStatus};
+
+pub const REALTIME_INBOUND_STALL_TIMEOUT: Duration = Duration::from_secs(55);
+pub const CALL_RINGING_MAX_TTL_MS: i64 = 48_000;
+
+pub fn should_force_reconnect_on_stall(
+    realtime_connected: bool,
+    inbound_age: Option<Duration>,
+    stall_timeout: Duration,
+) -> bool {
+    realtime_connected && inbound_age.is_some_and(|age| age >= stall_timeout)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingMessageNotice {
@@ -153,7 +164,9 @@ pub struct AstraSessionEngine {
     stop_txs: Arc<Mutex<Vec<oneshot::Sender<()>>>>,
     last_typing_sent_ms: Arc<Mutex<HashMap<String, i64>>>,
     rt_handle: Arc<Mutex<Option<tokio::runtime::Handle>>>,
+    delta_sync_in_flight: Arc<AtomicBool>,
     notified_message_ids: Arc<Mutex<VecDeque<String>>>,
+    processed_call_signal_keys: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl AstraSessionEngine {
@@ -328,7 +341,9 @@ impl AstraSessionEngine {
             stop_txs: Arc::new(Mutex::new(Vec::new())),
             last_typing_sent_ms: Arc::new(Mutex::new(HashMap::new())),
             rt_handle: Arc::new(Mutex::new(None)),
+            delta_sync_in_flight: Arc::new(AtomicBool::new(false)),
             notified_message_ids: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
+            processed_call_signal_keys: Arc::new(Mutex::new(VecDeque::with_capacity(128))),
         }
     }
 
@@ -346,6 +361,41 @@ impl AstraSessionEngine {
 
     pub fn store(&self) -> &LocalStore {
         &self.store
+    }
+
+    #[cfg(test)]
+    pub(crate) fn realtime_client(&self) -> &RealtimeClient {
+        &self.realtime
+    }
+
+    fn resolve_rt_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.rt_handle
+            .lock()
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+    }
+
+    pub fn spawn_background_delta_sync(&self) {
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        if self
+            .delta_sync_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let Some(handle) = self.resolve_rt_handle() else {
+            self.delta_sync_in_flight.store(false, Ordering::Release);
+            return;
+        };
+        let eng = self.clone();
+        handle.spawn(async move {
+            let _ = eng.sync_delta_now().await;
+            eng.delta_sync_in_flight.store(false, Ordering::Release);
+            eng.outbox_notify.notify_one();
+        });
     }
 
     fn current_e2ee(&self) -> Arc<E2eeIdentity> {
@@ -545,6 +595,7 @@ impl AstraSessionEngine {
             let _ = tx.send(());
         }
         self.ram_e2ee_outbox.lock().clear();
+        self.reset_local_call_state(None);
     }
 
     /// Updates transport state + SQLite metadata and immediately restarts `RealtimeClient` onto `res.origin`.
@@ -673,6 +724,7 @@ impl AstraSessionEngine {
             .realtime
             .emit(ClientEvent::ClientPresenceState(json!({
                 "visible": true,
+                "channelId": canon,
                 "activeChannelId": canon,
             })))
             .await;
@@ -2509,7 +2561,9 @@ impl AstraSessionEngine {
                 .collect();
         }
         let server_ts = payload.server_time;
-        let (effs, notices) = {
+        let sync_call_signals = std::mem::take(&mut payload.call_signals);
+        let has_server_incoming_call = payload.incoming_call.as_ref().is_some_and(|v| !v.is_null());
+        let (effs, notices, msg_call_channels) = {
             let mut st = self.state.write();
             let brand_new_msgs: Vec<NexusMessage> = payload
                 .messages
@@ -2518,6 +2572,12 @@ impl AstraSessionEngine {
                 .cloned()
                 .collect();
             let effs = reduce(&mut st, CoreAction::ApplyBackgroundSync(payload));
+            let msg_call_channels: Vec<(String, i64)> = brand_new_msgs
+                .iter()
+                .filter(|msg| msg.call_info.is_some())
+                .map(|msg| (canonicalize_channel_id(&msg.channel_id), msg.timestamp))
+                .filter(|(ch, _)| ch.starts_with("dm:"))
+                .collect();
             let notices: Vec<IncomingMessageNotice> = brand_new_msgs
                 .into_iter()
                 .filter_map(|msg| {
@@ -2534,7 +2594,7 @@ impl AstraSessionEngine {
                     build_incoming_message_notice(&st, &msg, own_read_ts)
                 })
                 .collect();
-            (effs, notices)
+            (effs, notices, msg_call_channels)
         };
         if server_ts > 0 {
             let _ = self
@@ -2542,6 +2602,10 @@ impl AstraSessionEngine {
                 .set_meta(META_KEY_LAST_SYNC_MS, &server_ts.to_string());
         }
         self.apply_effects(effs).await;
+        for (canon, msg_ts) in msg_call_channels {
+            self.reconcile_call_history_message(&canon, msg_ts);
+        }
+        self.reconcile_sync_call_signals(sync_call_signals, has_server_incoming_call);
         let skip = notices.len().saturating_sub(3);
         for (idx, notice) in notices.into_iter().enumerate() {
             if self.mark_message_notified(&notice.message_id) && idx >= skip {
@@ -2574,9 +2638,23 @@ impl AstraSessionEngine {
 
     // --- Voice Channels & DM Call Signaling (100% compatible with server.js & LiveKit SFU) ---
 
+    pub async fn prewarm_voice_connections(&self) {
+        self.http.prewarm_voice_connections().await;
+    }
+
     pub async fn fetch_livekit_token(&self, channel_id: &str) -> CoreResult<LivekitTokenResponse> {
+        let started = Instant::now();
         let canon = canonicalize_channel_id(channel_id);
-        self.http.fetch_livekit_token(&canon).await
+        let res = self.http.fetch_livekit_token(&canon).await;
+        tracing::info!(
+            target: "astra_voice_perf",
+            stage = "fetch_livekit_token",
+            channel_id = %canon,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            ok = res.is_ok(),
+            "Session fetch_livekit_token completed"
+        );
+        res
     }
 
     pub async fn refresh_livekit_token(
@@ -2588,6 +2666,7 @@ impl AstraSessionEngine {
     }
 
     pub fn clear_active_voice_channel(&self) {
+        self.realtime.set_active_voice(false);
         self.active_voice_muted.store(false, Ordering::SeqCst);
         {
             let mut st = self.state.write();
@@ -2596,6 +2675,282 @@ impl AstraSessionEngine {
             }
         }
         self.notify_ui();
+    }
+
+    /// Unified local call/voice reset used across exit, failure, timeout, and shutdown paths so
+    /// `incoming_call`, `outgoing_call`, and `active_voice_channel_id` never stay stuck in `astra-core`.
+    pub fn reset_local_call_state(&self, channel_filter: Option<&str>) -> bool {
+        let canon_filter = channel_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(canonicalize_channel_id);
+        let mut changed = false;
+        {
+            let mut st = self.state.write();
+            if st
+                .incoming_call
+                .as_ref()
+                .is_some_and(|c| canon_filter.as_deref().is_none_or(|f| c.channel_id == f))
+            {
+                reduce(&mut st, CoreAction::SetIncomingCall(None));
+                changed = true;
+            }
+            if st
+                .outgoing_call
+                .as_ref()
+                .is_some_and(|c| canon_filter.as_deref().is_none_or(|f| c.channel_id == f))
+            {
+                reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                changed = true;
+            }
+            if st
+                .active_voice_channel_id
+                .as_deref()
+                .is_some_and(|ch| canon_filter.as_deref().is_none_or(|f| ch == f))
+            {
+                self.realtime.set_active_voice(false);
+                self.active_voice_muted.store(false, Ordering::SeqCst);
+                reduce(&mut st, CoreAction::SetActiveVoiceChannel(None));
+                changed = true;
+            } else if canon_filter.is_none() {
+                self.realtime.set_active_voice(false);
+                self.active_voice_muted.store(false, Ordering::SeqCst);
+            }
+        }
+        if changed {
+            self.notify_ui();
+        }
+        changed
+    }
+
+    /// Purges expired incoming/outgoing call banners older than `max_age_ms` so missed cancel/end
+    /// events cannot keep subsequent `start_dm_call` attempts blocked.
+    pub fn purge_expired_ringing_calls(&self, now_ms: i64, max_age_ms: i64) -> bool {
+        let mut changed = false;
+        {
+            let mut st = self.state.write();
+            if st.incoming_call.as_ref().is_some_and(|c| {
+                c.started_at > 0 && now_ms.saturating_sub(c.started_at) > max_age_ms
+            }) {
+                reduce(&mut st, CoreAction::SetIncomingCall(None));
+                changed = true;
+            }
+            if st.outgoing_call.as_ref().is_some_and(|c| {
+                c.started_at > 0 && now_ms.saturating_sub(c.started_at) > max_age_ms
+            }) {
+                reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                changed = true;
+            }
+        }
+        if changed {
+            self.notify_ui();
+        }
+        changed
+    }
+
+    fn has_processed_call_signal(&self, key: &str) -> bool {
+        self.processed_call_signal_keys
+            .lock()
+            .iter()
+            .any(|k| k == key)
+    }
+
+    fn mark_call_signal_processed(&self, key: &str) -> bool {
+        let clean = key.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let mut guard = self.processed_call_signal_keys.lock();
+        if guard.iter().any(|existing| existing == clean) {
+            return false;
+        }
+        if guard.len() >= 256 {
+            guard.pop_front();
+        }
+        guard.push_back(clean.to_string());
+        true
+    }
+
+    fn reconcile_call_termination(
+        &self,
+        canon_ch: &str,
+        sig_call_id: Option<&str>,
+        reason: String,
+    ) {
+        let mut superseded = false;
+        {
+            let mut st = self.state.write();
+            if let Some(ref inc) = st.incoming_call
+                && (canon_ch.is_empty() || inc.channel_id == canon_ch)
+            {
+                if let Some(cid) = sig_call_id
+                    && !inc.call_id.is_empty()
+                    && inc.call_id != cid
+                {
+                    superseded = true;
+                } else {
+                    reduce(&mut st, CoreAction::SetIncomingCall(None));
+                }
+            }
+            if let Some(ref out) = st.outgoing_call
+                && (canon_ch.is_empty() || out.channel_id == canon_ch)
+            {
+                if let Some(cid) = sig_call_id
+                    && !out.call_id.is_empty()
+                    && out.call_id != cid
+                {
+                    superseded = true;
+                } else {
+                    reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                }
+            }
+            if !superseded
+                && !canon_ch.is_empty()
+                && st.active_voice_channel_id.as_deref() == Some(canon_ch)
+            {
+                self.realtime.set_active_voice(false);
+                self.active_voice_muted.store(false, Ordering::SeqCst);
+                reduce(&mut st, CoreAction::SetActiveVoiceChannel(None));
+            }
+        }
+        if !superseded {
+            let _ = self.ui_tx.send(SessionUiEvent::CallEnded {
+                channel_id: canon_ch.to_string(),
+                reason,
+            });
+            self.notify_ui();
+        }
+    }
+
+    fn reconcile_call_history_message(&self, canon_ch: &str, msg_ts: i64) {
+        if !canon_ch.starts_with("dm:") {
+            return;
+        }
+        let mut cleared = false;
+        {
+            let mut st = self.state.write();
+            if st.incoming_call.as_ref().is_some_and(|inc| {
+                inc.channel_id == canon_ch && inc.started_at <= msg_ts.saturating_add(2_000)
+            }) {
+                reduce(&mut st, CoreAction::SetIncomingCall(None));
+                cleared = true;
+            }
+            if st.outgoing_call.as_ref().is_some_and(|out| {
+                out.channel_id == canon_ch && out.started_at <= msg_ts.saturating_add(2_000)
+            }) {
+                reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                cleared = true;
+            }
+        }
+        if cleared {
+            let _ = self.ui_tx.send(SessionUiEvent::CallEnded {
+                channel_id: canon_ch.to_string(),
+                reason: "Звонок завершён".into(),
+            });
+            self.notify_ui();
+        }
+    }
+
+    fn reconcile_sync_call_signals(
+        &self,
+        signals: Vec<SyncCallSignal>,
+        has_server_incoming_call: bool,
+    ) {
+        let now_ms = unix_now_ms();
+        for sig in signals {
+            let canon = if sig.channel_id.trim().is_empty() {
+                continue;
+            } else {
+                canonicalize_channel_id(&sig.channel_id)
+            };
+            let status = sig.status.trim().to_ascii_lowercase();
+            if status.is_empty() {
+                continue;
+            }
+            let call_id_opt = sig
+                .call_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let sync_key = format!(
+                "sync:{canon}:{status}:{}:{}",
+                call_id_opt.unwrap_or(""),
+                sig.at.unwrap_or(0)
+            );
+            if !self.mark_call_signal_processed(&sync_key) {
+                continue;
+            }
+            match status.as_str() {
+                "canceled" | "declined" | "ended" => {
+                    if let Some(cid) = call_id_opt {
+                        let ws_key = format!("call_done:{canon}:{cid}");
+                        if self.has_processed_call_signal(&ws_key) {
+                            continue;
+                        }
+                        self.mark_call_signal_processed(&ws_key);
+                    }
+                    let default_reason = match status.as_str() {
+                        "declined" => "Звонок отклонён",
+                        "canceled" => "Звонок отменён",
+                        _ => "Звонок завершён",
+                    };
+                    let reason = sig
+                        .reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(default_reason)
+                        .to_string();
+                    self.reconcile_call_termination(&canon, call_id_opt, reason);
+                }
+                "accepted" => {
+                    if let Some(cid) = call_id_opt {
+                        let ws_key = format!("call_acc:{canon}:{cid}");
+                        if self.has_processed_call_signal(&ws_key) {
+                            continue;
+                        }
+                        self.mark_call_signal_processed(&ws_key);
+                    }
+                    let should_emit = {
+                        let mut st = self.state.write();
+                        let matches_out = st.outgoing_call.as_ref().is_some_and(|out| {
+                            out.channel_id == canon
+                                && call_id_opt
+                                    .is_none_or(|cid| out.call_id.is_empty() || out.call_id == cid)
+                        });
+                        if matches_out {
+                            reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                        }
+                        matches_out
+                    };
+                    if should_emit {
+                        let _ = self.ui_tx.send(SessionUiEvent::CallAccepted {
+                            channel_id: canon,
+                            with_video: sig.with_video.unwrap_or(false),
+                        });
+                        self.notify_ui();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !has_server_incoming_call {
+            let mut cleared = false;
+            {
+                let mut st = self.state.write();
+                if st
+                    .incoming_call
+                    .as_ref()
+                    .is_some_and(|inc| now_ms.saturating_sub(inc.started_at) > 3_000)
+                {
+                    reduce(&mut st, CoreAction::SetIncomingCall(None));
+                    cleared = true;
+                }
+            }
+            if cleared {
+                self.notify_ui();
+            }
+        }
     }
 
     pub async fn join_voice_signaling(
@@ -2607,6 +2962,7 @@ impl AstraSessionEngine {
         has_screen: bool,
     ) {
         let canon = canonicalize_channel_id(channel_id);
+        self.realtime.set_active_voice(true);
         self.active_voice_muted.store(is_muted, Ordering::SeqCst);
         {
             let mut st = self.state.write();
@@ -2616,7 +2972,9 @@ impl AstraSessionEngine {
             );
         }
         let has_video = has_camera || has_screen;
-        let _ = self
+        let realtime_connected = self.state.read().realtime_connected;
+        let sig_started = Instant::now();
+        let emit_ok = self
             .realtime
             .emit(ClientEvent::VoiceJoin(json!({
                 "channelId": canon,
@@ -2627,11 +2985,22 @@ impl AstraSessionEngine {
                 "hasScreen": has_screen,
                 "token": self.token,
             })))
-            .await;
+            .await
+            .is_ok();
+        tracing::info!(
+            target: "astra_voice_perf",
+            stage = "join_voice_signaling",
+            channel_id = %canon,
+            elapsed_ms = sig_started.elapsed().as_millis() as u64,
+            emit_ok,
+            realtime_connected,
+            "Emitted Socket.IO voice:join signaling"
+        );
         self.notify_ui();
     }
 
     pub async fn leave_voice_signaling(&self) {
+        self.realtime.set_active_voice(false);
         self.active_voice_muted.store(false, Ordering::SeqCst);
         {
             let mut st = self.state.write();
@@ -2648,6 +3017,7 @@ impl AstraSessionEngine {
         outgoing: Option<DmCallBanner>,
         incoming: Option<DmCallBanner>,
     ) {
+        self.realtime.set_active_voice(false);
         let tracked_voice = self.state.read().active_voice_channel_id.clone();
         let room_to_leave = active_room.or(tracked_voice);
         if let Some(ref room_id) = room_to_leave {
@@ -2714,6 +3084,8 @@ impl AstraSessionEngine {
         target_user_id: &str,
         with_video: bool,
     ) -> CoreResult<DmCallBanner> {
+        let now = unix_now_ms();
+        self.purge_expired_ringing_calls(now, CALL_RINGING_MAX_TTL_MS);
         {
             let st = self.state.read();
             if st.outgoing_call.is_some()
@@ -2727,7 +3099,6 @@ impl AstraSessionEngine {
         }
         let canon = canonicalize_channel_id(channel_id);
         let call_id = format!("call_{}", Uuid::new_v4().simple());
-        let now = unix_now_ms();
         let payload = json!({
             "channelId": canon,
             "targetUserId": target_user_id,
@@ -2742,8 +3113,18 @@ impl AstraSessionEngine {
                 Duration::from_secs(4),
             )
             .await;
-        if sent.is_err() {
-            let _ = self.http.dm_call_http("start", &payload).await?;
+        if sent.is_err()
+            && let Err(err) = self.http.dm_call_http("start", &payload).await
+        {
+            let mut st = self.state.write();
+            if st
+                .outgoing_call
+                .as_ref()
+                .is_some_and(|b| b.call_id == call_id)
+            {
+                reduce(&mut st, CoreAction::SetOutgoingCall(None));
+            }
+            return Err(err);
         }
         let banner = DmCallBanner {
             call_id,
@@ -2770,6 +3151,18 @@ impl AstraSessionEngine {
         with_video: bool,
     ) -> CoreResult<()> {
         let canon = canonicalize_channel_id(channel_id);
+        {
+            let mut st = self.state.write();
+            if st
+                .incoming_call
+                .as_ref()
+                .is_some_and(|c| c.channel_id == canon)
+            {
+                reduce(&mut st, CoreAction::SetIncomingCall(None));
+            }
+        }
+        self.notify_ui();
+
         let payload = json!({
             "channelId": canon,
             "targetUserId": target_user_id,
@@ -2782,19 +3175,42 @@ impl AstraSessionEngine {
                 Duration::from_secs(4),
             )
             .await;
-        if sent.is_err() {
-            let _ = self.http.dm_call_http("accept", &payload).await?;
-        }
+        if sent.is_err()
+            && let Err(err) = self.http.dm_call_http("accept", &payload).await
         {
-            let mut st = self.state.write();
-            reduce(&mut st, CoreAction::SetIncomingCall(None));
+            let call_gone = matches!(
+                err,
+                CoreError::HttpStatus {
+                    status: 404 | 409 | 410,
+                    ..
+                }
+            );
+            self.reset_local_call_state(Some(&canon));
+            if call_gone {
+                let _ = self.ui_tx.send(SessionUiEvent::CallEnded {
+                    channel_id: canon,
+                    reason: "Вызов уже завершён".into(),
+                });
+            }
+            return Err(err);
         }
-        self.notify_ui();
         Ok(())
     }
 
     pub async fn decline_dm_call(&self, channel_id: &str, target_user_id: &str) {
         let canon = canonicalize_channel_id(channel_id);
+        {
+            let mut st = self.state.write();
+            if st
+                .incoming_call
+                .as_ref()
+                .is_some_and(|c| canon.is_empty() || c.channel_id == canon)
+            {
+                reduce(&mut st, CoreAction::SetIncomingCall(None));
+            }
+        }
+        self.notify_ui();
+
         let payload = json!({
             "channelId": canon,
             "targetUserId": target_user_id,
@@ -2810,11 +3226,6 @@ impl AstraSessionEngine {
         {
             let _ = self.http.dm_call_http("decline", &payload).await;
         }
-        {
-            let mut st = self.state.write();
-            reduce(&mut st, CoreAction::SetIncomingCall(None));
-        }
-        self.notify_ui();
     }
 
     pub async fn cancel_or_end_dm_call(
@@ -2824,6 +3235,8 @@ impl AstraSessionEngine {
         is_cancel: bool,
     ) {
         let canon = canonicalize_channel_id(channel_id);
+        self.reset_local_call_state(Some(&canon));
+
         let payload = json!({
             "channelId": canon,
             "targetUserId": target_user_id,
@@ -2844,12 +3257,28 @@ impl AstraSessionEngine {
                 .dm_call_http(if is_cancel { "cancel" } else { "end" }, &payload)
                 .await;
         }
-        {
-            let mut st = self.state.write();
-            reduce(&mut st, CoreAction::SetOutgoingCall(None));
-            reduce(&mut st, CoreAction::SetIncomingCall(None));
+    }
+
+    pub async fn confirm_dm_call_connected(&self, channel_id: &str, target_user_id: &str) {
+        let canon = canonicalize_channel_id(channel_id);
+        if canon.is_empty() || target_user_id.trim().is_empty() {
+            return;
         }
-        self.notify_ui();
+        let payload = json!({
+            "channelId": canon,
+            "targetUserId": target_user_id,
+        });
+        if self
+            .realtime
+            .emit_with_ack(
+                ClientEvent::DmCallConnected(payload.clone()),
+                Duration::from_secs(3),
+            )
+            .await
+            .is_err()
+        {
+            let _ = self.http.dm_call_http("connected", &payload).await;
+        }
     }
 
     fn should_encrypt_channel(&self, canon_channel_id: &str) -> bool {
@@ -2898,9 +3327,9 @@ impl AstraSessionEngine {
                                     self.emit_user_login_and_presence().await;
                                     self.notify_ui();
                                     if is_reconnect {
-                                        let _ = self.sync_delta_now().await;
-                                        self.outbox_notify.notify_one();
+                                        self.spawn_background_delta_sync();
                                     }
+                                    self.outbox_notify.notify_one();
                                 }
                                 RealtimeStatus::Connecting => {
                                     let mut st = self.state.write();
@@ -2953,7 +3382,7 @@ impl AstraSessionEngine {
                             self.handle_server_event(ev).await;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let _ = self.sync_delta_now().await;
+                            self.spawn_background_delta_sync();
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -2989,6 +3418,7 @@ impl AstraSessionEngine {
             .realtime
             .emit(ClientEvent::ClientPresenceState(json!({
                 "visible": true,
+                "channelId": active_ch,
                 "activeChannelId": active_ch,
             })))
             .await;
@@ -3080,6 +3510,8 @@ impl AstraSessionEngine {
                     };
                     let canon = canonicalize_channel_id(&dec.channel_id);
                     let msg_for_notice = dec.clone();
+                    let is_call_history_msg = dec.call_info.is_some();
+                    let msg_ts = dec.timestamp;
                     let (effs, notice_opt) = {
                         let mut st = self.state.write();
                         let already_exists = message_exists_in_state(&st, &msg_for_notice);
@@ -3101,6 +3533,9 @@ impl AstraSessionEngine {
                         (effs, notice)
                     };
                     self.apply_effects(effs).await;
+                    if is_call_history_msg {
+                        self.reconcile_call_history_message(&canon, msg_ts);
+                    }
                     if let Some(notice) = notice_opt
                         && self.mark_message_notified(&notice.message_id)
                     {
@@ -3460,21 +3895,39 @@ impl AstraSessionEngine {
                 }
             }
             ServerEvent::UsersOnline(val) => {
-                let ids: Vec<String> = match val {
-                    Value::Array(arr) => arr
-                        .into_iter()
-                        .filter_map(|item| {
-                            item.as_str().map(ToOwned::to_owned).or_else(|| {
-                                item.get("id")
-                                    .and_then(|i| i.as_str())
-                                    .map(ToOwned::to_owned)
-                            })
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
+                let mut ids = Vec::new();
+                let mut hydrated_users = Vec::new();
+                if let Value::Array(arr) = val {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            let clean = s.trim();
+                            if !clean.is_empty() {
+                                ids.push(clean.to_string());
+                            }
+                            continue;
+                        }
+                        if let Some(obj_id) = item
+                            .get("id")
+                            .or_else(|| item.get("userId"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            ids.push(obj_id.to_string());
+                        }
+                        if item.is_object()
+                            && let Ok(user) = serde_json::from_value::<NexusUser>(item)
+                            && !user.id.trim().is_empty()
+                        {
+                            hydrated_users.push(user);
+                        }
+                    }
+                }
                 {
                     let mut st = self.state.write();
+                    for u in hydrated_users {
+                        reduce(&mut st, CoreAction::MergePartialUser(u));
+                    }
                     reduce(&mut st, CoreAction::SetOnlineUsers(ids));
                 }
                 self.notify_ui();
@@ -3707,6 +4160,7 @@ impl AstraSessionEngine {
                 }
             }
             ServerEvent::VoiceKicked(val) => {
+                self.realtime.set_active_voice(false);
                 let ch = val
                     .get("channelId")
                     .and_then(|v| v.as_str())
@@ -3759,6 +4213,7 @@ impl AstraSessionEngine {
                     incoming: true,
                 };
                 if !banner.channel_id.is_empty() {
+                    self.purge_expired_ringing_calls(now, CALL_RINGING_MAX_TTL_MS);
                     let (is_duplicate, is_busy) = {
                         let st = self.state.read();
                         let dup = st.incoming_call.as_ref().is_some_and(|existing| {
@@ -3815,16 +4270,26 @@ impl AstraSessionEngine {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                let canon_ch = canonicalize_channel_id(&ch);
                 let with_video = val
                     .get("withVideo")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                if let Some(cid) = val
+                    .get("callId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !canon_ch.is_empty()
+                {
+                    self.mark_call_signal_processed(&format!("call_acc:{canon_ch}:{cid}"));
+                }
                 {
                     let mut st = self.state.write();
                     reduce(&mut st, CoreAction::SetOutgoingCall(None));
                 }
                 let _ = self.ui_tx.send(SessionUiEvent::CallAccepted {
-                    channel_id: canonicalize_channel_id(&ch),
+                    channel_id: canon_ch,
                     with_video,
                 });
                 self.notify_ui();
@@ -3837,21 +4302,28 @@ impl AstraSessionEngine {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                let canon_ch = if ch.trim().is_empty() {
+                    String::new()
+                } else {
+                    canonicalize_channel_id(&ch)
+                };
+                let sig_call_id = val
+                    .get("callId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
                 let reason = val
                     .get("reason")
                     .and_then(|v| v.as_str())
                     .unwrap_or("Звонок завершён")
                     .to_string();
+                if !canon_ch.is_empty()
+                    && let Some(ref cid) = sig_call_id
                 {
-                    let mut st = self.state.write();
-                    reduce(&mut st, CoreAction::SetIncomingCall(None));
-                    reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                    self.mark_call_signal_processed(&format!("call_done:{canon_ch}:{cid}"));
                 }
-                let _ = self.ui_tx.send(SessionUiEvent::CallEnded {
-                    channel_id: canonicalize_channel_id(&ch),
-                    reason,
-                });
-                self.notify_ui();
+                self.reconcile_call_termination(&canon_ch, sig_call_id.as_deref(), reason);
             }
             ServerEvent::StickersUpdated(_) | ServerEvent::StickersPackAdded(_) => {
                 let _ = self.ui_tx.send(SessionUiEvent::StickersInvalidated);
@@ -3918,8 +4390,10 @@ impl AstraSessionEngine {
 
     async fn run_heartbeat_and_sync_loop(self, mut stop_rx: oneshot::Receiver<()>) {
         let mut typing_prune = tokio::time::interval(Duration::from_secs(2));
-        let mut sync_tick = tokio::time::interval(Duration::from_secs(15));
+        let mut sync_tick = tokio::time::interval(Duration::from_secs(5));
         sync_tick.tick().await;
+        let mut connected_ticks: u32 = 0;
+        let mut disconnected_ticks: u32 = 0;
 
         loop {
             tokio::select! {
@@ -3937,13 +4411,66 @@ impl AstraSessionEngine {
                 _ = sync_tick.tick() => {
                     let connected = self.state.read().realtime_connected;
                     if connected {
-                        let active_ch = self.state.read().active_channel_id.clone();
-                        let _ = self.realtime.emit(ClientEvent::ClientPresenceState(json!({
-                            "visible": true,
-                            "activeChannelId": active_ch,
-                        }))).await;
+                        disconnected_ticks = 0;
+                        connected_ticks = connected_ticks.saturating_add(1);
+                        let inbound_age = self.realtime.last_inbound_age();
+                        if should_force_reconnect_on_stall(
+                            true,
+                            inbound_age,
+                            REALTIME_INBOUND_STALL_TIMEOUT,
+                        ) {
+                            tracing::warn!(
+                                inbound_age_ms = ?inbound_age.map(|d| d.as_millis()),
+                                "Realtime inbound stream stalled past watchdog; forcing reconnect and delta sync"
+                            );
+                            if let Some(handle) = self.resolve_rt_handle() {
+                                self.realtime.force_reconnect_on(&handle);
+                            }
+                            self.spawn_background_delta_sync();
+                            connected_ticks = 0;
+                            continue;
+                        }
+                        if connected_ticks.is_multiple_of(3) {
+                            let active_ch = self.state.read().active_channel_id.clone();
+                            let _ = self.realtime.emit(ClientEvent::ClientPresenceState(json!({
+                                "visible": true,
+                                "channelId": active_ch,
+                                "activeChannelId": active_ch,
+                            }))).await;
+                        }
                     } else {
-                        let _ = self.sync_delta_now().await;
+                        connected_ticks = 0;
+                        disconnected_ticks = disconnected_ticks.saturating_add(1);
+                        let cur_origin = self.http.active_origin();
+                        match self.sync_delta_now().await {
+                            Ok(_) => {
+                                self.http.record_origin_success(&cur_origin);
+                                if disconnected_ticks >= 4 {
+                                    tracing::warn!(
+                                        origin = %cur_origin,
+                                        disconnected_ticks,
+                                        "Realtime disconnected >=20s while HTTP is reachable; forcing fresh reconnect"
+                                    );
+                                    disconnected_ticks = 0;
+                                    if let Some(handle) = self.resolve_rt_handle() {
+                                        self.realtime.force_reconnect_on(&handle);
+                                    }
+                                }
+                            }
+                            Err(CoreError::Unauthorized | CoreError::Banned(_)) => break,
+                            Err(err) => {
+                                let fails = self.http.record_origin_failure(&cur_origin);
+                                tracing::debug!(%err, fails, "Delta sync failed while realtime disconnected");
+                                if fails >= 3
+                                    && let Some(handle) = self.resolve_rt_handle()
+                                {
+                                    let http_c = self.http.clone();
+                                    handle.spawn(async move {
+                                        let _ = http_c.try_auto_failover().await;
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4499,6 +5026,15 @@ impl AstraSessionEngine {
         &self,
         user_id: &str,
     ) -> CoreResult<crate::models::AdminDeleteUserResponse> {
+        self.admin_delete_user_with_options(user_id, false).await
+    }
+
+    /// Permanently deletes a user account (non-ban), optionally releasing its username immediately.
+    pub async fn admin_delete_user_with_options(
+        &self,
+        user_id: &str,
+        release_username_immediately: bool,
+    ) -> CoreResult<crate::models::AdminDeleteUserResponse> {
         let clean_id = user_id.trim();
         if clean_id.is_empty() {
             return Err(CoreError::InvalidArgument(
@@ -4510,7 +5046,10 @@ impl AstraSessionEngine {
                 "Нельзя удалить собственный аккаунт".to_string(),
             ));
         }
-        let mut resp = self.http.admin_delete_user(clean_id).await?;
+        let mut resp = self
+            .http
+            .admin_delete_user_with_options(clean_id, release_username_immediately)
+            .await?;
         let deleted_id = if resp.deleted_user_id.trim().is_empty() {
             clean_id.to_string()
         } else {
@@ -4562,6 +5101,36 @@ impl AstraSessionEngine {
             ));
         }
         self.http.admin_create_reset_code(clean_id).await
+    }
+
+    /// Resets a target user's 2FA and revokes all of their sessions (`POST /api/admin/users/:id/reset-2fa`).
+    pub async fn admin_reset_user_2fa(
+        &self,
+        user_id: &str,
+    ) -> CoreResult<crate::models::AdminReset2faResponse> {
+        let clean_id = user_id.trim();
+        if clean_id.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Не указан ID пользователя для сброса 2FA".to_string(),
+            ));
+        }
+        if clean_id == self.current_user.id {
+            return Err(CoreError::InvalidArgument(
+                "Для управления своей 2FA используйте раздел «Безопасность»".to_string(),
+            ));
+        }
+        let is_developer = {
+            let st = self.state.read();
+            st.users
+                .get(clean_id)
+                .is_some_and(|u| u.role.trim().eq_ignore_ascii_case("developer"))
+        };
+        if is_developer {
+            return Err(CoreError::InvalidArgument(
+                "Нельзя сбросить 2FA для аккаунта разработчика".to_string(),
+            ));
+        }
+        self.http.admin_reset_user_2fa(clean_id).await
     }
 
     /// Completes password recovery with a one-time reset code (`POST /api/auth/reset-password`).
@@ -4710,6 +5279,82 @@ impl AstraSessionEngine {
         code: &str,
     ) -> CoreResult<crate::models::TwoFactorStatus> {
         self.http.disable_2fa(password, code).await
+    }
+
+    /// Regenerates 8 new single-use 2FA backup codes (`POST /api/user/2fa/backup-codes/regenerate`).
+    pub async fn regenerate_2fa_backup_codes(
+        &self,
+        password: &str,
+        code: &str,
+    ) -> CoreResult<crate::models::TwoFactorBackupCodesRegenResponse> {
+        self.http.regenerate_2fa_backup_codes(password, code).await
+    }
+
+    /// Fetches status of self-service account recovery codes (`GET /api/user/recovery-codes/status`).
+    pub async fn fetch_recovery_codes_status(
+        &self,
+    ) -> CoreResult<crate::models::RecoveryCodesStatus> {
+        self.http.fetch_recovery_codes_status().await
+    }
+
+    /// Generates 8 new single-use account recovery codes (`POST /api/user/recovery-codes/generate`).
+    pub async fn generate_recovery_codes(
+        &self,
+        password: &str,
+        totp_code: Option<&str>,
+    ) -> CoreResult<crate::models::RecoveryCodesGenerateResponse> {
+        self.http.generate_recovery_codes(password, totp_code).await
+    }
+
+    /// Fetches metadata for a desktop QR challenge before approving (`GET /api/auth/qr/preview`).
+    pub async fn preview_qr_login(
+        &self,
+        raw_qr_input: &str,
+    ) -> CoreResult<crate::models::QrPreviewResponse> {
+        self.http.preview_qr_login(raw_qr_input).await
+    }
+
+    /// Fetches the current user's Telegram link status (`GET /api/user/telegram/status`).
+    pub async fn fetch_user_telegram_status(
+        &self,
+    ) -> CoreResult<crate::models::UserTelegramStatus> {
+        self.http.fetch_user_telegram_status().await
+    }
+
+    /// Starts Telegram account linking for the authenticated user (`POST /api/user/telegram/link/start`).
+    pub async fn start_user_telegram_link(
+        &self,
+        with_proxy: bool,
+    ) -> CoreResult<crate::models::TgVerifyStartResponse> {
+        self.http.start_user_telegram_link(with_proxy).await
+    }
+
+    /// Polls Telegram account link status (`GET /api/user/telegram/link/status`).
+    pub async fn poll_user_telegram_link_status(
+        &self,
+        token: &str,
+    ) -> CoreResult<crate::models::UserTelegramLinkStatusResponse> {
+        self.http.poll_user_telegram_link_status(token).await
+    }
+
+    /// Unlinks Telegram from the current user (`POST /api/user/telegram/unlink`).
+    pub async fn unlink_user_telegram(
+        &self,
+        current_password: &str,
+        totp_code: Option<&str>,
+    ) -> CoreResult<crate::models::UnlinkTelegramResponse> {
+        self.http
+            .unlink_user_telegram(current_password, totp_code)
+            .await
+    }
+
+    /// Issues or rotates a temporary 10-minute MTProto Fake-TLS secret (`POST /api/auth/tg-proxy`).
+    pub async fn request_tg_temp_proxy(
+        &self,
+        token: Option<&str>,
+        rotate: bool,
+    ) -> CoreResult<crate::models::TgProxyInfo> {
+        self.http.request_tg_temp_proxy(token, rotate).await
     }
 
     pub async fn fetch_stickers(&self) -> CoreResult<Vec<StickerPack>> {
@@ -10361,5 +11006,658 @@ mod tests {
 
         engine.stop();
         srv.abort();
+    }
+
+    async fn read_mock_http_request(sock: &mut tokio::net::TcpStream) -> Option<(String, String)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let hdr_end = loop {
+            let n = match sock.read(&mut tmp).await {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p;
+            }
+        };
+        let hdr = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+        let path = hdr
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("/")
+            .to_string();
+        Some((path, hdr))
+    }
+
+    async fn accept_mock_socketio_ws(
+        mut sock: tokio::net::TcpStream,
+        hdr: &str,
+        sid: &str,
+        ns_sid: &str,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let sec_key = hdr
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap_or_default();
+        let accept =
+            tokio_tungstenite::tungstenite::handshake::derive_accept_key(sec_key.as_bytes());
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            sock,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+        let _ = ws
+            .send(WsMessage::Text(
+                format!(
+                    r#"0{{"sid":"{sid}","upgrades":[],"pingInterval":25000,"pingTimeout":20000}}"#
+                )
+                .into(),
+            ))
+            .await;
+        let _ = ws.next().await;
+        let _ = ws
+            .send(WsMessage::Text(format!(r#"40{{"sid":"{ns_sid}"}}"#).into()))
+            .await;
+        ws
+    }
+
+    #[tokio::test]
+    async fn users_online_event_hydrates_unknown_users_and_preserves_existing_e2ee_keys() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Some((_path, hdr)) = read_mock_http_request(&mut sock).await else {
+                        return;
+                    };
+                    if hdr.to_ascii_lowercase().contains("upgrade: websocket") {
+                        let mut ws = accept_mock_socketio_ws(sock, &hdr, "ws_ol", "ns_ol").await;
+                        let _ = ws
+                            .send(WsMessage::Text(
+                                r#"42["users:online",[{"id":"usr_carol","displayName":"Carol Online"},{"id":"usr_dave","displayName":"Dave"}]]"#
+                                    .into(),
+                            ))
+                            .await;
+                        while let Some(Ok(_)) = ws.next().await {}
+                        return;
+                    }
+                    let body = br#"{"ok":true,"serverTime":9000,"messages":[],"onlineUsers":[]}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_ol".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let alice = Arc::new(E2eeIdentity::generate().unwrap());
+        let carol_pub = Arc::new(E2eeIdentity::generate().unwrap())
+            .public_key_base64()
+            .to_string();
+
+        let engine = AstraSessionEngine::from_bootstrap(
+            http,
+            store,
+            BootstrapBundle {
+                token: "tok_ol".into(),
+                user: NexusUser {
+                    id: "usr_alice".into(),
+                    username: "alice".into(),
+                    display_name: "Alice".into(),
+                    ..Default::default()
+                },
+                e2ee_identity: alice,
+                initial_data: crate::models::InitialDataResponse::default(),
+                contacts: vec![NexusUser {
+                    id: "usr_carol".into(),
+                    username: "carol".into(),
+                    display_name: "Carol".into(),
+                    avatar: "/av/carol.png".into(),
+                    e2ee_public_key: Some(carol_pub.clone()),
+                    ..Default::default()
+                }],
+                offline_cached: false,
+            },
+        );
+        engine.start();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let snap = engine.snapshot_state();
+            if snap.is_user_online("usr_dave") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let snap = engine.snapshot_state();
+        assert!(snap.is_user_online("usr_dave"));
+        assert!(snap.is_user_online("usr_carol"));
+        let dave = snap
+            .users
+            .get("usr_dave")
+            .expect("unknown online user must be hydrated into state.users");
+        assert_eq!(dave.display_name, "Dave");
+        let carol = snap.users.get("usr_carol").expect("carol exists");
+        assert_eq!(carol.display_name, "Carol Online");
+        assert_eq!(carol.avatar, "/av/carol.png");
+        assert_eq!(carol.e2ee_public_key.as_deref(), Some(carol_pub.as_str()));
+
+        engine.stop();
+        srv.abort();
+    }
+
+    #[test]
+    fn should_force_reconnect_on_stall_respects_connection_and_threshold() {
+        assert!(!should_force_reconnect_on_stall(
+            false,
+            Some(REALTIME_INBOUND_STALL_TIMEOUT + Duration::from_secs(10)),
+            REALTIME_INBOUND_STALL_TIMEOUT,
+        ));
+        assert!(!should_force_reconnect_on_stall(
+            true,
+            None,
+            REALTIME_INBOUND_STALL_TIMEOUT,
+        ));
+        assert!(!should_force_reconnect_on_stall(
+            true,
+            Some(REALTIME_INBOUND_STALL_TIMEOUT - Duration::from_secs(1)),
+            REALTIME_INBOUND_STALL_TIMEOUT,
+        ));
+        assert!(should_force_reconnect_on_stall(
+            true,
+            Some(REALTIME_INBOUND_STALL_TIMEOUT),
+            REALTIME_INBOUND_STALL_TIMEOUT,
+        ));
+    }
+
+    #[tokio::test]
+    async fn presence_payload_includes_channel_id_and_reconnect_resyncs_online_users() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bg_sync_hits = Arc::new(AtomicUsize::new(0));
+        let presence_payload = Arc::new(tokio::sync::Mutex::new(None::<Value>));
+        let bg_c = bg_sync_hits.clone();
+        let pres_c = presence_payload.clone();
+
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let bg = bg_c.clone();
+                let pres = pres_c.clone();
+                tokio::spawn(async move {
+                    let Some((path, hdr)) = read_mock_http_request(&mut sock).await else {
+                        return;
+                    };
+                    if hdr.to_ascii_lowercase().contains("upgrade: websocket") {
+                        let mut ws =
+                            accept_mock_socketio_ws(sock, &hdr, "ws_pres", "ns_pres").await;
+                        while let Some(Ok(msg)) = ws.next().await {
+                            if let WsMessage::Text(txt) = msg
+                                && let Some(json_arr) = txt.strip_prefix("42")
+                                && let Ok(Value::Array(items)) = serde_json::from_str(json_arr)
+                                && items.first().and_then(Value::as_str)
+                                    == Some("client:presence_state")
+                                && let Some(obj) = items.get(1)
+                            {
+                                *pres.lock().await = Some(obj.clone());
+                            }
+                        }
+                        return;
+                    }
+                    if path.starts_with("/api/background/sync") {
+                        bg.fetch_add(1, Ordering::SeqCst);
+                        let body = br#"{"ok":true,"serverTime":9000,"messages":[],"onlineUsers":[{"id":"usr_bob","displayName":"Bob"}]}"#;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                        return;
+                    }
+                    let body = br#"{"messages":[],"hasMore":false}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_pres".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let alice = Arc::new(E2eeIdentity::generate().unwrap());
+
+        let engine = AstraSessionEngine::from_bootstrap(
+            http,
+            store,
+            BootstrapBundle {
+                token: "tok_pres".into(),
+                user: NexusUser {
+                    id: "usr_alice".into(),
+                    username: "alice".into(),
+                    display_name: "Alice".into(),
+                    ..Default::default()
+                },
+                e2ee_identity: alice,
+                initial_data: crate::models::InitialDataResponse {
+                    channels: vec![NexusChannel {
+                        id: "general".into(),
+                        name: "Основной".into(),
+                        kind: "text".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                contacts: Vec::new(),
+                offline_cached: false,
+            },
+        );
+        engine.start();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if engine.snapshot_state().realtime_connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            engine.snapshot_state().realtime_connected,
+            "initial WS session must connect"
+        );
+        assert!(
+            engine.realtime_client().last_inbound_age().is_some(),
+            "connected WS session must track last inbound timestamp"
+        );
+
+        engine.select_channel("general").await;
+        let pres_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < pres_deadline {
+            if presence_payload
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|v| v["channelId"].as_str() == Some("general"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let payload = presence_payload
+            .lock()
+            .await
+            .clone()
+            .expect("expected client:presence_state emission");
+        assert_eq!(payload["visible"], Value::Bool(true));
+        assert_eq!(payload["channelId"].as_str(), Some("general"));
+        assert_eq!(payload["activeChannelId"].as_str(), Some("general"));
+
+        // Force a reconnect and verify the reconnect path runs background delta sync
+        // and hydrates online users from HTTP /api/background/sync.
+        engine
+            .realtime_client()
+            .force_reconnect_on(&tokio::runtime::Handle::current());
+        let resync_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < resync_deadline {
+            let snap = engine.snapshot_state();
+            if bg_sync_hits.load(Ordering::SeqCst) >= 1 && snap.is_user_online("usr_bob") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            bg_sync_hits.load(Ordering::SeqCst) >= 1,
+            "reconnect must trigger background delta sync"
+        );
+        assert!(
+            engine.snapshot_state().is_user_online("usr_bob"),
+            "reconnect background sync must populate online users"
+        );
+
+        engine.stop();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn call_attempt_connection_failure_then_immediate_retry_succeeds() {
+        let sync_signal_call_id = Arc::new(Mutex::new(String::new()));
+        let sync_sig_srv = sync_signal_call_id.clone();
+
+        let origin = spawn_session_mock(move |method, path, _body| {
+            let sync_sig_c = sync_sig_srv.clone();
+            async move {
+                if method == "POST" && path == "/api/dm/call" {
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true}"#.to_vec(),
+                    );
+                }
+                if method == "GET" && path.starts_with("/api/background/sync") {
+                    let cid = sync_sig_c.lock().clone();
+                    let payload = if cid.is_empty() {
+                        json!({ "serverTime": 999_999 })
+                    } else {
+                        json!({
+                            "serverTime": 999_999,
+                            "callSignals": [{
+                                "channelId": "dm:usr_a_usr_b",
+                                "callId": cid,
+                                "status": "ended",
+                                "reason": "Не удалось установить соединение",
+                                "at": 999_998
+                            }]
+                        })
+                    };
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        serde_json::to_vec(&payload).unwrap(),
+                    );
+                }
+                (200, vec![], br#"{"ok":true}"#.to_vec())
+            }
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_call_retry".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let bundle = BootstrapBundle {
+            token: "tok_call_retry".into(),
+            user: NexusUser {
+                id: "usr_a".into(),
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            },
+            e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+            initial_data: Default::default(),
+            contacts: vec![],
+            offline_cached: false,
+        };
+        let engine = AstraSessionEngine::from_bootstrap(http, store, bundle);
+        let mut ui_rx = engine.subscribe_ui();
+
+        // 1. First call attempt starts cleanly
+        let first = engine
+            .start_dm_call("dm:usr_b_usr_a", "usr_b", false)
+            .await
+            .unwrap();
+        assert_eq!(first.channel_id, "dm:usr_a_usr_b");
+
+        // Simulating peer accept + voice join while LiveKit subsequently fails
+        engine
+            .handle_server_event(ServerEvent::DmCallAccepted(json!({
+                "channelId": "dm:usr_a_usr_b",
+                "callId": first.call_id,
+                "withVideo": false
+            })))
+            .await;
+        engine
+            .join_voice_signaling("dm:usr_a_usr_b", false, true, false, false)
+            .await;
+        assert_eq!(
+            engine.snapshot_state().active_voice_channel_id.as_deref(),
+            Some("dm:usr_a_usr_b")
+        );
+
+        // Connection drops / server emits dm:call_ended after failed connect
+        engine
+            .handle_server_event(ServerEvent::DmCallEnded(json!({
+                "channelId": "dm:usr_a_usr_b",
+                "callId": first.call_id,
+                "reason": "Не удалось установить соединение"
+            })))
+            .await;
+        assert!(engine.snapshot_state().active_voice_channel_id.is_none());
+        assert!(engine.snapshot_state().outgoing_call.is_none());
+        assert!(engine.snapshot_state().incoming_call.is_none());
+
+        // Immediate retry call MUST succeed without InvalidArgument("Уже идёт активный звонок или вызов")
+        let retry = engine
+            .start_dm_call("dm:usr_b_usr_a", "usr_b", false)
+            .await
+            .expect("retry call after connection failure must succeed");
+        assert_ne!(retry.call_id, first.call_id);
+
+        // Incoming failedConnect history card also reconciles stale call banners if signal was dropped
+        let ts_now = unix_now_ms();
+        engine
+            .handle_server_event(ServerEvent::ChatMessage(json!({
+                "id": "msg_failed_call_1",
+                "channelId": "dm:usr_a_usr_b",
+                "userId": "usr_a",
+                "text": "🔴 Не удалось соединиться",
+                "timestamp": ts_now,
+                "callInfo": {
+                    "status": "missed",
+                    "failedConnect": true,
+                    "withVideo": false,
+                    "durationSec": 0
+                }
+            })))
+            .await;
+        assert!(engine.snapshot_state().outgoing_call.is_none());
+
+        // 2. Delta sync (`callSignals`) clears stuck outgoing + voice state even if WS missed `dm:call_ended`
+        let synced_call = engine
+            .start_dm_call("dm:usr_b_usr_a", "usr_b", false)
+            .await
+            .unwrap();
+        engine
+            .join_voice_signaling("dm:usr_a_usr_b", false, true, false, false)
+            .await;
+        *sync_signal_call_id.lock() = synced_call.call_id.clone();
+        engine.sync_delta_now().await.unwrap();
+        assert!(engine.snapshot_state().active_voice_channel_id.is_none());
+        assert!(engine.snapshot_state().outgoing_call.is_none());
+
+        // Drain UI events and confirm CallEnded notifications arrived
+        let mut saw_ended = false;
+        while let Ok(ev) = ui_rx.try_recv() {
+            if matches!(ev, SessionUiEvent::CallEnded { .. }) {
+                saw_ended = true;
+            }
+        }
+        assert!(saw_ended);
+
+        // 3. Call after reset_local_call_state also succeeds immediately
+        let third = engine
+            .start_dm_call("dm:usr_b_usr_a", "usr_b", true)
+            .await
+            .unwrap();
+        engine.reset_local_call_state(Some(&third.channel_id));
+        assert!(engine.snapshot_state().outgoing_call.is_none());
+        let fourth = engine
+            .start_dm_call("dm:usr_b_usr_a", "usr_b", false)
+            .await
+            .expect("immediate retry after reset_local_call_state must succeed");
+        assert!(!fourth.with_video);
+
+        engine.stop();
+    }
+
+    #[tokio::test]
+    async fn accept_dm_call_error_still_clears_incoming_call_and_allows_redial() {
+        let origin = spawn_session_mock(|method, path, body| async move {
+            if method == "POST" && path == "/api/dm/call" {
+                let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if parsed.get("action").and_then(|v| v.as_str()) == Some("accept") {
+                    return (
+                        409,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        r#"{"error":"Нет активного входящего звонка для принятия"}"#
+                            .as_bytes()
+                            .to_vec(),
+                    );
+                }
+                return (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"ok":true}"#.to_vec(),
+                );
+            }
+            (200, vec![], br#"{"ok":true}"#.to_vec())
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_accept_err".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let bundle = BootstrapBundle {
+            token: "tok_accept_err".into(),
+            user: NexusUser {
+                id: "usr_a".into(),
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            },
+            e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+            initial_data: Default::default(),
+            contacts: vec![],
+            offline_cached: false,
+        };
+        let engine = AstraSessionEngine::from_bootstrap(http, store, bundle);
+        let mut ui_rx = engine.subscribe_ui();
+
+        engine
+            .handle_server_event(ServerEvent::DmIncomingCall(json!({
+                "callId": "call_stale_409",
+                "channelId": "dm:usr_a_usr_b",
+                "callerId": "usr_b",
+                "callerName": "Bob",
+                "withVideo": false
+            })))
+            .await;
+        assert!(engine.snapshot_state().incoming_call.is_some());
+
+        engine
+            .join_voice_signaling("dm:usr_a_usr_b", false, true, false, false)
+            .await;
+        let accept_err = engine
+            .accept_dm_call("dm:usr_a_usr_b", "usr_b", false)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            accept_err,
+            CoreError::HttpStatus { status: 409, .. }
+        ));
+        assert!(
+            engine.snapshot_state().incoming_call.is_none(),
+            "failed accept_dm_call must not leave incoming_call stuck"
+        );
+        assert!(
+            engine.snapshot_state().active_voice_channel_id.is_none(),
+            "409 accept_dm_call must clear optimistic voice signaling"
+        );
+
+        let mut saw_ended = false;
+        while let Ok(ev) = ui_rx.try_recv() {
+            if matches!(ev, SessionUiEvent::CallEnded { .. }) {
+                saw_ended = true;
+            }
+        }
+        assert!(saw_ended, "409 accept_dm_call must notify UI via CallEnded");
+
+        // Starting an immediate redial must now succeed
+        let redial = engine
+            .start_dm_call("dm:usr_a_usr_b", "usr_b", false)
+            .await
+            .expect("redial after failed accept must succeed");
+        assert_eq!(redial.target_user_id, "usr_b");
+
+        engine.stop();
+    }
+
+    #[tokio::test]
+    async fn expired_ringing_call_ttl_self_heals_on_start_dm_call() {
+        let origin = spawn_session_mock(|method, path, _body| async move {
+            if method == "POST" && path == "/api/dm/call" {
+                return (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"ok":true}"#.to_vec(),
+                );
+            }
+            (200, vec![], br#"{"ok":true}"#.to_vec())
+        })
+        .await;
+
+        let http = AstraHttpClient::new(&origin).unwrap();
+        http.set_bearer_token(Some("tok_ttl".into()));
+        let store = LocalStore::open_in_memory().unwrap();
+        let bundle = BootstrapBundle {
+            token: "tok_ttl".into(),
+            user: NexusUser {
+                id: "usr_a".into(),
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            },
+            e2ee_identity: Arc::new(E2eeIdentity::generate().unwrap()),
+            initial_data: Default::default(),
+            contacts: vec![],
+            offline_cached: false,
+        };
+        let engine = AstraSessionEngine::from_bootstrap(http, store, bundle);
+
+        // Seed an old ringing call exceeding CALL_RINGING_MAX_TTL_MS
+        engine
+            .handle_server_event(ServerEvent::DmIncomingCall(json!({
+                "callId": "call_ancient",
+                "channelId": "dm:usr_a_usr_c",
+                "callerId": "usr_c",
+                "callerName": "Charlie",
+                "withVideo": false,
+                "startedAt": 1000
+            })))
+            .await;
+        assert!(engine.snapshot_state().incoming_call.is_some());
+
+        // Calling start_dm_call purges the expired ringing banner automatically and succeeds
+        let call = engine
+            .start_dm_call("dm:usr_a_usr_b", "usr_b", false)
+            .await
+            .expect("expired incoming call must auto-purge on start_dm_call");
+        assert!(engine.snapshot_state().incoming_call.is_none());
+        assert_eq!(call.target_user_id, "usr_b");
+
+        engine.stop();
     }
 }

@@ -81,8 +81,8 @@ impl Default for VoiceDspConfig {
     fn default() -> Self {
         Self {
             noise_suppression: true,
-            ns_strength_pct: 85,
-            voice_gate_pct: 22,
+            ns_strength_pct: 90,
+            voice_gate_pct: 20,
             echo_cancellation: true,
             auto_gain_control: true,
             eq_low_db: 0,
@@ -194,7 +194,13 @@ impl VoiceGateFilter {
         }
     }
 
-    pub fn process_frame(&mut self, frame: &mut [f32], frame_rms: f32, gate_pct: u8) {
+    pub fn process_frame(
+        &mut self,
+        frame: &mut [f32],
+        frame_rms: f32,
+        gate_pct: u8,
+        vad_prob: Option<f32>,
+    ) {
         if gate_pct == 0 {
             self.gain = 1.0;
             self.is_open = true;
@@ -204,11 +210,17 @@ impl VoiceGateFilter {
 
         let open_thresh = voice_gate_threshold_rms(gate_pct);
         let close_thresh = open_thresh * 0.75;
-        if frame_rms.is_finite() && frame_rms >= open_thresh {
+        let (effective_open_thresh, effective_close_thresh) = match vad_prob {
+            // Hybrid VAD: when RNNoise classifies the frame as non-speech (< 0.35), require much
+            // higher RMS so stationary background noise cannot pop or hold open the gate.
+            Some(v) if v < 0.35 => ((open_thresh * 3.5).max(0.06), (open_thresh * 2.0).max(0.03)),
+            _ => (open_thresh, close_thresh),
+        };
+        if frame_rms.is_finite() && frame_rms >= effective_open_thresh {
             self.is_open = true;
             self.hold_samples_left = VOICE_GATE_HOLD_SAMPLES;
         } else if self.is_open {
-            if frame_rms.is_finite() && frame_rms >= close_thresh {
+            if frame_rms.is_finite() && frame_rms >= effective_close_thresh {
                 self.hold_samples_left = VOICE_GATE_HOLD_SAMPLES;
             } else if self.hold_samples_left >= frame.len() {
                 self.hold_samples_left -= frame.len();
@@ -514,12 +526,33 @@ pub fn enumerate_audio_devices(
     }
 }
 
+/// Applies manual microphone gain (`0..=200%`) with soft limiting to a 10 ms `i16` frame
+/// (used strictly AFTER AGC2 so user volume never gets overwritten by auto-gain).
+pub fn apply_input_gain_to_i16_frame(frame: &mut [i16; RNNOISE_FRAME_SIZE], input_gain_pct: u8) {
+    let clamped_pct = input_gain_pct.min(MAX_VOLUME_PCT);
+    if clamped_pct == 0 {
+        frame.fill(0);
+        return;
+    }
+    if clamped_pct == DEFAULT_INPUT_GAIN_PCT {
+        return;
+    }
+    let gain = volume_pct_to_gain(clamped_pct);
+    for sample in frame.iter_mut() {
+        let scaled = apply_gain_soft_limit(f32::from(*sample) / 32_768.0, gain);
+        *sample = (scaled * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
+    }
+}
+
 /// Pure-Rust 48 kHz RNNoise denoiser, Voice Gate, 3-band biquad EQ, and neural VAD processor
 /// (`nnnoiseless`, 480-sample 10 ms frames).
 pub struct RnnoiseVadProcessor {
     state: Box<DenoiseState<'static>>,
     input_accum: Vec<f32>,
     prev_dry_frame: [f32; RNNOISE_FRAME_SIZE],
+    dry_mix_env: f32,
+    dry_attack_coeff: f32,
+    dry_release_coeff: f32,
     gate: VoiceGateFilter,
     eq: ThreeBandEq,
     speaking: bool,
@@ -528,10 +561,14 @@ pub struct RnnoiseVadProcessor {
 
 impl RnnoiseVadProcessor {
     pub fn new() -> Self {
+        let sr = VOICE_SAMPLE_RATE as f32;
         Self {
             state: DenoiseState::new(),
             input_accum: Vec::with_capacity(RNNOISE_FRAME_SIZE * 2),
             prev_dry_frame: [0.0; RNNOISE_FRAME_SIZE],
+            dry_mix_env: 0.0,
+            dry_attack_coeff: 1.0 - (-1.0 / (0.005 * sr)).exp(),
+            dry_release_coeff: 1.0 - (-1.0 / (0.040 * sr)).exp(),
             gate: VoiceGateFilter::new(VOICE_SAMPLE_RATE),
             eq: ThreeBandEq::new(VOICE_SAMPLE_RATE),
             speaking: false,
@@ -561,11 +598,13 @@ impl RnnoiseVadProcessor {
     pub fn reset_speaking(&mut self) {
         self.speaking = false;
         self.last_voice_at = None;
+        self.dry_mix_env = 0.0;
     }
 
     /// Processes a single 10 ms (480-sample) 48 kHz mono `f32` frame through:
-    /// RNNoise (phase-aligned wet/dry blend) -> smooth Voice Gate -> 3-band RBJ biquad EQ -> `i16`.
-    pub fn process_single_frame_with_dsp(
+    /// RNNoise (speech-gated wet/dry blend) -> hybrid Voice Gate -> 3-band RBJ biquad EQ -> `i16`,
+    /// returning pre-input-gain PCM so post-AGC2 can run before final `input_gain_pct`.
+    pub fn process_single_frame_pre_gain(
         &mut self,
         curr_dry_in: &[f32; RNNOISE_FRAME_SIZE],
         cfg: VoiceDspConfig,
@@ -573,7 +612,6 @@ impl RnnoiseVadProcessor {
         let cfg = cfg.sanitized();
         let mut curr_dry = [0.0f32; RNNOISE_FRAME_SIZE];
         let mut in_scaled = [0.0f32; RNNOISE_FRAME_SIZE];
-        let mut rms_acc = 0.0f32;
         for (i, &s) in curr_dry_in.iter().enumerate() {
             let clean = if s.is_finite() {
                 s.clamp(-1.0, 1.0)
@@ -581,20 +619,21 @@ impl RnnoiseVadProcessor {
                 0.0
             };
             curr_dry[i] = clean;
-            rms_acc += clean * clean;
             in_scaled[i] = clean * 32_767.0;
         }
-        let raw_rms = (rms_acc / RNNOISE_FRAME_SIZE as f32).sqrt();
 
         let mut denoised_scaled = [0.0f32; RNNOISE_FRAME_SIZE];
         let vad_prob = self.state.process_frame(&mut denoised_scaled, &in_scaled);
 
         // `nnnoiseless::DenoiseState::process_frame` outputs overlap-add aligned with `prev_dry_frame`
-        // (1 frame = 10 ms delay), so partial wet/dry mixes must align with `prev_dry_frame`.
+        // (1 frame = 10 ms delay). During pauses (`vad_prob < 0.35`), smoothly suppress the raw dry
+        // mix to 0.0 so background noise never leaks past wet/dry blending.
         let mut work = [0.0f32; RNNOISE_FRAME_SIZE];
         if !cfg.noise_suppression || cfg.ns_strength_pct == 0 {
+            self.dry_mix_env = 0.0;
             work = curr_dry;
         } else if cfg.ns_strength_pct >= 100 {
+            self.dry_mix_env = 0.0;
             for (dst, &s) in work.iter_mut().zip(denoised_scaled.iter()) {
                 *dst = if s.is_finite() {
                     (s / 32_767.0).clamp(-1.0, 1.0)
@@ -603,14 +642,25 @@ impl RnnoiseVadProcessor {
                 };
             }
         } else {
-            let wet_mix = f32::from(cfg.ns_strength_pct) / 100.0;
-            let dry_mix = 1.0 - wet_mix;
+            let user_dry = 1.0 - f32::from(cfg.ns_strength_pct) / 100.0;
+            let target_dry = if vad_prob >= 0.35 { user_dry } else { 0.0 };
+            let env_coeff = if target_dry > self.dry_mix_env {
+                self.dry_attack_coeff
+            } else {
+                self.dry_release_coeff
+            };
             for (i, &s) in denoised_scaled.iter().enumerate() {
+                self.dry_mix_env += (target_dry - self.dry_mix_env) * env_coeff;
+                if self.dry_mix_env < 1e-4 && target_dry == 0.0 {
+                    self.dry_mix_env = 0.0;
+                }
                 let wet = if s.is_finite() {
                     (s / 32_767.0).clamp(-1.0, 1.0)
                 } else {
                     0.0
                 };
+                let dry_mix = self.dry_mix_env.clamp(0.0, 1.0);
+                let wet_mix = 1.0 - dry_mix;
                 work[i] = (self.prev_dry_frame[i] * dry_mix + wet * wet_mix).clamp(-1.0, 1.0);
             }
         }
@@ -622,24 +672,25 @@ impl RnnoiseVadProcessor {
         }
         let post_ns_rms = (post_ns_rms_acc / RNNOISE_FRAME_SIZE as f32).sqrt();
 
+        let gate_vad = if cfg.noise_suppression && cfg.ns_strength_pct > 0 {
+            Some(vad_prob)
+        } else {
+            None
+        };
         self.gate
-            .process_frame(&mut work, post_ns_rms, cfg.voice_gate_pct);
+            .process_frame(&mut work, post_ns_rms, cfg.voice_gate_pct, gate_vad);
         self.eq
             .process_frame(&mut work, cfg.eq_low_db, cfg.eq_mid_db, cfg.eq_high_db);
 
         let input_gain = volume_pct_to_gain(cfg.input_gain_pct);
         if cfg.input_gain_pct == 0 {
             work.fill(0.0);
-        } else if cfg.input_gain_pct != DEFAULT_INPUT_GAIN_PCT {
-            for sample in &mut work {
-                *sample = apply_gain_soft_limit(*sample, input_gain);
-            }
         }
 
-        // Speech detected when RNNoise neural VAD > 0.55 AND signal above noise floor,
+        // Speech detected when RNNoise neural VAD >= 0.55 AND post-NS signal exceeds floor,
         // suppressed while Voice Gate is actively closed or microphone input gain is 0%.
         let gate_blocks = cfg.voice_gate_pct > 0 && !self.gate.is_open && self.gate.gain < 0.05;
-        let effective_rms = raw_rms * input_gain;
+        let effective_rms = post_ns_rms * input_gain;
         let frame_has_speech = cfg.input_gain_pct > 0
             && !gate_blocks
             && ((vad_prob >= 0.55 && effective_rms >= 0.008) || effective_rms >= 0.045);
@@ -667,6 +718,18 @@ impl RnnoiseVadProcessor {
             *dst = (clamped * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
         }
         (frame_i16, self.speaking)
+    }
+
+    /// Processes a single 10 ms (480-sample) 48 kHz mono `f32` frame through:
+    /// RNNoise (speech-gated wet/dry blend) -> hybrid Voice Gate -> 3-band RBJ biquad EQ -> manual gain -> `i16`.
+    pub fn process_single_frame_with_dsp(
+        &mut self,
+        curr_dry_in: &[f32; RNNOISE_FRAME_SIZE],
+        cfg: VoiceDspConfig,
+    ) -> ([i16; RNNOISE_FRAME_SIZE], bool) {
+        let (mut frame_i16, speaking) = self.process_single_frame_pre_gain(curr_dry_in, cfg);
+        apply_input_gain_to_i16_frame(&mut frame_i16, cfg.input_gain_pct);
+        (frame_i16, speaking)
     }
 
     /// Feeds 48 kHz mono normalized `f32` (`-1.0..=1.0`) samples through:
@@ -1858,17 +1921,26 @@ mod tests {
 
     #[test]
     fn ns_strength_zero_bypasses_and_scales_wet_dry_blend() {
-        let speech = sine_wave(300.0, 0.3, RNNOISE_FRAME_SIZE * 6);
-        // Add deterministic high-frequency hiss
-        let noisy: Vec<f32> = speech
-            .iter()
-            .enumerate()
-            .map(|(i, &s)| s + 0.04 * if (i * 13) % 5 < 2 { 1.0 } else { -1.0 })
+        // Multi-formant speech-like waveform that triggers RNNoise speech VAD (> 0.35),
+        // mixed with deterministic broadband noise.
+        let mut seed = 0x1357_2468u32;
+        let noisy_speech: Vec<f32> = (0..RNNOISE_FRAME_SIZE * 14)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = ((seed >> 16) as f32 / 32_767.5 - 1.0) * 0.045;
+                let t = (i as f32) / 48_000.0;
+                let env = 0.55 + 0.45 * (std::f32::consts::TAU * 3.8 * t).sin();
+                let tonal = 0.20 * (std::f32::consts::TAU * 220.0 * t).sin()
+                    + 0.16 * (std::f32::consts::TAU * 540.0 * t).sin()
+                    + 0.11 * (std::f32::consts::TAU * 1_280.0 * t).sin()
+                    + 0.06 * (std::f32::consts::TAU * 2_450.0 * t).sin();
+                (tonal * env + noise).clamp(-0.95, 0.95)
+            })
             .collect();
 
         let mut proc_off = RnnoiseVadProcessor::new();
         let (frames_off, _) = proc_off.process_samples_with_dsp(
-            &noisy,
+            &noisy_speech,
             VoiceDspConfig {
                 noise_suppression: false,
                 ns_strength_pct: 85,
@@ -1879,7 +1951,7 @@ mod tests {
 
         let mut proc_zero = RnnoiseVadProcessor::new();
         let (frames_zero, _) = proc_zero.process_samples_with_dsp(
-            &noisy,
+            &noisy_speech,
             VoiceDspConfig {
                 noise_suppression: true,
                 ns_strength_pct: 0,
@@ -1894,7 +1966,7 @@ mod tests {
 
         let mut proc_half = RnnoiseVadProcessor::new();
         let (frames_half, _) = proc_half.process_samples_with_dsp(
-            &noisy,
+            &noisy_speech,
             VoiceDspConfig {
                 noise_suppression: true,
                 ns_strength_pct: 50,
@@ -1905,7 +1977,7 @@ mod tests {
 
         let mut proc_full = RnnoiseVadProcessor::new();
         let (frames_full, _) = proc_full.process_samples_with_dsp(
-            &noisy,
+            &noisy_speech,
             VoiceDspConfig {
                 noise_suppression: true,
                 ns_strength_pct: 100,
@@ -1914,8 +1986,57 @@ mod tests {
             },
         );
 
-        assert_ne!(frames_half[4], frames_off[3]);
-        assert_ne!(frames_half[4], frames_full[4]);
+        let tail_idx = frames_half.len() - 1;
+        assert_ne!(frames_half[tail_idx], frames_off[tail_idx - 1]);
+        assert_ne!(frames_half[tail_idx], frames_full[tail_idx]);
+
+        // During post-speech pause (vad_prob < 0.35), 50% NS must decay dry_mix_env to 0 and match
+        // 100% NS with zero raw dry noise bleed.
+        let mut noise_seed = 0xCAFE_BABEu32;
+        let pure_noise: Vec<f32> = (0..RNNOISE_FRAME_SIZE * 100)
+            .map(|_| {
+                noise_seed = noise_seed
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223);
+                ((noise_seed >> 16) as f32 / 32_767.5 - 1.0) * 0.045
+            })
+            .collect();
+        let raw_noise_rms = {
+            let sum: f64 = pure_noise
+                .iter()
+                .map(|&s| f64::from(s) * f64::from(s))
+                .sum();
+            (sum / pure_noise.len() as f64).sqrt() as f32
+        };
+        let (pause_half_frames, _) = proc_half.process_samples_with_dsp(
+            &pure_noise,
+            VoiceDspConfig {
+                noise_suppression: true,
+                ns_strength_pct: 50,
+                voice_gate_pct: 0,
+                ..VoiceDspConfig::default()
+            },
+        );
+        let (pause_full_frames, _) = proc_full.process_samples_with_dsp(
+            &pure_noise,
+            VoiceDspConfig {
+                noise_suppression: true,
+                ns_strength_pct: 100,
+                voice_gate_pct: 0,
+                ..VoiceDspConfig::default()
+            },
+        );
+        assert_eq!(
+            pause_half_frames[70..],
+            pause_full_frames[70..],
+            "during pauses (vad_prob < 0.35), 50% NS must decay dry_mix_env to 0 and match 100% NS with zero raw dry bleed"
+        );
+        let noise_tail: Vec<i16> = pause_half_frames[70..].iter().flatten().copied().collect();
+        let noise_tail_rms = rms_i16(&noise_tail);
+        assert!(
+            noise_tail_rms < raw_noise_rms * 0.15,
+            "pure noise pause with ns_strength_pct=50 leaked raw dry noise: raw_rms={raw_noise_rms:.5}, out_rms={noise_tail_rms:.5}"
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
 pub mod admin_modal;
 pub mod avatar;
+pub mod clipboard_image;
 pub mod composer;
 pub mod feedback_view;
 pub mod game_card;

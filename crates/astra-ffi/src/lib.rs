@@ -19,7 +19,7 @@ use astra_core::error::{CoreError, CoreResult};
 use astra_core::models::{
     AuthLoginRequest, E2eeAttachmentMetaItem, E2eeEnvelope, NexusChannel, NexusMessage, NexusUser,
     OutboxItem, OutboxState, QrPollStatus, canonicalize_channel_id, normalize_reset_code,
-    validate_reset_password_inputs,
+    validate_password, validate_register_inputs, validate_reset_password_inputs, validate_username,
 };
 use astra_core::net::{
     AstraHttpClient, ChunkedUploadRequest, VerifySessionStrictResult,
@@ -270,6 +270,7 @@ pub struct FfiAdminDeleteUserResult {
     pub deleted_user_id: String,
     pub username: Option<String>,
     pub invalidated_sessions: u32,
+    pub username_quarantined_until: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -286,6 +287,163 @@ pub struct FfiResetPasswordResult {
     pub success: bool,
     pub message: Option<String>,
     pub invalidated_sessions: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiUsernameAvailability {
+    pub available: bool,
+    pub status: String,
+    pub username: String,
+    pub reason: Option<String>,
+    pub released_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiQrPreview {
+    pub ok: bool,
+    pub qr_id: String,
+    pub status: String,
+    pub device_info: String,
+    pub ip: String,
+    pub created_at: Option<i64>,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRecoveryCodesStatus {
+    pub ok: bool,
+    pub remaining: u32,
+    pub total: u32,
+    pub created_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRecoveryCodesGenerated {
+    pub ok: bool,
+    pub codes: Vec<String>,
+    pub remaining: u32,
+    pub total: u32,
+    pub created_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTwoFactorBackupRegen {
+    pub ok: bool,
+    pub enabled: bool,
+    pub backup_codes: Vec<String>,
+    pub backup_codes_left: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAdminReset2faResult {
+    pub success: bool,
+    pub user_id: String,
+    pub username: Option<String>,
+    pub invalidated_sessions: u32,
+    pub totp_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTgAuthConfig {
+    pub ok: bool,
+    pub bot_username: String,
+    pub bot_url: String,
+    pub require_tg_verification: bool,
+    pub proxy_enabled: bool,
+    pub proxy_host: String,
+    pub proxy_port: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTgProxyInfo {
+    pub ok: bool,
+    pub server: String,
+    pub port: u16,
+    pub secret: String,
+    pub proxy_url: String,
+    pub domain: String,
+    pub expires_at: i64,
+    pub ttl_sec: u32,
+    pub reused: bool,
+}
+
+impl From<astra_core::models::TgProxyInfo> for FfiTgProxyInfo {
+    fn from(v: astra_core::models::TgProxyInfo) -> Self {
+        Self {
+            ok: v.ok,
+            server: v.server,
+            port: v.port,
+            secret: v.secret,
+            proxy_url: v.proxy_url,
+            domain: v.domain,
+            expires_at: v.expires_at,
+            ttl_sec: v.ttl_sec,
+            reused: v.reused,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTgVerifyStart {
+    pub ok: bool,
+    pub token: String,
+    pub bot_username: String,
+    pub deep_link: String,
+    pub expires_at: i64,
+    pub ttl_sec: u32,
+    pub status: String,
+    pub proxy: Option<FfiTgProxyInfo>,
+}
+
+impl From<astra_core::models::TgVerifyStartResponse> for FfiTgVerifyStart {
+    fn from(v: astra_core::models::TgVerifyStartResponse) -> Self {
+        Self {
+            ok: v.ok,
+            token: v.token,
+            bot_username: v.bot_username,
+            deep_link: v.deep_link,
+            expires_at: v.expires_at,
+            ttl_sec: v.ttl_sec,
+            status: v.status,
+            proxy: v.proxy.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTgVerifyStatus {
+    pub ok: bool,
+    pub status: String,
+    pub verified: bool,
+    pub expires_at: i64,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTgResetRequestResult {
+    pub ok: bool,
+    pub sent: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiUserTelegramStatus {
+    pub ok: bool,
+    pub linked: bool,
+    pub linked_at: Option<i64>,
+    pub bot_username: String,
+    pub require_tg_verification: bool,
+    pub proxy_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiUserTgLinkStatus {
+    pub ok: bool,
+    pub status: String,
+    pub linked: bool,
+    pub verified: bool,
+    pub expires_at: i64,
+    pub error_message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, uniffi::Record)]
@@ -310,8 +468,8 @@ impl Default for FfiVoiceDspSettings {
             echo_cancellation: true,
             noise_suppression: true,
             auto_gain_control: true,
-            ns_strength_pct: 85,
-            voice_gate_pct: 22,
+            ns_strength_pct: 90,
+            voice_gate_pct: 20,
             eq_low_db: 0,
             eq_mid_db: 0,
             eq_high_db: 0,
@@ -596,6 +754,27 @@ pub fn validate_password_reset_inputs(
 ) -> Result<(), FfiError> {
     validate_reset_password_inputs(&username, &reset_code, &new_password)
         .map(|_| ())
+        .map_err(|msg| FfiError::InvalidArgument { msg })
+}
+
+#[uniffi::export]
+pub fn validate_username_input(username: String) -> Result<String, FfiError> {
+    validate_username(&username).map_err(|msg| FfiError::InvalidArgument { msg })
+}
+
+#[uniffi::export]
+pub fn validate_password_input(password: String) -> Result<(), FfiError> {
+    validate_password(&password).map_err(|msg| FfiError::InvalidArgument { msg })
+}
+
+#[uniffi::export]
+pub fn validate_register_inputs_ffi(
+    display_name: String,
+    username: String,
+    password: String,
+) -> Result<String, FfiError> {
+    validate_register_inputs(&display_name, &username, &password)
+        .map(|(_, clean_user)| clean_user)
         .map_err(|msg| FfiError::InvalidArgument { msg })
 }
 
@@ -961,11 +1140,6 @@ impl AstraCoreHandle {
         device_info: Option<String>,
     ) -> Result<FfiLoginOutcome, FfiError> {
         let clean_user = username.trim().to_ascii_lowercase();
-        if clean_user.is_empty() || password.is_empty() {
-            return Err(FfiError::InvalidArgument {
-                msg: "Введите логин и пароль".to_string(),
-            });
-        }
         let clean_2fa = totp_code
             .map(|c| c.trim().replace([' ', '-'], ""))
             .filter(|c| !c.is_empty());
@@ -980,6 +1154,12 @@ impl AstraCoreHandle {
         let clean_temp = temp_token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
+        let is_2fa_step2_only = clean_temp.is_some() && has_2fa;
+        if !is_2fa_step2_only && (clean_user.is_empty() || password.is_empty()) {
+            return Err(FfiError::InvalidArgument {
+                msg: "Введите логин и пароль".to_string(),
+            });
+        }
 
         let req = AuthLoginRequest {
             username: clean_user,
@@ -1080,6 +1260,34 @@ impl AstraCoreHandle {
         })
     }
 
+    pub async fn verify_login_2fa(
+        &self,
+        temp_token: String,
+        code: String,
+        device_info: Option<String>,
+    ) -> Result<FfiLoginOutcome, FfiError> {
+        let clean_temp = temp_token.trim().to_string();
+        let clean_code = code.trim().replace([' ', '-'], "");
+        if clean_temp.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "Сессия подтверждения 2FA истекла. Войдите заново.".to_string(),
+            });
+        }
+        if clean_code.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "Введите 6-значный код или резервный код 2FA".to_string(),
+            });
+        }
+        self.login_password(
+            String::new(),
+            String::new(),
+            Some(clean_code),
+            Some(clean_temp),
+            device_info,
+        )
+        .await
+    }
+
     pub async fn register_account(
         &self,
         display_name: String,
@@ -1087,9 +1295,30 @@ impl AstraCoreHandle {
         password: String,
         avatar: String,
     ) -> Result<FfiAuthResult, FfiError> {
+        self.register_account_with_tg(display_name, username, password, avatar, None)
+            .await
+    }
+
+    pub async fn register_account_with_tg(
+        &self,
+        display_name: String,
+        username: String,
+        password: String,
+        avatar: String,
+        tg_verification_token: Option<String>,
+    ) -> Result<FfiAuthResult, FfiError> {
+        let (clean_display, clean_user) =
+            validate_register_inputs(&display_name, &username, &password)
+                .map_err(|msg| FfiError::InvalidArgument { msg })?;
         let resp = self
             .http
-            .register(&display_name, &username, &password, &avatar)
+            .register_with_tg(
+                &clean_display,
+                &clean_user,
+                &password,
+                &avatar,
+                tg_verification_token.as_deref(),
+            )
             .await?;
         let token =
             resp.token
@@ -1171,6 +1400,188 @@ impl AstraCoreHandle {
 
     pub async fn approve_qr_login(&self, raw_qr_input: String) -> Result<String, FfiError> {
         Ok(self.http.approve_qr_login(&raw_qr_input).await?)
+    }
+
+    pub async fn preview_qr_login(&self, raw_qr_input: String) -> Result<FfiQrPreview, FfiError> {
+        let resp = self.http.preview_qr_login(&raw_qr_input).await?;
+        Ok(FfiQrPreview {
+            ok: resp.ok,
+            qr_id: resp.qr_id,
+            status: resp.status,
+            device_info: resp.device_info,
+            ip: resp.ip,
+            created_at: resp.created_at,
+            expires_at: resp.expires_at,
+        })
+    }
+
+    pub async fn check_username_availability(
+        &self,
+        username: String,
+    ) -> Result<FfiUsernameAvailability, FfiError> {
+        let resp = self.auth.check_username_availability(&username).await?;
+        Ok(FfiUsernameAvailability {
+            available: resp.available,
+            status: resp.status,
+            username: resp.username,
+            reason: resp.reason,
+            released_at: resp.released_at,
+        })
+    }
+
+    pub async fn fetch_recovery_codes_status(&self) -> Result<FfiRecoveryCodesStatus, FfiError> {
+        let resp = self.http.fetch_recovery_codes_status().await?;
+        Ok(FfiRecoveryCodesStatus {
+            ok: resp.ok,
+            remaining: resp.remaining,
+            total: resp.total,
+            created_at: resp.created_at,
+        })
+    }
+
+    pub async fn generate_recovery_codes(
+        &self,
+        password: String,
+        totp_code: Option<String>,
+    ) -> Result<FfiRecoveryCodesGenerated, FfiError> {
+        let resp = self
+            .http
+            .generate_recovery_codes(&password, totp_code.as_deref())
+            .await?;
+        Ok(FfiRecoveryCodesGenerated {
+            ok: resp.ok,
+            codes: resp.codes,
+            remaining: resp.remaining,
+            total: resp.total,
+            created_at: resp.created_at,
+        })
+    }
+
+    pub async fn regenerate_2fa_backup_codes(
+        &self,
+        password: String,
+        code: String,
+    ) -> Result<FfiTwoFactorBackupRegen, FfiError> {
+        let resp = self
+            .http
+            .regenerate_2fa_backup_codes(&password, &code)
+            .await?;
+        Ok(FfiTwoFactorBackupRegen {
+            ok: resp.ok,
+            enabled: resp.enabled,
+            backup_codes: resp.backup_codes,
+            backup_codes_left: resp.backup_codes_left,
+        })
+    }
+
+    pub async fn fetch_tg_auth_config(&self) -> Result<FfiTgAuthConfig, FfiError> {
+        let r = self.http.fetch_tg_auth_config().await?;
+        Ok(FfiTgAuthConfig {
+            ok: r.ok,
+            bot_username: r.bot_username,
+            bot_url: r.bot_url,
+            require_tg_verification: r.require_tg_verification,
+            proxy_enabled: r.proxy_enabled,
+            proxy_host: r.proxy_host,
+            proxy_port: r.proxy_port,
+        })
+    }
+
+    pub async fn start_tg_register_verify(
+        &self,
+        username: Option<String>,
+        with_proxy: bool,
+    ) -> Result<FfiTgVerifyStart, FfiError> {
+        let r = self
+            .http
+            .start_tg_register_verify(username.as_deref(), with_proxy)
+            .await?;
+        Ok(r.into())
+    }
+
+    pub async fn poll_tg_register_verify_status(
+        &self,
+        token: String,
+    ) -> Result<FfiTgVerifyStatus, FfiError> {
+        let r = self.http.poll_tg_register_verify_status(&token).await?;
+        Ok(FfiTgVerifyStatus {
+            ok: r.ok,
+            status: r.status,
+            verified: r.verified,
+            expires_at: r.expires_at,
+            error_message: r.error_message,
+        })
+    }
+
+    pub async fn request_tg_temp_proxy(
+        &self,
+        token: Option<String>,
+        rotate: bool,
+    ) -> Result<FfiTgProxyInfo, FfiError> {
+        let r = self
+            .http
+            .request_tg_temp_proxy(token.as_deref(), rotate)
+            .await?;
+        Ok(r.into())
+    }
+
+    pub async fn request_tg_password_reset(
+        &self,
+        username: String,
+    ) -> Result<FfiTgResetRequestResult, FfiError> {
+        let r = self.http.request_tg_password_reset(&username).await?;
+        Ok(FfiTgResetRequestResult {
+            ok: r.ok,
+            sent: r.sent,
+            message: r.message,
+        })
+    }
+
+    pub async fn fetch_user_telegram_status(&self) -> Result<FfiUserTelegramStatus, FfiError> {
+        let r = self.http.fetch_user_telegram_status().await?;
+        Ok(FfiUserTelegramStatus {
+            ok: r.ok,
+            linked: r.linked,
+            linked_at: r.linked_at,
+            bot_username: r.bot_username,
+            require_tg_verification: r.require_tg_verification,
+            proxy_enabled: r.proxy_enabled,
+        })
+    }
+
+    pub async fn start_user_telegram_link(
+        &self,
+        with_proxy: bool,
+    ) -> Result<FfiTgVerifyStart, FfiError> {
+        let r = self.http.start_user_telegram_link(with_proxy).await?;
+        Ok(r.into())
+    }
+
+    pub async fn poll_user_telegram_link_status(
+        &self,
+        token: String,
+    ) -> Result<FfiUserTgLinkStatus, FfiError> {
+        let r = self.http.poll_user_telegram_link_status(&token).await?;
+        Ok(FfiUserTgLinkStatus {
+            ok: r.ok,
+            status: r.status,
+            linked: r.linked,
+            verified: r.verified,
+            expires_at: r.expires_at,
+            error_message: r.error_message,
+        })
+    }
+
+    pub async fn unlink_user_telegram(
+        &self,
+        current_password: String,
+        totp_code: Option<String>,
+    ) -> Result<bool, FfiError> {
+        let r = self
+            .http
+            .unlink_user_telegram(&current_password, totp_code.as_deref())
+            .await?;
+        Ok(r.linked)
     }
 
     pub async fn verify_session(
@@ -1790,6 +2201,14 @@ impl AstraCoreHandle {
         &self,
         user_id: String,
     ) -> Result<FfiAdminDeleteUserResult, FfiError> {
+        self.admin_delete_user_with_options(user_id, false).await
+    }
+
+    pub async fn admin_delete_user_with_options(
+        &self,
+        user_id: String,
+        release_username_immediately: bool,
+    ) -> Result<FfiAdminDeleteUserResult, FfiError> {
         let clean_id = user_id.trim().to_string();
         if clean_id.is_empty() {
             return Err(FfiError::InvalidArgument {
@@ -1803,7 +2222,10 @@ impl AstraCoreHandle {
         )
         .await?;
 
-        let resp = self.http.admin_delete_user(&clean_id).await?;
+        let resp = self
+            .http
+            .admin_delete_user_with_options(&clean_id, release_username_immediately)
+            .await?;
         let deleted_id = resp.deleted_user_id.clone();
         let store = self.store.clone();
         let deleted_id_for_db = deleted_id.clone();
@@ -1817,6 +2239,7 @@ impl AstraCoreHandle {
             deleted_user_id: deleted_id,
             username: resp.username,
             invalidated_sessions: resp.invalidated_sessions,
+            username_quarantined_until: resp.username_quarantined_until,
         })
     }
 
@@ -1864,6 +2287,49 @@ impl AstraCoreHandle {
             reset_code: resp.reset_code,
             expires_at: resp.expires_at,
             reset_url: resp.reset_url,
+        })
+    }
+
+    pub async fn admin_reset_user_2fa(
+        &self,
+        user_id: String,
+    ) -> Result<FfiAdminReset2faResult, FfiError> {
+        let clean_id = user_id.trim().to_string();
+        if clean_id.is_empty() {
+            return Err(FfiError::InvalidArgument {
+                msg: "Не указан ID пользователя для сброса 2FA".to_string(),
+            });
+        }
+        let store = self.store.clone();
+        let caller_check = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if let Ok(Some(raw)) = store.get_meta("current_user_json")
+                && let Ok(me) = serde_json::from_str::<NexusUser>(&raw)
+                && !me.role.trim().eq_ignore_ascii_case("developer")
+            {
+                return Err("Сброс 2FA пользователя доступен только разработчику".to_string());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| FfiError::Storage {
+            msg: format!("admin guard join error: {e}"),
+        })?;
+        caller_check.map_err(|msg| FfiError::InvalidArgument { msg })?;
+
+        self.ensure_admin_target_modifiable(
+            &clean_id,
+            "Для отключения собственной 2FA используйте раздел «Безопасность»",
+            "Нельзя сбросить 2FA другому разработчику",
+        )
+        .await?;
+
+        let resp = self.http.admin_reset_user_2fa(&clean_id).await?;
+        Ok(FfiAdminReset2faResult {
+            success: resp.success,
+            user_id: resp.user_id,
+            username: resp.username,
+            invalidated_sessions: resp.invalidated_sessions,
+            totp_enabled: resp.totp_enabled,
         })
     }
 
@@ -2667,7 +3133,15 @@ mod tests {
                     let (status, body) = match (method, path) {
                         ("DELETE", "/api/admin/users/usr_bob") => (
                             200,
-                            r#"{"success":true,"deletedUserId":"usr_bob","username":"bob","invalidatedSessions":2}"#,
+                            r#"{"success":true,"deletedUserId":"usr_bob","username":"bob","invalidatedSessions":2,"usernameQuarantinedUntil":1732592000000}"#,
+                        ),
+                        ("DELETE", "/api/admin/users/usr_bob?releaseUsernameImmediately=1") => (
+                            200,
+                            r#"{"success":true,"deletedUserId":"usr_bob","username":"bob","invalidatedSessions":2,"usernameQuarantinedUntil":null}"#,
+                        ),
+                        ("POST", "/api/auth/2fa/verify-login") => (
+                            200,
+                            r#"{"success":true,"token":"tok_2fa_ok","user":{"id":"usr_me","username":"admin","displayName":"Admin","role":"admin"}}"#,
                         ),
                         _ => (404, r#"{"error":"Пользователь не найден"}"#),
                     };
@@ -2730,6 +3204,28 @@ mod tests {
         assert_eq!(del.deleted_user_id, "usr_bob");
         assert_eq!(del.username.as_deref(), Some("bob"));
         assert_eq!(del.invalidated_sessions, 2);
+        assert_eq!(del.username_quarantined_until, Some(1_732_592_000_000));
+
+        // Immediate-release delete passes ?releaseUsernameImmediately=1 and clears quarantine.
+        let del_imm = handle
+            .admin_delete_user_with_options("usr_bob".into(), true)
+            .await
+            .unwrap();
+        assert!(del_imm.success);
+        assert_eq!(del_imm.username_quarantined_until, None);
+
+        // verify_login_2fa completes login without password using only temp_token + code.
+        assert!(matches!(
+            handle
+                .verify_login_2fa("   ".into(), "123456".into(), None)
+                .await,
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        let tfa_ok = handle
+            .verify_login_2fa("tfa_token_1".into(), "123 456".into(), None)
+            .await
+            .unwrap();
+        assert!(matches!(tfa_ok, FfiLoginOutcome::Authenticated { .. }));
         assert!(
             !handle
                 .list_users_json()
@@ -2961,6 +3457,10 @@ mod tests {
         );
         assert!(
             validate_password_reset_inputs("bob".into(), "RST8844K".into(), "secret1".into())
+                .is_err()
+        );
+        assert!(
+            validate_password_reset_inputs("bob".into(), "RST8844K".into(), "secret12".into())
                 .is_ok()
         );
 
@@ -3040,5 +3540,233 @@ mod tests {
         assert_eq!(dec.username, "alice");
         assert_eq!(dec.public_key_b64, kp.public_key_b64);
         assert_eq!(dec.private_scalar_bytes, kp.private_scalar_bytes);
+
+        // Shared FFI auth validators & 2FA step-2 empty-password validation
+        assert_eq!(
+            validate_username_input("  Bob_7  ".into()).unwrap(),
+            "bob_7"
+        );
+        assert!(validate_username_input("admin".into()).is_err());
+        assert!(validate_username_input("ab..cd".into()).is_err());
+        assert!(validate_password_input("1234567".into()).is_err());
+        assert!(validate_password_input("        ".into()).is_err());
+        validate_password_input("StrongPass8".into()).unwrap();
+        assert_eq!(
+            validate_register_inputs_ffi("  ".into(), "new_user".into(), "StrongPass8".into())
+                .unwrap(),
+            "new_user"
+        );
+        assert!(
+            validate_password_reset_inputs("alice".into(), "ABCD1234".into(), "1234567".into())
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn p1p2_ffi_methods_work_over_http_and_enforce_developer_guard() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let hdr_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let first = hdr_str.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("/");
+                    let (status, resp_body) = match (method, path) {
+                        ("GET", "/api/auth/check-username?username=bob_7") => (
+                            200,
+                            r#"{"ok":true,"available":true,"status":"available","username":"bob_7","reason":"available"}"#,
+                        ),
+                        ("GET", "/api/auth/qr/preview?qrId=qr_9&secret=sec_9") => (
+                            200,
+                            r#"{"ok":true,"qrId":"qr_9","status":"pending","deviceInfo":"Windows PC","ip":"203.0.113.5","createdAt":100,"expiresAt":150100}"#,
+                        ),
+                        ("GET", "/api/user/recovery-codes/status") => (
+                            200,
+                            r#"{"ok":true,"remaining":5,"total":8,"createdAt":500}"#,
+                        ),
+                        ("POST", "/api/user/recovery-codes/generate") => (
+                            200,
+                            r#"{"ok":true,"codes":["QWER-TYUI-ASDF"],"remaining":8,"total":8,"createdAt":600}"#,
+                        ),
+                        ("POST", "/api/user/2fa/backup-codes/regenerate") => (
+                            200,
+                            r#"{"ok":true,"enabled":true,"backupCodes":["A1B2C3D4"],"backupCodesLeft":8}"#,
+                        ),
+                        ("POST", "/api/admin/users/usr_bob/reset-2fa") => (
+                            200,
+                            r#"{"success":true,"userId":"usr_bob","username":"bob","invalidatedSessions":2,"totpEnabled":false}"#,
+                        ),
+                        ("GET", "/api/auth/tg-config") => (
+                            200,
+                            r#"{"ok":true,"botUsername":"astra_ffi_bot","botUrl":"https://t.me/astra_ffi_bot","requireTgVerification":true,"proxyEnabled":true,"proxyHost":"31.57.13.130","proxyPort":4443}"#,
+                        ),
+                        ("POST", "/api/auth/tg-verify/start") => (
+                            200,
+                            r#"{"ok":true,"token":"ffi_tg_1","botUsername":"astra_ffi_bot","deepLink":"https://t.me/astra_ffi_bot?start=reg_ffi_tg_1","expiresAt":1800000000000,"ttlSec":600,"status":"pending","proxy":{"ok":true,"server":"31.57.13.130","port":4443,"secret":"ee0102","proxyUrl":"tg://proxy?server=31.57.13.130&port=4443&secret=ee0102","domain":"www.cloudflare.com","expiresAt":1800000000000,"ttlSec":600,"reused":false}}"#,
+                        ),
+                        ("GET", "/api/auth/tg-verify/status?token=ffi_tg_1") => (
+                            200,
+                            r#"{"ok":true,"status":"verified","verified":true,"expiresAt":1800000000000,"errorMessage":null}"#,
+                        ),
+                        ("POST", "/api/auth/register") => (
+                            200,
+                            r#"{"success":true,"token":"tok_ffi_reg","user":{"id":"usr_ffi_new","username":"bob_8","displayName":"Bob","avatar":"🦊","role":"user"}}"#,
+                        ),
+                        ("POST", "/api/auth/tg-proxy") => (
+                            200,
+                            r#"{"ok":true,"server":"31.57.13.130","port":4443,"secret":"ee0909","proxyUrl":"tg://proxy?server=31.57.13.130&port=4443&secret=ee0909","domain":"www.cloudflare.com","expiresAt":1800000600000,"ttlSec":600,"reused":true}"#,
+                        ),
+                        ("POST", "/api/auth/tg-reset/request") => {
+                            (200, r#"{"ok":true,"sent":true,"message":"Отправлено"}"#)
+                        }
+                        ("GET", "/api/user/telegram/status") => (
+                            200,
+                            r#"{"ok":true,"linked":true,"linkedAt":1790000000000,"botUsername":"astra_ffi_bot","requireTgVerification":false,"proxyEnabled":true}"#,
+                        ),
+                        ("POST", "/api/user/telegram/link/start") => (
+                            200,
+                            r#"{"ok":true,"token":"ffi_link_1","botUsername":"astra_ffi_bot","deepLink":"https://t.me/astra_ffi_bot?start=link_ffi_link_1","expiresAt":1800000600000,"ttlSec":600,"status":"pending","proxy":null}"#,
+                        ),
+                        ("GET", "/api/user/telegram/link/status?token=ffi_link_1") => (
+                            200,
+                            r#"{"ok":true,"status":"consumed","linked":true,"verified":true,"expiresAt":1800000600000,"errorMessage":null}"#,
+                        ),
+                        ("POST", "/api/user/telegram/unlink") => {
+                            (200, r#"{"ok":true,"linked":false}"#)
+                        }
+                        _ => (404, r#"{"error":"not found"}"#),
+                    };
+                    let out = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(out.as_bytes()).await;
+                });
+            }
+        });
+
+        let handle = AstraCoreHandle::new(
+            ":memory:".into(),
+            format!("http://{addr}"),
+            Box::new(MemSecrets(Mutex::new(HashMap::new()))),
+            Box::new(FixedClock(1_730_000_000_000)),
+        )
+        .expect("handle");
+        handle.set_bearer_token(Some("tok_dev".into()));
+
+        let avail = handle
+            .check_username_availability("bob_7".into())
+            .await
+            .unwrap();
+        assert!(avail.available);
+
+        let preview = handle
+            .preview_qr_login("astra-qr:qr_9:sec_9".into())
+            .await
+            .unwrap();
+        assert_eq!(preview.device_info, "Windows PC");
+        assert_eq!(preview.ip, "203.0.113.5");
+
+        let rec_st = handle.fetch_recovery_codes_status().await.unwrap();
+        assert_eq!(rec_st.remaining, 5);
+        assert_eq!(rec_st.total, 8);
+
+        let rec_gen = handle
+            .generate_recovery_codes("Pass1234!".into(), Some("123456".into()))
+            .await
+            .unwrap();
+        assert_eq!(rec_gen.codes, vec!["QWER-TYUI-ASDF".to_string()]);
+
+        let regen = handle
+            .regenerate_2fa_backup_codes("Pass1234!".into(), "654321".into())
+            .await
+            .unwrap();
+        assert_eq!(regen.backup_codes_left, 8);
+
+        let admin_res = handle.admin_reset_user_2fa("usr_bob".into()).await.unwrap();
+        assert!(admin_res.success);
+        assert!(!admin_res.totp_enabled);
+        assert_eq!(admin_res.invalidated_sessions, 2);
+
+        // Non-developer user stored in current_user_json is blocked locally
+        handle
+            .sync_current_user_meta(
+                r#"{"id":"usr_mod","username":"mod","displayName":"Mod","role":"admin"}"#.into(),
+            )
+            .unwrap();
+        let blocked = handle
+            .admin_reset_user_2fa("usr_bob".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(blocked, FfiError::InvalidArgument { .. }));
+
+        let tg_cfg = handle.fetch_tg_auth_config().await.unwrap();
+        assert!(tg_cfg.require_tg_verification);
+        let tg_start = handle
+            .start_tg_register_verify(Some("bob_8".into()), true)
+            .await
+            .unwrap();
+        assert_eq!(tg_start.token, "ffi_tg_1");
+        assert!(tg_start.proxy.is_some());
+        let tg_poll = handle
+            .poll_tg_register_verify_status("ffi_tg_1".into())
+            .await
+            .unwrap();
+        assert!(tg_poll.verified);
+        let reg = handle
+            .register_account_with_tg(
+                "Bob".into(),
+                "bob_8".into(),
+                "Secret123!".into(),
+                "🦊".into(),
+                Some("ffi_tg_1".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reg.token, "tok_ffi_reg");
+        let proxy = handle.request_tg_temp_proxy(None, false).await.unwrap();
+        assert!(proxy.reused);
+        let reset_req = handle
+            .request_tg_password_reset("bob_8".into())
+            .await
+            .unwrap();
+        assert!(reset_req.sent);
+        let tg_st = handle.fetch_user_telegram_status().await.unwrap();
+        assert!(tg_st.linked);
+        let link_st = handle.start_user_telegram_link(false).await.unwrap();
+        assert_eq!(link_st.token, "ffi_link_1");
+        let link_poll = handle
+            .poll_user_telegram_link_status("ffi_link_1".into())
+            .await
+            .unwrap();
+        assert!(link_poll.linked);
+        let unlinked = handle
+            .unlink_user_telegram("Pass1234!".into(), Some("123456".into()))
+            .await
+            .unwrap();
+        assert!(!unlinked);
+
+        srv.abort();
     }
 }

@@ -42,6 +42,7 @@ pub struct AdminUserSessionRecord {
 pub struct AdminUserRecord {
     pub user: NexusUser,
     pub sessions: Vec<AdminUserSessionRecord>,
+    pub totp_enabled: bool,
 }
 
 impl Serialize for AdminUserRecord {
@@ -51,10 +52,12 @@ impl Serialize for AdminUserRecord {
             serde_json::to_value(&self.sessions).map_err(serde::ser::Error::custom)?;
         if let Value::Object(ref mut map) = val {
             map.insert("sessions".to_string(), sessions_val);
+            map.insert("totpEnabled".to_string(), Value::Bool(self.totp_enabled));
             val.serialize(serializer)
         } else {
             let mut map = Map::new();
             map.insert("sessions".to_string(), sessions_val);
+            map.insert("totpEnabled".to_string(), Value::Bool(self.totp_enabled));
             Value::Object(map).serialize(serializer)
         }
     }
@@ -63,16 +66,27 @@ impl Serialize for AdminUserRecord {
 impl<'de> Deserialize<'de> for AdminUserRecord {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut val = Value::deserialize(deserializer)?;
-        let sessions: Vec<AdminUserSessionRecord> = if let Value::Object(ref mut map) = val {
-            match map.remove("sessions") {
-                Some(Value::Null) | None => Vec::new(),
-                Some(sv) => serde_json::from_value(sv).map_err(serde::de::Error::custom)?,
-            }
-        } else {
-            Vec::new()
-        };
+        let (sessions, totp_enabled): (Vec<AdminUserSessionRecord>, bool) =
+            if let Value::Object(ref mut map) = val {
+                let s = match map.remove("sessions") {
+                    Some(Value::Null) | None => Vec::new(),
+                    Some(sv) => serde_json::from_value(sv).map_err(serde::de::Error::custom)?,
+                };
+                let tfa = map
+                    .remove("totpEnabled")
+                    .or_else(|| map.remove("totp_enabled"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                (s, tfa)
+            } else {
+                (Vec::new(), false)
+            };
         let user: NexusUser = serde_json::from_value(val).map_err(serde::de::Error::custom)?;
-        Ok(Self { user, sessions })
+        Ok(Self {
+            user,
+            sessions,
+            totp_enabled,
+        })
     }
 }
 
@@ -92,6 +106,7 @@ pub struct AdminDeleteUserResponse {
     pub deleted_user_id: String,
     pub username: Option<String>,
     pub invalidated_sessions: u32,
+    pub username_quarantined_until: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -111,6 +126,12 @@ struct AdminDeleteUserResponseWire {
     username: Option<String>,
     #[serde(default)]
     invalidated_sessions: Option<u32>,
+    #[serde(
+        default,
+        alias = "username_quarantined_until",
+        deserialize_with = "de_flexible_expires_at"
+    )]
+    username_quarantined_until: Option<i64>,
 }
 
 impl From<AdminDeleteUserResponseWire> for AdminDeleteUserResponse {
@@ -123,14 +144,112 @@ impl From<AdminDeleteUserResponseWire> for AdminDeleteUserResponse {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             invalidated_sessions: w.invalidated_sessions.unwrap_or(0),
+            username_quarantined_until: w.username_quarantined_until,
         }
     }
 }
 
+pub const MIN_USERNAME_LEN: usize = 3;
+pub const MAX_USERNAME_LEN: usize = 32;
+pub const MIN_PASSWORD_LEN: usize = 8;
+pub const MAX_PASSWORD_LEN: usize = 128;
 pub const MIN_RESET_CODE_LEN: usize = 6;
 pub const MAX_RESET_CODE_LEN: usize = 64;
-pub const MIN_RESET_PASSWORD_LEN: usize = 6;
-pub const MAX_RESET_PASSWORD_LEN: usize = 128;
+pub const MIN_RESET_PASSWORD_LEN: usize = MIN_PASSWORD_LEN;
+pub const MAX_RESET_PASSWORD_LEN: usize = MAX_PASSWORD_LEN;
+pub const USERNAME_RULES_HINT: &str =
+    "3–32 символа: a-z, 0-9, _ . - (без . и - по краям, без .. и --)";
+pub const PASSWORD_RULES_HINT: &str = "От 8 до 128 символов, не только пробелы";
+pub const RESERVED_USERNAMES: &[&str] = &[
+    "admin",
+    "administrator",
+    "root",
+    "system",
+    "support",
+    "astra",
+    "deleted",
+    "moderator",
+    "security",
+    "official",
+];
+
+fn is_valid_username_syntax(clean_user: &str) -> bool {
+    let bytes = clean_user.as_bytes();
+    if bytes.len() < MIN_USERNAME_LEN || bytes.len() > MAX_USERNAME_LEN {
+        return false;
+    }
+    let is_alnum_lower = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let is_middle_allowed = |b: u8| is_alnum_lower(b) || matches!(b, b'_' | b'.' | b'-');
+    if !is_alnum_lower(bytes[0]) || !is_alnum_lower(bytes[bytes.len() - 1]) {
+        return false;
+    }
+    if !bytes.iter().copied().all(is_middle_allowed) {
+        return false;
+    }
+    !clean_user.contains("..") && !clean_user.contains("--")
+}
+
+/// Validates and normalizes an account username for registration.
+pub fn validate_username(raw_username: &str) -> Result<String, String> {
+    let clean_user = raw_username.trim().to_ascii_lowercase();
+    if clean_user.is_empty() {
+        return Err("Введите имя пользователя (логин)".to_string());
+    }
+    let char_len = clean_user.chars().count();
+    if !(MIN_USERNAME_LEN..=MAX_USERNAME_LEN).contains(&char_len) {
+        return Err("Логин должен быть от 3 до 32 символов".to_string());
+    }
+    if !is_valid_username_syntax(&clean_user) {
+        return Err(
+            "Логин: 3–32 символа (a-z, 0-9, _ . -), без . и - по краям и без .. / --".to_string(),
+        );
+    }
+    if RESERVED_USERNAMES.contains(&clean_user.as_str()) {
+        return Err("Этот логин зарезервирован системой".to_string());
+    }
+    Ok(clean_user)
+}
+
+/// Validates a password against the shared 8–128 character, non-whitespace policy.
+pub fn validate_password_with_label(password: &str, label: &str) -> Result<(), String> {
+    let pass_len = password.chars().count();
+    if pass_len < MIN_PASSWORD_LEN {
+        return Err(format!(
+            "{label} должен содержать минимум {MIN_PASSWORD_LEN} символов"
+        ));
+    }
+    if pass_len > MAX_PASSWORD_LEN {
+        return Err(format!(
+            "{label} слишком длинный (максимум {MAX_PASSWORD_LEN} символов)"
+        ));
+    }
+    if password.trim().is_empty() {
+        return Err(format!("{label} не может состоять только из пробелов"));
+    }
+    Ok(())
+}
+
+/// Validates a registration/account password against the shared password policy.
+pub fn validate_password(password: &str) -> Result<(), String> {
+    validate_password_with_label(password, "Пароль")
+}
+
+/// Validates registration inputs and returns `(clean_display_name, clean_username)`.
+pub fn validate_register_inputs(
+    display_name: &str,
+    username: &str,
+    password: &str,
+) -> Result<(String, String), String> {
+    let clean_user = validate_username(username)?;
+    validate_password_with_label(password, "Пароль")?;
+    let trimmed_display = display_name.trim();
+    let clean_display: String = if trimmed_display.is_empty() {
+        clean_user.clone()
+    } else {
+        trimmed_display.chars().take(48).collect()
+    };
+    Ok((clean_display, clean_user))
+}
 
 pub fn normalize_reset_code(raw: &str) -> String {
     raw.chars()
@@ -159,13 +278,7 @@ pub fn validate_reset_password_inputs(
     if alnum_count < MIN_RESET_CODE_LEN || clean_code.len() > MAX_RESET_CODE_LEN {
         return Err("Одноразовый код сброса должен содержать от 6 до 64 символов".to_string());
     }
-    let pass_len = new_password.chars().count();
-    if pass_len < MIN_RESET_PASSWORD_LEN {
-        return Err("Новый пароль должен содержать минимум 6 символов".to_string());
-    }
-    if pass_len > MAX_RESET_PASSWORD_LEN {
-        return Err("Новый пароль слишком длинный (максимум 128 символов)".to_string());
-    }
+    validate_password_with_label(new_password, "Новый пароль")?;
     Ok((clean_user, clean_code))
 }
 
@@ -743,6 +856,304 @@ pub struct TwoFactorSetupPayload {
     pub backup_codes: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryCodesStatus {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub remaining: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total: u32,
+    #[serde(
+        default,
+        alias = "created_at",
+        deserialize_with = "de_flexible_expires_at"
+    )]
+    pub created_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryCodesGenerateResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub codes: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub remaining: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total: u32,
+    #[serde(
+        default,
+        alias = "created_at",
+        deserialize_with = "de_flexible_expires_at"
+    )]
+    pub created_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "TwoFactorBackupCodesRegenWire")]
+pub struct TwoFactorBackupCodesRegenResponse {
+    pub ok: bool,
+    pub enabled: bool,
+    pub backup_codes: Vec<String>,
+    pub backup_codes_left: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TwoFactorBackupCodesRegenWire {
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    backup_codes: Option<Vec<String>>,
+    #[serde(default)]
+    backup_codes_left: Option<u32>,
+    #[serde(default)]
+    backup_codes_remaining: Option<u32>,
+}
+
+impl From<TwoFactorBackupCodesRegenWire> for TwoFactorBackupCodesRegenResponse {
+    fn from(w: TwoFactorBackupCodesRegenWire) -> Self {
+        let codes = w.backup_codes.unwrap_or_default();
+        let left = w
+            .backup_codes_left
+            .or(w.backup_codes_remaining)
+            .unwrap_or(codes.len() as u32);
+        Self {
+            ok: w.ok.unwrap_or(false),
+            enabled: w.enabled.unwrap_or(true),
+            backup_codes: codes,
+            backup_codes_left: left,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "AdminReset2faResponseWire")]
+pub struct AdminReset2faResponse {
+    pub success: bool,
+    pub user_id: String,
+    pub username: Option<String>,
+    pub invalidated_sessions: u32,
+    pub totp_enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdminReset2faResponseWire {
+    #[serde(default)]
+    success: Option<bool>,
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    invalidated_sessions: Option<u32>,
+    #[serde(default)]
+    totp_enabled: Option<bool>,
+}
+
+impl From<AdminReset2faResponseWire> for AdminReset2faResponse {
+    fn from(w: AdminReset2faResponseWire) -> Self {
+        Self {
+            success: w.success.or(w.ok).unwrap_or(false),
+            user_id: first_non_empty([w.user_id, w.id]),
+            username: w
+                .username
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            invalidated_sessions: w.invalidated_sessions.unwrap_or(0),
+            totp_enabled: w.totp_enabled.unwrap_or(false),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsernameAvailabilityResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub available: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub username: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(
+        default,
+        alias = "released_at",
+        deserialize_with = "de_flexible_expires_at"
+    )]
+    pub released_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrPreviewResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub qr_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub device_info: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ip: String,
+    #[serde(
+        default,
+        alias = "created_at",
+        deserialize_with = "de_flexible_expires_at"
+    )]
+    pub created_at: Option<i64>,
+    #[serde(
+        default,
+        alias = "expires_at",
+        deserialize_with = "de_flexible_expires_at"
+    )]
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TgAuthConfigResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub bot_username: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub bot_url: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub require_tg_verification: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub proxy_enabled: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub proxy_host: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub proxy_port: u16,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TgProxyInfo {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub server: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub port: u16,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub secret: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub proxy_url: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub domain: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub expires_at: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ttl_sec: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub reused: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TgVerifyStartResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub token: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub bot_username: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub deep_link: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub expires_at: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ttl_sec: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default)]
+    pub proxy: Option<TgProxyInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TgVerifyStatusResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub verified: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TgResetRequestResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sent: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserTelegramStatus {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub linked: bool,
+    #[serde(default, deserialize_with = "de_flexible_expires_at")]
+    pub linked_at: Option<i64>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub bot_username: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub require_tg_verification: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub proxy_enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserTelegramLinkStatusResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub linked: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub verified: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnlinkTelegramResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub linked: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,6 +1174,7 @@ mod tests {
             "hideRoleBadge": false,
             "lastSeen": 1797325010929i64,
             "isBanned": false,
+            "totpEnabled": true,
             "createdAt": 1794136457519i64,
             "unknownFutureField": "ignored",
             "sessions": [
@@ -777,6 +1189,7 @@ mod tests {
         let rec: AdminUserRecord = serde_json::from_value(payload).expect("deserialize admin user");
         assert_eq!(rec.user.id, "usr_42");
         assert_eq!(rec.user.role, "moderator");
+        assert!(rec.totp_enabled);
         assert_eq!(rec.user.custom_title.as_deref(), Some("Guardian"));
         assert_eq!(rec.sessions.len(), 1);
         assert_eq!(rec.sessions[0].ip, "203.0.113.10");
@@ -784,6 +1197,7 @@ mod tests {
         let serialized = serde_json::to_value(&rec).expect("serialize admin user");
         let rt: AdminUserRecord = serde_json::from_value(serialized).expect("roundtrip admin user");
         assert_eq!(rt.user.id, rec.user.id);
+        assert_eq!(rt.totp_enabled, rec.totp_enabled);
         assert_eq!(rt.sessions, rec.sessions);
     }
 
@@ -938,6 +1352,40 @@ mod tests {
         .expect("revoke sessions");
         assert_eq!(revoke_resp.revoked_count, 2);
         assert!(revoke_resp.sessions[0].is_current);
+
+        let rec_status: RecoveryCodesStatus = serde_json::from_value(json!({
+            "ok": true,
+            "remaining": 7,
+            "total": 8,
+            "createdAt": 1797325010000i64
+        }))
+        .unwrap();
+        assert_eq!(rec_status.remaining, 7);
+        assert_eq!(rec_status.total, 8);
+        assert_eq!(rec_status.created_at, Some(1797325010000));
+
+        let regen_resp: TwoFactorBackupCodesRegenResponse = serde_json::from_value(json!({
+            "ok": true,
+            "enabled": true,
+            "backupCodes": ["AAAA1111", "BBBB2222"],
+            "backupCodesLeft": 2
+        }))
+        .unwrap();
+        assert_eq!(regen_resp.backup_codes.len(), 2);
+        assert_eq!(regen_resp.backup_codes_left, 2);
+
+        let reset_2fa_resp: AdminReset2faResponse = serde_json::from_value(json!({
+            "success": true,
+            "userId": "usr_7",
+            "username": "bob",
+            "invalidatedSessions": 4,
+            "totpEnabled": false
+        }))
+        .unwrap();
+        assert!(reset_2fa_resp.success);
+        assert_eq!(reset_2fa_resp.user_id, "usr_7");
+        assert_eq!(reset_2fa_resp.invalidated_sessions, 4);
+        assert!(!reset_2fa_resp.totp_enabled);
     }
 
     #[test]
@@ -981,9 +1429,14 @@ mod tests {
                 .contains("от 6 до 64")
         );
         assert!(
-            validate_reset_password_inputs("alice", "ABCD1234", "12345")
+            validate_reset_password_inputs("alice", "ABCD1234", "1234567")
                 .unwrap_err()
-                .contains("минимум 6")
+                .contains("минимум 8")
+        );
+        assert!(
+            validate_reset_password_inputs("alice", "ABCD1234", "        ")
+                .unwrap_err()
+                .contains("пробелов")
         );
         let too_long_pass = "x".repeat(MAX_RESET_PASSWORD_LEN + 1);
         assert!(
@@ -997,6 +1450,64 @@ mod tests {
                 .expect("valid inputs");
         assert_eq!(user, "alice");
         assert_eq!(code, "AB12CD34");
+
+        // Shared username & password policy tests
+        assert!(validate_username("   ").is_err());
+        assert!(validate_username("ab").is_err());
+        assert!(validate_username(&"a".repeat(33)).is_err());
+        assert!(validate_username(".alice").is_err());
+        assert!(validate_username("alice.").is_err());
+        assert!(validate_username("-alice").is_err());
+        assert!(validate_username("alice-").is_err());
+        assert!(validate_username("_alice").is_err());
+        assert!(validate_username("alice_").is_err());
+        assert!(validate_username("al..ice").is_err());
+        assert!(validate_username("al--ice").is_err());
+        assert!(validate_username("alice$").is_err());
+        for reserved in RESERVED_USERNAMES {
+            assert!(
+                validate_username(reserved)
+                    .unwrap_err()
+                    .contains("зарезервирован"),
+                "reserved username {reserved} must fail"
+            );
+        }
+        assert!(
+            validate_username("  ADMIN  ")
+                .unwrap_err()
+                .contains("зарезервирован")
+        );
+        assert_eq!(
+            validate_username("  Alice_77-a.b  ").unwrap(),
+            "alice_77-a.b"
+        );
+
+        assert!(
+            validate_password("1234567")
+                .unwrap_err()
+                .contains("минимум 8")
+        );
+        assert!(
+            validate_password("        ")
+                .unwrap_err()
+                .contains("пробелов")
+        );
+        assert!(
+            validate_password(&"p".repeat(129))
+                .unwrap_err()
+                .contains("128")
+        );
+        validate_password("Pass1234").expect("8-char password should pass");
+
+        let (disp, uname) = validate_register_inputs("  ", " Bob_1 ", "Secret123").unwrap();
+        assert_eq!(disp, "bob_1");
+        assert_eq!(uname, "bob_1");
+
+        let del_quar: AdminDeleteUserResponse = serde_json::from_str(
+            r#"{"success":true,"deletedUserId":"usr_9","username":"bob","invalidatedSessions":2,"usernameQuarantinedUntil":1700000500}"#,
+        )
+        .unwrap();
+        assert_eq!(del_quar.username_quarantined_until, Some(1_700_000_500_000));
 
         let admin_camel: AdminResetCodeResponse = serde_json::from_str(
             r#"{"success":true,"userId":"usr_42","resetCode":"ZXCV9876","expiresAt":1700000000,"resetUrl":"https://arlekin.com.ru/reset?u=bob&code=ZXCV9876"}"#,
@@ -1031,5 +1542,22 @@ mod tests {
         assert!(reset_ok.success);
         assert_eq!(reset_ok.message.as_deref(), Some("Пароль обновлён"));
         assert_eq!(reset_ok.invalidated_sessions, 4);
+
+        let tg_cfg: TgAuthConfigResponse = serde_json::from_str(
+            r#"{"ok":true,"botUsername":"astra_bot","botUrl":"https://t.me/astra_bot","requireTgVerification":true,"proxyEnabled":true,"proxyHost":"31.57.13.130","proxyPort":4443}"#,
+        )
+        .unwrap();
+        assert!(tg_cfg.require_tg_verification);
+        assert!(tg_cfg.proxy_enabled);
+        assert_eq!(tg_cfg.proxy_port, 4443);
+
+        let tg_st: UserTelegramStatus = serde_json::from_str(
+            r#"{"ok":true,"linked":true,"linkedAt":1797836000000,"botUsername":"astra_bot","requireTgVerification":false,"proxyEnabled":true}"#,
+        )
+        .unwrap();
+        assert!(tg_st.linked);
+        assert_eq!(tg_st.linked_at, Some(1_797_836_000_000));
+        let re_json = serde_json::to_string(&tg_st).unwrap();
+        assert!(!re_json.contains("phone"));
     }
 }

@@ -5,6 +5,9 @@ use parking_lot::Mutex;
 use qrcode::{Color as QrColor, QrCode};
 
 use astra_core::auth::QrCancelGuard;
+use astra_core::models::{
+    TgAuthConfigResponse, TgProxyInfo, TgVerifyStartResponse, TgVerifyStatusResponse,
+};
 
 use crate::ui::prefs::is_ctrl_shortcut;
 use crate::ui::theme::AstraTheme;
@@ -28,6 +31,7 @@ pub enum LoginField {
     DisplayName,
     Username,
     Password,
+    ConfirmPassword,
     Totp,
     ResetCode,
     NewPassword,
@@ -53,6 +57,7 @@ impl QrMatrixRender {
     }
 }
 
+#[derive(Debug)]
 pub struct QrInitCancelGuard {
     cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -77,6 +82,18 @@ impl Drop for QrInitCancelGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UsernameCheckState {
+    #[default]
+    Idle,
+    Checking(String),
+    Available(String),
+    Unavailable {
+        username: String,
+        reason: String,
+    },
+}
+
 pub struct LoginScreenState {
     pub tab: LoginTab,
     pub active_field: LoginField,
@@ -84,6 +101,7 @@ pub struct LoginScreenState {
     pub register_avatar: String,
     pub username: String,
     pub password: String,
+    pub confirm_password: String,
     pub totp_code: String,
     pub reset_code: String,
     pub new_password: String,
@@ -92,13 +110,28 @@ pub struct LoginScreenState {
     pub submitting: bool,
     pub error_message: Option<String>,
     pub info_message: Option<String>,
+    pub username_check_gen: u64,
+    pub username_check_state: UsernameCheckState,
     pub qr_loading: bool,
     pub qr_payload: Option<String>,
     pub qr_matrix: Option<QrMatrixRender>,
     pub qr_status_text: String,
+    pub qr_expires_at_ms: Option<i64>,
+    pub qr_expired: bool,
     pub qr_cancel_guard: Option<Arc<Mutex<Option<QrCancelGuard>>>>,
     pub qr_session_gen: u64,
     pub qr_init_cancel_guard: Option<QrInitCancelGuard>,
+    pub tg_config: Option<TgAuthConfigResponse>,
+    pub tg_config_loading: bool,
+    pub tg_verify_session: Option<TgVerifyStartResponse>,
+    pub tg_verify_status: Option<TgVerifyStatusResponse>,
+    pub tg_verify_busy: bool,
+    pub tg_verify_gen: u64,
+    pub tg_verify_cancel_guard: Option<QrInitCancelGuard>,
+    pub tg_proxy: Option<TgProxyInfo>,
+    pub tg_proxy_busy: bool,
+    pub tg_reset_busy: bool,
+    pub tg_notice: Option<(bool, String)>,
 }
 
 impl Default for LoginScreenState {
@@ -110,6 +143,7 @@ impl Default for LoginScreenState {
             register_avatar: "🦊".to_string(),
             username: String::new(),
             password: String::new(),
+            confirm_password: String::new(),
             totp_code: String::new(),
             reset_code: String::new(),
             new_password: String::new(),
@@ -118,13 +152,28 @@ impl Default for LoginScreenState {
             submitting: false,
             error_message: None,
             info_message: None,
+            username_check_gen: 0,
+            username_check_state: UsernameCheckState::Idle,
             qr_loading: false,
             qr_payload: None,
             qr_matrix: None,
             qr_status_text: "Нажмите «Обновить QR», чтобы сгенерировать код входа".to_string(),
+            qr_expires_at_ms: None,
+            qr_expired: false,
             qr_cancel_guard: None,
             qr_session_gen: 0,
             qr_init_cancel_guard: None,
+            tg_config: None,
+            tg_config_loading: false,
+            tg_verify_session: None,
+            tg_verify_status: None,
+            tg_verify_busy: false,
+            tg_verify_gen: 0,
+            tg_verify_cancel_guard: None,
+            tg_proxy: None,
+            tg_proxy_busy: false,
+            tg_reset_busy: false,
+            tg_notice: None,
         }
     }
 }
@@ -150,6 +199,8 @@ impl LoginScreenState {
             g.cancel();
         }
         self.qr_loading = false;
+        self.qr_expires_at_ms = None;
+        self.qr_expired = false;
     }
 
     pub fn begin_qr_init(&mut self) -> (u64, tokio::sync::oneshot::Receiver<()>) {
@@ -159,6 +210,8 @@ impl LoginScreenState {
         self.qr_loading = true;
         self.qr_payload = None;
         self.qr_matrix = None;
+        self.qr_expires_at_ms = None;
+        self.qr_expired = false;
         self.qr_status_text = "Генерация QR-кода и подписка на комнату qr:<id>...".into();
         self.error_message = None;
         (self.qr_session_gen, rx)
@@ -166,6 +219,55 @@ impl LoginScreenState {
 
     pub fn is_active_qr_generation(&self, session_gen: u64) -> bool {
         self.tab == LoginTab::QrCode && self.qr_session_gen == session_gen
+    }
+
+    pub fn cancel_tg_verify(&mut self) {
+        self.tg_verify_gen = self.tg_verify_gen.wrapping_add(1);
+        if let Some(mut guard) = self.tg_verify_cancel_guard.take() {
+            guard.cancel();
+        }
+        self.tg_verify_busy = false;
+        self.tg_verify_session = None;
+        self.tg_verify_status = None;
+        self.tg_notice = None;
+    }
+
+    pub fn begin_tg_verify_session(&mut self) -> (u64, tokio::sync::oneshot::Receiver<()>) {
+        self.cancel_tg_verify();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tg_verify_cancel_guard = Some(QrInitCancelGuard::new(tx));
+        self.tg_verify_busy = true;
+        self.tg_notice = None;
+        (self.tg_verify_gen, rx)
+    }
+
+    pub fn is_tg_verified(&self) -> bool {
+        self.tg_verify_status.as_ref().is_some_and(|s| s.verified)
+            && self
+                .tg_verify_session
+                .as_ref()
+                .is_some_and(|s| !s.token.trim().is_empty())
+    }
+
+    pub fn verified_tg_token(&self) -> Option<String> {
+        if self.is_tg_verified() {
+            self.tg_verify_session.as_ref().map(|s| s.token.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn reset_username_check(&mut self) {
+        self.username_check_gen = self.username_check_gen.wrapping_add(1);
+        self.username_check_state = UsernameCheckState::Idle;
+    }
+
+    pub fn format_qr_countdown(expires_at_ms: i64, now_ms: i64) -> Option<String> {
+        if expires_at_ms <= now_ms {
+            return None;
+        }
+        let rem_secs = ((expires_at_ms - now_ms + 999) / 1000).max(1);
+        Some(format!("{}:{:02}", rem_secs / 60, rem_secs % 60))
     }
 
     pub fn reset_2fa(&mut self) {
@@ -176,7 +278,10 @@ impl LoginScreenState {
 
     pub fn switch_to_reset_password(&mut self) {
         self.cancel_qr();
+        self.cancel_tg_verify();
+        self.reset_username_check();
         self.reset_2fa();
+        self.confirm_password.clear();
         self.tab = LoginTab::ResetPassword;
         self.error_message = None;
         self.info_message = None;
@@ -189,12 +294,18 @@ impl LoginScreenState {
 
     pub fn switch_to_password_login(&mut self) {
         self.cancel_qr();
+        self.cancel_tg_verify();
+        self.reset_username_check();
+        self.confirm_password.clear();
         self.tab = LoginTab::Password;
         self.error_message = None;
         self.info_message = None;
         if matches!(
             self.active_field,
-            LoginField::DisplayName | LoginField::ResetCode | LoginField::NewPassword
+            LoginField::DisplayName
+                | LoginField::ResetCode
+                | LoginField::NewPassword
+                | LoginField::ConfirmPassword
         ) {
             self.active_field = if self.username.trim().is_empty() {
                 LoginField::Username
@@ -209,6 +320,7 @@ impl LoginScreenState {
             LoginField::DisplayName => &mut self.display_name,
             LoginField::Username => &mut self.username,
             LoginField::Password => &mut self.password,
+            LoginField::ConfirmPassword => &mut self.confirm_password,
             LoginField::Totp => &mut self.totp_code,
             LoginField::ResetCode => &mut self.reset_code,
             LoginField::NewPassword => &mut self.new_password,
@@ -219,17 +331,24 @@ impl LoginScreenState {
         self.active_field = match (self.tab, self.active_field, self.requires_2fa) {
             (LoginTab::Register, LoginField::DisplayName, _) => LoginField::Username,
             (LoginTab::Register, LoginField::Username, _) => LoginField::Password,
+            (LoginTab::Register, LoginField::Password, _) => LoginField::ConfirmPassword,
             (LoginTab::Register, _, _) => LoginField::DisplayName,
             (LoginTab::ResetPassword, LoginField::Username, _) => LoginField::ResetCode,
             (LoginTab::ResetPassword, LoginField::ResetCode, _) => LoginField::NewPassword,
+            (LoginTab::ResetPassword, LoginField::NewPassword, _) => LoginField::ConfirmPassword,
             (LoginTab::ResetPassword, _, _) => LoginField::Username,
             (_, LoginField::DisplayName, _) => LoginField::Username,
             (_, LoginField::Username, _) => LoginField::Password,
             (_, LoginField::Password, true) => LoginField::Totp,
             (_, LoginField::Password, false) => LoginField::Username,
-            (_, LoginField::Totp | LoginField::ResetCode | LoginField::NewPassword, _) => {
-                LoginField::Username
-            }
+            (
+                _,
+                LoginField::ConfirmPassword
+                | LoginField::Totp
+                | LoginField::ResetCode
+                | LoginField::NewPassword,
+                _,
+            ) => LoginField::Username,
         };
     }
 
@@ -294,7 +413,11 @@ impl LoginScreenState {
             "enter" => match self.tab {
                 LoginTab::Password => {
                     if self.active_field == LoginField::Username && self.password.is_empty() {
-                        self.active_field = LoginField::Password;
+                        if self.requires_2fa && self.temp_token.is_some() {
+                            self.active_field = LoginField::Totp;
+                        } else {
+                            self.active_field = LoginField::Password;
+                        }
                         return LoginKeyOutcome::Changed;
                     }
                     if self.active_field == LoginField::Password
@@ -317,6 +440,11 @@ impl LoginScreenState {
                         self.active_field = LoginField::Password;
                         return LoginKeyOutcome::Changed;
                     }
+                    if self.active_field == LoginField::Password && self.confirm_password.is_empty()
+                    {
+                        self.active_field = LoginField::ConfirmPassword;
+                        return LoginKeyOutcome::Changed;
+                    }
                     LoginKeyOutcome::SubmitRegister
                 }
                 LoginTab::ResetPassword => {
@@ -328,6 +456,12 @@ impl LoginScreenState {
                     }
                     if self.active_field == LoginField::ResetCode && self.new_password.is_empty() {
                         self.active_field = LoginField::NewPassword;
+                        return LoginKeyOutcome::Changed;
+                    }
+                    if self.active_field == LoginField::NewPassword
+                        && self.confirm_password.is_empty()
+                    {
+                        self.active_field = LoginField::ConfirmPassword;
                         return LoginKeyOutcome::Changed;
                     }
                     LoginKeyOutcome::SubmitResetPassword
@@ -364,7 +498,10 @@ impl LoginScreenState {
             "space" => {
                 if matches!(
                     self.active_field,
-                    LoginField::Password | LoginField::DisplayName | LoginField::NewPassword
+                    LoginField::Password
+                        | LoginField::ConfirmPassword
+                        | LoginField::DisplayName
+                        | LoginField::NewPassword
                 ) {
                     self.active_buffer_mut().push(' ');
                     LoginKeyOutcome::Changed
@@ -509,7 +646,7 @@ mod tests {
         );
         assert_eq!(st.display_name, "Ольга Петрова");
 
-        // Enter advances DisplayName -> Username -> Password -> SubmitRegister
+        // Enter advances DisplayName -> Username -> Password -> ConfirmPassword -> SubmitRegister
         assert_eq!(
             st.handle_key_down_with_clipboard(&mk_key(none, "enter", None), None),
             LoginKeyOutcome::Changed
@@ -529,6 +666,16 @@ mod tests {
             st.handle_key_down_with_clipboard(&mk_key(ctrl, "v", None), Some("pass1234")),
             LoginKeyOutcome::Changed
         );
+        assert_eq!(
+            st.handle_key_down_with_clipboard(&mk_key(none, "enter", None), None),
+            LoginKeyOutcome::Changed
+        );
+        assert_eq!(st.active_field, LoginField::ConfirmPassword);
+        assert_eq!(
+            st.handle_key_down_with_clipboard(&mk_key(ctrl, "v", None), Some("pass1234")),
+            LoginKeyOutcome::Changed
+        );
+        assert_eq!(st.confirm_password, "pass1234");
         assert_eq!(
             st.handle_key_down_with_clipboard(&mk_key(none, "enter", None), None),
             LoginKeyOutcome::SubmitRegister
@@ -613,7 +760,7 @@ mod tests {
         );
         assert_eq!(login.reset_code, "AB12CD-34");
 
-        // Tab cycles ResetCode -> NewPassword -> Username -> ResetCode.
+        // Tab cycles ResetCode -> NewPassword -> ConfirmPassword -> Username.
         let tab_key = mk_key(gpui::Modifiers::default(), "tab", None);
         assert_eq!(
             login.handle_key_down_with_clipboard(&tab_key, None),
@@ -621,7 +768,7 @@ mod tests {
         );
         assert_eq!(login.active_field, LoginField::NewPassword);
 
-        // Enter on empty new_password submits reset only once populated; let's type a password.
+        // Type password, press Enter -> ConfirmPassword, fill ConfirmPassword, press Enter -> submit.
         let char_key = mk_key(gpui::Modifiers::default(), "s", Some("secret12"));
         assert_eq!(
             login.handle_key_down_with_clipboard(&char_key, None),
@@ -635,12 +782,84 @@ mod tests {
         let enter_key = mk_key(gpui::Modifiers::default(), "enter", None);
         assert_eq!(
             login.handle_key_down_with_clipboard(&enter_key, None),
+            LoginKeyOutcome::Changed
+        );
+        assert_eq!(login.active_field, LoginField::ConfirmPassword);
+        assert_eq!(
+            login.handle_key_down_with_clipboard(&char_key, None),
+            LoginKeyOutcome::Changed
+        );
+        assert_eq!(login.confirm_password, "secret12");
+        assert_eq!(
+            login.handle_key_down_with_clipboard(&enter_key, None),
             LoginKeyOutcome::SubmitResetPassword
         );
 
-        // Switching back to password login restores Password tab and valid active field.
+        // Switching back to password login restores Password tab, clears confirm_password, and sets valid active field.
         login.switch_to_password_login();
         assert_eq!(login.tab, LoginTab::Password);
         assert_eq!(login.active_field, LoginField::Password);
+        assert!(login.confirm_password.is_empty());
+    }
+
+    #[test]
+    fn qr_countdown_and_username_check_reset_work() {
+        assert_eq!(
+            LoginScreenState::format_qr_countdown(160_000, 10_000).as_deref(),
+            Some("2:30")
+        );
+        assert_eq!(
+            LoginScreenState::format_qr_countdown(10_500, 10_000).as_deref(),
+            Some("0:01")
+        );
+        assert_eq!(LoginScreenState::format_qr_countdown(10_000, 10_000), None);
+        assert_eq!(LoginScreenState::format_qr_countdown(9_000, 10_000), None);
+
+        let mut login = LoginScreenState {
+            tab: LoginTab::QrCode,
+            qr_expires_at_ms: Some(150_000),
+            qr_expired: false,
+            username_check_state: super::UsernameCheckState::Available("alice".into()),
+            ..Default::default()
+        };
+        login.cancel_qr();
+        assert!(login.qr_expires_at_ms.is_none());
+        assert!(!login.qr_expired);
+
+        login.qr_expired = true;
+        login.qr_expires_at_ms = Some(123_456);
+        let _ = login.begin_qr_init();
+        assert!(login.qr_expires_at_ms.is_none());
+        assert!(!login.qr_expired);
+
+        let prev_gen = login.username_check_gen;
+        login.reset_username_check();
+        assert_ne!(login.username_check_gen, prev_gen);
+        assert_eq!(login.username_check_state, super::UsernameCheckState::Idle);
+
+        let (vgen, _rx) = login.begin_tg_verify_session();
+        assert!(login.tg_verify_busy);
+        login.tg_verify_session = Some(astra_core::models::TgVerifyStartResponse {
+            ok: true,
+            token: "tok_reg_1".into(),
+            bot_username: "astra_bot".into(),
+            deep_link: "https://t.me/astra_bot?start=reg_tok_reg_1".into(),
+            expires_at: 200_000,
+            ttl_sec: 600,
+            status: "pending".into(),
+            proxy: None,
+        });
+        login.tg_verify_status = Some(astra_core::models::TgVerifyStatusResponse {
+            ok: true,
+            status: "verified".into(),
+            verified: true,
+            expires_at: 200_000,
+            error_message: None,
+        });
+        assert!(login.is_tg_verified());
+        assert_eq!(login.verified_tg_token().as_deref(), Some("tok_reg_1"));
+        login.cancel_tg_verify();
+        assert_ne!(login.tg_verify_gen, vgen);
+        assert!(!login.is_tg_verified());
     }
 }

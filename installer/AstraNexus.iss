@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.1"
+  #define MyAppVersion "2.0.2"
 #endif
 #ifndef MySourceExe
   #define MySourceExe "..\dist\windows\AstraNexus-Portable-" + MyAppVersion + ".exe"

@@ -13,7 +13,10 @@
 //! while shared descriptor/event types compile on every platform.
 
 #[cfg(target_os = "windows")]
+pub mod clipboard;
+#[cfg(target_os = "windows")]
 pub mod dpapi;
+pub mod external_url;
 #[cfg(target_os = "windows")]
 pub mod hotkeys;
 #[cfg(target_os = "windows")]
@@ -34,12 +37,19 @@ pub mod wasapi_loopback;
 #[cfg(target_os = "windows")]
 pub mod wgc;
 
+pub use external_url::{open_external_url, validate_external_telegram_url};
+
 #[cfg(target_os = "windows")]
 pub use video_note_capture::{
     CameraStreamSession, VideoNoteCaptureSession, list_camera_devices_mf,
 };
 #[cfg(target_os = "windows")]
-pub use wasapi_loopback::{ProcessLoopbackMode, WasapiProcessLoopbackCapture};
+pub use wasapi_loopback::{ProcessLoopbackMode, WasapiProcessLoopbackCapture, current_process_id};
+
+#[cfg(not(target_os = "windows"))]
+pub fn current_process_id() -> u32 {
+    std::process::id()
+}
 
 pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\AstraNexusRust_SingleInstance";
 
@@ -202,6 +212,24 @@ pub const HNS_PER_SEC: i64 = 10_000_000;
 pub const CAMERA_STREAM_MAX_WIDTH: u32 = 1280;
 pub const CAMERA_STREAM_MAX_HEIGHT: u32 = 720;
 pub const CAMERA_STREAM_FPS: u32 = 30;
+pub const CAMERA_STREAM_MIN_FPS: u32 = 5;
+pub const CAMERA_STREAM_MAX_FPS: u32 = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CameraStreamNegotiatedMode {
+    pub width: u32,
+    pub height: u32,
+    pub requested_fps: u32,
+    pub actual_fps: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CameraNativeFormatCandidate {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub subtype_bonus: i32,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CameraStreamConfig {
@@ -315,6 +343,83 @@ pub fn compute_camera_stream_dimensions(
         dst_h = dst_h.max(2);
     }
     Some((dst_w, dst_h))
+}
+
+/// Rounds a fractional MediaFoundation frame rate (`num / den`, e.g. `59940 / 1000`)
+/// to the nearest integer Hz value (`60`), returning `0` if unknown (`num == 0`).
+pub fn round_fps_ratio(num: u32, den: u32) -> u32 {
+    if num == 0 {
+        return 0;
+    }
+    let den = u64::from(den.max(1));
+    ((u64::from(num) + den / 2) / den) as u32
+}
+
+/// Computes camera capture loop pacing interval from target FPS.
+/// Uses 85% of the nominal frame period so USB / MediaFoundation jitter at 60/120 Hz does not drop alternating frames.
+pub fn camera_capture_pacing_interval(fps: u32) -> std::time::Duration {
+    let clamped = u64::from(fps.clamp(1, 240));
+    let nominal_ns = 1_000_000_000u64 / clamped;
+    let paced_ns = ((u128::from(nominal_ns) * 85) / 100) as u64;
+    std::time::Duration::from_nanos(paced_ns.max(1_000_000))
+}
+
+/// Scores a native MediaFoundation webcam format for live video streaming at `(max_w, max_h, target_fps)`.
+/// Strongly prefers usable resolution (`>= 640x360`), picks the nearest supported FPS up to `target_fps`,
+/// and never lets tiny thumbnail streams (`e.g. 320x240@120`) outscore HD formats.
+pub fn score_camera_stream_format(
+    cand: CameraNativeFormatCandidate,
+    max_w: u32,
+    max_h: u32,
+    target_fps: u32,
+) -> Option<i32> {
+    if cand.width == 0 || cand.height == 0 || cand.width > 3840 || cand.height > 2160 {
+        return None;
+    }
+    let is_usable = cand.width >= 640 && cand.height >= 360;
+    let tier = if is_usable && cand.width <= max_w && cand.height <= max_h {
+        10_000
+    } else if is_usable {
+        let overshoot =
+            (cand.width.saturating_sub(max_w) + cand.height.saturating_sub(max_h)) as i32;
+        9_200 - (overshoot / 8).min(800)
+    } else {
+        1_000
+    };
+
+    let target = target_fps.max(1) as i32;
+    let f = cand.fps as i32;
+    let fps_score = if f == 0 {
+        0
+    } else if f <= target {
+        (f * 3_000) / target
+    } else {
+        2_900 - ((f - target) * 4).min(600)
+    };
+
+    let target_area = u64::from(max_w.max(1)) * u64::from(max_h.max(1));
+    let area = u64::from(cand.width) * u64::from(cand.height);
+    let area_score = ((area * 600) / target_area).min(600) as i32;
+
+    Some(tier + fps_score + area_score + cand.subtype_bonus)
+}
+
+/// Returns candidate indices sorted descending by `score_camera_stream_format`.
+pub fn rank_camera_stream_formats(
+    candidates: &[CameraNativeFormatCandidate],
+    max_w: u32,
+    max_h: u32,
+    target_fps: u32,
+) -> Vec<usize> {
+    let mut scored: Vec<(i32, usize)> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &cand)| {
+            score_camera_stream_format(cand, max_w, max_h, target_fps).map(|s| (s, idx))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, idx)| idx).collect()
 }
 
 /// Normalizes an incoming `RGB32` (`BGRA` / `BGRX`) video frame into tightly-packed top-down `BGRA`
@@ -611,6 +716,10 @@ impl CameraStreamSession {
         _config: CameraStreamConfig,
     ) -> Result<(Self, std::sync::mpsc::Receiver<CapturedVideoFrame>), String> {
         Err("Захват веб-камеры через MediaFoundation поддерживается только на Windows".into())
+    }
+
+    pub fn negotiated_mode(&self) -> CameraStreamNegotiatedMode {
+        CameraStreamNegotiatedMode::default()
     }
 
     pub fn stop(&mut self) {}
@@ -1299,5 +1408,51 @@ mod tests {
             "Notepad",
             "Astra Nexus"
         ));
+    }
+
+    #[test]
+    fn round_fps_ratio_handles_ntsc_and_integer_rates() {
+        assert_eq!(round_fps_ratio(0, 1), 0);
+        assert_eq!(round_fps_ratio(29_970, 1_000), 30);
+        assert_eq!(round_fps_ratio(59_940, 1_000), 60);
+        assert_eq!(round_fps_ratio(119_880, 1_000), 120);
+        assert_eq!(round_fps_ratio(60, 1), 60);
+    }
+
+    #[test]
+    fn camera_capture_pacing_interval_supports_30_60_120_without_30fps_cap() {
+        assert!(camera_capture_pacing_interval(120) < std::time::Duration::from_millis(8));
+        assert!(camera_capture_pacing_interval(60) < std::time::Duration::from_millis(16));
+        assert!(camera_capture_pacing_interval(30) < std::time::Duration::from_millis(32));
+    }
+
+    #[test]
+    fn camera_format_selection_picks_nearest_supported_fps_and_avoids_tiny_thumbnails() {
+        let mk = |width, height, fps, subtype_bonus| CameraNativeFormatCandidate {
+            width,
+            height,
+            fps,
+            subtype_bonus,
+        };
+
+        // 1. Target 120 on [720p@30, 720p@60] -> picks nearest supported 60 FPS (not 30 FPS)
+        let c1 = [mk(1280, 720, 30, 40), mk(1280, 720, 60, 25)];
+        assert_eq!(rank_camera_stream_formats(&c1, 1280, 720, 120)[0], 1);
+
+        // 2. Target 60 on [720p@30 NV12, 720p@60 MJPG] -> picks 720p@60 MJPG
+        let c2 = [mk(1280, 720, 30, 40), mk(1280, 720, 60, 25)];
+        assert_eq!(rank_camera_stream_formats(&c2, 1280, 720, 60)[0], 1);
+
+        // 3. Target 60 on [720p@30, 640x480@60] -> picks 640x480@60
+        let c3 = [mk(1280, 720, 30, 40), mk(640, 480, 60, 25)];
+        assert_eq!(rank_camera_stream_formats(&c3, 1280, 720, 60)[0], 1);
+
+        // 4. Target 120 on [720p@30, 320x240@120] -> picks 720p@30 (never tiny thumbnail)
+        let c4 = [mk(1280, 720, 30, 40), mk(320, 240, 120, 40)];
+        assert_eq!(rank_camera_stream_formats(&c4, 1280, 720, 120)[0], 0);
+
+        // 5. Target 30 on [720p@30, 720p@60] -> prefers exact 30 FPS
+        let c5 = [mk(1280, 720, 30, 25), mk(1280, 720, 60, 40)];
+        assert_eq!(rank_camera_stream_formats(&c5, 1280, 720, 30)[0], 0);
     }
 }
