@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 
 use super::{NexusAttachment, NexusUser, de_null_default, first_non_empty};
 use crate::models::ActiveSessionRecord;
+use crate::time::{de_opt_utc_ts_ms, de_utc_ts_ms};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +26,8 @@ pub struct UpdateProfileRequest {
     pub custom_avatar_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hide_role_badge: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dm_privacy: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +37,7 @@ pub struct AdminUserSessionRecord {
     pub device_info: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub ip: String,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_utc_ts_ms")]
     pub last_seen: i64,
 }
 
@@ -286,26 +289,7 @@ fn de_flexible_expires_at<'de, D>(deserializer: D) -> Result<Option<i64>, D::Err
 where
     D: Deserializer<'de>,
 {
-    let opt = Option::<Value>::deserialize(deserializer)?;
-    let Some(val) = opt else {
-        return Ok(None);
-    };
-    let parsed = match val {
-        Value::Number(n) => n.as_i64().or_else(|| {
-            n.as_f64()
-                .filter(|f| f.is_finite())
-                .map(|f| f.round() as i64)
-        }),
-        Value::String(s) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    };
-    Ok(parsed.map(|ts| {
-        if ts > 0 && ts < 10_000_000_000 {
-            ts.saturating_mul(1_000)
-        } else {
-            ts
-        }
-    }))
+    de_opt_utc_ts_ms(deserializer)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,7 +521,7 @@ pub struct ServerBackupItem {
     pub name: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub size_bytes: u64,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_utc_ts_ms")]
     pub created_at: i64,
 }
 
@@ -722,7 +706,7 @@ pub struct FeedbackReply {
     pub text: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub attachments: Vec<NexusAttachment>,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_utc_ts_ms")]
     pub timestamp: i64,
 }
 
@@ -749,9 +733,9 @@ pub struct FeedbackTicket {
     pub attachments: Vec<NexusAttachment>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub replies: Vec<FeedbackReply>,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_utc_ts_ms")]
     pub created_at: i64,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_utc_ts_ms")]
     pub updated_at: i64,
     #[serde(default, deserialize_with = "de_null_default")]
     pub unread_by_user: bool,
@@ -1056,7 +1040,7 @@ pub struct TgProxyInfo {
     pub proxy_url: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub domain: String,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_utc_ts_ms")]
     pub expires_at: i64,
     #[serde(default, deserialize_with = "de_null_default")]
     pub ttl_sec: u32,
@@ -1075,7 +1059,7 @@ pub struct TgVerifyStartResponse {
     pub bot_username: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub deep_link: String,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_utc_ts_ms")]
     pub expires_at: i64,
     #[serde(default, deserialize_with = "de_null_default")]
     pub ttl_sec: u32,
@@ -1094,7 +1078,7 @@ pub struct TgVerifyStatusResponse {
     pub status: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub verified: bool,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_utc_ts_ms")]
     pub expires_at: i64,
     #[serde(default)]
     pub error_message: Option<String>,
@@ -1139,7 +1123,7 @@ pub struct UserTelegramLinkStatusResponse {
     pub linked: bool,
     #[serde(default, deserialize_with = "de_null_default")]
     pub verified: bool,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_utc_ts_ms")]
     pub expires_at: i64,
     #[serde(default)]
     pub error_message: Option<String>,

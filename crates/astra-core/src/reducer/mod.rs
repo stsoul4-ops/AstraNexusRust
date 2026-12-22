@@ -1,11 +1,14 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::models::{
-    BackgroundSyncPayload, DeliveryState, DmCallBanner, E2eeAttachmentMetaItem, E2eeEnvelope,
-    FriendRequestItem, FriendsState, FriendshipStatus, InitialDataResponse, NexusAttachment,
-    NexusChannel, NexusMessage, NexusPoll, NexusUser, OutboxItem, OutboxState, PinnedMessageRecord,
-    ReplyToInfo, SendMessageRequest, TicTacToeGame, UserCustomMeta, VoicePeerState,
-    canonicalize_channel_id, make_dm_channel_id, make_saved_channel_id, split_dm_pair,
+    BackgroundSyncPayload, ChannelCategory, DEFAULT_SERVER_ID, DeliveryState, DmCallBanner,
+    DmPrivacy, E2eeAttachmentMetaItem, E2eeEnvelope, FriendRequestItem, FriendsState,
+    FriendshipStatus, GifItem, InitialDataResponse, NexusAttachment, NexusChannel, NexusMessage,
+    NexusPoll, NexusServer, NexusUser, OutboxItem, OutboxState, PinnedMessageRecord, ReplyToInfo,
+    SendMessageRequest, ServerMember, ServerPermissions, ServerRole, TicTacToeGame, UserActivity,
+    UserCustomMeta, VoicePeerState, canonicalize_channel_id, evaluate_dm_privacy_and_blocks,
+    looks_like_raw_user_id, make_dm_channel_id, make_saved_channel_id,
+    normalize_and_dedup_favorite_gifs, normalize_gif_favorite_key, split_dm_pair,
 };
 
 pub const TYPING_TTL_MS: i64 = 5_000;
@@ -20,6 +23,8 @@ pub struct TypingIndicator {
 #[derive(Debug, Clone, Default)]
 pub struct AppState {
     pub server_name: String,
+    pub servers: Vec<NexusServer>,
+    pub active_server_id: Option<String>,
     pub current_user_id: Option<String>,
     pub current_user: Option<NexusUser>,
     pub active_channel_id: Option<String>,
@@ -43,9 +48,11 @@ pub struct AppState {
     pub typing_by_channel: HashMap<String, HashMap<String, TypingIndicator>>,
     pub voice_states: HashMap<String, Vec<VoicePeerState>>,
     pub active_voice_channel_id: Option<String>,
+    pub active_call_id: Option<String>,
     pub incoming_call: Option<DmCallBanner>,
     pub outgoing_call: Option<DmCallBanner>,
     pub friends_state: FriendsState,
+    pub favorite_gifs: Vec<GifItem>,
     pub outbox: Vec<OutboxItem>,
     pub last_sync_ms: i64,
     pub muted_channel_ids: HashSet<String>,
@@ -53,6 +60,52 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn active_server(&self) -> Option<&NexusServer> {
+        if let Some(ref sid) = self.active_server_id
+            && let Some(srv) = self.servers.iter().find(|s| &s.id == sid)
+        {
+            return Some(srv);
+        }
+        self.servers.first()
+    }
+
+    pub fn server_by_id(&self, server_id: &str) -> Option<&NexusServer> {
+        self.servers.iter().find(|s| s.id == server_id)
+    }
+
+    pub fn channels_for_server(&self, server_id: &str) -> Vec<&NexusChannel> {
+        let is_default_fallback = self.servers.len() <= 1 && server_id == DEFAULT_SERVER_ID;
+        let mut list: Vec<&NexusChannel> = self
+            .channels
+            .iter()
+            .filter(|c| {
+                if c.is_dm() || c.is_saved() || c.is_group() {
+                    return false;
+                }
+                match c.server_id.as_deref() {
+                    Some(sid) => sid == server_id,
+                    None => is_default_fallback,
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            a.position
+                .cmp(&b.position)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        list
+    }
+
+    pub fn unread_count_for_server(&self, server_id: &str) -> u32 {
+        let active_ch = self.active_channel_id.as_deref().unwrap_or("");
+        self.channels_for_server(server_id)
+            .into_iter()
+            .filter(|c| !c.is_voice() && c.id != active_ch)
+            .fold(0u32, |acc, c| {
+                acc.saturating_add(self.unread_counts.get(&c.id).copied().unwrap_or(0))
+            })
+    }
+
     pub fn is_channel_muted(&self, channel_id: &str) -> bool {
         let canon = canonicalize_channel_id(channel_id);
         !canon.is_empty() && self.muted_channel_ids.contains(&canon)
@@ -113,6 +166,173 @@ impl AppState {
 
     pub fn friendship_status(&self, user_id: &str) -> FriendshipStatus {
         self.friends_state.relation_for(user_id)
+    }
+
+    pub fn is_gif_favorited(&self, raw_url: &str) -> bool {
+        let key = normalize_gif_favorite_key(raw_url);
+        !key.is_empty() && self.favorite_gifs.iter().any(|g| g.favorite_key() == key)
+    }
+
+    pub fn find_favorite_gif(&self, raw_url: &str) -> Option<&GifItem> {
+        let key = normalize_gif_favorite_key(raw_url);
+        if key.is_empty() {
+            return None;
+        }
+        self.favorite_gifs.iter().find(|g| g.favorite_key() == key)
+    }
+
+    /// Returns online contacts strictly for the Direct Messages «В сети» right panel:
+    /// ONLY accepted, non-blocked friends who are currently online (never non-friend server peers or self).
+    pub fn online_friends_for_dm_panel(&self) -> Vec<NexusUser> {
+        let me_id = self.current_user_id.as_deref().unwrap_or("");
+        let mut out: Vec<NexusUser> = Vec::new();
+        let mut seen = HashSet::new();
+        for friend in &self.friends_state.friends {
+            if friend.id.is_empty()
+                || friend.id == me_id
+                || friend.is_banned
+                || self.friends_state.is_blocked(&friend.id)
+                || !seen.insert(friend.id.clone())
+            {
+                continue;
+            }
+            let is_online =
+                self.online_user_ids.contains(&friend.id) || friend.is_online.unwrap_or(false);
+            if !is_online {
+                continue;
+            }
+            let resolved = self
+                .users
+                .get(&friend.id)
+                .cloned()
+                .unwrap_or_else(|| friend.clone());
+            if !resolved.is_banned {
+                out.push(resolved);
+            }
+        }
+        out.sort_by(|a, b| {
+            a.effective_display_name()
+                .to_lowercase()
+                .cmp(&b.effective_display_name().to_lowercase())
+        });
+        out
+    }
+
+    /// Resolves a clean human-readable display title for a `dm:...` channel, never exposing raw `usr_...` IDs.
+    pub fn resolve_dm_channel_title(&self, channel: &NexusChannel) -> String {
+        if !channel.is_dm() {
+            return channel.name.clone();
+        }
+        if let Some(peer) = self.dm_peer_for_channel(&channel.id) {
+            let disp = peer.effective_display_name().trim();
+            if !disp.is_empty() && !looks_like_raw_user_id(disp) {
+                return disp.to_string();
+            }
+            if !peer.username.trim().is_empty() && !looks_like_raw_user_id(&peer.username) {
+                return format!("@{}", peer.username.trim());
+            }
+        }
+        if let Some(peer_id) = self.dm_peer_id_for_channel(&channel.id) {
+            if let Some(f) = self.friends_state.friends.iter().find(|u| u.id == peer_id) {
+                let disp = f.effective_display_name().trim();
+                if !disp.is_empty() && !looks_like_raw_user_id(disp) {
+                    return disp.to_string();
+                }
+            }
+            if let Some(req) = self.friends_state.incoming_request_from(&peer_id)
+                && let Some(ref u) = req.from_user
+            {
+                let disp = u.effective_display_name().trim();
+                if !disp.is_empty() && !looks_like_raw_user_id(disp) {
+                    return disp.to_string();
+                }
+            }
+            if let Some(req) = self.friends_state.outgoing_request_to(&peer_id)
+                && let Some(ref u) = req.to_user
+            {
+                let disp = u.effective_display_name().trim();
+                if !disp.is_empty() && !looks_like_raw_user_id(disp) {
+                    return disp.to_string();
+                }
+            }
+        }
+        let ch_name = channel.name.trim();
+        if !ch_name.is_empty() && !looks_like_raw_user_id(ch_name) && !ch_name.starts_with("dm:") {
+            return ch_name.to_string();
+        }
+        "Собеседник".to_string()
+    }
+
+    /// Returns peer IDs of `dm:...` channels whose `NexusUser` profile is not yet hydrated with a real name.
+    pub fn missing_dm_peer_ids(&self) -> Vec<String> {
+        let mut missing = Vec::new();
+        let mut seen = HashSet::new();
+        for ch in self.channels.iter().filter(|c| c.is_dm()) {
+            let Some(peer_id) = self.dm_peer_id_for_channel(&ch.id) else {
+                continue;
+            };
+            if !seen.insert(peer_id.clone()) {
+                continue;
+            }
+            let needs_fetch = match self.users.get(&peer_id) {
+                None => true,
+                Some(u) => {
+                    (u.display_name.trim().is_empty() || looks_like_raw_user_id(&u.display_name))
+                        && (u.username.trim().is_empty() || looks_like_raw_user_id(&u.username))
+                }
+            };
+            if needs_fetch {
+                missing.push(peer_id);
+            }
+        }
+        missing
+    }
+
+    pub fn shares_any_server_with(&self, peer_id: &str) -> bool {
+        let Some(me) = self.current_user_id.as_deref() else {
+            return false;
+        };
+        if peer_id.trim().is_empty() {
+            return false;
+        }
+        self.servers
+            .iter()
+            .any(|srv| srv.is_member(me) && srv.is_member(peer_id))
+    }
+
+    /// Client-side evaluation of `dm_privacy` and `user_blocks` before opening/sending a DM or starting a 1-on-1 call.
+    pub fn evaluate_dm_with_peer(&self, peer_id: &str, is_call: bool) -> Result<(), String> {
+        let clean = peer_id.trim();
+        if clean.is_empty() || self.current_user_id.as_deref() == Some(clean) {
+            return Ok(());
+        }
+        let me_blocked = self.friends_state.is_blocked(clean);
+        let are_friends = self.friends_state.is_friend(clean);
+        let shares_server = self.shares_any_server_with(clean);
+        let has_existing_dm = self
+            .current_user_id
+            .as_deref()
+            .map(|me| {
+                let dm_id = make_dm_channel_id(me, clean);
+                self.messages_by_channel
+                    .get(&dm_id)
+                    .is_some_and(|msgs| !msgs.is_empty())
+            })
+            .unwrap_or(false);
+        let peer_privacy = self
+            .users
+            .get(clean)
+            .map(|u| u.dm_privacy)
+            .unwrap_or(DmPrivacy::FriendsAndServers);
+        evaluate_dm_privacy_and_blocks(
+            me_blocked,
+            false,
+            peer_privacy,
+            are_friends,
+            shares_server,
+            has_existing_dm,
+            is_call,
+        )
     }
 
     pub fn oldest_timestamp_for_channel(&self, channel_id: &str) -> Option<i64> {
@@ -278,8 +498,32 @@ pub enum CoreAction {
         now_ms: i64,
     },
     ApplyChannelCreated(NexusChannel),
+    ApplyChannelUpdated(NexusChannel),
     ApplyChannelDeleted {
         channel_id: String,
+    },
+    SetActiveServer {
+        server_id: String,
+        now_ms: i64,
+    },
+    ReplaceServers(Vec<NexusServer>),
+    UpsertServer(Box<NexusServer>),
+    RemoveServer {
+        server_id: String,
+        channel_ids: Vec<String>,
+    },
+    ApplyServerMemberJoined {
+        server_id: String,
+        member: Box<ServerMember>,
+    },
+    ApplyServerMemberLeft {
+        server_id: String,
+        user_id: String,
+    },
+    ApplyServerRolesUpdated {
+        server_id: String,
+        roles: Vec<ServerRole>,
+        member_roles: Option<(String, Vec<String>)>,
     },
     UpdateReadReceipt {
         channel_id: String,
@@ -321,6 +565,7 @@ pub enum CoreAction {
         is_speaking: bool,
     },
     SetActiveVoiceChannel(Option<String>),
+    SetActiveCallId(Option<String>),
     SetIncomingCall(Option<DmCallBanner>),
     SetOutgoingCall(Option<DmCallBanner>),
     UpsertUser(NexusUser),
@@ -336,6 +581,22 @@ pub enum CoreAction {
     },
     ApplyFriendsState(FriendsState),
     ApplyIncomingFriendRequest(FriendRequestItem),
+    ApplyFriendAccepted {
+        user_id: String,
+        friend: Option<NexusUser>,
+    },
+    ApplyFriendRemoved {
+        user_id: String,
+    },
+    ApplyFriendPresence {
+        user_id: String,
+        online: bool,
+        last_seen: Option<i64>,
+        status_emoji: Option<String>,
+        status_text: Option<String>,
+        activity: Option<UserActivity>,
+    },
+    SetFavoriteGifs(Vec<GifItem>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,6 +701,14 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
                 })
                 .collect();
 
+            if !init.servers.is_empty() {
+                state.servers = init.servers;
+                reconcile_servers_into_state(state);
+            } else {
+                synthesize_fallback_default_server_if_needed(state);
+            }
+            ensure_valid_active_server(state);
+
             if let Some(ref me_id) = state.current_user_id {
                 let saved_id = make_saved_channel_id(me_id);
                 if !state.channels.iter().any(|c| c.id == saved_id) {
@@ -513,6 +782,7 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             if let Some(friends_state) = init.friends_state {
                 apply_friends_state_to_app(state, friends_state);
             }
+            state.favorite_gifs = normalize_and_dedup_favorite_gifs(init.favorite_gifs);
         }
 
         CoreAction::ApplyContacts(contacts) => {
@@ -1441,6 +1711,103 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
         CoreAction::ApplyIncomingFriendRequest(req) => {
             apply_incoming_friend_request_to_app(state, req);
         }
+        CoreAction::ApplyFriendAccepted { user_id, friend } => {
+            let clean = user_id.trim().to_string();
+            if !clean.is_empty() {
+                state
+                    .friends_state
+                    .incoming_requests
+                    .retain(|r| r.user_id != clean && r.id != clean);
+                state
+                    .friends_state
+                    .outgoing_requests
+                    .retain(|r| r.user_id != clean && r.id != clean);
+                if let Some(u) = friend {
+                    if u.is_online == Some(true) {
+                        state.online_user_ids.insert(u.id.clone());
+                    }
+                    merge_user_into_state(state, u.clone());
+                    state.friends_state.friends.retain(|x| x.id != u.id);
+                    state.friends_state.friends.push(u);
+                } else if let Some(u) = state.users.get(&clean).cloned() {
+                    state.friends_state.friends.retain(|x| x.id != clean);
+                    state.friends_state.friends.push(u);
+                }
+                refresh_dm_channel_titles(state);
+            }
+        }
+        CoreAction::ApplyFriendRemoved { user_id } => {
+            let clean = user_id.trim();
+            if !clean.is_empty() {
+                state.friends_state.friends.retain(|u| u.id != clean);
+                state.friends_state.incoming_requests.retain(|r| {
+                    r.user_id != clean
+                        && r.id != clean
+                        && r.from_user.as_ref().map(|u| u.id.as_str()) != Some(clean)
+                });
+                state.friends_state.outgoing_requests.retain(|r| {
+                    r.user_id != clean
+                        && r.id != clean
+                        && r.to_user.as_ref().map(|u| u.id.as_str()) != Some(clean)
+                });
+            }
+        }
+        CoreAction::ApplyFriendPresence {
+            user_id,
+            online,
+            last_seen,
+            status_emoji,
+            status_text,
+            activity,
+        } => {
+            let clean = user_id.trim().to_string();
+            if !clean.is_empty() && !state.friends_state.is_blocked(&clean) {
+                if online {
+                    state.online_user_ids.insert(clean.clone());
+                } else {
+                    state.online_user_ids.remove(&clean);
+                }
+                if let Some(f) = state
+                    .friends_state
+                    .friends
+                    .iter_mut()
+                    .find(|u| u.id == clean)
+                {
+                    f.is_online = Some(online);
+                    if let Some(ts) = last_seen {
+                        f.last_seen = Some(ts);
+                    }
+                    if let Some(ref em) = status_emoji {
+                        f.status_emoji = Some(em.clone());
+                    }
+                    if let Some(ref st) = status_text {
+                        f.status_text = Some(st.clone());
+                    }
+                    if activity.is_some() {
+                        f.activity = activity.clone();
+                    }
+                }
+                if let Some(u) = state.users.get_mut(&clean) {
+                    u.is_online = Some(online);
+                    if let Some(ts) = last_seen {
+                        u.last_seen = Some(ts);
+                    }
+                    if let Some(em) = status_emoji {
+                        u.status_emoji = Some(em);
+                    }
+                    if let Some(st) = status_text {
+                        u.status_text = Some(st);
+                    }
+                    if activity.is_some() {
+                        u.activity = activity;
+                    }
+                }
+            }
+        }
+
+        CoreAction::SetFavoriteGifs(gifs) => {
+            state.favorite_gifs = normalize_and_dedup_favorite_gifs(gifs);
+        }
 
         CoreAction::ApplyTypingEvent {
             channel_id,
@@ -1469,23 +1836,199 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
             state.typing_by_channel.retain(|_, m| !m.is_empty());
         }
 
-        CoreAction::ApplyChannelCreated(mut ch) => {
-            ch.id = canonicalize_channel_id(&ch.id);
-            if let Some(existing) = state.channels.iter_mut().find(|c| c.id == ch.id) {
-                *existing = ch;
-            } else {
-                state.channels.push(ch);
-            }
+        CoreAction::ApplyChannelCreated(ch) | CoreAction::ApplyChannelUpdated(ch) => {
+            upsert_channel_into_state_and_servers(state, ch);
         }
 
         CoreAction::ApplyChannelDeleted { channel_id } => {
             let canon = canonicalize_channel_id(&channel_id);
             state.channels.retain(|c| c.id != canon);
+            for srv in &mut state.servers {
+                srv.channels
+                    .retain(|c| canonicalize_channel_id(&c.id) != canon);
+            }
             state.messages_by_channel.remove(&canon);
             if state.active_channel_id.as_deref() == Some(canon.as_str()) {
-                state.active_channel_id = state.channels.first().map(|c| c.id.clone());
+                let target_srv = state.active_server_id.clone().unwrap_or_default();
+                state.active_channel_id = state
+                    .channels_for_server(&target_srv)
+                    .into_iter()
+                    .find(|c| !c.is_voice())
+                    .map(|c| c.id.clone())
+                    .or_else(|| {
+                        state
+                            .channels
+                            .iter()
+                            .find(|c| !c.is_voice())
+                            .map(|c| c.id.clone())
+                    });
             }
             effects.push(CoreEffect::ClearChannelInStore { channel_id: canon });
+        }
+
+        CoreAction::SetActiveServer { server_id, now_ms } => {
+            let clean = server_id.trim().to_string();
+            if state.servers.iter().any(|s| s.id == clean) {
+                state.active_server_id = Some(clean.clone());
+                let cur_belongs = state
+                    .active_channel_id
+                    .as_deref()
+                    .and_then(|cid| state.channels.iter().find(|c| c.id == cid))
+                    .is_some_and(|c| {
+                        !c.is_voice()
+                            && !c.is_dm()
+                            && !c.is_saved()
+                            && !c.is_group()
+                            && (c.server_id.as_deref() == Some(clean.as_str())
+                                || (c.server_id.is_none() && clean == DEFAULT_SERVER_ID))
+                    });
+                if !cur_belongs {
+                    let first_text = first_ordered_text_channel_for_server(state, &clean);
+                    if let Some(next_ch) = first_text {
+                        let sub = reduce(
+                            state,
+                            CoreAction::SetActiveChannel {
+                                channel_id: next_ch,
+                                now_ms,
+                            },
+                        );
+                        effects.extend(sub);
+                    }
+                }
+            }
+        }
+
+        CoreAction::ReplaceServers(servers) => {
+            state.servers = servers;
+            reconcile_servers_into_state(state);
+            ensure_valid_active_server(state);
+        }
+
+        CoreAction::UpsertServer(srv_box) => {
+            let mut srv = *srv_box;
+            for ch in &mut srv.channels {
+                ch.id = canonicalize_channel_id(&ch.id);
+                if ch.server_id.is_none() {
+                    ch.server_id = Some(srv.id.clone());
+                }
+            }
+            let srv_id = srv.id.clone();
+            let visible_set: HashSet<String> = srv.channels.iter().map(|c| c.id.clone()).collect();
+            for m in &srv.members {
+                if let Some(ref u) = m.user {
+                    merge_user_into_state(state, u.clone());
+                }
+            }
+            // Remove server channels no longer visible to viewer (e.g. made private or deleted)
+            state.channels.retain(|c| {
+                c.server_id.as_deref() != Some(srv_id.as_str()) || visible_set.contains(&c.id)
+            });
+            for ch in &srv.channels {
+                upsert_channel_only(&mut state.channels, ch.clone());
+            }
+            if let Some(existing) = state.servers.iter_mut().find(|s| s.id == srv_id) {
+                *existing = srv;
+            } else {
+                state.servers.push(srv);
+            }
+            ensure_valid_active_server(state);
+            if let Some(ref cur_ch) = state.active_channel_id.clone()
+                && !state.channels.iter().any(|c| &c.id == cur_ch)
+            {
+                let fallback_srv = state.active_server_id.clone().unwrap_or_default();
+                state.active_channel_id =
+                    first_ordered_text_channel_for_server(state, &fallback_srv).or_else(|| {
+                        state
+                            .channels
+                            .iter()
+                            .find(|c| !c.is_voice())
+                            .map(|c| c.id.clone())
+                    });
+            }
+        }
+
+        CoreAction::RemoveServer {
+            server_id,
+            channel_ids,
+        } => {
+            let clean = server_id.trim().to_string();
+            let explicit_ch_set: HashSet<String> = channel_ids
+                .into_iter()
+                .map(|id| canonicalize_channel_id(&id))
+                .collect();
+            let removed_ch_ids: Vec<String> = state
+                .channels
+                .iter()
+                .filter(|c| {
+                    c.server_id.as_deref() == Some(clean.as_str())
+                        || explicit_ch_set.contains(&c.id)
+                })
+                .map(|c| c.id.clone())
+                .collect();
+            state.servers.retain(|s| s.id != clean);
+            for ch_id in &removed_ch_ids {
+                state.channels.retain(|c| &c.id != ch_id);
+                state.messages_by_channel.remove(ch_id);
+                state.unread_counts.remove(ch_id);
+                state.unread_mentions.remove(ch_id);
+                effects.push(CoreEffect::ClearChannelInStore {
+                    channel_id: ch_id.clone(),
+                });
+            }
+            ensure_valid_active_server(state);
+            if let Some(ref cur_ch) = state.active_channel_id.clone()
+                && !state.channels.iter().any(|c| &c.id == cur_ch)
+            {
+                let fallback_srv = state.active_server_id.clone().unwrap_or_default();
+                state.active_channel_id =
+                    first_ordered_text_channel_for_server(state, &fallback_srv).or_else(|| {
+                        state
+                            .channels
+                            .iter()
+                            .find(|c| !c.is_voice())
+                            .map(|c| c.id.clone())
+                    });
+            }
+        }
+
+        CoreAction::ApplyServerMemberJoined { server_id, member } => {
+            let m = *member;
+            if let Some(ref u) = m.user {
+                merge_user_into_state(state, u.clone());
+            }
+            if let Some(srv) = state.servers.iter_mut().find(|s| s.id == server_id) {
+                if let Some(existing) = srv.members.iter_mut().find(|x| x.user_id == m.user_id) {
+                    *existing = m;
+                } else {
+                    srv.members.push(m);
+                }
+            }
+        }
+
+        CoreAction::ApplyServerMemberLeft { server_id, user_id } => {
+            if let Some(srv) = state.servers.iter_mut().find(|s| s.id == server_id) {
+                srv.members.retain(|m| m.user_id != user_id);
+            }
+        }
+
+        CoreAction::ApplyServerRolesUpdated {
+            server_id,
+            roles,
+            member_roles,
+        } => {
+            if let Some(srv) = state.servers.iter_mut().find(|s| s.id == server_id) {
+                if !roles.is_empty() {
+                    srv.roles = roles;
+                }
+                if let Some((uid, role_ids)) = member_roles
+                    && let Some(m) = srv.members.iter_mut().find(|m| m.user_id == uid)
+                {
+                    m.role_ids = role_ids;
+                }
+                if let Some(ref me_id) = state.current_user_id {
+                    srv.my_permissions = Some(srv.effective_permissions_for(me_id));
+                }
+            }
         }
 
         CoreAction::UpdateReadReceipt {
@@ -1690,7 +2233,25 @@ pub fn reduce(state: &mut AppState, action: CoreAction) -> Vec<CoreEffect> {
         }
 
         CoreAction::SetActiveVoiceChannel(ch) => {
-            state.active_voice_channel_id = ch.map(|c| canonicalize_channel_id(&c));
+            let next_ch = ch.map(|c| canonicalize_channel_id(&c));
+            let clear_call_id = match next_ch.as_deref() {
+                None => true,
+                Some(new_ch) => {
+                    !new_ch.starts_with("dm:")
+                        || state
+                            .active_voice_channel_id
+                            .as_deref()
+                            .is_some_and(|old_ch| old_ch != new_ch)
+                }
+            };
+            if clear_call_id {
+                state.active_call_id = None;
+            }
+            state.active_voice_channel_id = next_ch;
+        }
+
+        CoreAction::SetActiveCallId(call_id) => {
+            state.active_call_id = call_id.filter(|s| !s.trim().is_empty());
         }
 
         CoreAction::SetIncomingCall(call) => {
@@ -1708,26 +2269,39 @@ fn ensure_dm_channel_exists(state: &mut AppState, canon_channel_id: &str) {
     if !canon_channel_id.starts_with("dm:") {
         return;
     }
-    if state.channels.iter().any(|c| c.id == canon_channel_id) {
-        return;
-    }
     let Some(peer_id) = state.dm_peer_id_for_channel(canon_channel_id) else {
         return;
     };
-    let (name, icon) = state
-        .users
-        .get(&peer_id)
-        .map(|u| {
-            (
-                u.effective_display_name().to_string(),
-                if u.avatar.is_empty() {
-                    "💬".to_string()
-                } else {
-                    u.avatar.clone()
-                },
-            )
-        })
-        .unwrap_or_else(|| (peer_id.clone(), "💬".to_string()));
+    let peer_opt = state.users.get(&peer_id);
+    let resolved_name = peer_opt
+        .map(|u| u.effective_display_name().trim().to_string())
+        .filter(|n| !n.is_empty() && !looks_like_raw_user_id(n));
+    let resolved_icon = peer_opt
+        .map(|u| u.avatar.trim().to_string())
+        .filter(|a| !a.is_empty());
+
+    if let Some(existing) = state.channels.iter_mut().find(|c| c.id == canon_channel_id) {
+        if let Some(clean_name) = resolved_name
+            && (existing.name.trim().is_empty()
+                || looks_like_raw_user_id(&existing.name)
+                || existing.name == "Собеседник")
+        {
+            existing.name = clean_name;
+        }
+        if let Some(clean_icon) = resolved_icon
+            && existing
+                .icon
+                .as_deref()
+                .map(|i| i.is_empty() || i == "💬")
+                .unwrap_or(true)
+        {
+            existing.icon = Some(clean_icon);
+        }
+        return;
+    }
+
+    let name = resolved_name.unwrap_or_else(|| "Собеседник".to_string());
+    let icon = resolved_icon.unwrap_or_else(|| "💬".to_string());
     let me = state.current_user_id.clone().unwrap_or_default();
     state.channels.push(NexusChannel {
         id: canon_channel_id.to_string(),
@@ -1737,6 +2311,200 @@ fn ensure_dm_channel_exists(state: &mut AppState, canon_channel_id: &str) {
         member_ids: vec![me, peer_id],
         ..Default::default()
     });
+}
+
+fn refresh_dm_channel_titles(state: &mut AppState) {
+    let me = match state.current_user_id.as_deref() {
+        Some(m) if !m.is_empty() => m.to_string(),
+        _ => return,
+    };
+    for ch in state.channels.iter_mut().filter(|c| c.is_dm()) {
+        let Some(rest) = ch.id.strip_prefix("dm:") else {
+            continue;
+        };
+        let Some((a, b)) = split_dm_pair(rest) else {
+            continue;
+        };
+        let peer_id = if a == me {
+            b
+        } else if b == me {
+            a
+        } else {
+            continue;
+        };
+        if let Some(u) = state.users.get(peer_id) {
+            let disp = u.effective_display_name().trim();
+            if !disp.is_empty() && !looks_like_raw_user_id(disp) {
+                ch.name = disp.to_string();
+            }
+            if !u.avatar.trim().is_empty()
+                && ch
+                    .icon
+                    .as_deref()
+                    .map(|i| i.is_empty() || i == "💬")
+                    .unwrap_or(true)
+            {
+                ch.icon = Some(u.avatar.clone());
+            }
+        } else if looks_like_raw_user_id(&ch.name) {
+            ch.name = "Собеседник".to_string();
+        }
+    }
+}
+
+fn upsert_channel_only(channels: &mut Vec<NexusChannel>, mut ch: NexusChannel) {
+    ch.id = canonicalize_channel_id(&ch.id);
+    if let Some(existing) = channels.iter_mut().find(|c| c.id == ch.id) {
+        *existing = ch;
+    } else {
+        channels.push(ch);
+    }
+}
+
+fn upsert_channel_into_state_and_servers(state: &mut AppState, mut ch: NexusChannel) {
+    ch.id = canonicalize_channel_id(&ch.id);
+    if let Some(ref sid) = ch.server_id
+        && let Some(srv) = state.servers.iter_mut().find(|s| &s.id == sid)
+    {
+        upsert_channel_only(&mut srv.channels, ch.clone());
+    }
+    upsert_channel_only(&mut state.channels, ch);
+}
+
+fn reconcile_servers_into_state(state: &mut AppState) {
+    let mut users_to_merge: Vec<NexusUser> = Vec::new();
+    let mut server_channels: Vec<NexusChannel> = Vec::new();
+    for srv in &mut state.servers {
+        for ch in &mut srv.channels {
+            ch.id = canonicalize_channel_id(&ch.id);
+            if ch.server_id.is_none() {
+                ch.server_id = Some(srv.id.clone());
+            }
+            server_channels.push(ch.clone());
+        }
+        for m in &srv.members {
+            if let Some(ref u) = m.user {
+                users_to_merge.push(u.clone());
+            }
+        }
+    }
+    for u in users_to_merge {
+        merge_user_into_state(state, u);
+    }
+    for ch in server_channels {
+        upsert_channel_only(&mut state.channels, ch);
+    }
+}
+
+fn synthesize_fallback_default_server_if_needed(state: &mut AppState) {
+    if !state.servers.is_empty() {
+        return;
+    }
+    let community: Vec<NexusChannel> = state
+        .channels
+        .iter()
+        .filter(|c| !c.is_dm() && !c.is_saved() && !c.is_group())
+        .cloned()
+        .collect();
+    if community.is_empty() {
+        return;
+    }
+    let srv_name = if state.server_name.trim().is_empty() {
+        "Astra Nexus".to_string()
+    } else {
+        state.server_name.clone()
+    };
+    let is_dev = state
+        .current_user
+        .as_ref()
+        .is_some_and(|u| u.role.eq_ignore_ascii_case("developer"));
+    let my_perms = if is_dev {
+        ServerPermissions::ALL
+    } else {
+        ServerPermissions::DEFAULT_EVERYONE
+    };
+    state.servers.push(NexusServer {
+        id: DEFAULT_SERVER_ID.to_string(),
+        name: srv_name,
+        icon_url: String::new(),
+        owner_id: if is_dev {
+            state.current_user_id.clone().unwrap_or_default()
+        } else {
+            String::new()
+        },
+        created_at: 0,
+        my_permissions: Some(my_perms),
+        categories: vec![
+            ChannelCategory {
+                id: "cat_default_text".into(),
+                server_id: DEFAULT_SERVER_ID.into(),
+                name: "Текстовые каналы".into(),
+                position: 0,
+                collapsed_default: false,
+            },
+            ChannelCategory {
+                id: "cat_default_voice".into(),
+                server_id: DEFAULT_SERVER_ID.into(),
+                name: "Голосовые каналы".into(),
+                position: 1,
+                collapsed_default: false,
+            },
+        ],
+        roles: vec![ServerRole {
+            id: format!("role_everyone_{DEFAULT_SERVER_ID}"),
+            server_id: DEFAULT_SERVER_ID.into(),
+            name: "@everyone".into(),
+            color: "#94a3b8".into(),
+            position: 0,
+            permissions_bitmask: ServerPermissions::DEFAULT_EVERYONE,
+            is_everyone: true,
+        }],
+        members: Vec::new(),
+        channels: community,
+    });
+}
+
+fn ensure_valid_active_server(state: &mut AppState) {
+    let valid = state
+        .active_server_id
+        .as_deref()
+        .is_some_and(|sid| state.servers.iter().any(|s| s.id == sid));
+    if !valid {
+        state.active_server_id = state.servers.first().map(|s| s.id.clone());
+    }
+}
+
+fn first_ordered_text_channel_for_server(state: &AppState, server_id: &str) -> Option<String> {
+    let cat_positions: HashMap<&str, i32> = state
+        .server_by_id(server_id)
+        .map(|srv| {
+            srv.categories
+                .iter()
+                .map(|cat| (cat.id.as_str(), cat.position))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut text_chs: Vec<&NexusChannel> = state
+        .channels_for_server(server_id)
+        .into_iter()
+        .filter(|c| !c.is_voice())
+        .collect();
+    text_chs.sort_by(|a, b| {
+        let ca = a
+            .category_id
+            .as_deref()
+            .and_then(|cid| cat_positions.get(cid).copied())
+            .unwrap_or(-1);
+        let cb = b
+            .category_id
+            .as_deref()
+            .and_then(|cid| cat_positions.get(cid).copied())
+            .unwrap_or(-1);
+        ca.cmp(&cb)
+            .then_with(|| a.position.cmp(&b.position))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    text_chs.first().map(|c| c.id.clone())
 }
 
 fn apply_user_meta_to_map(
@@ -1835,11 +2603,32 @@ fn merge_user_into_state(state: &mut AppState, incoming: NexusUser) {
         state.online_user_ids.remove(&merged.id);
     }
     state.users.insert(merged.id.clone(), merged);
+    refresh_dm_channel_titles(state);
 }
 
 fn apply_friends_state_to_app(state: &mut AppState, friends_state: FriendsState) {
+    for b in &friends_state.blocked_users {
+        if !b.user_id.is_empty() {
+            state.online_user_ids.remove(&b.user_id);
+        }
+        if let Some(ref u) = b.user
+            && !u.id.is_empty()
+        {
+            state.online_user_ids.remove(&u.id);
+            merge_user_into_state(state, u.clone());
+        }
+    }
     for u in &friends_state.friends {
         if !u.id.is_empty() {
+            match u.is_online {
+                Some(true) => {
+                    state.online_user_ids.insert(u.id.clone());
+                }
+                Some(false) => {
+                    state.online_user_ids.remove(&u.id);
+                }
+                None => {}
+            }
             merge_user_into_state(state, u.clone());
         }
     }
@@ -1858,6 +2647,7 @@ fn apply_friends_state_to_app(state: &mut AppState, friends_state: FriendsState)
         }
     }
     state.friends_state = friends_state;
+    refresh_dm_channel_titles(state);
 }
 
 fn apply_incoming_friend_request_to_app(state: &mut AppState, req: FriendRequestItem) {
@@ -2769,7 +3559,6 @@ mod tests {
                     incoming_requests: Vec::new(),
                     outgoing_requests: vec![FriendRequestItem {
                         id: "req_out_1".into(),
-                        from_user: None,
                         to_user: Some(NexusUser {
                             id: "usr_dan".into(),
                             username: "dan".into(),
@@ -2777,7 +3566,9 @@ mod tests {
                             ..Default::default()
                         }),
                         created_at: 100,
+                        ..Default::default()
                     }],
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -2801,8 +3592,8 @@ mod tests {
                     display_name: "Eva".into(),
                     ..Default::default()
                 }),
-                to_user: None,
                 created_at: 200,
+                ..Default::default()
             }),
         );
         reduce(
@@ -2815,8 +3606,8 @@ mod tests {
                     display_name: "Eva Updated".into(),
                     ..Default::default()
                 }),
-                to_user: None,
                 created_at: 300,
+                ..Default::default()
             }),
         );
         assert_eq!(state.friends_state.incoming_requests.len(), 1);
@@ -2836,8 +3627,8 @@ mod tests {
                     username: "bob".into(),
                     ..Default::default()
                 }),
-                to_user: None,
                 created_at: 400,
+                ..Default::default()
             }),
         );
         assert_eq!(state.friends_state.incoming_requests.len(), 1);
@@ -3268,5 +4059,300 @@ mod tests {
                 "dm:usr_charlie_usr_me",
             ]
         );
+    }
+
+    #[test]
+    fn dm_right_panel_online_filter_shows_only_accepted_unblocked_friends() {
+        use crate::models::BlockedUserItem;
+        let mut state = AppState {
+            current_user_id: Some("usr_me".into()),
+            ..Default::default()
+        };
+        let me = NexusUser {
+            id: "usr_me".into(),
+            username: "me".into(),
+            display_name: "Я".into(),
+            ..Default::default()
+        };
+        let friend_online = NexusUser {
+            id: "usr_friend_on".into(),
+            username: "max".into(),
+            display_name: "Максим".into(),
+            is_online: Some(true),
+            ..Default::default()
+        };
+        let friend_offline = NexusUser {
+            id: "usr_friend_off".into(),
+            username: "oleg".into(),
+            display_name: "Олег".into(),
+            is_online: Some(false),
+            ..Default::default()
+        };
+        let server_stranger = NexusUser {
+            id: "usr_srv_peer".into(),
+            username: "peer".into(),
+            display_name: "Участник Сервера".into(),
+            is_online: Some(true),
+            ..Default::default()
+        };
+        let blocked_user = NexusUser {
+            id: "usr_blocked".into(),
+            username: "troll".into(),
+            display_name: "Тролль".into(),
+            is_online: Some(true),
+            ..Default::default()
+        };
+
+        for u in [
+            &me,
+            &friend_online,
+            &friend_offline,
+            &server_stranger,
+            &blocked_user,
+        ] {
+            state.users.insert(u.id.clone(), u.clone());
+        }
+        // Even if online_user_ids contains self + server_stranger + blocked_user + friend_online:
+        state.online_user_ids = [
+            "usr_me".to_string(),
+            "usr_friend_on".to_string(),
+            "usr_srv_peer".to_string(),
+            "usr_blocked".to_string(),
+        ]
+        .into_iter()
+        .collect();
+
+        reduce(
+            &mut state,
+            CoreAction::ApplyFriendsState(FriendsState {
+                friends: vec![
+                    friend_online.clone(),
+                    friend_offline.clone(),
+                    blocked_user.clone(),
+                ],
+                incoming_requests: vec![],
+                outgoing_requests: vec![],
+                blocked_users: vec![BlockedUserItem {
+                    user_id: "usr_blocked".into(),
+                    user: Some(blocked_user),
+                    created_at: 1_000,
+                }],
+            }),
+        );
+
+        let dm_online = state.online_friends_for_dm_panel();
+        let dm_online_ids: Vec<&str> = dm_online.iter().map(|u| u.id.as_str()).collect();
+        assert_eq!(
+            dm_online_ids,
+            vec!["usr_friend_on"],
+            "DM right panel must show strictly accepted, non-blocked online friends"
+        );
+    }
+
+    #[test]
+    fn dm_privacy_and_user_blocks_enforce_friends_only_shared_servers_and_blocks() {
+        use crate::models::BlockedUserItem;
+        let mut state = AppState {
+            current_user_id: Some("usr_me".into()),
+            servers: vec![NexusServer {
+                id: "srv_1".into(),
+                name: "Astra".into(),
+                owner_id: "usr_me".into(),
+                members: vec![
+                    ServerMember {
+                        server_id: "srv_1".into(),
+                        user_id: "usr_me".into(),
+                        ..Default::default()
+                    },
+                    ServerMember {
+                        server_id: "srv_1".into(),
+                        user_id: "usr_srv_mate".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // 1. FriendsOnly user: non-friend (even on same server) rejected; friend allowed
+        state.users.insert(
+            "usr_strict".into(),
+            NexusUser {
+                id: "usr_strict".into(),
+                username: "strict".into(),
+                dm_privacy: DmPrivacy::FriendsOnly,
+                ..Default::default()
+            },
+        );
+        assert!(state.evaluate_dm_with_peer("usr_strict", false).is_err());
+        assert!(state.evaluate_dm_with_peer("usr_strict", true).is_err());
+
+        // 2. FriendsAndServers user: shared-server member allowed; total stranger rejected
+        state.users.insert(
+            "usr_srv_mate".into(),
+            NexusUser {
+                id: "usr_srv_mate".into(),
+                username: "mate".into(),
+                dm_privacy: DmPrivacy::FriendsAndServers,
+                ..Default::default()
+            },
+        );
+        state.users.insert(
+            "usr_outsider".into(),
+            NexusUser {
+                id: "usr_outsider".into(),
+                username: "outsider".into(),
+                dm_privacy: DmPrivacy::FriendsAndServers,
+                ..Default::default()
+            },
+        );
+        assert!(state.evaluate_dm_with_peer("usr_srv_mate", false).is_ok());
+        assert!(state.evaluate_dm_with_peer("usr_srv_mate", true).is_ok());
+        assert!(state.evaluate_dm_with_peer("usr_outsider", false).is_err());
+
+        // 3. Everyone user: allowed unless blocked
+        state.users.insert(
+            "usr_open".into(),
+            NexusUser {
+                id: "usr_open".into(),
+                username: "open".into(),
+                dm_privacy: DmPrivacy::Everyone,
+                ..Default::default()
+            },
+        );
+        assert!(state.evaluate_dm_with_peer("usr_open", false).is_ok());
+
+        // 4. Blocking usr_open immediately blocks DMs and calls
+        state.friends_state.blocked_users.push(BlockedUserItem {
+            user_id: "usr_open".into(),
+            user: None,
+            created_at: 2_000,
+        });
+        assert!(state.evaluate_dm_with_peer("usr_open", false).is_err());
+        assert!(state.evaluate_dm_with_peer("usr_open", true).is_err());
+        assert!(
+            evaluate_dm_privacy_and_blocks(
+                false,
+                true,
+                DmPrivacy::Everyone,
+                true,
+                true,
+                true,
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn dm_channel_titles_never_expose_raw_usr_ids_and_heal_on_profile_load() {
+        let mut state = AppState {
+            current_user_id: Some("usr_100_aa".into()),
+            channels: vec![NexusChannel {
+                id: "dm:usr_100_aa_usr_200_bb".into(),
+                name: "usr_200_bb".into(),
+                kind: "dm".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            state.resolve_dm_channel_title(&state.channels[0]),
+            "Собеседник"
+        );
+        assert_eq!(state.missing_dm_peer_ids(), vec!["usr_200_bb".to_string()]);
+
+        reduce(
+            &mut state,
+            CoreAction::MergePartialUser(NexusUser {
+                id: "usr_200_bb".into(),
+                username: "artem".into(),
+                display_name: "Артём".into(),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(state.channels[0].name, "Артём");
+        assert_eq!(state.resolve_dm_channel_title(&state.channels[0]), "Артём");
+        assert!(state.missing_dm_peer_ids().is_empty());
+    }
+
+    #[test]
+    fn favorite_gifs_wire_deserialization_url_canonicalization_and_reducer_dedup() {
+        use crate::models::{
+            canonicalize_gif_full_url, derive_favorite_gif_id, ensure_gif_preview_url,
+        };
+
+        let wire_json = serde_json::json!({
+            "id": "AbCdEf123456",
+            "gifId": "AbCdEf123456",
+            "title": "cat dance",
+            "url": "https://arlekin.com.ru:8443/uploads/gifcache/AbCdEf123456__cat-dance.gif?preview=1",
+            "fullUrl": "/uploads/gifcache/AbCdEf123456__cat-dance.gif",
+            "previewUrl": "/uploads/gifcache/AbCdEf123456__cat-dance.gif",
+            "width": 498,
+            "height": 280,
+            "createdAt": 1_735_000_000_000_i64,
+            "addedAt": 1_735_000_000_000_i64
+        });
+        let item: GifItem = serde_json::from_value(wire_json).expect("deserialize GifItemWire");
+        assert_eq!(item.id, "AbCdEf123456");
+        assert_eq!(item.url, "/uploads/gifcache/AbCdEf123456__cat-dance.gif");
+        assert_eq!(
+            item.lightweight_preview_url(),
+            "/uploads/gifcache/AbCdEf123456__cat-dance.gif?preview=1"
+        );
+        assert_eq!(item.width, Some(498));
+        assert_eq!(item.height, Some(280));
+
+        assert_eq!(
+            canonicalize_gif_full_url(
+                "https://pampuganaramon.twilightparadox.com:8443/api/media/chunk?path=%2Fuploads%2Fgifcache%2FAbCdEf123456__cat-dance.gif&offset=0"
+            ),
+            "/uploads/gifcache/AbCdEf123456__cat-dance.gif"
+        );
+        assert_eq!(
+            canonicalize_gif_full_url("https://media1.tenor.com/mAbCdEf12345/funny-cat.gif?item=1"),
+            "/uploads/gifcache/mAbCdEf12345__funny-cat.gif"
+        );
+        assert_eq!(
+            ensure_gif_preview_url("/uploads/custom_123.gif", None),
+            "/uploads/custom_123.gif?preview=1"
+        );
+        assert_eq!(
+            derive_favorite_gif_id("", "/uploads/gifcache/XyZ987654321__hello.gif"),
+            "XyZ987654321"
+        );
+
+        let att = NexusAttachment {
+            url: "https://31.57.13.130:8443/uploads/gifcache/AbCdEf123456__cat-dance.gif".into(),
+            file_name: Some("cat-dance.gif".into()),
+            file_type: Some("image/gif".into()),
+            width: Some(498),
+            height: Some(280),
+            ..Default::default()
+        };
+        let from_chat = GifItem::from_chat_attachment(&att).expect("from chat attachment");
+        assert_eq!(from_chat.id, "AbCdEf123456");
+        assert_eq!(
+            from_chat.url,
+            "/uploads/gifcache/AbCdEf123456__cat-dance.gif"
+        );
+        assert_eq!(
+            from_chat.lightweight_preview_url(),
+            "/uploads/gifcache/AbCdEf123456__cat-dance.gif?preview=1"
+        );
+
+        let mut state = AppState::default();
+        reduce(
+            &mut state,
+            CoreAction::SetFavoriteGifs(vec![item.clone(), from_chat]),
+        );
+        assert_eq!(state.favorite_gifs.len(), 1);
+        assert!(state.is_gif_favorited(
+            "https://arlekin.com.ru:8443/uploads/gifcache/AbCdEf123456__cat-dance.gif?preview=1"
+        ));
+        assert!(state.is_gif_favorited("/uploads/gifcache/abcdef123456__cat-dance.gif"));
+        assert!(!state.is_gif_favorited("/uploads/gifcache/other__dog.gif"));
     }
 }

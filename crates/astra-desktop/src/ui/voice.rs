@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -164,6 +164,22 @@ impl PeerVolumeContextMenuState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenPickerTab {
+    #[default]
+    Applications,
+    Screens,
+}
+
+impl ScreenPickerTab {
+    pub fn matches_source(self, src: &ScreenCaptureSource) -> bool {
+        match self {
+            Self::Applications => !src.is_monitor,
+            Self::Screens => src.is_monitor,
+        }
+    }
+}
+
 /// UI state for the active LiveKit voice channel, video/screen streams, PTT mode, and pickers.
 pub struct VoiceUiState {
     pub connection: VoiceConnectionState,
@@ -175,6 +191,12 @@ pub struct VoiceUiState {
     pub show_voice_stage: bool,
     pub show_audio_picker: bool,
     pub show_screen_picker: bool,
+    pub screen_picker_tab: ScreenPickerTab,
+    pub show_screen_quality_menu: bool,
+    pub screen_picker_gen: u64,
+    pub screen_picker_thumbnails: HashMap<String, Arc<RenderImage>>,
+    pub screen_picker_icons: HashMap<String, Arc<RenderImage>>,
+    pub screen_picker_loading_ids: HashSet<String>,
     pub peer_volume_menu: Option<PeerVolumeContextMenuState>,
     pub last_room_id: Option<String>,
     pub last_enable_camera: bool,
@@ -218,6 +240,12 @@ impl Default for VoiceUiState {
             show_voice_stage: false,
             show_audio_picker: false,
             show_screen_picker: false,
+            screen_picker_tab: ScreenPickerTab::Applications,
+            show_screen_quality_menu: false,
+            screen_picker_gen: 0,
+            screen_picker_thumbnails: HashMap::new(),
+            screen_picker_icons: HashMap::new(),
+            screen_picker_loading_ids: HashSet::new(),
             peer_volume_menu: None,
             last_room_id: None,
             last_enable_camera: false,
@@ -325,7 +353,86 @@ impl VoiceUiState {
         self.sync_screen_share_fullscreen_with_state()
     }
 
+    pub fn clear_screen_picker_previews(&mut self, cx: &mut App) {
+        self.screen_picker_loading_ids.clear();
+        for (_, old) in self.screen_picker_thumbnails.drain() {
+            cx.drop_image(old, None);
+        }
+        for (_, old) in self.screen_picker_icons.drain() {
+            cx.drop_image(old, None);
+        }
+    }
+
+    pub fn close_screen_picker(&mut self, cx: &mut App) {
+        self.show_screen_picker = false;
+        self.show_screen_quality_menu = false;
+        self.screen_picker_gen = self.screen_picker_gen.wrapping_add(1);
+        self.capture_sources.clear();
+        self.clear_screen_picker_previews(cx);
+    }
+
+    pub fn put_screen_picker_preview(
+        &mut self,
+        source_id: String,
+        thumbnail: Option<Arc<RenderImage>>,
+        icon: Option<Arc<RenderImage>>,
+        cx: &mut App,
+    ) {
+        self.screen_picker_loading_ids.remove(&source_id);
+        if let Some(thumb) = thumbnail
+            && let Some(old) = self
+                .screen_picker_thumbnails
+                .insert(source_id.clone(), thumb)
+        {
+            cx.drop_image(old, None);
+        }
+        if let Some(ic) = icon
+            && let Some(old) = self.screen_picker_icons.insert(source_id, ic)
+        {
+            cx.drop_image(old, None);
+        }
+    }
+
+    pub fn prune_inactive_video_frames(
+        &mut self,
+        me_user_id: &str,
+        camera_on: bool,
+        screen_share_on: bool,
+        participants: &[VoiceParticipantView],
+        cx: &mut App,
+    ) -> ScreenShareFullscreenAction {
+        let allow_local_screen = screen_share_on
+            && !self.local_screen_preview_hidden
+            && !self.local_screen_share_stopping;
+        let stale_keys: Vec<(String, VideoTrackKind)> = self
+            .video_frames
+            .keys()
+            .filter(|(id, kind)| {
+                if is_local_video_identity(id, me_user_id) {
+                    match kind {
+                        VideoTrackKind::Camera => !camera_on,
+                        VideoTrackKind::ScreenShare => !allow_local_screen,
+                    }
+                } else {
+                    let peer = participants.iter().find(|p| &p.identity == id);
+                    match kind {
+                        VideoTrackKind::Camera => !peer.is_some_and(|p| p.has_video),
+                        VideoTrackKind::ScreenShare => !peer.is_some_and(|p| p.has_screen),
+                    }
+                }
+            })
+            .cloned()
+            .collect();
+        for key in stale_keys {
+            if let Some(old) = self.video_frames.remove(&key) {
+                cx.drop_image(old, None);
+            }
+        }
+        self.sync_screen_share_fullscreen_with_state()
+    }
+
     pub fn clear_all_video_frames(&mut self, cx: &mut App) -> ScreenShareFullscreenAction {
+        self.close_screen_picker(cx);
         for (_, old) in self.video_frames.drain() {
             cx.drop_image(old, None);
         }
@@ -1336,12 +1443,6 @@ pub struct ActiveCallDockProps<'a> {
     pub ptt_active: bool,
     pub ptt_hotkey: &'a str,
     pub show_audio_picker: bool,
-    pub show_screen_picker: bool,
-    pub capture_sources: &'a [ScreenCaptureSource],
-    pub selected_source_id: Option<&'a str>,
-    pub capture_process_audio: bool,
-    pub screen_share_resolution: ScreenShareResolution,
-    pub screen_share_fps: ScreenShareFps,
     pub camera_fps: CameraFps,
     pub active_camera_info: Option<ActiveCameraStreamInfo>,
     pub devices: &'a AudioDevicesSnapshot,
@@ -1616,291 +1717,6 @@ pub fn render_active_call_dock(
         .flex_col()
         .items_center()
         .gap_2();
-
-    // Floating WGC screen / window picker popover above the dock
-    if props.show_screen_picker {
-        let selected_src = props
-            .selected_source_id
-            .and_then(|id| props.capture_sources.iter().find(|s| s.id == id));
-        let self_pid = current_process_pid();
-        let selected_is_monitor = selected_src.is_some_and(|s| s.is_monitor);
-        let selected_is_self_window =
-            selected_src.is_some_and(|s| !s.is_monitor && s.process_id == self_pid);
-        let selected_supports_audio = selected_src
-            .is_some_and(|s| s.is_monitor || (s.process_id > 0 && s.process_id != self_pid));
-        let share_mbps =
-            screen_share_max_bitrate_bps(props.screen_share_resolution, props.screen_share_fps)
-                / 1_000_000;
-        wrapper = wrapper.child(
-            div()
-                .id("voice-screen-picker-glass")
-                .relative()
-                .w_full()
-                .max_w(px(680.0))
-                .rounded(px(20.0))
-                .overflow_hidden()
-                .occlude()
-                .border_1()
-                .border_color(rgba(0xa78bfa60))
-                .shadow(AstraTheme::island_shadows())
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_move(cx.listener(|this, ev, _, cx| this.handle_glass_cursor_move(ev, cx)))
-                .px_4()
-                .py_3()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(AstraTheme::glass_backdrop_layer(
-                    Corners::all(px(20.0)),
-                    AstraTheme::call_card_glass_params(CALL_ACCENT_OUTGOING),
-                ))
-                .child(
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(AstraTheme::text_primary())
-                                .child("🖥️ Выберите экран или окно (WGC + WASAPI звук)"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .id("btn-start-screen-capture")
-                                        .px_3()
-                                        .py(px(5.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(AstraTheme::accent_primary())
-                                        .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(AstraTheme::text_primary())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.start_selected_screen_share(cx);
-                                        }))
-                                        .child("▶ Начать"),
-                                )
-                                .child(
-                                    div()
-                                        .id("btn-cancel-screen-picker")
-                                        .size(px(26.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(AstraTheme::danger_soft_bg())
-                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_xs()
-                                        .text_color(AstraTheme::danger_text())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let AppScreen::Workspace(ref mut w) = this.screen {
-                                                w.voice_ui.show_screen_picker = false;
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child("✕"),
-                                ),
-                        ),
-                )
-                .child(
-                    div().relative().flex().flex_wrap().gap_2().children(
-                        props
-                            .capture_sources
-                            .iter()
-                            .take(12)
-                            .enumerate()
-                            .map(|(idx, src)| {
-                                let src_id = src.id.clone();
-                                let selected = props.selected_source_id == Some(src.id.as_str());
-                                let label = if src.is_monitor {
-                                    format!("🖥️ {}", src.title)
-                                } else {
-                                    format!("🪟 {} (PID {})", src.title, src.process_id)
-                                };
-                                div()
-                                    .id(SharedString::from(format!("cap-src-{idx}")))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .bg(if selected {
-                                        AstraTheme::emerald_soft_bg()
-                                    } else {
-                                        AstraTheme::input_recessed()
-                                    })
-                                    .hover(|s| s.bg(AstraTheme::hover_row()))
-                                    .border_1()
-                                    .border_color(if selected {
-                                        AstraTheme::accent_e2ee()
-                                    } else {
-                                        AstraTheme::divider()
-                                    })
-                                    .text_xs()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let AppScreen::Workspace(ref mut w) = this.screen {
-                                            w.voice_ui.selected_capture_source_id =
-                                                Some(src_id.clone());
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(label)
-                            }),
-                    ),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(AstraTheme::text_secondary())
-                                .child("Качество:"),
-                        )
-                        .children(ScreenShareResolution::ALL.into_iter().enumerate().map(
-                            |(idx, res)| {
-                                let active = props.screen_share_resolution == res;
-                                div()
-                                    .id(SharedString::from(format!("dock-ss-res-{idx}")))
-                                    .px_2()
-                                    .py(px(4.0))
-                                    .rounded(px(8.0))
-                                    .cursor_pointer()
-                                    .bg(if active {
-                                        AstraTheme::active_channel_bg()
-                                    } else {
-                                        AstraTheme::input_recessed()
-                                    })
-                                    .border_1()
-                                    .border_color(if active {
-                                        AstraTheme::accent_primary()
-                                    } else {
-                                        AstraTheme::divider()
-                                    })
-                                    .text_size(px(11.0))
-                                    .font_weight(if active {
-                                        FontWeight::BOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(AstraTheme::text_primary())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_screen_share_resolution(res, cx);
-                                    }))
-                                    .child(res.short_label())
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(AstraTheme::text_muted())
-                                .child("•"),
-                        )
-                        .children(
-                            ScreenShareFps::ALL
-                                .into_iter()
-                                .enumerate()
-                                .map(|(idx, fps)| {
-                                    let active = props.screen_share_fps == fps;
-                                    div()
-                                        .id(SharedString::from(format!("dock-ss-fps-{idx}")))
-                                        .px_2()
-                                        .py(px(4.0))
-                                        .rounded(px(8.0))
-                                        .cursor_pointer()
-                                        .bg(if active {
-                                            AstraTheme::active_channel_bg()
-                                        } else {
-                                            AstraTheme::input_recessed()
-                                        })
-                                        .border_1()
-                                        .border_color(if active {
-                                            AstraTheme::accent_primary()
-                                        } else {
-                                            AstraTheme::divider()
-                                        })
-                                        .text_size(px(11.0))
-                                        .font_weight(if active {
-                                            FontWeight::BOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(AstraTheme::text_primary())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_screen_share_fps(fps, cx);
-                                        }))
-                                        .child(format!("{} FPS", fps.as_u32()))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(AstraTheme::text_muted())
-                                .child(format!("(до {share_mbps} Мбит/с)")),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("btn-toggle-wasapi-loopback")
-                        .relative()
-                        .px_3()
-                        .py(px(5.0))
-                        .rounded(px(8.0))
-                        .cursor_pointer()
-                        .bg(AstraTheme::input_recessed())
-                        .border_1()
-                        .border_color(if props.capture_process_audio && selected_supports_audio {
-                            AstraTheme::accent_e2ee()
-                        } else {
-                            AstraTheme::divider()
-                        })
-                        .text_xs()
-                        .text_color(if selected_supports_audio {
-                            AstraTheme::text_primary()
-                        } else {
-                            AstraTheme::text_muted()
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if selected_is_self_window {
-                                return;
-                            }
-                            if let AppScreen::Workspace(ref mut w) = this.screen {
-                                w.voice_ui.capture_process_audio =
-                                    !w.voice_ui.capture_process_audio;
-                                cx.notify();
-                            }
-                        }))
-                        .child(if selected_is_self_window {
-                            "🔇 Звук окна Astra исключён (чтобы в эфир не попадал голос)"
-                        } else if !props.capture_process_audio {
-                            if selected_is_monitor {
-                                "☐ 🔇 Без системного звука (только видео экрана)"
-                            } else {
-                                "☐ 🔇 Без звука приложения (только видео)"
-                            }
-                        } else if selected_is_monitor {
-                            "☑ 🔊 Захватывать системный звук монитора (без голосов Astra)"
-                        } else {
-                            "☑ 🔊 Захватывать звук выбранного окна/игры (без голосов Astra)"
-                        }),
-                ),
-        );
-    }
 
     // Floating audio input/output selector popover above the dock
     if props.show_audio_picker {
@@ -5819,6 +5635,917 @@ pub fn render_screen_share_fullscreen_overlay(
         .into_any_element()
 }
 
+pub fn source_is_self_window(src: &ScreenCaptureSource, self_pid: u32) -> bool {
+    !src.is_monitor && src.process_id > 0 && src.process_id == self_pid
+}
+
+pub fn source_supports_audio_capture(src: &ScreenCaptureSource, self_pid: u32) -> bool {
+    src.is_monitor || (src.process_id > 0 && src.process_id != self_pid)
+}
+
+pub fn pick_default_source_for_tab(
+    sources: &[ScreenCaptureSource],
+    tab: ScreenPickerTab,
+    self_pid: u32,
+) -> Option<String> {
+    match tab {
+        ScreenPickerTab::Applications => sources
+            .iter()
+            .find(|s| !s.is_monitor && s.process_id != self_pid)
+            .or_else(|| sources.iter().find(|s| !s.is_monitor))
+            .map(|s| s.id.clone()),
+        ScreenPickerTab::Screens => sources
+            .iter()
+            .find(|s| s.is_monitor && s.is_primary)
+            .or_else(|| sources.iter().find(|s| s.is_monitor))
+            .map(|s| s.id.clone()),
+    }
+}
+
+pub struct ScreenSharePickerOverlayProps<'a> {
+    pub tab: ScreenPickerTab,
+    pub show_quality_menu: bool,
+    pub capture_sources: &'a [ScreenCaptureSource],
+    pub selected_source_id: Option<&'a str>,
+    pub capture_process_audio: bool,
+    pub resolution: ScreenShareResolution,
+    pub fps: ScreenShareFps,
+    pub thumbnails: &'a HashMap<String, Arc<RenderImage>>,
+    pub icons: &'a HashMap<String, Arc<RenderImage>>,
+    pub viewport_height: f32,
+}
+
+/// Full-viewport Liquid Glass screen-share picker popover with 2-tab segmented control
+/// (`Приложения` | `Весь экран`), 2-column 16:9 thumbnail grid, and compact quality/audio bottom bar.
+pub fn render_screen_share_picker_overlay(
+    props: ScreenSharePickerOverlayProps<'_>,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> AnyElement {
+    let self_pid = current_process_pid();
+    let app_count = props
+        .capture_sources
+        .iter()
+        .filter(|s| !s.is_monitor)
+        .count();
+    let screen_count = props
+        .capture_sources
+        .iter()
+        .filter(|s| s.is_monitor)
+        .count();
+
+    let tab_sources: Vec<&ScreenCaptureSource> = props
+        .capture_sources
+        .iter()
+        .filter(|s| props.tab.matches_source(s))
+        .collect();
+
+    let selected_src = props
+        .selected_source_id
+        .and_then(|id| props.capture_sources.iter().find(|s| s.id == id))
+        .filter(|s| props.tab.matches_source(s))
+        .or_else(|| tab_sources.first().copied());
+
+    let selected_is_self = selected_src.is_some_and(|s| source_is_self_window(s, self_pid));
+    let selected_is_monitor = selected_src.is_some_and(|s| s.is_monitor);
+    let selected_supports_audio =
+        selected_src.is_some_and(|s| source_supports_audio_capture(s, self_pid));
+    let effective_audio_on = props.capture_process_audio && selected_supports_audio;
+    let can_start = selected_src.is_some();
+
+    let share_mbps = screen_share_max_bitrate_bps(props.resolution, props.fps) / 1_000_000;
+    let quality_headline = format!(
+        "{} · {} FPS",
+        props.resolution.short_label(),
+        props.fps.as_u32()
+    );
+    let quality_subline = if selected_is_self {
+        format!("до {share_mbps} Мбит/с · Без звука (защита от эха)")
+    } else if effective_audio_on {
+        if selected_is_monitor {
+            format!("до {share_mbps} Мбит/с · Системный звук включён")
+        } else {
+            format!("до {share_mbps} Мбит/с · Звук приложения включён")
+        }
+    } else {
+        format!("до {share_mbps} Мбит/с · Только видео")
+    };
+
+    let grid_max_h = (props.viewport_height - 290.0).clamp(240.0, 420.0);
+
+    let render_tab_btn = |id: &'static str,
+                          tab: ScreenPickerTab,
+                          title: &'static str,
+                          count: usize,
+                          cx: &mut Context<AstraWorkspaceView>| {
+        let active = props.tab == tab;
+        div()
+            .id(id)
+            .flex_1()
+            .h(px(36.0))
+            .px_3()
+            .rounded(px(11.0))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .when(active, |d| {
+                d.bg(linear_gradient(
+                    135.0,
+                    linear_color_stop(rgba(0x7c3aed6e), 0.0),
+                    linear_color_stop(rgba(0x6d28d94d), 1.0),
+                ))
+                .border_1()
+                .border_color(rgba(0xc4b5fd88))
+                .shadow(glow_shadow(CALL_ACCENT_VIDEO, 0.34, 14.0))
+            })
+            .when(!active, |d| d.hover(|s| s.bg(rgba(0xffffff0c))))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_screen_share_picker_tab(tab, cx);
+            }))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(if active {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::SEMIBOLD
+                    })
+                    .text_color(if active {
+                        AstraTheme::text_primary()
+                    } else {
+                        AstraTheme::text_secondary()
+                    })
+                    .child(title),
+            )
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded_full()
+                    .bg(if active {
+                        rgba(0xa78bfa40)
+                    } else {
+                        rgba(0xffffff12)
+                    })
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(if active {
+                        rgb(0xede9fe)
+                    } else {
+                        AstraTheme::text_muted()
+                    })
+                    .child(count.to_string()),
+            )
+    };
+
+    let grid_body: AnyElement = if tab_sources.is_empty() {
+        div()
+            .w_full()
+            .h(px(230.0))
+            .rounded(px(16.0))
+            .bg(rgba(0x09071488))
+            .border_1()
+            .border_color(AstraTheme::divider())
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .size(px(48.0))
+                    .rounded(px(14.0))
+                    .bg(rgba(0x7c3aed28))
+                    .border_1()
+                    .border_color(rgba(0xa78bfa44))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(22.0))
+                    .child(match props.tab {
+                        ScreenPickerTab::Applications => "🗔",
+                        ScreenPickerTab::Screens => "🖥",
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(AstraTheme::text_secondary())
+                    .child(match props.tab {
+                        ScreenPickerTab::Applications => "Нет открытых окон приложений",
+                        ScreenPickerTab::Screens => "Активные экраны не обнаружены",
+                    }),
+            )
+            .when(
+                props.tab == ScreenPickerTab::Applications && screen_count > 0,
+                |d| {
+                    d.child(
+                        div()
+                            .id("btn-empty-switch-to-screens")
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded(px(10.0))
+                            .cursor_pointer()
+                            .bg(rgba(0x7c3aed3d))
+                            .hover(|s| s.bg(rgba(0x7c3aed5c)))
+                            .border_1()
+                            .border_color(rgba(0xa78bfa77))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xede9fe))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_screen_share_picker_tab(ScreenPickerTab::Screens, cx);
+                            }))
+                            .child("Перейти ко вкладке «Весь экран»"),
+                    )
+                },
+            )
+            .into_any_element()
+    } else {
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(tab_sources.len().div_ceil(2));
+        for (row_idx, pair) in tab_sources.chunks(2).enumerate() {
+            let mut row = div().w_full().flex().gap(px(14.0));
+            for (col_idx, src) in pair.iter().copied().enumerate() {
+                let card_idx = row_idx * 2 + col_idx;
+                let src_id = src.id.clone();
+                let is_selected = selected_src.is_some_and(|sel| sel.id == src.id);
+                let is_self = source_is_self_window(src, self_pid);
+                let thumb_opt = (!src.is_minimized)
+                    .then(|| props.thumbnails.get(&src.id).cloned())
+                    .flatten();
+                let icon_opt = props.icons.get(&src.id).cloned();
+
+                let preview_content: AnyElement = if let Some(thumb) = thumb_opt {
+                    img(ImageSource::Render(thumb))
+                        .w_full()
+                        .h_full()
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element()
+                } else {
+                    // Neat dark Liquid Glass placeholder with large centered app/monitor icon
+                    div()
+                        .w_full()
+                        .h_full()
+                        .bg(linear_gradient(
+                            160.0,
+                            linear_color_stop(rgb(0x130e24), 0.0),
+                            linear_color_stop(rgb(0x090713), 1.0),
+                        ))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .size(px(48.0))
+                                .rounded(px(14.0))
+                                .bg(rgba(0x7c3aed26))
+                                .border_1()
+                                .border_color(rgba(0xa78bfa40))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .overflow_hidden()
+                                .child(if let Some(ref ic) = icon_opt {
+                                    img(ImageSource::Render(ic.clone()))
+                                        .size(px(30.0))
+                                        .rounded(px(7.0))
+                                        .object_fit(ObjectFit::Contain)
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .text_size(px(22.0))
+                                        .text_color(rgb(0xd8b4fe))
+                                        .child(if src.is_monitor {
+                                            "🖥"
+                                        } else if is_self {
+                                            "⚡"
+                                        } else {
+                                            "🗔"
+                                        })
+                                        .into_any_element()
+                                }),
+                        )
+                        .when(src.is_minimized, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(AstraTheme::text_muted())
+                                    .child("Окно свёрнуто"),
+                            )
+                        })
+                        .into_any_element()
+                };
+
+                let small_caption_icon: AnyElement = if let Some(ic) = icon_opt {
+                    img(ImageSource::Render(ic))
+                        .size(px(18.0))
+                        .flex_shrink_0()
+                        .rounded(px(4.0))
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element()
+                } else {
+                    div()
+                        .size(px(18.0))
+                        .flex_shrink_0()
+                        .rounded(px(5.0))
+                        .bg(if is_selected {
+                            rgba(0x8b5cf644)
+                        } else {
+                            rgba(0xffffff12)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.5))
+                        .text_color(if is_selected {
+                            rgb(0xede9fe)
+                        } else {
+                            AstraTheme::text_secondary()
+                        })
+                        .child(if src.is_monitor {
+                            "🖥"
+                        } else if is_self {
+                            "⚡"
+                        } else {
+                            "🗔"
+                        })
+                        .into_any_element()
+                };
+
+                let card = div()
+                    .id(SharedString::from(format!("screen-picker-card-{card_idx}")))
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                        this.select_screen_share_source(src_id.clone(), ev.click_count() >= 2, cx);
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(166.0)) // Fixed 16:9 card preview box (~296x166)
+                            .rounded(px(15.0))
+                            .overflow_hidden()
+                            .bg(rgb(0x090713))
+                            .border_2()
+                            .border_color(if is_selected {
+                                rgb(0xa855f7)
+                            } else {
+                                rgba(0xffffff18)
+                            })
+                            .when(is_selected, |d| {
+                                d.shadow(glow_shadow(CALL_ACCENT_VIDEO, 0.42, 16.0))
+                            })
+                            .when(!is_selected, |d| {
+                                d.hover(|s| s.border_color(rgba(0xa78bfa88)).bg(rgb(0x100c1f)))
+                            })
+                            .child(preview_content)
+                            .when(is_self, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(8.0))
+                                        .left(px(8.0))
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(rgba(0x120d24e6))
+                                        .border_1()
+                                        .border_color(rgba(0xa78bfa66))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xddd6fe))
+                                        .child("Astra · без звука"),
+                                )
+                            })
+                            .when(is_selected, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(8.0))
+                                        .right(px(8.0))
+                                        .size(px(22.0))
+                                        .rounded_full()
+                                        .bg(AstraTheme::accent_primary())
+                                        .border_1()
+                                        .border_color(rgba(0xede9feaa))
+                                        .shadow(glow_shadow(CALL_ACCENT_OUTGOING, 0.45, 10.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(AstraTheme::text_primary())
+                                        .child("✓"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(2.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(small_caption_icon)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(if is_selected {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_selected {
+                                        AstraTheme::text_primary()
+                                    } else {
+                                        AstraTheme::text_light()
+                                    })
+                                    .child(src.title.clone()),
+                            ),
+                    );
+                row = row.child(card);
+            }
+            if pair.len() == 1 {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            rows.push(row.into_any_element());
+        }
+
+        div()
+            .id("screen-picker-grid-scroll")
+            .w_full()
+            .max_h(px(grid_max_h))
+            .overflow_y_scroll()
+            .pr(px(2.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .children(rows)
+            .into_any_element()
+    };
+
+    let audio_label = if selected_is_self {
+        "🔇 Без эха"
+    } else if selected_is_monitor {
+        "Системный звук"
+    } else {
+        "Передавать звук"
+    };
+
+    div()
+        .id("screen-share-picker-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x05040b8c))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_end()
+        .pb(px(84.0))
+        .px_4()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.close_screen_share_picker(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("voice-screen-picker-glass")
+                .relative()
+                .w_full()
+                .max_w(px(656.0))
+                .rounded(px(22.0))
+                .overflow_hidden()
+                .occlude()
+                .border_1()
+                .border_color(rgba(0xa78bfa5c))
+                .shadow(AstraTheme::island_shadows())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .on_mouse_move(cx.listener(|this, ev, _, cx| this.handle_glass_cursor_move(ev, cx)))
+                .flex()
+                .flex_col()
+                .child(AstraTheme::glass_backdrop_layer(
+                    Corners::all(px(22.0)),
+                    AstraTheme::call_card_glass_params(CALL_ACCENT_OUTGOING),
+                ))
+                // Top Header + Segmented Tabs
+                .child(
+                    div()
+                        .relative()
+                        .px(px(18.0))
+                        .pt(px(15.0))
+                        .pb(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(AstraTheme::text_primary())
+                                        .child("Демонстрация экрана"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-cancel-screen-picker")
+                                        .size(px(28.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(AstraTheme::pill_idle())
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .border_1()
+                                        .border_color(AstraTheme::divider())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(13.0))
+                                        .text_color(AstraTheme::text_secondary())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_screen_share_picker(cx);
+                                        }))
+                                        .child("✕"),
+                                ),
+                        )
+                        // Full-width 2-tab segmented control: Приложения | Весь экран
+                        .child(
+                            div()
+                                .w_full()
+                                .p(px(4.0))
+                                .rounded(px(14.0))
+                                .bg(rgba(0x080612bd))
+                                .border_1()
+                                .border_color(rgba(0xffffff14))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(render_tab_btn(
+                                    "tab-screen-picker-apps",
+                                    ScreenPickerTab::Applications,
+                                    "Приложения",
+                                    app_count,
+                                    cx,
+                                ))
+                                .child(render_tab_btn(
+                                    "tab-screen-picker-screens",
+                                    ScreenPickerTab::Screens,
+                                    "Весь экран",
+                                    screen_count,
+                                    cx,
+                                )),
+                        ),
+                )
+                // 2-Column Scrollable Preview Grid
+                .child(div().relative().px(px(18.0)).pb(px(14.0)).child(grid_body))
+                // Expandable Compact Quality Strip (toggled by ⚙ gear button)
+                .when(props.show_quality_menu, |card| {
+                    card.child(
+                        div()
+                            .relative()
+                            .px(px(18.0))
+                            .py(px(10.0))
+                            .bg(rgba(0x080613cc))
+                            .border_t_1()
+                            .border_color(rgba(0xffffff12))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::text_secondary())
+                                            .child("Разрешение"),
+                                    )
+                                    .children(
+                                        ScreenShareResolution::ALL.into_iter().enumerate().map(
+                                            |(idx, res)| {
+                                                let active = props.resolution == res;
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "dock-ss-res-{idx}"
+                                                    )))
+                                                    .px(px(9.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(8.0))
+                                                    .cursor_pointer()
+                                                    .bg(if active {
+                                                        rgba(0x7c3aed59)
+                                                    } else {
+                                                        rgba(0xffffff0d)
+                                                    })
+                                                    .hover(|s| {
+                                                        s.bg(if active {
+                                                            rgba(0x7c3aed73)
+                                                        } else {
+                                                            rgba(0xffffff18)
+                                                        })
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if active {
+                                                        rgba(0xc4b5fd99)
+                                                    } else {
+                                                        rgba(0xffffff14)
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .font_weight(if active {
+                                                        FontWeight::BOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(AstraTheme::text_primary())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_screen_share_resolution(res, cx);
+                                                    }))
+                                                    .child(res.short_label())
+                                            },
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::text_secondary())
+                                            .child("Частота"),
+                                    )
+                                    .children(ScreenShareFps::ALL.into_iter().enumerate().map(
+                                        |(idx, fps)| {
+                                            let active = props.fps == fps;
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "dock-ss-fps-{idx}"
+                                                )))
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(8.0))
+                                                .cursor_pointer()
+                                                .bg(if active {
+                                                    rgba(0x7c3aed59)
+                                                } else {
+                                                    rgba(0xffffff0d)
+                                                })
+                                                .hover(|s| {
+                                                    s.bg(if active {
+                                                        rgba(0x7c3aed73)
+                                                    } else {
+                                                        rgba(0xffffff18)
+                                                    })
+                                                })
+                                                .border_1()
+                                                .border_color(if active {
+                                                    rgba(0xc4b5fd99)
+                                                } else {
+                                                    rgba(0xffffff14)
+                                                })
+                                                .text_size(px(11.0))
+                                                .font_weight(if active {
+                                                    FontWeight::BOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(AstraTheme::text_primary())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_screen_share_fps(fps, cx);
+                                                }))
+                                                .child(fps.as_u32().to_string())
+                                        },
+                                    )),
+                            ),
+                    )
+                })
+                // Compact Bottom Control Bar
+                .child(
+                    div()
+                        .relative()
+                        .px(px(18.0))
+                        .py(px(12.0))
+                        .bg(rgba(0x070510d9))
+                        .border_t_1()
+                        .border_color(rgba(0xffffff14))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        // Left: Quality & Bitrate Status
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(AstraTheme::text_primary())
+                                        .child(quality_headline),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .text_color(AstraTheme::text_muted())
+                                        .child(quality_subline),
+                                ),
+                        )
+                        // Right: Audio Toggle + Gear Settings + Primary Purple CTA
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                // Compact Audio Toggle Switch Pill
+                                .child(
+                                    div()
+                                        .id("btn-toggle-wasapi-loopback")
+                                        .h(px(34.0))
+                                        .px(px(10.0))
+                                        .rounded(px(10.0))
+                                        .when(!selected_is_self, |d| d.cursor_pointer())
+                                        .bg(if effective_audio_on {
+                                            rgba(0x7c3aed38)
+                                        } else {
+                                            rgba(0xffffff0c)
+                                        })
+                                        .when(!selected_is_self, |d| {
+                                            d.hover(|s| {
+                                                s.bg(if effective_audio_on {
+                                                    rgba(0x7c3aed4f)
+                                                } else {
+                                                    rgba(0xffffff16)
+                                                })
+                                            })
+                                        })
+                                        .border_1()
+                                        .border_color(if effective_audio_on {
+                                            rgba(0xa78bfa80)
+                                        } else {
+                                            rgba(0xffffff16)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !selected_is_self {
+                                                this.toggle_screen_share_audio(cx);
+                                            }
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if selected_is_self {
+                                                    AstraTheme::text_muted()
+                                                } else if effective_audio_on {
+                                                    rgb(0xede9fe)
+                                                } else {
+                                                    AstraTheme::text_secondary()
+                                                })
+                                                .child(audio_label),
+                                        )
+                                        .when(!selected_is_self, |d| {
+                                            d.child(
+                                                div()
+                                                    .w(px(28.0))
+                                                    .h(px(16.0))
+                                                    .p(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(if effective_audio_on {
+                                                        AstraTheme::accent_primary()
+                                                    } else {
+                                                        rgba(0xffffff22)
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .when(effective_audio_on, |t| t.justify_end())
+                                                    .child(
+                                                        div()
+                                                            .size(px(12.0))
+                                                            .rounded_full()
+                                                            .bg(rgb(0xffffff)),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                // Compact Gear Quality Toggle Button
+                                .child(
+                                    div()
+                                        .id("btn-screen-picker-quality-gear")
+                                        .size(px(34.0))
+                                        .rounded(px(10.0))
+                                        .cursor_pointer()
+                                        .bg(if props.show_quality_menu {
+                                            rgba(0x7c3aed4d)
+                                        } else {
+                                            rgba(0xffffff0c)
+                                        })
+                                        .hover(|s| {
+                                            s.bg(if props.show_quality_menu {
+                                                rgba(0x7c3aed66)
+                                            } else {
+                                                rgba(0xffffff18)
+                                            })
+                                        })
+                                        .border_1()
+                                        .border_color(if props.show_quality_menu {
+                                            rgba(0xc4b5fd88)
+                                        } else {
+                                            rgba(0xffffff16)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(14.0))
+                                        .text_color(if props.show_quality_menu {
+                                            rgb(0xede9fe)
+                                        } else {
+                                            AstraTheme::text_secondary()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_screen_share_quality_menu(cx);
+                                        }))
+                                        .child("⚙"),
+                                )
+                                // Prominent Purple "Начать демонстрацию" Button
+                                .child(
+                                    div()
+                                        .id("btn-start-screen-capture")
+                                        .h(px(36.0))
+                                        .px(px(16.0))
+                                        .rounded(px(11.0))
+                                        .when(can_start, |d| {
+                                            d.cursor_pointer()
+                                                .bg(AstraTheme::accent_primary())
+                                                .hover(|s| s.bg(AstraTheme::accent_primary_hover()))
+                                                .border_1()
+                                                .border_color(rgba(0xc4b5fd80))
+                                                .shadow(glow_shadow(
+                                                    CALL_ACCENT_OUTGOING,
+                                                    0.44,
+                                                    16.0,
+                                                ))
+                                        })
+                                        .when(!can_start, |d| {
+                                            d.bg(rgba(0x7c3aed38))
+                                                .border_1()
+                                                .border_color(rgba(0xffffff14))
+                                                .opacity(0.55)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(AstraTheme::text_primary())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if can_start {
+                                                this.start_selected_screen_share(cx);
+                                            }
+                                        }))
+                                        .child("Начать демонстрацию"),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6370,5 +7097,70 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn screen_picker_tab_filtering_default_selection_and_self_window_audio_guard() {
+        let self_pid = 7777u32;
+        let sources = vec![
+            ScreenCaptureSource {
+                id: "monitor:1".into(),
+                title: "Экран 1 · Основной".into(),
+                is_monitor: true,
+                is_primary: true,
+                is_minimized: false,
+                process_id: 0,
+                handle_raw: 101,
+            },
+            ScreenCaptureSource {
+                id: "hwnd:10".into(),
+                title: "Discord - Brave".into(),
+                is_monitor: false,
+                is_primary: false,
+                is_minimized: false,
+                process_id: 4242,
+                handle_raw: 10,
+            },
+            ScreenCaptureSource {
+                id: "hwnd:99".into(),
+                title: "Astra Nexus".into(),
+                is_monitor: false,
+                is_primary: false,
+                is_minimized: false,
+                process_id: self_pid,
+                handle_raw: 99,
+            },
+        ];
+
+        // 1. Applications tab skips monitors; Screens tab skips windows.
+        let apps: Vec<&ScreenCaptureSource> = sources
+            .iter()
+            .filter(|s| ScreenPickerTab::Applications.matches_source(s))
+            .collect();
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].id, "hwnd:10");
+
+        let screens: Vec<&ScreenCaptureSource> = sources
+            .iter()
+            .filter(|s| ScreenPickerTab::Screens.matches_source(s))
+            .collect();
+        assert_eq!(screens.len(), 1);
+        assert_eq!(screens[0].id, "monitor:1");
+
+        // 2. Default selection prefers external app window on Applications tab, primary monitor on Screens tab.
+        assert_eq!(
+            pick_default_source_for_tab(&sources, ScreenPickerTab::Applications, self_pid)
+                .as_deref(),
+            Some("hwnd:10")
+        );
+        assert_eq!(
+            pick_default_source_for_tab(&sources, ScreenPickerTab::Screens, self_pid).as_deref(),
+            Some("monitor:1")
+        );
+
+        // 3. Self-window (`process_id == self_pid`) NEVER allows audio capture (echo protection).
+        assert!(!source_supports_audio_capture(&sources[2], self_pid));
+        assert!(source_supports_audio_capture(&sources[1], self_pid));
+        assert!(source_supports_audio_capture(&sources[0], self_pid));
     }
 }

@@ -2,6 +2,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::time::{de_opt_utc_ts_ms, de_utc_ts_ms};
+
 use super::{de_null_default, first_non_empty, first_non_empty_opt, pick_non_empty_vec};
 
 pub const VIEW_ONCE_CONSUMED_TEXT: &str = "🔥 Одноразовое сообщение просмотрено";
@@ -208,7 +210,7 @@ struct NexusPollWire {
     closed: Option<bool>,
     #[serde(default)]
     is_closed: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_utc_ts_ms")]
     closed_at: Option<i64>,
     #[serde(default)]
     created_by: Option<String>,
@@ -281,7 +283,7 @@ pub struct ReplyToInfo {
 pub struct ThreadInfo {
     #[serde(default, deserialize_with = "de_null_default")]
     pub reply_count: u32,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_utc_ts_ms")]
     pub last_reply_at: i64,
     #[serde(default, deserialize_with = "de_null_default")]
     pub participant_ids: Vec<String>,
@@ -440,8 +442,10 @@ struct NexusMessageWire {
     hide_role_badge: Option<bool>,
     #[serde(default, deserialize_with = "de_null_default")]
     text: String,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_utc_ts_ms")]
     timestamp: i64,
+    #[serde(default, deserialize_with = "de_opt_utc_ts_ms")]
+    created_at: Option<i64>,
     #[serde(default)]
     attachment: Option<NexusAttachment>,
     #[serde(default)]
@@ -450,7 +454,7 @@ struct NexusMessageWire {
     client_temp_id: Option<String>,
     #[serde(default)]
     edited_text: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_utc_ts_ms")]
     edited_at: Option<i64>,
     #[serde(default)]
     reactions: Option<HashMap<String, Vec<String>>>,
@@ -464,7 +468,7 @@ struct NexusMessageWire {
     e2ee: Option<E2eeEnvelope>,
     #[serde(default)]
     ttl_seconds: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_utc_ts_ms")]
     expires_at: Option<i64>,
     #[serde(default)]
     transcript: Option<String>,
@@ -512,7 +516,11 @@ impl From<NexusMessageWire> for NexusMessage {
             custom_title_color: w.custom_title_color,
             hide_role_badge: w.hide_role_badge,
             text: w.text,
-            timestamp: w.timestamp,
+            timestamp: if w.timestamp != 0 {
+                w.timestamp
+            } else {
+                w.created_at.unwrap_or(0)
+            },
             attachment: w.attachment,
             attachments: w.attachments,
             client_temp_id: w.client_temp_id,
@@ -798,5 +806,29 @@ mod tests {
         assert_eq!(consumed.view_once_consumed, Some(true));
         assert!(consumed.e2ee.is_none());
         assert_eq!(consumed.text, VIEW_ONCE_CONSUMED_TEXT);
+    }
+
+    #[test]
+    fn message_deserializes_iso_utc_and_naive_sqlite_timestamps_preserving_sort_order() {
+        let m1: NexusMessage = serde_json::from_str(
+            r#"{"id":"m1","channelId":"general","userId":"u1","text":"naive sqlite","timestamp":"2026-12-21 21:29:00"}"#,
+        )
+        .expect("naive sqlite timestamp");
+        let m2: NexusMessage = serde_json::from_str(
+            r#"{"id":"m2","channelId":"general","userId":"u1","text":"iso z","timestamp":"2026-12-21T21:30:00Z","callInfo":{"status":"missed","withVideo":false,"durationSec":0,"callerId":"u1","callerName":"Arlekin"}}"#,
+        )
+        .expect("iso z timestamp");
+        let m3: NexusMessage = serde_json::from_str(
+            r#"{"id":"m3","channelId":"general","userId":"u1","text":"unix ms","timestamp":1797888660000}"#,
+        )
+        .expect("unix ms timestamp");
+
+        assert_eq!(m2.timestamp - m1.timestamp, 60_000);
+        assert_eq!(m3.timestamp - m2.timestamp, 60_000);
+
+        let mut list = [m3, m1, m2];
+        list.sort_by_key(|m| m.timestamp);
+        let ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["m1", "m2", "m3"]);
     }
 }

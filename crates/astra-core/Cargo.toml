@@ -17,6 +17,7 @@ tracing.workspace = true
 url.workspace = true
 base64.workspace = true
 uuid.workspace = true
+chrono.workspace = true
 
 reqwest.workspace = true
 rustls.workspace = true

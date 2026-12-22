@@ -637,7 +637,7 @@ impl RealtimeClient {
         let origin = self.http.active_origin();
         let capped = self.http.is_route_16k_capped();
         let cli = if capped {
-            self.http.ephemeral_client().clone()
+            self.http.ephemeral_client()
         } else {
             self.http.pooled_client()
         };

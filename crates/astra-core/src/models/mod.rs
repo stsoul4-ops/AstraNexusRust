@@ -1,12 +1,14 @@
 pub mod account;
 pub mod channel;
 pub mod message;
+pub mod server;
 pub mod sync;
 pub mod user;
 
 pub use account::*;
 pub use channel::*;
 pub use message::*;
+pub use server::*;
 pub use sync::*;
 pub use user::*;
 

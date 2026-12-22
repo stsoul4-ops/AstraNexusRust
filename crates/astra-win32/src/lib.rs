@@ -156,9 +156,170 @@ pub struct CaptureSourceInfo {
     pub id: String,
     pub title: String,
     pub is_monitor: bool,
+    pub is_primary: bool,
+    pub is_minimized: bool,
     /// Target Win32 Process ID (for pairing WGC window capture with WASAPI Process Loopback!).
     pub process_id: u32,
     pub hwnd_raw: isize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CapturedSourcePreviewBgra {
+    pub thumbnail: Option<CapturedVideoFrame>,
+    pub icon: Option<CapturedVideoFrame>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WindowFilterCandidate<'a> {
+    pub title: &'a str,
+    pub class_name: &'a str,
+    pub is_visible: bool,
+    pub is_cloaked: bool,
+    pub is_minimized: bool,
+    pub is_child: bool,
+    pub is_tool_window: bool,
+    pub is_app_window: bool,
+    pub is_no_activate: bool,
+    pub has_owner: bool,
+    pub width: i32,
+    pub height: i32,
+    pub process_id: u32,
+}
+
+/// Formats a clean human-readable monitor title (`"Экран 1 · Основной"`, `"Экран 2"`).
+pub fn format_monitor_display_title(index_one_based: usize, is_primary: bool) -> String {
+    let idx = index_one_based.max(1);
+    if is_primary {
+        format!("Экран {idx} · Основной")
+    } else {
+        format!("Экран {idx}")
+    }
+}
+
+/// Cleans a raw Win32 window title for UI presentation:
+/// - strips control chars and outer whitespace;
+/// - strips trailing `(PID ...)` annotations;
+/// - if the title is a bare executable path or ends in `.exe`, removes path prefixes and `.exe`.
+pub fn clean_window_display_title(raw_title: &str) -> String {
+    let cleaned_ctrl: String = raw_title
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    let mut s = cleaned_ctrl.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+
+    // Strip trailing `(PID 1234)` if present.
+    if s.ends_with(')')
+        && let Some(open_idx) = s.rfind(" (PID ")
+        && s[open_idx + 6..s.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+    {
+        s = s[..open_idx].trim_end();
+    }
+
+    // If the whole title looks like a filesystem path to an `.exe`, keep only the stem.
+    if s.len() > 4 && s[s.len() - 4..].eq_ignore_ascii_case(".exe") {
+        let base = if (s.contains('\\') || s.contains('/')) && !s.contains(" - ") {
+            s.rsplit(['\\', '/']).next().unwrap_or(s)
+        } else {
+            s
+        };
+        if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+            let stem = base[..base.len() - 4].trim();
+            if !stem.is_empty() {
+                return stem.to_string();
+            }
+        }
+    }
+
+    s.to_string()
+}
+
+/// Filters out Windows shell surfaces, DWM-cloaked background UWP frames, NVIDIA/GameBar overlays,
+/// input/IME helpers, unactivated toolwindows, and tiny hidden helper windows.
+pub fn should_include_capturable_window(c: &WindowFilterCandidate<'_>) -> bool {
+    if !c.is_visible || c.is_cloaked || c.is_child || c.process_id == 0 {
+        return false;
+    }
+
+    let clean_title = clean_window_display_title(c.title);
+    if clean_title.is_empty() {
+        return false;
+    }
+
+    let class_lower = c.class_name.trim().to_ascii_lowercase();
+    if matches!(
+        class_lower.as_str(),
+        "progman"
+            | "workerw"
+            | "shell_traywnd"
+            | "shell_secondarytraywnd"
+            | "windows.ui.core.corewindow"
+            | "applicationframeinputinkwindow"
+            | "ime"
+            | "msctfime ui"
+            | "cef-osc-widget"
+            | "narratorhelperwindow"
+            | "xamlexplorerhostislandwindow"
+            | "toplevelwindowforoverflowxamlisland"
+            | "foregroundstaging"
+            | "tooltips_class32"
+    ) {
+        return false;
+    }
+
+    let title_lower = clean_title.to_ascii_lowercase();
+    if matches!(
+        title_lower.as_str(),
+        "program manager"
+            | "nvidia geforce overlay"
+            | "nvidia geforce overlay dt"
+            | "nvidia share"
+            | "microsoft text input application"
+            | "windows input experience"
+            | "windows shell experience host"
+            | "default ime"
+            | "msctfime ui"
+            | "desktopwindowxamlsource"
+    ) || title_lower.starts_with("nvidia geforce overlay")
+    {
+        return false;
+    }
+
+    // Standard Windows Alt-Tab visibility rule: exclude toolwindows, owned helper popups, and
+    // non-activating HUD overlays unless they explicitly opt into `WS_EX_APPWINDOW`.
+    if !c.is_app_window && (c.is_tool_window || c.is_no_activate || c.has_owner) {
+        return false;
+    }
+
+    if !c.is_minimized && (c.width < 80 || c.height < 60) {
+        return false;
+    }
+
+    true
+}
+
+/// Computes an aspect-ratio-preserving destination rectangle `(x, y, width, height)` centered
+/// inside a target canvas `(canvas_w, canvas_h)`.
+pub fn fit_aspect_rect(
+    src_w: u32,
+    src_h: u32,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> Option<(i32, i32, i32, i32)> {
+    if src_w == 0 || src_h == 0 || canvas_w == 0 || canvas_h == 0 {
+        return None;
+    }
+    let scale =
+        (f64::from(canvas_w) / f64::from(src_w)).min(f64::from(canvas_h) / f64::from(src_h));
+    let fit_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, canvas_w);
+    let fit_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, canvas_h);
+    let x = ((canvas_w - fit_w) / 2) as i32;
+    let y = ((canvas_h - fit_h) / 2) as i32;
+    Some((x, y, fit_w as i32, fit_h as i32))
 }
 
 #[derive(Debug, Clone)]
@@ -1454,5 +1615,94 @@ mod tests {
         // 5. Target 30 on [720p@30, 720p@60] -> prefers exact 30 FPS
         let c5 = [mk(1280, 720, 30, 25), mk(1280, 720, 60, 40)];
         assert_eq!(rank_camera_stream_formats(&c5, 1280, 720, 30)[0], 0);
+    }
+
+    #[test]
+    fn window_filter_excludes_nvidia_overlays_shell_cloaked_and_cleans_titles() {
+        let base = WindowFilterCandidate {
+            title: "Discord - Brave",
+            class_name: "Chrome_WidgetWin_1",
+            is_visible: true,
+            is_cloaked: false,
+            is_minimized: false,
+            is_child: false,
+            is_tool_window: false,
+            is_app_window: false,
+            is_no_activate: false,
+            has_owner: false,
+            width: 1280,
+            height: 800,
+            process_id: 4242,
+        };
+        assert!(should_include_capturable_window(&base));
+
+        // Minimized normal application window MUST stay selectable (shows placeholder in UI).
+        assert!(should_include_capturable_window(&WindowFilterCandidate {
+            is_minimized: true,
+            width: 0,
+            height: 0,
+            ..base
+        }));
+
+        // NVIDIA overlays, Program Manager, Microsoft Text Input Application, cloaked UWP & toolwindows -> excluded!
+        for junk_title in [
+            "NVIDIA GeForce Overlay DT",
+            "NVIDIA GeForce Overlay",
+            "NVIDIA Share",
+            "Program Manager",
+            "Microsoft Text Input Application",
+            "Windows Input Experience",
+            "   ",
+        ] {
+            assert!(
+                !should_include_capturable_window(&WindowFilterCandidate {
+                    title: junk_title,
+                    ..base
+                }),
+                "junk title must be filtered out: {junk_title}"
+            );
+        }
+
+        assert!(!should_include_capturable_window(&WindowFilterCandidate {
+            is_cloaked: true,
+            ..base
+        }));
+        assert!(!should_include_capturable_window(&WindowFilterCandidate {
+            is_tool_window: true,
+            ..base
+        }));
+        assert!(!should_include_capturable_window(&WindowFilterCandidate {
+            is_no_activate: true,
+            ..base
+        }));
+        assert!(!should_include_capturable_window(&WindowFilterCandidate {
+            class_name: "CEF-OSC-WIDGET",
+            ..base
+        }));
+        assert!(!should_include_capturable_window(&WindowFilterCandidate {
+            width: 32,
+            height: 32,
+            ..base
+        }));
+
+        // App-window override (`WS_EX_APPWINDOW`) allows owned main windows like Delphi/Qt apps.
+        assert!(should_include_capturable_window(&WindowFilterCandidate {
+            has_owner: true,
+            is_app_window: true,
+            ..base
+        }));
+
+        // Monitor & window title formatting strips PID and bare `.exe` paths cleanly.
+        assert_eq!(format_monitor_display_title(1, true), "Экран 1 · Основной");
+        assert_eq!(format_monitor_display_title(2, false), "Экран 2");
+        assert_eq!(
+            clean_window_display_title(r"C:\Windows\System32\cmd.exe"),
+            "cmd"
+        );
+        assert_eq!(
+            clean_window_display_title("Discord - Brave (PID 8192)"),
+            "Discord - Brave"
+        );
+        assert_eq!(clean_window_display_title("notepad.exe"), "notepad");
     }
 }

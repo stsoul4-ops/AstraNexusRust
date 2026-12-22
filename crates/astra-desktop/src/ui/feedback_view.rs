@@ -9,7 +9,7 @@ use crate::runtime::{FeedbackAttachmentTarget, PickedAttachmentFile};
 use crate::ui::avatar::{is_staff_role, render_nexus_avatar};
 use crate::ui::prefs::{
     FeedbackCategory, FeedbackStatus, LocalFeedbackReply, LocalFeedbackTicket,
-    edit_text_on_key_down, unix_ms_to_utc_ymdhms,
+    edit_text_on_key_down,
 };
 use crate::ui::theme::AstraTheme;
 use crate::ui::workspace::{
@@ -452,8 +452,8 @@ fn format_feedback_time(ms: i64) -> String {
     if ms <= 0 {
         return "только что".to_string();
     }
-    let (y, m, d, hh, mm, _) = unix_ms_to_utc_ymdhms(ms);
-    format!("{d:02}.{m:02}.{y} {hh:02}:{mm:02} UTC")
+    let (y, m, d, hh, mm, _) = astra_core::time::unix_ms_to_local_ymdhms(ms);
+    format!("{d:02}.{m:02}.{y} {hh:02}:{mm:02}")
 }
 
 fn is_feedback_image_file(file: &PickedAttachmentFile) -> bool {

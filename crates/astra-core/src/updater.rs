@@ -1,10 +1,11 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv6Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
@@ -23,9 +24,8 @@ use crate::config::is_loopback_host;
 use crate::config::{
     ALT_TLS_ORIGINS, APP_VERSION_NAME, CLOUDFLARE_ORIGINS, DIRECT_443_ORIGINS,
     GITHUB_RELEASES_LATEST_BASE, HEADER_TOTAL_SIZE, MEDIA_CHUNK_SIZE_ANTI_TSPU,
-    MEDIA_CHUNK_SIZE_CLOUDFLARE_ANTI_TSPU, MEDIA_CHUNK_SIZE_DIRECT,
-    UPDATE_MANIFEST_ED25519_PUBLIC_KEY_B64, is_cloudflare_proxied_url,
-    is_port_443_or_cloudflare_url, is_trusted_github_release_path, is_trusted_static_backend_host,
+    MEDIA_CHUNK_SIZE_CLOUDFLARE_ANTI_TSPU, UPDATE_MANIFEST_ED25519_PUBLIC_KEY_B64,
+    is_cloudflare_proxied_url, is_trusted_github_release_path, is_trusted_static_backend_host,
     strip_host_brackets,
 };
 use crate::error::{CoreError, CoreResult};
@@ -33,8 +33,15 @@ use crate::net::AstraHttpClient;
 
 const RANGE_PROBE_BYTES: u64 = 32_768;
 const MAX_INSTALLER_BYTES: u64 = 350 * 1024 * 1024;
-const SMALL_CHUNK_WORKERS: usize = 6;
-const DIRECT_CHUNK_WORKERS: usize = 4;
+/// Direct pooled HTTP `Range` chunk size (512 KiB — within 256 KiB..1 MiB sweet spot).
+const UPDATER_DIRECT_RANGE_CHUNK_BYTES: usize = 512 * 1024;
+/// High-concurrency worker pool for Anti-TSPU `/api/media/chunk` (7.2 / 9.8 KB) mode.
+const SMALL_CHUNK_WORKERS: usize = 16;
+/// Concurrent pooled HTTP `Range` workers (reusing keep-alive / HTTP/2 TLS sessions).
+const DIRECT_CHUNK_WORKERS: usize = 6;
+const CHUNK_MAX_ATTEMPTS: u32 = 5;
+const RESUME_META_SAVE_CHUNK_INTERVAL: usize = 64;
+const RESUME_META_SAVE_MIN_INTERVAL: Duration = Duration::from_millis(1_500);
 const STATIC_MIRROR_MANIFEST_TIMEOUT: Duration = Duration::from_secs(4);
 const GITHUB_MANIFEST_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_UPDATE_REDIRECTS: usize = 6;
@@ -816,7 +823,13 @@ impl AntiTspuUpdater {
     pub fn new(http: AstraHttpClient, is_portable: bool) -> Self {
         let mut origins = Vec::new();
         let active = http.active_origin();
-        if let Ok(valid_active) = validate_trusted_static_update_origin(&active) {
+        // Only place the active session origin ahead of `ALT_TLS_ORIGINS` (`:8443`) when
+        // it is an uncapped direct mirror; when the active route is in «18КБ» mode or
+        // behind Cloudflare, prioritize direct `:8443` / `:443` mirrors first.
+        if !http.is_route_16k_capped()
+            && let Ok(valid_active) = validate_trusted_static_update_origin(&active)
+            && !is_cloudflare_proxied_url(&valid_active)
+        {
             origins.push(valid_active);
         }
         for orig in default_static_update_origins() {
@@ -932,6 +945,7 @@ impl AntiTspuUpdater {
     pub async fn check_for_update(&self) -> CoreResult<UpdateCheckOutcome> {
         let client_ephemeral = self.http.build_no_redirect_client(false)?;
         let mut mirror_errors: Vec<(String, CoreError)> = Vec::new();
+        let mut saw_mirror_up_to_date = false;
 
         // 1a. Primary source: trusted static Astra mirrors (active mirror first)
         for (idx, origin) in self.static_origins.iter().enumerate() {
@@ -955,9 +969,13 @@ impl AntiTspuUpdater {
                 Ok(Some((manifest, signature_verified))) => {
                     if compare_semver(&manifest.version, &self.current_version) != Ordering::Greater
                     {
-                        return Ok(UpdateCheckOutcome::UpToDate {
-                            current_version: self.current_version.clone(),
-                        });
+                        if self.github_release_base.is_none() {
+                            return Ok(UpdateCheckOutcome::UpToDate {
+                                current_version: self.current_version.clone(),
+                            });
+                        }
+                        saw_mirror_up_to_date = true;
+                        break;
                     }
                     let (expected_sha256, expected_sha512) = self.select_manifest_hashes(&manifest);
                     // Require at least one cryptographic hash from the static host!
@@ -1023,7 +1041,11 @@ impl AntiTspuUpdater {
         // 1b. Fallback source: GitHub Releases (no rate-limited API)
         let mut gh_error: Option<CoreError> = None;
         if let Some(ref gh_base) = self.github_release_base {
-            if !self.static_origins.is_empty() {
+            if saw_mirror_up_to_date {
+                tracing::debug!(
+                    "Static Astra mirror reported up-to-date; verifying against GitHub Releases"
+                );
+            } else if !self.static_origins.is_empty() {
                 tracing::warn!(
                     mirror_errors = mirror_errors.len(),
                     "Static Astra mirrors failed update check; falling back to GitHub Releases"
@@ -1043,7 +1065,7 @@ impl AntiTspuUpdater {
                     }
                     let (expected_sha256, expected_sha512) = self.select_manifest_hashes(&manifest);
                     if expected_sha256.is_none() && expected_sha512.is_none() {
-                        gh_error = Some(CoreError::Crypto(format!(
+                        return Err(CoreError::Crypto(format!(
                             "GitHub manifest {} missing SHA-256/SHA-512 hash",
                             manifest.version
                         )));
@@ -1085,6 +1107,11 @@ impl AntiTspuUpdater {
             }
         }
 
+        if saw_mirror_up_to_date {
+            return Ok(UpdateCheckOutcome::UpToDate {
+                current_version: self.current_version.clone(),
+            });
+        }
         if !mirror_errors.is_empty() {
             return Err(select_most_relevant_mirror_error(
                 mirror_errors,
@@ -1485,6 +1512,15 @@ impl AntiTspuUpdater {
             require_pe_header,
         ) {
             Ok((sha256_hex, size_bytes)) => {
+                if let Some(exp_size) = artifact.expected_size
+                    && size_bytes != exp_size
+                {
+                    let _ = fs::remove_file(&part_path);
+                    let _ = fs::remove_file(&meta_path);
+                    return Err(CoreError::Crypto(format!(
+                        "assembled update size mismatch: expected {exp_size}, got {size_bytes}"
+                    )));
+                }
                 if dest_path.exists() {
                     let _ = fs::remove_file(&dest_path);
                 }
@@ -1569,7 +1605,10 @@ impl AntiTspuUpdater {
             )
             .await
         {
-            Ok(Some((total, resolved_url))) => {
+            Ok(DirectProbeOutcome::RangeSupported {
+                total,
+                resolved_url,
+            }) => {
                 if let Some(exp) = artifact.expected_size
                     && exp != total
                 {
@@ -1580,6 +1619,7 @@ impl AntiTspuUpdater {
                 let fast_res = self
                     .download_resumable_chunks(
                         client_pooled,
+                        None,
                         expected_origin,
                         artifact,
                         &artifact.installer_path,
@@ -1588,7 +1628,7 @@ impl AntiTspuUpdater {
                         part_path,
                         meta_path,
                         total,
-                        MEDIA_CHUNK_SIZE_DIRECT,
+                        UPDATER_DIRECT_RANGE_CHUNK_BYTES,
                         false,
                         progress_cb.clone(),
                     )
@@ -1599,8 +1639,37 @@ impl AntiTspuUpdater {
                     Err(_) => {}
                 }
             }
+            Ok(DirectProbeOutcome::FullStreamSupported {
+                total,
+                resolved_url,
+            }) => {
+                if let Some(exp) = artifact.expected_size
+                    && exp != total
+                {
+                    return Err(CoreError::Protocol(format!(
+                        "GitHub release size mismatch: expected {exp}, got {total}"
+                    )));
+                }
+                match self
+                    .download_direct_stream(
+                        client_pooled,
+                        expected_origin,
+                        resolved_url.as_str(),
+                        part_path,
+                        meta_path,
+                        total,
+                        progress_cb.clone(),
+                    )
+                    .await
+                {
+                    Ok(()) => return Ok(false),
+                    Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
+                    Err(_) => {}
+                }
+            }
+            Ok(DirectProbeOutcome::Unsupported) => {}
             Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
-            _ => {}
+            Err(_) => {}
         }
 
         // Anti-TSPU 9.8 KB HTTP Range chunks over ephemeral Connection: close connections on GitHub.
@@ -1621,6 +1690,7 @@ impl AntiTspuUpdater {
         }
         self.download_resumable_chunks(
             client_ephemeral,
+            None,
             expected_origin,
             artifact,
             &artifact.installer_path,
@@ -1710,8 +1780,11 @@ impl AntiTspuUpdater {
         progress_cb: Arc<dyn Fn(UpdateDownloadProgress) + Send + Sync>,
     ) -> CoreResult<bool> {
         let canonical_url = format!("{trusted_origin}{mirror_installer_path}");
+        // Always probe direct pooled streaming / 512 KB `Range` FIRST on every direct mirror
+        // (`arlekin.com.ru:8443`, `pampuganaramon.twilightparadox.com:8443`, `31.57.13.130`,
+        // `arlekin.com.ru`, etc.), even if the active chat session had `route_16k_capped` set.
         let direct_candidate =
-            !self.http.is_route_16k_capped() && !is_port_443_or_cloudflare_url(trusted_origin);
+            !is_cloudflare_proxied_url(trusted_origin) || !self.http.is_route_16k_capped();
 
         if direct_candidate {
             progress_cb(UpdateDownloadProgress {
@@ -1725,11 +1798,14 @@ impl AntiTspuUpdater {
                     client_pooled,
                     trusted_origin,
                     &canonical_url,
-                    Duration::from_millis(3_500),
+                    Duration::from_millis(4_500),
                 )
                 .await
             {
-                Ok(Some((total, resolved_url))) => {
+                Ok(DirectProbeOutcome::RangeSupported {
+                    total,
+                    resolved_url,
+                }) => {
                     if let Some(exp) = artifact.expected_size
                         && exp != total
                     {
@@ -1741,6 +1817,7 @@ impl AntiTspuUpdater {
                     let fast_res = self
                         .download_resumable_chunks(
                             client_pooled,
+                            None,
                             trusted_origin,
                             artifact,
                             mirror_installer_path,
@@ -1749,7 +1826,7 @@ impl AntiTspuUpdater {
                             part_path,
                             meta_path,
                             total,
-                            MEDIA_CHUNK_SIZE_DIRECT,
+                            UPDATER_DIRECT_RANGE_CHUNK_BYTES,
                             false,
                             progress_cb.clone(),
                         )
@@ -1760,14 +1837,50 @@ impl AntiTspuUpdater {
                         Err(err) => {
                             tracing::warn!(
                                 mirror = %trusted_origin,
-                                stage = "range_128kb",
+                                stage = "range_512kb",
                                 error = %err,
-                                "Mirror direct 128 KB Range download failed; stepping down to /api/media/chunk"
+                                "Mirror direct 512 KB pooled Range download failed; stepping down to /api/media/chunk"
                             );
                         }
                     }
                 }
-                Ok(None) => {}
+                Ok(DirectProbeOutcome::FullStreamSupported {
+                    total,
+                    resolved_url,
+                }) => {
+                    if let Some(exp) = artifact.expected_size
+                        && exp != total
+                    {
+                        return Err(CoreError::Protocol(format!(
+                            "mirror artifact size mismatch: expected {exp}, got {total}"
+                        )));
+                    }
+
+                    match self
+                        .download_direct_stream(
+                            client_pooled,
+                            trusted_origin,
+                            resolved_url.as_str(),
+                            part_path,
+                            meta_path,
+                            total,
+                            progress_cb.clone(),
+                        )
+                        .await
+                    {
+                        Ok(()) => return Ok(false),
+                        Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
+                        Err(err) => {
+                            tracing::warn!(
+                                mirror = %trusted_origin,
+                                stage = "direct_stream",
+                                error = %err,
+                                "Mirror direct full-stream download failed; stepping down to /api/media/chunk"
+                            );
+                        }
+                    }
+                }
+                Ok(DirectProbeOutcome::Unsupported) => {}
                 Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
                 Err(err) => {
                     tracing::warn!(
@@ -1781,7 +1894,12 @@ impl AntiTspuUpdater {
         }
 
         let chunk_total = match self
-            .probe_media_chunk_total(client_ephemeral, trusted_origin, mirror_installer_path)
+            .probe_media_chunk_total(
+                client_pooled,
+                client_ephemeral,
+                trusted_origin,
+                mirror_installer_path,
+            )
             .await
         {
             Ok(total) => total,
@@ -1811,7 +1929,8 @@ impl AntiTspuUpdater {
         };
         match self
             .download_resumable_chunks(
-                client_ephemeral,
+                client_pooled,
+                Some(client_ephemeral),
                 trusted_origin,
                 artifact,
                 mirror_installer_path,
@@ -1841,11 +1960,13 @@ impl AntiTspuUpdater {
                     percent: 2,
                     downloaded_bytes: 0,
                     total_bytes: chunk_total,
-                    stage_label: "Этап 2/3: Anti-TSPU загрузка 7.2 КБ чанками...".into(),
+                    stage_label: "Этап 2/3: Anti-TSPU загрузка 7.2 КБ чанками (16 потоков)..."
+                        .into(),
                 });
                 if let Err(err_7200) = self
                     .download_resumable_chunks(
-                        client_ephemeral,
+                        client_pooled,
+                        Some(client_ephemeral),
                         trusted_origin,
                         artifact,
                         mirror_installer_path,
@@ -1888,7 +2009,7 @@ impl AntiTspuUpdater {
         expected_origin: &str,
         download_url: &str,
         timeout: Duration,
-    ) -> CoreResult<Option<(u64, Url)>> {
+    ) -> CoreResult<DirectProbeOutcome> {
         let range_hdr = format!("bytes=0-{}", RANGE_PROBE_BYTES - 1);
         let (resp, resolved_url) = send_with_trusted_redirects(
             client,
@@ -1899,8 +2020,21 @@ impl AntiTspuUpdater {
         )
         .await?;
 
-        if resp.status().as_u16() != 206 {
-            return Ok(None);
+        let status = resp.status().as_u16();
+        if status == 200 {
+            if let Some(total) = resp.content_length()
+                && total > 0
+                && total <= MAX_INSTALLER_BYTES
+            {
+                return Ok(DirectProbeOutcome::FullStreamSupported {
+                    total,
+                    resolved_url,
+                });
+            }
+            return Ok(DirectProbeOutcome::Unsupported);
+        }
+        if status != 206 {
+            return Ok(DirectProbeOutcome::Unsupported);
         }
         let cr = resp
             .headers()
@@ -1909,7 +2043,7 @@ impl AntiTspuUpdater {
             .unwrap_or("");
         let total = parse_content_range_total(cr).unwrap_or(0);
         if total == 0 || total > MAX_INSTALLER_BYTES {
-            return Ok(None);
+            return Ok(DirectProbeOutcome::Unsupported);
         }
         let expected_read = RANGE_PROBE_BYTES.min(total);
         let mut bytes_read = 0u64;
@@ -1923,7 +2057,92 @@ impl AntiTspuUpdater {
                 "Range 32KB probe truncated by TSPU ({bytes_read}/{expected_read} B)"
             )));
         }
-        Ok(Some((total, resolved_url)))
+        Ok(DirectProbeOutcome::RangeSupported {
+            total,
+            resolved_url,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_direct_stream(
+        &self,
+        client: &reqwest::Client,
+        expected_origin: &str,
+        download_url: &str,
+        part_path: &Path,
+        meta_path: &Path,
+        expected_total: u64,
+        progress_cb: Arc<dyn Fn(UpdateDownloadProgress) + Send + Sync>,
+    ) -> CoreResult<()> {
+        let (resp, _) = send_with_trusted_redirects(
+            client,
+            expected_origin,
+            download_url,
+            Duration::from_secs(300),
+            &[("Accept-Encoding", "identity")],
+        )
+        .await?;
+        if !resp.status().is_success() {
+            return Err(CoreError::HttpStatus {
+                status: resp.status().as_u16(),
+                body: format!("direct stream HTTP {}", resp.status().as_u16()),
+            });
+        }
+        let _ = fs::remove_file(meta_path);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(part_path)?;
+
+        let mut downloaded = 0u64;
+        let started = Instant::now();
+        let mut stream = resp.bytes_stream();
+        loop {
+            let read_timeout = if downloaded < RANGE_PROBE_BYTES {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(15)
+            };
+            let next_item = tokio::time::timeout(read_timeout, stream.next())
+                .await
+                .map_err(|_| {
+                    CoreError::Network(format!(
+                        "direct stream stalled at {downloaded}/{expected_total} B"
+                    ))
+                })?;
+            let Some(item) = next_item else {
+                break;
+            };
+            let chunk = item?;
+            if downloaded.saturating_add(chunk.len() as u64) > expected_total {
+                return Err(CoreError::Protocol(format!(
+                    "direct stream exceeded expected size {expected_total}"
+                )));
+            }
+            file.write_all(&chunk)?;
+            downloaded += chunk.len() as u64;
+            if downloaded < RANGE_PROBE_BYTES && started.elapsed() > Duration::from_secs(6) {
+                return Err(CoreError::Network(
+                    "direct stream throttled below 32 KB (possible TSPU cap)".into(),
+                ));
+            }
+            let pct = (((downloaded * 98) / expected_total.max(1)) as u8).clamp(1, 98);
+            progress_cb(UpdateDownloadProgress {
+                percent: pct,
+                downloaded_bytes: downloaded,
+                total_bytes: expected_total,
+                stage_label: "Этап 2/3: Прямая потоковая загрузка...".into(),
+            });
+        }
+        if downloaded != expected_total {
+            return Err(CoreError::Network(format!(
+                "direct stream truncated ({downloaded}/{expected_total} B)"
+            )));
+        }
+        file.flush()?;
+        Ok(())
     }
 
     async fn probe_range_64b(
@@ -1972,22 +2191,39 @@ impl AntiTspuUpdater {
 
     async fn probe_media_chunk_total(
         &self,
-        client: &reqwest::Client,
+        client_pooled: &reqwest::Client,
+        client_ephemeral: &reqwest::Client,
         origin: &str,
         installer_path: &str,
     ) -> CoreResult<u64> {
-        let url = format!(
-            "{origin}/api/media/chunk?path={}&offset=0&len=64&close=1",
+        let pooled_url = format!(
+            "{origin}/api/media/chunk?path={}&offset=0&len=64",
             urlencoding_path(installer_path)
         );
-        let (resp, _) = send_with_trusted_redirects(
-            client,
+        let resp = match send_with_trusted_redirects(
+            client_pooled,
             origin,
-            &url,
-            Duration::from_secs(6),
-            &[("Connection", "close")],
+            &pooled_url,
+            Duration::from_secs(5),
+            &[],
         )
-        .await?;
+        .await
+        {
+            Ok((r, _)) => r,
+            Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
+            Err(_) => {
+                let close_url = format!("{pooled_url}&close=1");
+                let (r, _) = send_with_trusted_redirects(
+                    client_ephemeral,
+                    origin,
+                    &close_url,
+                    Duration::from_secs(6),
+                    &[("Connection", "close")],
+                )
+                .await?;
+                r
+            }
+        };
         if !resp.status().is_success() {
             return Err(CoreError::HttpStatus {
                 status: resp.status().as_u16(),
@@ -2005,6 +2241,7 @@ impl AntiTspuUpdater {
                 "invalid installer total size: {total}"
             )));
         }
+        let _ = resp.bytes().await;
         Ok(total)
     }
 
@@ -2012,6 +2249,7 @@ impl AntiTspuUpdater {
     async fn download_resumable_chunks(
         &self,
         client: &reqwest::Client,
+        ephemeral_fallback_client: Option<&reqwest::Client>,
         expected_origin: &str,
         artifact: &UpdateArtifactInfo,
         installer_path: &str,
@@ -2025,7 +2263,7 @@ impl AntiTspuUpdater {
         progress_cb: Arc<dyn Fn(UpdateDownloadProgress) + Send + Sync>,
     ) -> CoreResult<()> {
         let total_chunks = (total_bytes as usize).div_ceil(step_len);
-        let mut done_set = load_valid_resume_chunks(
+        let (mut done_set, converted_step_len) = load_valid_resume_chunks(
             part_path,
             meta_path,
             total_bytes,
@@ -2035,9 +2273,25 @@ impl AntiTspuUpdater {
         );
 
         let file = if !done_set.is_empty() && part_path.exists() {
+            if converted_step_len {
+                let mut snapshot: Vec<usize> = done_set.iter().copied().collect();
+                snapshot.sort_unstable();
+                save_resume_meta(
+                    meta_path,
+                    &ResumeMeta {
+                        installer_path: artifact.installer_path.clone(),
+                        total_bytes,
+                        step_len,
+                        sha256: artifact.sha256.clone(),
+                        sha512: artifact.sha512.clone(),
+                        done: snapshot,
+                    },
+                );
+            }
             OpenOptions::new().read(true).write(true).open(part_path)?
         } else {
             done_set.clear();
+            let _ = fs::remove_file(meta_path);
             let f = OpenOptions::new()
                 .create(true)
                 .truncate(true)
@@ -2048,10 +2302,11 @@ impl AntiTspuUpdater {
             f
         };
 
-        let file = Arc::new(Mutex::new(file));
+        let file = Arc::new(file);
         let done = Arc::new(Mutex::new(done_set.clone()));
-        let meta_save_lock = Arc::new(Mutex::new(()));
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let meta_save_state = Arc::new(Mutex::new(Instant::now()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let force_ephemeral = Arc::new(AtomicBool::new(false));
         let workers = if step_len <= MEDIA_CHUNK_SIZE_ANTI_TSPU {
             SMALL_CHUNK_WORKERS
         } else {
@@ -2059,11 +2314,11 @@ impl AntiTspuUpdater {
         };
         let sem = Arc::new(Semaphore::new(workers));
         let stage_label = if step_len <= MEDIA_CHUNK_SIZE_CLOUDFLARE_ANTI_TSPU {
-            "Этап 2/3: Anti-TSPU загрузка 7.2 КБ чанками..."
+            "Этап 2/3: Anti-TSPU загрузка 7.2 КБ чанками (16 потоков)..."
         } else if step_len <= MEDIA_CHUNK_SIZE_ANTI_TSPU {
-            "Этап 2/3: Anti-TSPU загрузка 9.8 КБ чанками..."
+            "Этап 2/3: Anti-TSPU загрузка 9.8 КБ чанками (16 потоков)..."
         } else {
-            "Этап 2/3: Быстрая загрузка 128 КБ чанками..."
+            "Этап 2/3: Быстрая загрузка 512 КБ чанками..."
         };
 
         let pending_indices: Vec<usize> = (0..total_chunks)
@@ -2076,25 +2331,48 @@ impl AntiTspuUpdater {
                 .unwrap_or(canonical_download_url)
                 .to_string(),
         ));
+        let encoded_installer_path = use_media_chunk_api.then(|| urlencoding_path(installer_path));
+
+        let persist_resume_snapshot = |done_ref: &Mutex<HashSet<usize>>| {
+            let snapshot: Vec<usize> = {
+                let d = done_ref.lock();
+                if d.is_empty() {
+                    return;
+                }
+                let mut v: Vec<usize> = d.iter().copied().collect();
+                v.sort_unstable();
+                v
+            };
+            save_resume_meta(
+                meta_path,
+                &ResumeMeta {
+                    installer_path: artifact.installer_path.clone(),
+                    total_bytes,
+                    step_len,
+                    sha256: artifact.sha256.clone(),
+                    sha512: artifact.sha512.clone(),
+                    done: snapshot,
+                },
+            );
+        };
 
         let spawn_chunk = |join_set: &mut tokio::task::JoinSet<CoreResult<()>>, idx: usize| {
             let sem_c = sem.clone();
             let cancel_c = cancel.clone();
+            let force_ephemeral_c = force_ephemeral.clone();
             let offset = (idx as u64) * (step_len as u64);
             let expected_len = ((total_bytes - offset) as usize).min(step_len);
-            let client = client.clone();
+            let pooled_client = client.clone();
+            let fallback_client = ephemeral_fallback_client.cloned();
             let expected_origin = expected_origin.to_string();
             let canonical_url = canonical_download_url.to_string();
             let resolved_url_lock = active_resolved_url.clone();
-            let media_chunk_url = use_media_chunk_api.then(|| {
-                format!(
-                    "{expected_origin}/api/media/chunk?path={}&offset={offset}&len={expected_len}&close=1",
-                    urlencoding_path(installer_path)
-                )
+            let media_chunk_base_url = encoded_installer_path.as_ref().map(|enc_path| {
+                format!("{expected_origin}/api/media/chunk?path={enc_path}&offset={offset}&len={expected_len}")
             });
             let file_ref = file.clone();
             let done_ref = done.clone();
-            let meta_lock_ref = meta_save_lock.clone();
+            let meta_state_ref = meta_save_state.clone();
             let meta_path_buf = meta_path.to_path_buf();
             let installer_path_owned = artifact.installer_path.clone();
             let sha256_c = artifact.sha256.clone();
@@ -2107,30 +2385,46 @@ impl AntiTspuUpdater {
                     .acquire_owned()
                     .await
                     .map_err(|e| CoreError::Network(e.to_string()))?;
-                if cancel_c.load(std::sync::atomic::Ordering::Acquire) {
+                if cancel_c.load(AtomicOrdering::Acquire) {
                     return Err(CoreError::Network("update download cancelled".into()));
                 }
                 let mut last_err = String::new();
-                for attempt in 0..4u32 {
-                    if cancel_c.load(std::sync::atomic::Ordering::Acquire) {
+                for attempt in 0..CHUNK_MAX_ATTEMPTS {
+                    if cancel_c.load(AtomicOrdering::Acquire) {
                         return Err(CoreError::Network("update download cancelled".into()));
                     }
-                    let send_res = if let Some(ref url) = media_chunk_url {
-                        send_with_trusted_redirects(
-                            &client,
-                            &expected_origin,
-                            url,
-                            Duration::from_secs(10),
-                            &[("Connection", "close")],
-                        )
-                        .await
+                    let use_ephemeral_now = fallback_client.is_some()
+                        && force_ephemeral_c.load(AtomicOrdering::Acquire);
+                    let mut used_req_url: Option<String> = None;
+                    let send_res = if let Some(ref base_url) = media_chunk_base_url {
+                        if use_ephemeral_now && let Some(ref eph_client) = fallback_client {
+                            let close_url = format!("{base_url}&close=1");
+                            send_with_trusted_redirects(
+                                eph_client,
+                                &expected_origin,
+                                &close_url,
+                                Duration::from_secs(10),
+                                &[("Connection", "close")],
+                            )
+                            .await
+                        } else {
+                            send_with_trusted_redirects(
+                                &pooled_client,
+                                &expected_origin,
+                                base_url,
+                                Duration::from_secs(8),
+                                &[],
+                            )
+                            .await
+                        }
                     } else {
                         let range_hdr =
                             format!("bytes={offset}-{}", offset + (expected_len as u64) - 1);
                         let req_url = resolved_url_lock.read().clone();
+                        used_req_url = Some(req_url.clone());
                         let res = if step_len <= MEDIA_CHUNK_SIZE_ANTI_TSPU {
                             send_with_trusted_redirects(
-                                &client,
+                                &pooled_client,
                                 &expected_origin,
                                 &req_url,
                                 Duration::from_secs(10),
@@ -2143,10 +2437,10 @@ impl AntiTspuUpdater {
                             .await
                         } else {
                             send_with_trusted_redirects(
-                                &client,
+                                &pooled_client,
                                 &expected_origin,
                                 &req_url,
-                                Duration::from_secs(12),
+                                Duration::from_secs(25),
                                 &[("Range", &range_hdr), ("Accept-Encoding", "identity")],
                             )
                             .await
@@ -2154,7 +2448,10 @@ impl AntiTspuUpdater {
                         match res {
                             Ok((resp, final_url)) => {
                                 if final_url.as_str() != req_url {
-                                    *resolved_url_lock.write() = final_url.to_string();
+                                    let mut guard = resolved_url_lock.write();
+                                    if *guard == req_url || guard.as_str() == canonical_url {
+                                        *guard = final_url.to_string();
+                                    }
                                 }
                                 Ok((resp, final_url))
                             }
@@ -2176,10 +2473,17 @@ impl AntiTspuUpdater {
                                 let code = status.as_u16();
                                 if !use_media_chunk_api
                                     && matches!(code, 403 | 410)
-                                    && resolved_url_lock.read().as_str() != canonical_url
+                                    && used_req_url
+                                        .as_deref()
+                                        .is_some_and(|u| u != canonical_url.as_str())
                                 {
-                                    // Refresh expired signed CDN URL back through canonical URL once.
-                                    *resolved_url_lock.write() = canonical_url.clone();
+                                    // Refresh expired signed CDN URL back through canonical URL once (CAS against req_url).
+                                    if let Some(ref req_url) = used_req_url {
+                                        let mut guard = resolved_url_lock.write();
+                                        if guard.as_str() == req_url.as_str() {
+                                            *guard = canonical_url.clone();
+                                        }
+                                    }
                                     last_err = format!(
                                         "HTTP {code} on signed CDN chunk {idx}; refreshing URL"
                                     );
@@ -2194,36 +2498,32 @@ impl AntiTspuUpdater {
                             } else {
                                 match resp.bytes().await {
                                     Ok(bytes) if bytes.len() == expected_len => {
-                                        if cancel_c.load(std::sync::atomic::Ordering::Acquire) {
+                                        if cancel_c.load(AtomicOrdering::Acquire) {
                                             return Err(CoreError::Network(
                                                 "update download cancelled".into(),
                                             ));
                                         }
-                                        {
-                                            let mut f = file_ref.lock();
-                                            if cancel_c.load(std::sync::atomic::Ordering::Acquire) {
-                                                return Err(CoreError::Network(
-                                                    "update download cancelled".into(),
-                                                ));
-                                            }
-                                            f.seek(SeekFrom::Start(offset))?;
-                                            f.write_all(&bytes)?;
-                                        }
-                                        let (done_count, should_save) = {
+                                        write_all_at(&file_ref, &bytes, offset)?;
+                                        let (done_count, hit_chunk_interval) = {
                                             let mut d = done_ref.lock();
                                             d.insert(idx);
                                             (
                                                 d.len(),
-                                                d.len().is_multiple_of(8)
-                                                    || d.len() == total_chunks,
+                                                d.len().is_multiple_of(
+                                                    RESUME_META_SAVE_CHUNK_INTERVAL,
+                                                ) || d.len() == total_chunks,
                                             )
                                         };
-                                        if should_save
-                                            && !cancel_c.load(std::sync::atomic::Ordering::Acquire)
+                                        if hit_chunk_interval
+                                            && !cancel_c.load(AtomicOrdering::Acquire)
                                         {
-                                            let _meta_guard = meta_lock_ref.lock();
-                                            if !cancel_c.load(std::sync::atomic::Ordering::Acquire)
+                                            let mut last_saved = meta_state_ref.lock();
+                                            if (done_count == total_chunks
+                                                || last_saved.elapsed()
+                                                    >= RESUME_META_SAVE_MIN_INTERVAL)
+                                                && !cancel_c.load(AtomicOrdering::Acquire)
                                             {
+                                                *last_saved = Instant::now();
                                                 let snapshot: Vec<usize> = {
                                                     let d = done_ref.lock();
                                                     let mut v: Vec<usize> =
@@ -2257,21 +2557,37 @@ impl AntiTspuUpdater {
                                         return Ok::<(), CoreError>(());
                                     }
                                     Ok(bytes) => {
+                                        if !use_ephemeral_now && fallback_client.is_some() {
+                                            force_ephemeral_c.store(true, AtomicOrdering::Release);
+                                        }
                                         last_err = format!(
                                             "short chunk {idx}: got {} expected {expected_len}",
                                             bytes.len()
                                         );
                                     }
-                                    Err(e) => last_err = e.to_string(),
+                                    Err(e) => {
+                                        if !use_ephemeral_now && fallback_client.is_some() {
+                                            force_ephemeral_c.store(true, AtomicOrdering::Release);
+                                        }
+                                        last_err = e.to_string();
+                                    }
                                 }
                             }
                         }
                         Err(err @ CoreError::UntrustedHost(_)) => return Err(err),
-                        Err(e) => last_err = e.to_string(),
+                        Err(e) => {
+                            if !use_ephemeral_now && fallback_client.is_some() {
+                                force_ephemeral_c.store(true, AtomicOrdering::Release);
+                            }
+                            last_err = e.to_string();
+                        }
                     }
-                    if attempt < 3 && !cancel_c.load(std::sync::atomic::Ordering::Acquire) {
-                        tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt + 1)))
-                            .await;
+                    if attempt + 1 < CHUNK_MAX_ATTEMPTS && !cancel_c.load(AtomicOrdering::Acquire) {
+                        #[cfg(test)]
+                        let delay_ms = 25 * u64::from(attempt + 1);
+                        #[cfg(not(test))]
+                        let delay_ms = 150 * u64::from(attempt + 1) + ((idx as u64 % 7) * 20);
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
                 }
                 Err(CoreError::Network(format!(
@@ -2293,9 +2609,10 @@ impl AntiTspuUpdater {
                 ))),
             };
             if let Err(err) = res {
-                cancel.store(true, std::sync::atomic::Ordering::Release);
+                cancel.store(true, AtomicOrdering::Release);
                 join_set.abort_all();
                 while join_set.join_next().await.is_some() {}
+                persist_resume_snapshot(&done);
                 return Err(err);
             }
             if next_pos < pending_indices.len() {
@@ -2303,8 +2620,57 @@ impl AntiTspuUpdater {
                 next_pos += 1;
             }
         }
-        file.lock().flush()?;
+        persist_resume_snapshot(&done);
+        file.sync_data()?;
         Ok(())
+    }
+}
+
+enum DirectProbeOutcome {
+    RangeSupported { total: u64, resolved_url: Url },
+    FullStreamSupported { total: u64, resolved_url: Url },
+    Unsupported,
+}
+
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let written = file.seek_write(buf, offset)?;
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write chunk bytes at offset",
+                ));
+            }
+            buf = &buf[written..];
+            offset += written as u64;
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        while !buf.is_empty() {
+            let written = file.write_at(buf, offset)?;
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write chunk bytes at offset",
+                ));
+            }
+            buf = &buf[written..];
+            offset += written as u64;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut clone = file.try_clone()?;
+        clone.seek(SeekFrom::Start(offset))?;
+        clone.write_all(buf)
     }
 }
 
@@ -2561,31 +2927,84 @@ fn load_valid_resume_chunks(
     step_len: usize,
     expected_sha256: Option<&str>,
     expected_sha512: Option<&str>,
-) -> HashSet<usize> {
+) -> (HashSet<usize>, bool) {
+    if total_bytes == 0 || step_len == 0 {
+        return (HashSet::new(), false);
+    }
     let Ok(part_meta) = fs::metadata(part_path) else {
-        return HashSet::new();
+        return (HashSet::new(), false);
     };
     if part_meta.len() != total_bytes {
-        return HashSet::new();
+        return (HashSet::new(), false);
     }
     let Ok(raw) = fs::read_to_string(meta_path) else {
-        return HashSet::new();
+        return (HashSet::new(), false);
     };
     let Ok(meta) = serde_json::from_str::<ResumeMeta>(&raw) else {
-        return HashSet::new();
+        return (HashSet::new(), false);
     };
     if meta.total_bytes != total_bytes
-        || meta.step_len != step_len
+        || meta.step_len == 0
         || meta.sha256.as_deref() != expected_sha256
         || meta.sha512.as_deref() != expected_sha512
     {
-        return HashSet::new();
+        return (HashSet::new(), false);
     }
     let max_chunks = (total_bytes as usize).div_ceil(step_len);
-    meta.done
+    if meta.step_len == step_len {
+        let valid = meta
+            .done
+            .into_iter()
+            .filter(|&idx| idx < max_chunks)
+            .collect();
+        return (valid, false);
+    }
+
+    // Convert completed byte ranges across different `step_len` tiers (e.g. 512 KiB -> 9.8 KB -> 7.2 KB)
+    // without zeroing `.resume.part`!
+    let old_step = meta.step_len as u64;
+    let old_max_chunks = total_bytes.div_ceil(old_step) as usize;
+    let mut intervals: Vec<(u64, u64)> = meta
+        .done
         .into_iter()
-        .filter(|&idx| idx < max_chunks)
-        .collect()
+        .filter(|&idx| idx < old_max_chunks)
+        .map(|idx| {
+            let start = (idx as u64).saturating_mul(old_step);
+            let end = start.saturating_add(old_step).min(total_bytes);
+            (start, end)
+        })
+        .filter(|(s, e)| s < e)
+        .collect();
+    if intervals.is_empty() {
+        return (HashSet::new(), false);
+    }
+    intervals.sort_unstable_by_key(|&(s, _)| s);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+
+    let new_step = step_len as u64;
+    let mut converted = HashSet::new();
+    let mut seg_idx = 0usize;
+    for new_idx in 0..max_chunks {
+        let start = (new_idx as u64).saturating_mul(new_step);
+        let end = start.saturating_add(new_step).min(total_bytes);
+        while seg_idx < merged.len() && merged[seg_idx].1 < end {
+            seg_idx += 1;
+        }
+        if seg_idx < merged.len() && merged[seg_idx].0 <= start && end <= merged[seg_idx].1 {
+            converted.insert(new_idx);
+        }
+    }
+    let did_convert = !converted.is_empty();
+    (converted, did_convert)
 }
 
 fn save_resume_meta(path: &Path, meta: &ResumeMeta) {
@@ -3016,8 +3435,8 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
         use tokio::sync::Notify;
 
-        // 2 direct 128 KB chunks + extra bytes so Stage 2a spawns concurrent chunks
-        let mut payload = vec![0x3Cu8; MEDIA_CHUNK_SIZE_DIRECT + 40_000];
+        // 2 direct 512 KB chunks + extra bytes so Stage 2a spawns concurrent chunks
+        let mut payload = vec![0x3Cu8; UPDATER_DIRECT_RANGE_CHUNK_BYTES + 40_000];
         payload[0] = b'M';
         payload[1] = b'Z';
         let expected_sha256 = encode_hex_lower(&Sha256::digest(&payload));
@@ -3150,6 +3569,7 @@ mod tests {
         let stage2a_res = updater
             .download_resumable_chunks(
                 &test_client,
+                None,
                 &origin,
                 &artifact,
                 &installer_path,
@@ -3158,7 +3578,7 @@ mod tests {
                 &part_path,
                 &meta_path,
                 payload_arc.len() as u64,
-                MEDIA_CHUNK_SIZE_DIRECT,
+                UPDATER_DIRECT_RANGE_CHUNK_BYTES,
                 false,
                 Arc::new(move |_| {
                     entered_cb.store(true, AtomicOrdering::SeqCst);
@@ -4418,6 +4838,353 @@ mod tests {
         assert!(verified.used_anti_tspu_chunks);
         assert_eq!(verified.sha256_hex, expected_sha256);
         assert_eq!(verified.size_bytes, payload_arc.len() as u64);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn direct_mirror_uses_512kb_pooled_range_without_reopening_socket_even_when_16k_capped() {
+        use std::sync::atomic::AtomicUsize;
+
+        // ~3.2 MB synthetic PE payload -> 7 chunks of 512 KiB with distinct byte pattern per offset.
+        let total_len = UPDATER_DIRECT_RANGE_CHUNK_BYTES * 6 + 96_000;
+        let mut payload: Vec<u8> = (0..total_len)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 9)) & 0xFF) as u8)
+            .collect();
+        payload[0] = b'M';
+        payload[1] = b'Z';
+        let expected_sha256 = encode_hex_lower(&Sha256::digest(&payload));
+        let payload_arc = Arc::new(payload);
+
+        let accepted_conns = Arc::new(AtomicUsize::new(0));
+        let range_requests = Arc::new(AtomicUsize::new(0));
+        let max_range_span = Arc::new(AtomicUsize::new(0));
+        let media_chunk_hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data_srv = payload_arc.clone();
+        let conns_srv = accepted_conns.clone();
+        let reqs_srv = range_requests.clone();
+        let span_srv = max_range_span.clone();
+        let chunk_hits_srv = media_chunk_hits.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                conns_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                let data = data_srv.clone();
+                let reqs = reqs_srv.clone();
+                let max_span = span_srv.clone();
+                let chunk_hits = chunk_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    // Serve multiple HTTP/1.1 keep-alive requests over the SAME TCP connection!
+                    loop {
+                        let mut filled = 0usize;
+                        let header_end = loop {
+                            let Ok(n) = sock.read(&mut buf[filled..]).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            filled += n;
+                            if let Some(pos) =
+                                buf[..filled].windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                break pos + 4;
+                            }
+                            if filled == buf.len() {
+                                return;
+                            }
+                        };
+                        let req_str = String::from_utf8_lossy(&buf[..header_end]);
+                        let first_line = req_str.lines().next().unwrap_or("");
+                        let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+                        if target.starts_with("/api/media/chunk") {
+                            chunk_hits.fetch_add(1, AtomicOrdering::SeqCst);
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                        let range_hdr = req_str
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                            .unwrap_or("");
+                        if let Some((_, spec)) = range_hdr.split_once("bytes=")
+                            && let Some((s, e)) = spec.trim().split_once('-')
+                            && let (Ok(start), Ok(end_inc)) =
+                                (s.parse::<usize>(), e.parse::<usize>())
+                        {
+                            reqs.fetch_add(1, AtomicOrdering::SeqCst);
+                            let end = (end_inc + 1).min(data.len());
+                            let slice = &data[start..end];
+                            max_span.fetch_max(slice.len(), AtomicOrdering::SeqCst);
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                end - 1,
+                                data.len(),
+                                slice.len()
+                            );
+                            if sock.write_all(header.as_bytes()).await.is_err()
+                                || sock.write_all(slice).await.is_err()
+                            {
+                                return;
+                            }
+                        } else {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        // Simulate active «зеркало 18КБ» session flag — direct mirror must STILL probe & use 512 KB Range!
+        http.set_route_16k_capped(true);
+        assert!(http.is_route_16k_capped());
+
+        let updater =
+            AntiTspuUpdater::with_custom_origins(http, vec![origin.clone()], "2.0.1", false)
+                .unwrap();
+        let installer_path = "/uploads/win/AstraNexus-Setup-2.0.3.exe".to_string();
+        let artifact = UpdateArtifactInfo {
+            version: "2.0.3".into(),
+            origin: origin.clone(),
+            installer_path: installer_path.clone(),
+            download_url: format!("{origin}{installer_path}"),
+            sha256: Some(expected_sha256.clone()),
+            sha512: None,
+            expected_size: Some(payload_arc.len() as u64),
+            is_portable: false,
+            notes: None,
+            source: UpdateSourceKind::StaticMirror,
+            fallback_origins: Vec::new(),
+            signature_verified: false,
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "astra_upd_direct512_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let verified = updater
+            .download_and_verify(&artifact, &tmp_dir, true, |_| {})
+            .await
+            .expect("direct mirror 512 KB pooled Range download must succeed");
+
+        assert!(!verified.used_anti_tspu_chunks);
+        assert_eq!(media_chunk_hits.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(
+            max_range_span.load(AtomicOrdering::SeqCst),
+            UPDATER_DIRECT_RANGE_CHUNK_BYTES
+        );
+        let total_reqs = range_requests.load(AtomicOrdering::SeqCst);
+        let total_conns = accepted_conns.load(AtomicOrdering::SeqCst);
+        assert!(
+            total_conns < total_reqs,
+            "expected pooled keep-alive connection reuse (conns={total_conns} < reqs={total_reqs})"
+        );
+        assert_eq!(verified.sha256_hex, expected_sha256);
+        assert_eq!(verified.size_bytes, payload_arc.len() as u64);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        srv.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn anti_tspu_parallel_16_workers_retry_only_failed_chunks_and_verify_offset_sha256() {
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicUsize;
+
+        // 360 KB synthetic PE payload -> 37 chunks of 9.8 KB with non-repeating offset-dependent bytes.
+        let total_len = 360_000usize;
+        let mut payload: Vec<u8> = (0..total_len)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 7) ^ (i >> 15)) & 0xFF) as u8)
+            .collect();
+        payload[0] = b'M';
+        payload[1] = b'Z';
+        let expected_sha256 = encode_hex_lower(&Sha256::digest(&payload));
+        let payload_arc = Arc::new(payload);
+
+        let active_inflight = Arc::new(AtomicUsize::new(0));
+        let peak_inflight = Arc::new(AtomicUsize::new(0));
+        let hits_by_offset: Arc<Mutex<HashMap<usize, usize>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let data_srv = payload_arc.clone();
+        let active_srv = active_inflight.clone();
+        let peak_srv = peak_inflight.clone();
+        let hits_srv = hits_by_offset.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = data_srv.clone();
+                let active = active_srv.clone();
+                let peak = peak_srv.clone();
+                let hits = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    loop {
+                        let mut filled = 0usize;
+                        let header_end = loop {
+                            let Ok(n) = sock.read(&mut buf[filled..]).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            filled += n;
+                            if let Some(pos) =
+                                buf[..filled].windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                break pos + 4;
+                            }
+                            if filled == buf.len() {
+                                return;
+                            }
+                        };
+                        let req_str = String::from_utf8_lossy(&buf[..header_end]);
+                        let first_line = req_str.lines().next().unwrap_or("");
+                        let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+                        let want_close = target.contains("close=1")
+                            || req_str
+                                .lines()
+                                .any(|l| l.eq_ignore_ascii_case("connection: close"));
+
+                        if !target.starts_with("/api/media/chunk") {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+
+                        let query = target.split('?').nth(1).unwrap_or("");
+                        let mut offset = 0usize;
+                        let mut len = MEDIA_CHUNK_SIZE_ANTI_TSPU;
+                        for pair in query.split('&') {
+                            if let Some((k, v)) = pair.split_once('=') {
+                                if k == "offset" {
+                                    offset = v.parse().unwrap_or(0);
+                                } else if k == "len" {
+                                    len = v.parse().unwrap_or(MEDIA_CHUNK_SIZE_ANTI_TSPU);
+                                }
+                            }
+                        }
+
+                        // Count non-probe chunk downloads and inject transient errors on chunks 4, 15, 29.
+                        if len > 64 {
+                            let cur = active.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                            peak.fetch_max(cur, AtomicOrdering::SeqCst);
+                            let attempt_num = {
+                                let mut map = hits.lock();
+                                let entry = map.entry(offset).or_insert(0);
+                                *entry += 1;
+                                *entry
+                            };
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            active.fetch_sub(1, AtomicOrdering::SeqCst);
+
+                            let chunk_idx = offset / MEDIA_CHUNK_SIZE_ANTI_TSPU;
+                            if matches!(chunk_idx, 4 | 15 | 29) && attempt_num == 1 {
+                                let _ = sock
+                                    .write_all(
+                                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                return;
+                            }
+                        }
+
+                        let end = (offset + len).min(data.len());
+                        let slice = &data[offset..end];
+                        let conn_hdr = if want_close { "close" } else { "keep-alive" };
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Total-Size: {}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                            data.len(),
+                            slice.len()
+                        );
+                        if sock.write_all(header.as_bytes()).await.is_err()
+                            || sock.write_all(slice).await.is_err()
+                            || want_close
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let origin = format!("http://{addr}");
+        let http = AstraHttpClient::new(&origin).unwrap();
+        let updater =
+            AntiTspuUpdater::with_custom_origins(http, vec![origin.clone()], "2.0.1", false)
+                .unwrap();
+
+        let installer_path = "/uploads/win/AstraNexus-Setup-2.0.3.exe".to_string();
+        let artifact = UpdateArtifactInfo {
+            version: "2.0.3".into(),
+            origin: origin.clone(),
+            installer_path: installer_path.clone(),
+            download_url: format!("{origin}{installer_path}"),
+            sha256: Some(expected_sha256.clone()),
+            sha512: None,
+            expected_size: Some(payload_arc.len() as u64),
+            is_portable: false,
+            notes: None,
+            source: UpdateSourceKind::StaticMirror,
+            fallback_origins: Vec::new(),
+            signature_verified: false,
+        };
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("astra_upd_par16_{}", uuid::Uuid::new_v4().simple()));
+        let verified = updater
+            .download_and_verify(&artifact, &tmp_dir, true, |_| {})
+            .await
+            .expect("16-worker parallel Anti-TSPU download with per-chunk retry must succeed");
+
+        assert!(verified.used_anti_tspu_chunks);
+        assert_eq!(verified.sha256_hex, expected_sha256);
+        assert_eq!(verified.size_bytes, total_len as u64);
+
+        let observed_peak = peak_inflight.load(AtomicOrdering::SeqCst);
+        assert!(
+            observed_peak > 6,
+            "expected >6 concurrent chunk workers (16-worker pool), observed peak={observed_peak}"
+        );
+
+        let map = hits_by_offset.lock();
+        let total_chunks = total_len.div_ceil(MEDIA_CHUNK_SIZE_ANTI_TSPU);
+        assert_eq!(map.len(), total_chunks);
+        for idx in 0..total_chunks {
+            let off = idx * MEDIA_CHUNK_SIZE_ANTI_TSPU;
+            let count = map.get(&off).copied().unwrap_or(0);
+            if matches!(idx, 4 | 15 | 29) {
+                assert_eq!(count, 2, "failed chunk {idx} must be retried once");
+            } else {
+                assert_eq!(count, 1, "healthy chunk {idx} must NOT be re-downloaded");
+            }
+        }
 
         let _ = fs::remove_dir_all(&tmp_dir);
         srv.abort();

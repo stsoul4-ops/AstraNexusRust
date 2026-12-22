@@ -17,7 +17,9 @@ use windows::Win32::Media::Audio::{
     WAVEFORMATEX,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemAlloc, CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{IUnknown, Interface, implement};
@@ -28,9 +30,57 @@ const WAVE_FORMAT_PCM: u16 = 1;
 const TARGET_SAMPLE_RATE: u32 = 48_000;
 const TARGET_CHANNELS: u16 = 2;
 
+struct CoTaskMemActivationProp {
+    prop: ManuallyDrop<PROPVARIANT>,
+    blob_ptr: *mut u8,
+}
+
+// SAFETY: `blob_ptr` points to an immutable `CoTaskMemAlloc` heap buffer containing plain POD
+// `AUDIOCLIENT_ACTIVATION_PARAMS` bytes valid until `Drop` runs after all `Arc` owners finish.
+unsafe impl Send for CoTaskMemActivationProp {}
+unsafe impl Sync for CoTaskMemActivationProp {}
+
+impl CoTaskMemActivationProp {
+    fn new(params: AUDIOCLIENT_ACTIVATION_PARAMS) -> Result<Self, String> {
+        let size = std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>();
+        let raw_ptr = unsafe { CoTaskMemAlloc(size) } as *mut u8;
+        if raw_ptr.is_null() {
+            return Err("CoTaskMemAlloc(AUDIOCLIENT_ACTIVATION_PARAMS) returned null".into());
+        }
+        let mut prop = ManuallyDrop::new(PROPVARIANT::default());
+        unsafe {
+            std::ptr::write(raw_ptr as *mut AUDIOCLIENT_ACTIVATION_PARAMS, params);
+            let inner = &mut prop.Anonymous.Anonymous;
+            inner.vt = VT_BLOB;
+            inner.Anonymous.blob.cbSize = size as u32;
+            inner.Anonymous.blob.pBlobData = raw_ptr;
+        }
+        Ok(Self {
+            prop,
+            blob_ptr: raw_ptr,
+        })
+    }
+
+    fn as_propvariant(&self) -> &PROPVARIANT {
+        &self.prop
+    }
+}
+
+impl Drop for CoTaskMemActivationProp {
+    fn drop(&mut self) {
+        if !self.blob_ptr.is_null() {
+            unsafe {
+                CoTaskMemFree(Some(self.blob_ptr as *const std::ffi::c_void));
+            }
+            self.blob_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
 #[implement(IActivateAudioInterfaceCompletionHandler)]
 struct ActivationHandler {
     tx: std::sync::Mutex<Option<mpsc::Sender<Result<IAudioClient, String>>>>,
+    _activation_prop: Arc<CoTaskMemActivationProp>,
 }
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
@@ -221,22 +271,20 @@ fn run_process_loopback_thread(
     frame_tx: SyncSender<CapturedAudioFrame>,
     init_tx: mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
-    let mut activation_params = build_process_loopback_activation_params(target_process_id, mode);
+    let activation_params = build_process_loopback_activation_params(target_process_id, mode);
 
-    // Pack AUDIOCLIENT_ACTIVATION_PARAMS into a VT_BLOB PROPVARIANT per Microsoft WASAPI docs.
-    // Wrapped in `ManuallyDrop` BEFORE writing `pBlobData` so an early `?` error from
-    // `ActivateAudioInterfaceAsync` NEVER runs `PropVariantClear` -> `CoTaskMemFree` on stack memory!
-    let mut prop = ManuallyDrop::new(PROPVARIANT::default());
-    unsafe {
-        let inner = &mut prop.Anonymous.Anonymous;
-        inner.vt = VT_BLOB;
-        inner.Anonymous.blob.cbSize = std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32;
-        inner.Anonymous.blob.pBlobData = (&mut activation_params as *mut _) as *mut u8;
-    }
+    // Allocate VT_BLOB backing memory via CoTaskMemAlloc and share ownership (`Arc`) with the COM
+    // completion handler so an early timeout/return can never dangle `blob.pBlobData` on the stack.
+    let activation_prop = Arc::new(CoTaskMemActivationProp::new(activation_params).inspect_err(
+        |e| {
+            let _ = init_tx.send(Err(e.clone()));
+        },
+    )?);
 
     let (act_tx, act_rx) = mpsc::channel();
     let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler {
         tx: std::sync::Mutex::new(Some(act_tx)),
+        _activation_prop: activation_prop.clone(),
     }
     .into();
 
@@ -244,7 +292,7 @@ fn run_process_loopback_thread(
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&*prop),
+            Some(activation_prop.as_propvariant()),
             &handler,
         )
         .map_err(|e| {

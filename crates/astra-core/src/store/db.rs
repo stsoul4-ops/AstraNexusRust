@@ -7,8 +7,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    ChannelSettingsRecord, CloudDraftRecord, NexusChannel, NexusMessage, NexusUser, OutboxItem,
-    OutboxState, canonicalize_channel_id,
+    ChannelSettingsRecord, CloudDraftRecord, NexusChannel, NexusMessage, NexusServer, NexusUser,
+    OutboxItem, OutboxState, ServerInvite, canonicalize_channel_id,
 };
 use crate::store::migrations::apply_migrations;
 
@@ -172,6 +172,135 @@ impl LocalStore {
                 let raw = row?;
                 if let Ok(u) = serde_json::from_str::<NexusUser>(&raw) {
                     out.push(u);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    // --- servers_cache & server_invites_cache ---
+
+    pub fn replace_servers(&self, servers: &[NexusServer]) -> CoreResult<()> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM servers_cache", [])?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO servers_cache(id, sort_order, raw_json) VALUES (?1, ?2, ?3)",
+                )?;
+                for (idx, srv) in servers.iter().enumerate() {
+                    if srv.id.trim().is_empty() {
+                        continue;
+                    }
+                    let raw = serde_json::to_string(srv)?;
+                    stmt.execute(params![srv.id.trim(), idx as i64, raw])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn upsert_server(&self, server: &NexusServer) -> CoreResult<()> {
+        if server.id.trim().is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let next_order: i64 = conn
+                .query_row(
+                    "SELECT COALESCE((SELECT sort_order FROM servers_cache WHERE id = ?1), COALESCE(MAX(sort_order) + 1, 0)) FROM servers_cache",
+                    params![server.id.trim()],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let raw = serde_json::to_string(server)?;
+            conn.execute(
+                "INSERT INTO servers_cache(id, sort_order, raw_json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET raw_json = excluded.raw_json",
+                params![server.id.trim(), next_order, raw],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_server(&self, server_id: &str) -> CoreResult<()> {
+        let clean = server_id.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM servers_cache WHERE id = ?1", params![clean])?;
+            conn.execute(
+                "DELETE FROM server_invites_cache WHERE server_id = ?1",
+                params![clean],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn list_servers(&self) -> CoreResult<Vec<NexusServer>> {
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT raw_json FROM servers_cache ORDER BY sort_order ASC")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row?;
+                if let Ok(srv) = serde_json::from_str::<NexusServer>(&raw) {
+                    out.push(srv);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn replace_server_invites(
+        &self,
+        server_id: &str,
+        invites: &[ServerInvite],
+    ) -> CoreResult<()> {
+        let clean = server_id.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM server_invites_cache WHERE server_id = ?1",
+                params![clean],
+            )?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO server_invites_cache(code, server_id, raw_json) VALUES (?1, ?2, ?3)",
+                )?;
+                for inv in invites {
+                    if inv.code.trim().is_empty() {
+                        continue;
+                    }
+                    let raw = serde_json::to_string(inv)?;
+                    stmt.execute(params![inv.code.trim(), clean, raw])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn list_server_invites(&self, server_id: &str) -> CoreResult<Vec<ServerInvite>> {
+        let clean = server_id.trim();
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT raw_json FROM server_invites_cache WHERE server_id = ?1 ORDER BY code ASC",
+            )?;
+            let rows = stmt.query_map(params![clean], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let raw = row?;
+                if let Ok(inv) = serde_json::from_str::<ServerInvite>(&raw) {
+                    out.push(inv);
                 }
             }
             Ok(out)
@@ -457,18 +586,34 @@ impl LocalStore {
         let canon = canonicalize_channel_id(channel_id);
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT raw_json FROM (
-                    SELECT raw_json, timestamp FROM messages
+                "SELECT raw_json, timestamp FROM (
+                    SELECT raw_json, timestamp, rowid FROM messages
                     WHERE channel_id = ?1
-                    ORDER BY timestamp DESC
+                    ORDER BY timestamp DESC, rowid DESC
                     LIMIT ?2
-                 ) ORDER BY timestamp ASC",
+                 ) ORDER BY timestamp ASC, rowid ASC",
             )?;
-            let rows = stmt.query_map(params![canon, limit as i64], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![canon, limit as i64], |r| {
+                let raw: String = r.get(0)?;
+                let col_ts = match r.get_ref(1)? {
+                    rusqlite::types::ValueRef::Integer(i) => Some(i),
+                    rusqlite::types::ValueRef::Real(f) if f.is_finite() => Some(f as i64),
+                    rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                        .ok()
+                        .and_then(crate::time::parse_utc_timestamp_str),
+                    _ => None,
+                };
+                Ok((raw, col_ts))
+            })?;
             let mut out = Vec::new();
             for row in rows {
-                let raw = row?;
-                if let Ok(m) = serde_json::from_str::<NexusMessage>(&raw) {
+                let (raw, col_ts) = row?;
+                if let Ok(mut m) = serde_json::from_str::<NexusMessage>(&raw) {
+                    if m.timestamp == 0
+                        && let Some(ts) = col_ts
+                    {
+                        m.timestamp = ts;
+                    }
                     out.push(m);
                 }
             }
@@ -1155,6 +1300,8 @@ impl LocalStore {
                  DELETE FROM drafts;
                  DELETE FROM read_receipts;
                  DELETE FROM channels;
+                 DELETE FROM servers_cache;
+                 DELETE FROM server_invites_cache;
                  DELETE FROM users;
                  DELETE FROM schema_meta
                   WHERE key NOT LIKE 'migrated_%_tofu_pins_%'

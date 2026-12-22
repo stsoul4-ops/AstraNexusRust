@@ -29,6 +29,13 @@ pub const KEY_FEEDBACK_LOCAL: &str = "desktop.feedback_local.v1";
 pub const KEY_LOCAL_BANNERS: &str = "desktop.custom_banners.v1";
 pub const KEY_RECENT_EMOJIS: &str = "desktop.recent_emojis.v1";
 pub const MAX_RECENT_EMOJIS: usize = 24;
+
+pub fn favorite_gifs_prefs_key(user_id: Option<&str>) -> String {
+    match user_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(uid) => format!("desktop.favorite_gifs.v1.{uid}"),
+        None => "desktop.favorite_gifs.v1".to_string(),
+    }
+}
 pub const MAX_CUSTOM_BANNER_BYTES: usize = 5 * 1024 * 1024;
 pub const CUSTOM_BANNER_HINT: &str = "Рекомендуем 1200×360 px (3.3:1), PNG/JPG/WebP/GIF, до 5 МБ";
 pub const MAX_STATIC_BANNER_DIM: u32 = 1600;
@@ -1571,20 +1578,7 @@ pub fn unix_ms_to_utc_ymdhms(ms: i64) -> (i32, u32, u32, u32, u32, u32) {
 }
 
 pub fn ru_month_genitive(month: u32) -> &'static str {
-    match month {
-        1 => "января",
-        2 => "февраля",
-        3 => "марта",
-        4 => "апреля",
-        5 => "мая",
-        6 => "июня",
-        7 => "июля",
-        8 => "августа",
-        9 => "сентября",
-        10 => "октября",
-        11 => "ноября",
-        _ => "декабря",
-    }
+    astra_core::time::ru_month_genitive(month)
 }
 
 pub fn format_last_seen_label(online: bool, last_seen: Option<i64>, now_ms: i64) -> String {
@@ -1602,7 +1596,7 @@ pub fn format_last_seen_label(online: bool, last_seen: Option<i64>, now_ms: i64)
     } else if diff_sec < 86_400 {
         format!("Был(а) {} ч. назад", diff_sec / 3_600)
     } else {
-        let (y, m, d, hh, mm, _) = unix_ms_to_utc_ymdhms(ts);
+        let (y, m, d, hh, mm, _) = astra_core::time::unix_ms_to_local_ymdhms(ts);
         format!("Был(а) {d:02}.{m:02}.{y} {hh:02}:{mm:02}")
     }
 }
@@ -1611,7 +1605,7 @@ pub fn format_registration_date(created_at: Option<i64>) -> String {
     let Some(ts) = created_at.filter(|&v| v > 0) else {
         return "Участник Astra Nexus".to_string();
     };
-    let (y, m, d, _, _, _) = unix_ms_to_utc_ymdhms(ts);
+    let (y, m, d, _, _, _) = astra_core::time::unix_ms_to_local_ymdhms(ts);
     format!("{d} {} {y} г.", ru_month_genitive(m))
 }
 

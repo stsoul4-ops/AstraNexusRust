@@ -20,11 +20,11 @@ use tokio::sync::broadcast;
 #[cfg(debug_assertions)]
 use crate::platform::delete_dev_secret_file;
 use crate::platform::{
-    DesktopPlatformHooks, PlatformEvent, ScreenCaptureCapability, ScreenCaptureSource,
-    WINDOWS_PORTABLE_UPDATE_SCRIPT, WINDOWS_SETUP_SILENT_UPDATE_ARGS,
-    build_windows_self_update_raw_arg, delete_encrypted_secret_map, is_windows_setup_installer,
-    read_encrypted_secret_map_status, save_encrypted_secret_map_with_optional_dev_fallback,
-    verify_windows_pe_executable,
+    DesktopPlatformHooks, PlatformEvent, ScreenCaptureCapability, ScreenCaptureRawFrame,
+    ScreenCaptureSource, ScreenCaptureSourcePreview, WINDOWS_PORTABLE_UPDATE_SCRIPT,
+    WINDOWS_SETUP_SILENT_UPDATE_ARGS, build_windows_self_update_raw_arg,
+    delete_encrypted_secret_map, is_windows_setup_installer, read_encrypted_secret_map_status,
+    save_encrypted_secret_map_with_optional_dev_fallback, verify_windows_pe_executable,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -227,10 +227,28 @@ impl DesktopPlatformHooks for WindowsPlatformHooks {
                 id: s.id,
                 title: s.title,
                 is_monitor: s.is_monitor,
+                is_primary: s.is_primary,
+                is_minimized: s.is_minimized,
                 process_id: s.process_id,
                 handle_raw: s.hwnd_raw,
             })
             .collect()
+    }
+
+    fn capture_source_preview(&self, source: &ScreenCaptureSource) -> ScreenCaptureSourcePreview {
+        let snap = wgc::capture_source_preview_bgra(source.is_monitor, source.handle_raw);
+        ScreenCaptureSourcePreview {
+            thumbnail: snap.thumbnail.map(|f| ScreenCaptureRawFrame {
+                width: f.width,
+                height: f.height,
+                bgra: f.bgra,
+            }),
+            icon: snap.icon.map(|f| ScreenCaptureRawFrame {
+                width: f.width,
+                height: f.height,
+                bgra: f.bgra,
+            }),
+        }
     }
 
     fn detect_install_mode(&self) -> astra_core::updater::InstallMode {

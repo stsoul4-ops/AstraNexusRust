@@ -20,10 +20,12 @@ use crate::crypto::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    CustomEmojiItem, DmCallBanner, E2eeAttachmentMetaItem, E2eeEnvelope, FriendActionResponse,
-    FriendRequestItem, FriendsState, GifItem, LivekitTokenResponse, NexusAttachment, NexusChannel,
-    NexusMessage, NexusPoll, NexusUser, OutboxState, PinnedMessageRecord, ReplyToInfo,
-    SendMessageRequest, StickerPack, SyncCallSignal, TicTacToeGame, UserCustomMeta,
+    ChannelCategory, CreateRoleRequest, CreateServerChannelRequest, CustomEmojiItem, DmCallBanner,
+    E2eeAttachmentMetaItem, E2eeEnvelope, FriendActionResponse, FriendRequestItem, FriendsState,
+    GifItem, InvitePreview, LivekitTokenResponse, NexusAttachment, NexusChannel, NexusMessage,
+    NexusPoll, NexusServer, NexusUser, OutboxState, PinnedMessageRecord, ReplyToInfo,
+    SendMessageRequest, ServerBanRecord, ServerInvite, ServerMember, ServerRole, StickerPack,
+    SyncCallSignal, TicTacToeGame, UpdateRoleRequest, UpdateServerChannelRequest, UserCustomMeta,
     VIEW_ONCE_CONSUMED_TEXT, VoicePeerState, canonicalize_channel_id,
 };
 use crate::net::{AstraHttpClient, ChunkedUploadRequest, MirrorDiscoveryResult};
@@ -33,6 +35,7 @@ use crate::realtime::{
 };
 use crate::reducer::{AppState, CoreAction, CoreEffect, reduce};
 use crate::store::{LocalStore, PeerKeyPinStatus};
+use crate::time::parse_utc_timestamp_value;
 
 pub const REALTIME_INBOUND_STALL_TIMEOUT: Duration = Duration::from_secs(55);
 pub const CALL_RINGING_MAX_TTL_MS: i64 = 48_000;
@@ -165,6 +168,7 @@ pub struct AstraSessionEngine {
     last_typing_sent_ms: Arc<Mutex<HashMap<String, i64>>>,
     rt_handle: Arc<Mutex<Option<tokio::runtime::Handle>>>,
     delta_sync_in_flight: Arc<AtomicBool>,
+    delta_sync_pending: Arc<AtomicBool>,
     notified_message_ids: Arc<Mutex<VecDeque<String>>>,
     processed_call_signal_keys: Arc<Mutex<VecDeque<String>>>,
 }
@@ -220,6 +224,12 @@ impl AstraSessionEngine {
         let mut init_data = bundle.initial_data;
         if init_data.user.is_none() {
             init_data.user = Some(bundle.user.clone());
+        }
+        if init_data.servers.is_empty()
+            && let Ok(cached_srvs) = store.list_servers()
+            && !cached_srvs.is_empty()
+        {
+            init_data.servers = cached_srvs;
         }
         let _ = reduce(&mut app_state, CoreAction::Bootstrap(Box::new(init_data)));
         let _ = reduce(&mut app_state, CoreAction::ApplyContacts(bundle.contacts));
@@ -342,6 +352,7 @@ impl AstraSessionEngine {
             last_typing_sent_ms: Arc::new(Mutex::new(HashMap::new())),
             rt_handle: Arc::new(Mutex::new(None)),
             delta_sync_in_flight: Arc::new(AtomicBool::new(false)),
+            delta_sync_pending: Arc::new(AtomicBool::new(false)),
             notified_message_ids: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
             processed_call_signal_keys: Arc::new(Mutex::new(VecDeque::with_capacity(128))),
         }
@@ -379,6 +390,7 @@ impl AstraSessionEngine {
         if !self.running.load(Ordering::Acquire) {
             return;
         }
+        self.delta_sync_pending.store(true, Ordering::Release);
         if self
             .delta_sync_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -387,13 +399,27 @@ impl AstraSessionEngine {
             return;
         }
         let Some(handle) = self.resolve_rt_handle() else {
+            self.delta_sync_pending.store(false, Ordering::Release);
             self.delta_sync_in_flight.store(false, Ordering::Release);
             return;
         };
         let eng = self.clone();
         handle.spawn(async move {
-            let _ = eng.sync_delta_now().await;
+            loop {
+                eng.delta_sync_pending.store(false, Ordering::Release);
+                if !eng.running.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = eng.sync_delta_now().await;
+                if !eng.delta_sync_pending.load(Ordering::Acquire) {
+                    break;
+                }
+            }
             eng.delta_sync_in_flight.store(false, Ordering::Release);
+            if eng.delta_sync_pending.load(Ordering::Acquire) && eng.running.load(Ordering::Acquire)
+            {
+                eng.spawn_background_delta_sync();
+            }
             eng.outbox_notify.notify_one();
         });
     }
@@ -703,6 +729,388 @@ impl AstraSessionEngine {
                 }
             }
         }
+    }
+
+    /// Selects a server on the rail and activates its first text channel if current active channel belongs elsewhere.
+    pub async fn select_server(&self, server_id: &str) {
+        let clean = server_id.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let now = unix_now_ms();
+        let (effects, next_active_ch) = {
+            let mut st = self.state.write();
+            let effs = reduce(
+                &mut st,
+                CoreAction::SetActiveServer {
+                    server_id: clean,
+                    now_ms: now,
+                },
+            );
+            (effs, st.active_channel_id.clone())
+        };
+        self.apply_effects(effects).await;
+        self.notify_ui();
+
+        if let Some(canon) = next_active_ch {
+            let _ = self
+                .realtime
+                .emit(ClientEvent::ClientPresenceState(json!({
+                    "visible": true,
+                    "channelId": canon,
+                    "activeChannelId": canon,
+                })))
+                .await;
+            if let Ok(page) = self.http.fetch_channel_messages(&canon, 50, None).await {
+                let e2ee = self.current_e2ee();
+                let decrypted: Vec<NexusMessage> = {
+                    let st = self.state.read();
+                    page.messages
+                        .iter()
+                        .map(|m| decrypt_with_state_keys(&e2ee, &st, m))
+                        .collect()
+                };
+                let effs = {
+                    let mut st = self.state.write();
+                    reduce(
+                        &mut st,
+                        CoreAction::PrependOlderMessages {
+                            channel_id: canon,
+                            messages: decrypted,
+                            has_more: page.has_more,
+                        },
+                    )
+                };
+                self.apply_effects(effs).await;
+                self.notify_ui();
+            }
+        }
+    }
+
+    // --- Multi-Server Management Methods ---
+
+    pub async fn refresh_servers(&self) -> CoreResult<Vec<NexusServer>> {
+        let servers = self.http.fetch_servers().await?;
+        let _ = self.store.replace_servers(&servers);
+        {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::ReplaceServers(servers.clone()));
+        }
+        self.notify_ui();
+        Ok(servers)
+    }
+
+    pub async fn refresh_single_server(&self, server_id: &str) -> CoreResult<NexusServer> {
+        let srv = self.http.fetch_server(server_id).await?;
+        self.apply_upserted_server(srv.clone(), false).await;
+        Ok(srv)
+    }
+
+    async fn apply_upserted_server(&self, srv: NexusServer, select_it: bool) {
+        let _ = self.store.upsert_server(&srv);
+        if !srv.channels.is_empty() {
+            let _ = self.store.upsert_channels(&srv.channels);
+        }
+        let srv_id = srv.id.clone();
+        let effs = {
+            let mut st = self.state.write();
+            let mut e = reduce(&mut st, CoreAction::UpsertServer(Box::new(srv)));
+            if select_it {
+                e.extend(reduce(
+                    &mut st,
+                    CoreAction::SetActiveServer {
+                        server_id: srv_id,
+                        now_ms: unix_now_ms(),
+                    },
+                ));
+            }
+            e
+        };
+        self.apply_effects(effs).await;
+        self.notify_ui();
+    }
+
+    pub async fn create_server(
+        &self,
+        name: &str,
+        icon_url: Option<&str>,
+    ) -> CoreResult<NexusServer> {
+        let srv = self.http.create_server(name, icon_url).await?;
+        self.apply_upserted_server(srv.clone(), true).await;
+        Ok(srv)
+    }
+
+    pub async fn update_server(
+        &self,
+        server_id: &str,
+        name: Option<&str>,
+        icon_url: Option<&str>,
+    ) -> CoreResult<NexusServer> {
+        let srv = self.http.update_server(server_id, name, icon_url).await?;
+        self.apply_upserted_server(srv.clone(), false).await;
+        Ok(srv)
+    }
+
+    pub async fn delete_server(&self, server_id: &str) -> CoreResult<()> {
+        self.http.delete_server(server_id).await?;
+        let _ = self.store.delete_server(server_id);
+        let effs = {
+            let mut st = self.state.write();
+            reduce(
+                &mut st,
+                CoreAction::RemoveServer {
+                    server_id: server_id.trim().to_string(),
+                    channel_ids: Vec::new(),
+                },
+            )
+        };
+        self.apply_effects(effs).await;
+        self.notify_ui();
+        Ok(())
+    }
+
+    pub async fn leave_server(&self, server_id: &str) -> CoreResult<()> {
+        self.http.leave_server(server_id).await?;
+        let _ = self.store.delete_server(server_id);
+        let effs = {
+            let mut st = self.state.write();
+            reduce(
+                &mut st,
+                CoreAction::RemoveServer {
+                    server_id: server_id.trim().to_string(),
+                    channel_ids: Vec::new(),
+                },
+            )
+        };
+        self.apply_effects(effs).await;
+        self.notify_ui();
+        Ok(())
+    }
+
+    pub async fn create_server_invite(
+        &self,
+        server_id: &str,
+        max_uses: u32,
+        expires_in_seconds: Option<u64>,
+    ) -> CoreResult<ServerInvite> {
+        let inv = self
+            .http
+            .create_server_invite(server_id, max_uses, expires_in_seconds)
+            .await?;
+        if let Ok(mut cached) = self.store.list_server_invites(server_id) {
+            cached.retain(|x| x.code != inv.code);
+            cached.insert(0, inv.clone());
+            let _ = self.store.replace_server_invites(server_id, &cached);
+        }
+        Ok(inv)
+    }
+
+    pub async fn fetch_server_invites(&self, server_id: &str) -> CoreResult<Vec<ServerInvite>> {
+        match self.http.fetch_server_invites(server_id).await {
+            Ok(list) => {
+                let _ = self.store.replace_server_invites(server_id, &list);
+                Ok(list)
+            }
+            Err(err) => {
+                if let Ok(cached) = self.store.list_server_invites(server_id)
+                    && !cached.is_empty()
+                {
+                    return Ok(cached);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn revoke_server_invite(&self, server_id: &str, code: &str) -> CoreResult<()> {
+        self.http.revoke_server_invite(server_id, code).await?;
+        if let Ok(mut cached) = self.store.list_server_invites(server_id) {
+            cached.retain(|x| !x.code.eq_ignore_ascii_case(code.trim()));
+            let _ = self.store.replace_server_invites(server_id, &cached);
+        }
+        Ok(())
+    }
+
+    pub async fn preview_invite(&self, raw_code: &str) -> CoreResult<InvitePreview> {
+        self.http.preview_invite(raw_code).await
+    }
+
+    pub async fn join_invite(&self, raw_code: &str) -> CoreResult<NexusServer> {
+        let srv = self.http.join_invite(raw_code).await?;
+        self.apply_upserted_server(srv.clone(), true).await;
+        Ok(srv)
+    }
+
+    pub async fn create_server_category(
+        &self,
+        server_id: &str,
+        name: &str,
+        collapsed_default: bool,
+    ) -> CoreResult<ChannelCategory> {
+        let cat = self
+            .http
+            .create_server_category(server_id, name, collapsed_default)
+            .await?;
+        let _ = self.refresh_single_server(server_id).await;
+        Ok(cat)
+    }
+
+    pub async fn update_server_category(
+        &self,
+        server_id: &str,
+        category_id: &str,
+        name: Option<&str>,
+        position: Option<i32>,
+        collapsed_default: Option<bool>,
+    ) -> CoreResult<ChannelCategory> {
+        let cat = self
+            .http
+            .update_server_category(server_id, category_id, name, position, collapsed_default)
+            .await?;
+        let _ = self.refresh_single_server(server_id).await;
+        Ok(cat)
+    }
+
+    pub async fn delete_server_category(
+        &self,
+        server_id: &str,
+        category_id: &str,
+    ) -> CoreResult<()> {
+        self.http
+            .delete_server_category(server_id, category_id)
+            .await?;
+        let _ = self.refresh_single_server(server_id).await;
+        Ok(())
+    }
+
+    pub async fn create_server_channel(
+        &self,
+        server_id: &str,
+        req: &CreateServerChannelRequest,
+    ) -> CoreResult<NexusChannel> {
+        let ch = self.http.create_server_channel(server_id, req).await?;
+        let _ = self.store.upsert_channels(std::slice::from_ref(&ch));
+        {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::ApplyChannelCreated(ch.clone()));
+        }
+        let _ = self.refresh_single_server(server_id).await;
+        Ok(ch)
+    }
+
+    pub async fn update_server_channel(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        req: &UpdateServerChannelRequest,
+    ) -> CoreResult<NexusChannel> {
+        let ch = self
+            .http
+            .update_server_channel(server_id, channel_id, req)
+            .await?;
+        let _ = self.store.upsert_channels(std::slice::from_ref(&ch));
+        {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::ApplyChannelUpdated(ch.clone()));
+        }
+        let _ = self.refresh_single_server(server_id).await;
+        Ok(ch)
+    }
+
+    pub async fn delete_server_channel(&self, server_id: &str, channel_id: &str) -> CoreResult<()> {
+        self.http
+            .delete_server_channel(server_id, channel_id)
+            .await?;
+        let effs = {
+            let mut st = self.state.write();
+            reduce(
+                &mut st,
+                CoreAction::ApplyChannelDeleted {
+                    channel_id: channel_id.to_string(),
+                },
+            )
+        };
+        self.apply_effects(effs).await;
+        let _ = self.refresh_single_server(server_id).await;
+        Ok(())
+    }
+
+    pub async fn create_server_role(
+        &self,
+        server_id: &str,
+        req: &CreateRoleRequest,
+    ) -> CoreResult<ServerRole> {
+        let role = self.http.create_server_role(server_id, req).await?;
+        let _ = self.refresh_single_server(server_id).await;
+        Ok(role)
+    }
+
+    pub async fn update_server_role(
+        &self,
+        server_id: &str,
+        role_id: &str,
+        req: &UpdateRoleRequest,
+    ) -> CoreResult<ServerRole> {
+        let role = self
+            .http
+            .update_server_role(server_id, role_id, req)
+            .await?;
+        let _ = self.refresh_single_server(server_id).await;
+        Ok(role)
+    }
+
+    pub async fn delete_server_role(&self, server_id: &str, role_id: &str) -> CoreResult<()> {
+        self.http.delete_server_role(server_id, role_id).await?;
+        let _ = self.refresh_single_server(server_id).await;
+        Ok(())
+    }
+
+    pub async fn fetch_server_members_and_bans(
+        &self,
+        server_id: &str,
+    ) -> CoreResult<(Vec<ServerMember>, Vec<ServerBanRecord>)> {
+        self.http.fetch_server_members(server_id).await
+    }
+
+    pub async fn set_server_member_roles(
+        &self,
+        server_id: &str,
+        user_id: &str,
+        role_ids: &[String],
+    ) -> CoreResult<Vec<String>> {
+        let next = self
+            .http
+            .set_server_member_roles(server_id, user_id, role_ids)
+            .await?;
+        let _ = self.refresh_single_server(server_id).await;
+        Ok(next)
+    }
+
+    pub async fn kick_server_member(&self, server_id: &str, user_id: &str) -> CoreResult<()> {
+        self.http.kick_server_member(server_id, user_id).await?;
+        let _ = self.refresh_single_server(server_id).await;
+        Ok(())
+    }
+
+    pub async fn ban_server_member(
+        &self,
+        server_id: &str,
+        user_id: &str,
+        reason: Option<&str>,
+    ) -> CoreResult<()> {
+        self.http
+            .ban_server_member(server_id, user_id, reason)
+            .await?;
+        let _ = self.refresh_single_server(server_id).await;
+        Ok(())
+    }
+
+    pub async fn fetch_server_bans(&self, server_id: &str) -> CoreResult<Vec<ServerBanRecord>> {
+        self.http.fetch_server_bans(server_id).await
+    }
+
+    pub async fn unban_server_member(&self, server_id: &str, user_id: &str) -> CoreResult<()> {
+        self.http.unban_server_member(server_id, user_id).await
     }
 
     /// Selects a channel, resets unreads, sends read receipt + presence, and refreshes latest page from server.
@@ -2562,7 +2970,7 @@ impl AstraSessionEngine {
         }
         let server_ts = payload.server_time;
         let sync_call_signals = std::mem::take(&mut payload.call_signals);
-        let has_server_incoming_call = payload.incoming_call.as_ref().is_some_and(|v| !v.is_null());
+        let server_incoming_call = payload.incoming_call.clone().filter(|v| !v.is_null());
         let (effs, notices, msg_call_channels) = {
             let mut st = self.state.write();
             let brand_new_msgs: Vec<NexusMessage> = payload
@@ -2605,7 +3013,7 @@ impl AstraSessionEngine {
         for (canon, msg_ts) in msg_call_channels {
             self.reconcile_call_history_message(&canon, msg_ts);
         }
-        self.reconcile_sync_call_signals(sync_call_signals, has_server_incoming_call);
+        self.reconcile_sync_call_signals(sync_call_signals, server_incoming_call);
         let skip = notices.len().saturating_sub(3);
         for (idx, notice) in notices.into_iter().enumerate() {
             if self.mark_message_notified(&notice.message_id) && idx >= skip {
@@ -2670,8 +3078,9 @@ impl AstraSessionEngine {
         self.active_voice_muted.store(false, Ordering::SeqCst);
         {
             let mut st = self.state.write();
-            if st.active_voice_channel_id.is_some() {
+            if st.active_voice_channel_id.is_some() || st.active_call_id.is_some() {
                 reduce(&mut st, CoreAction::SetActiveVoiceChannel(None));
+                reduce(&mut st, CoreAction::SetActiveCallId(None));
             }
         }
         self.notify_ui();
@@ -2711,10 +3120,18 @@ impl AstraSessionEngine {
                 self.realtime.set_active_voice(false);
                 self.active_voice_muted.store(false, Ordering::SeqCst);
                 reduce(&mut st, CoreAction::SetActiveVoiceChannel(None));
+                reduce(&mut st, CoreAction::SetActiveCallId(None));
                 changed = true;
             } else if canon_filter.is_none() {
                 self.realtime.set_active_voice(false);
                 self.active_voice_muted.store(false, Ordering::SeqCst);
+                if st.active_call_id.is_some() {
+                    reduce(&mut st, CoreAction::SetActiveCallId(None));
+                    changed = true;
+                }
+            } else if st.active_call_id.is_some() && st.active_voice_channel_id.is_none() {
+                reduce(&mut st, CoreAction::SetActiveCallId(None));
+                changed = true;
             }
         }
         if changed {
@@ -2778,6 +3195,7 @@ impl AstraSessionEngine {
         reason: String,
     ) {
         let mut superseded = false;
+        let mut matched_banner = false;
         {
             let mut st = self.state.write();
             if let Some(ref inc) = st.incoming_call
@@ -2790,6 +3208,7 @@ impl AstraSessionEngine {
                     superseded = true;
                 } else {
                     reduce(&mut st, CoreAction::SetIncomingCall(None));
+                    matched_banner = true;
                 }
             }
             if let Some(ref out) = st.outgoing_call
@@ -2802,15 +3221,32 @@ impl AstraSessionEngine {
                     superseded = true;
                 } else {
                     reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                    matched_banner = true;
                 }
             }
             if !superseded
-                && !canon_ch.is_empty()
-                && st.active_voice_channel_id.as_deref() == Some(canon_ch)
+                && !matched_banner
+                && let (Some(cid), Some(active_cid)) = (sig_call_id, st.active_call_id.as_deref())
+                && !active_cid.is_empty()
             {
-                self.realtime.set_active_voice(false);
-                self.active_voice_muted.store(false, Ordering::SeqCst);
-                reduce(&mut st, CoreAction::SetActiveVoiceChannel(None));
+                if active_cid != cid {
+                    superseded = true;
+                } else {
+                    reduce(&mut st, CoreAction::SetActiveCallId(None));
+                }
+            }
+            if !superseded {
+                if !canon_ch.is_empty() && st.active_voice_channel_id.as_deref() == Some(canon_ch) {
+                    self.realtime.set_active_voice(false);
+                    self.active_voice_muted.store(false, Ordering::SeqCst);
+                    reduce(&mut st, CoreAction::SetActiveVoiceChannel(None));
+                    reduce(&mut st, CoreAction::SetActiveCallId(None));
+                } else if matched_banner
+                    && let Some(cid) = sig_call_id
+                    && st.active_call_id.as_deref() == Some(cid)
+                {
+                    reduce(&mut st, CoreAction::SetActiveCallId(None));
+                }
             }
         }
         if !superseded {
@@ -2851,10 +3287,58 @@ impl AstraSessionEngine {
         }
     }
 
+    fn parse_incoming_call_banner(&self, val: &Value, now_ms: i64) -> Option<DmCallBanner> {
+        let ch = val.get("channelId").and_then(|v| v.as_str()).unwrap_or("");
+        let canon_ch = canonicalize_channel_id(ch);
+        if canon_ch.is_empty() {
+            return None;
+        }
+        let caller_obj = val.get("caller");
+        let caller_id = val
+            .get("callerId")
+            .or_else(|| caller_obj.and_then(|c| c.get("id")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let caller_name = val
+            .get("callerName")
+            .or_else(|| caller_obj.and_then(|c| c.get("displayName")))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Собеседник")
+            .to_string();
+        let call_id = val
+            .get("callId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let with_video = val
+            .get("withVideo")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let started_at = val
+            .get("startedAt")
+            .and_then(parse_utc_timestamp_value)
+            .unwrap_or(now_ms);
+        Some(DmCallBanner {
+            call_id,
+            channel_id: canon_ch,
+            caller_id,
+            caller_name,
+            target_user_id: self.current_user.id.clone(),
+            with_video,
+            started_at,
+            incoming: true,
+        })
+    }
+
     fn reconcile_sync_call_signals(
         &self,
         signals: Vec<SyncCallSignal>,
-        has_server_incoming_call: bool,
+        server_incoming_call: Option<Value>,
     ) {
         let now_ms = unix_now_ms();
         for sig in signals {
@@ -2909,8 +3393,8 @@ impl AstraSessionEngine {
                         if self.has_processed_call_signal(&ws_key) {
                             continue;
                         }
-                        self.mark_call_signal_processed(&ws_key);
                     }
+                    let glare_resolved = sig.glare_resolved.unwrap_or(false);
                     let should_emit = {
                         let mut st = self.state.write();
                         let matches_out = st.outgoing_call.as_ref().is_some_and(|out| {
@@ -2918,12 +3402,46 @@ impl AstraSessionEngine {
                                 && call_id_opt
                                     .is_none_or(|cid| out.call_id.is_empty() || out.call_id == cid)
                         });
-                        if matches_out {
-                            reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                        let matches_glare_inc = glare_resolved
+                            && st.incoming_call.as_ref().is_some_and(|inc| {
+                                inc.channel_id == canon
+                                    && call_id_opt.is_none_or(|cid| {
+                                        inc.call_id.is_empty() || inc.call_id == cid
+                                    })
+                            });
+                        if matches_out || matches_glare_inc {
+                            let eff_cid = call_id_opt
+                                .map(ToOwned::to_owned)
+                                .or_else(|| {
+                                    st.outgoing_call
+                                        .as_ref()
+                                        .filter(|o| o.channel_id == canon && !o.call_id.is_empty())
+                                        .map(|o| o.call_id.clone())
+                                })
+                                .or_else(|| {
+                                    st.incoming_call
+                                        .as_ref()
+                                        .filter(|i| i.channel_id == canon && !i.call_id.is_empty())
+                                        .map(|i| i.call_id.clone())
+                                });
+                            if matches_out {
+                                reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                            }
+                            if matches_glare_inc {
+                                reduce(&mut st, CoreAction::SetIncomingCall(None));
+                            }
+                            if eff_cid.is_some() {
+                                reduce(&mut st, CoreAction::SetActiveCallId(eff_cid));
+                            }
+                            true
+                        } else {
+                            false
                         }
-                        matches_out
                     };
                     if should_emit {
+                        if let Some(cid) = call_id_opt {
+                            self.mark_call_signal_processed(&format!("call_acc:{canon}:{cid}"));
+                        }
                         let _ = self.ui_tx.send(SessionUiEvent::CallAccepted {
                             channel_id: canon,
                             with_video: sig.with_video.unwrap_or(false),
@@ -2934,20 +3452,77 @@ impl AstraSessionEngine {
                 _ => {}
             }
         }
-        if !has_server_incoming_call {
-            let mut cleared = false;
-            {
-                let mut st = self.state.write();
-                if st
-                    .incoming_call
-                    .as_ref()
-                    .is_some_and(|inc| now_ms.saturating_sub(inc.started_at) > 3_000)
+        if let Some(inc_val) = server_incoming_call
+            && let Some(banner) = self.parse_incoming_call_banner(&inc_val, now_ms)
+        {
+            self.purge_expired_ringing_calls(now_ms, CALL_RINGING_MAX_TTL_MS);
+            let expired = banner.started_at > 0
+                && now_ms.saturating_sub(banner.started_at) > CALL_RINGING_MAX_TTL_MS;
+            let already_handled = !banner.call_id.is_empty()
+                && (self.has_processed_call_signal(&format!(
+                    "call_done:{}:{}",
+                    banner.channel_id, banner.call_id
+                )) || self.has_processed_call_signal(&format!(
+                    "call_acc:{}:{}",
+                    banner.channel_id, banner.call_id
+                )));
+            if !expired && !already_handled {
+                let mut emit_banner: Option<DmCallBanner> = None;
+                let mut cleared_stale_ch: Option<String> = None;
                 {
-                    reduce(&mut st, CoreAction::SetIncomingCall(None));
-                    cleared = true;
+                    let mut st = self.state.write();
+                    let active_matches = !banner.call_id.is_empty()
+                        && st.active_call_id.as_deref() == Some(banner.call_id.as_str());
+                    if !active_matches
+                        && st.active_voice_channel_id.is_none()
+                        && st.outgoing_call.is_none()
+                    {
+                        let is_same = st.incoming_call.as_ref().is_some_and(|existing| {
+                            (!banner.call_id.is_empty() && existing.call_id == banner.call_id)
+                                || (existing.call_id.is_empty()
+                                    && existing.channel_id == banner.channel_id
+                                    && existing.caller_id == banner.caller_id)
+                        });
+                        if !is_same {
+                            if let Some(ref prev) = st.incoming_call
+                                && prev.channel_id != banner.channel_id
+                            {
+                                cleared_stale_ch = Some(prev.channel_id.clone());
+                            }
+                            reduce(&mut st, CoreAction::SetIncomingCall(Some(banner.clone())));
+                            emit_banner = Some(banner);
+                        }
+                    }
+                }
+                if let Some(stale_ch) = cleared_stale_ch {
+                    let _ = self.ui_tx.send(SessionUiEvent::CallEnded {
+                        channel_id: stale_ch,
+                        reason: "Звонок завершён".into(),
+                    });
+                }
+                if let Some(new_banner) = emit_banner {
+                    let _ = self
+                        .ui_tx
+                        .send(SessionUiEvent::IncomingCall(Box::new(new_banner)));
+                    self.notify_ui();
                 }
             }
-            if cleared {
+        } else {
+            let mut cleared_ch: Option<String> = None;
+            {
+                let mut st = self.state.write();
+                if let Some(ref inc) = st.incoming_call
+                    && now_ms.saturating_sub(inc.started_at) > 3_000
+                {
+                    cleared_ch = Some(inc.channel_id.clone());
+                    reduce(&mut st, CoreAction::SetIncomingCall(None));
+                }
+            }
+            if let Some(ch) = cleared_ch {
+                let _ = self.ui_tx.send(SessionUiEvent::CallEnded {
+                    channel_id: ch,
+                    reason: "Звонок завершён".into(),
+                });
                 self.notify_ui();
             }
         }
@@ -3086,8 +3661,20 @@ impl AstraSessionEngine {
     ) -> CoreResult<DmCallBanner> {
         let now = unix_now_ms();
         self.purge_expired_ringing_calls(now, CALL_RINGING_MAX_TTL_MS);
+        let canon = canonicalize_channel_id(channel_id);
+        let call_id = format!("call_{}", Uuid::new_v4().simple());
+        let banner = DmCallBanner {
+            call_id: call_id.clone(),
+            channel_id: canon.clone(),
+            caller_id: self.current_user.id.clone(),
+            caller_name: self.current_user.effective_display_name().to_string(),
+            target_user_id: target_user_id.to_string(),
+            with_video,
+            started_at: now,
+            incoming: false,
+        };
         {
-            let st = self.state.read();
+            let mut st = self.state.write();
             if st.outgoing_call.is_some()
                 || st.incoming_call.is_some()
                 || st.active_voice_channel_id.is_some()
@@ -3096,9 +3683,10 @@ impl AstraSessionEngine {
                     "Уже идёт активный звонок или вызов".into(),
                 ));
             }
+            reduce(&mut st, CoreAction::SetOutgoingCall(Some(banner.clone())));
         }
-        let canon = canonicalize_channel_id(channel_id);
-        let call_id = format!("call_{}", Uuid::new_v4().simple());
+        self.notify_ui();
+
         let payload = json!({
             "channelId": canon,
             "targetUserId": target_user_id,
@@ -3116,31 +3704,23 @@ impl AstraSessionEngine {
         if sent.is_err()
             && let Err(err) = self.http.dm_call_http("start", &payload).await
         {
-            let mut st = self.state.write();
-            if st
-                .outgoing_call
-                .as_ref()
-                .is_some_and(|b| b.call_id == call_id)
+            let mut rolled_back = false;
             {
-                reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                let mut st = self.state.write();
+                if st
+                    .outgoing_call
+                    .as_ref()
+                    .is_some_and(|b| b.call_id == call_id)
+                {
+                    reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                    rolled_back = true;
+                }
+            }
+            if rolled_back {
+                self.notify_ui();
             }
             return Err(err);
         }
-        let banner = DmCallBanner {
-            call_id,
-            channel_id: canon,
-            caller_id: self.current_user.id.clone(),
-            caller_name: self.current_user.effective_display_name().to_string(),
-            target_user_id: target_user_id.to_string(),
-            with_video,
-            started_at: now,
-            incoming: false,
-        };
-        {
-            let mut st = self.state.write();
-            reduce(&mut st, CoreAction::SetOutgoingCall(Some(banner.clone())));
-        }
-        self.notify_ui();
         Ok(banner)
     }
 
@@ -3151,8 +3731,13 @@ impl AstraSessionEngine {
         with_video: bool,
     ) -> CoreResult<()> {
         let canon = canonicalize_channel_id(channel_id);
-        {
+        let accepted_call_id = {
             let mut st = self.state.write();
+            let cid = st
+                .incoming_call
+                .as_ref()
+                .filter(|c| c.channel_id == canon && !c.call_id.is_empty())
+                .map(|c| c.call_id.clone());
             if st
                 .incoming_call
                 .as_ref()
@@ -3160,14 +3745,28 @@ impl AstraSessionEngine {
             {
                 reduce(&mut st, CoreAction::SetIncomingCall(None));
             }
-        }
+            if st
+                .outgoing_call
+                .as_ref()
+                .is_some_and(|c| c.channel_id == canon)
+            {
+                reduce(&mut st, CoreAction::SetOutgoingCall(None));
+            }
+            if cid.is_some() {
+                reduce(&mut st, CoreAction::SetActiveCallId(cid.clone()));
+            }
+            cid
+        };
         self.notify_ui();
 
-        let payload = json!({
+        let mut payload = json!({
             "channelId": canon,
             "targetUserId": target_user_id,
             "withVideo": with_video,
         });
+        if let (Some(cid), Some(obj)) = (&accepted_call_id, payload.as_object_mut()) {
+            obj.insert("callId".to_string(), Value::String(cid.clone()));
+        }
         let sent = self
             .realtime
             .emit_with_ack(
@@ -3561,7 +4160,10 @@ impl AstraSessionEngine {
                     .or_else(|| val.get("text"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let edited_at = val.get("editedAt").and_then(|v| v.as_i64()).unwrap_or(now);
+                let edited_at = val
+                    .get("editedAt")
+                    .and_then(parse_utc_timestamp_value)
+                    .unwrap_or(now);
                 let e2ee_opt: Option<E2eeEnvelope> = val
                     .get("e2ee")
                     .filter(|v| !v.is_null())
@@ -3758,8 +4360,14 @@ impl AstraSessionEngine {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string(),
-                            timestamp: val.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(now),
-                            pinned_at: Some(now),
+                            timestamp: val
+                                .get("timestamp")
+                                .and_then(parse_utc_timestamp_value)
+                                .unwrap_or(now),
+                            pinned_at: val
+                                .get("pinnedAt")
+                                .and_then(parse_utc_timestamp_value)
+                                .or(Some(now)),
                         })
                     } else {
                         None
@@ -3877,7 +4485,10 @@ impl AstraSessionEngine {
             ServerEvent::ChatRead(val) => {
                 let ch = val.get("channelId").and_then(|v| v.as_str()).unwrap_or("");
                 let uid = val.get("userId").and_then(|v| v.as_str()).unwrap_or("");
-                let ts = val.get("timestamp").and_then(|v| v.as_i64()).unwrap_or(now);
+                let ts = val
+                    .get("timestamp")
+                    .and_then(parse_utc_timestamp_value)
+                    .unwrap_or(now);
                 if !ch.is_empty() && !uid.is_empty() {
                     let effs = {
                         let mut st = self.state.write();
@@ -3944,7 +4555,7 @@ impl AstraSessionEngine {
                         .or_else(|| val.get("isOnline"))
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let last_seen = val.get("lastSeen").and_then(|v| v.as_i64());
+                    let last_seen = val.get("lastSeen").and_then(parse_utc_timestamp_value);
                     {
                         let mut st = self.state.write();
                         reduce(
@@ -3977,7 +4588,155 @@ impl AstraSessionEngine {
                     self.notify_ui();
                 }
             }
-            ServerEvent::ChannelCreated(val) | ServerEvent::GroupUpdated(val) => {
+            ServerEvent::ServerCreated(val) | ServerEvent::ServerUpdated(val) => {
+                let srv_val = val.get("server").cloned().unwrap_or(val);
+                if let Ok(srv) = serde_json::from_value::<NexusServer>(srv_val)
+                    && !srv.id.trim().is_empty()
+                {
+                    self.apply_upserted_server(srv, false).await;
+                }
+            }
+            ServerEvent::ServerDeleted(val) => {
+                let srv_id = val
+                    .get("serverId")
+                    .or_else(|| val.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !srv_id.is_empty() {
+                    let ch_ids = val
+                        .get("channelIds")
+                        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                        .unwrap_or_default();
+                    let _ = self.store.delete_server(&srv_id);
+                    let effs = {
+                        let mut st = self.state.write();
+                        reduce(
+                            &mut st,
+                            CoreAction::RemoveServer {
+                                server_id: srv_id,
+                                channel_ids: ch_ids,
+                            },
+                        )
+                    };
+                    self.apply_effects(effs).await;
+                    self.notify_ui();
+                }
+            }
+            ServerEvent::ServerMemberJoined(val) => {
+                let srv_id = val
+                    .get("serverId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let mem_val = val.get("member").cloned().unwrap_or(val);
+                if !srv_id.is_empty()
+                    && let Ok(member) = serde_json::from_value::<ServerMember>(mem_val)
+                    && !member.user_id.trim().is_empty()
+                {
+                    let updated_srv = {
+                        let mut st = self.state.write();
+                        reduce(
+                            &mut st,
+                            CoreAction::ApplyServerMemberJoined {
+                                server_id: srv_id.clone(),
+                                member: Box::new(member),
+                            },
+                        );
+                        st.server_by_id(&srv_id).cloned()
+                    };
+                    if let Some(ref srv) = updated_srv {
+                        let _ = self.store.upsert_server(srv);
+                    }
+                    self.notify_ui();
+                }
+            }
+            ServerEvent::ServerMemberLeft(val) => {
+                let srv_id = val
+                    .get("serverId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let uid = val
+                    .get("userId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !srv_id.is_empty() && !uid.is_empty() {
+                    if uid == self.current_user.id {
+                        let _ = self.store.delete_server(&srv_id);
+                        let effs = {
+                            let mut st = self.state.write();
+                            reduce(
+                                &mut st,
+                                CoreAction::RemoveServer {
+                                    server_id: srv_id,
+                                    channel_ids: Vec::new(),
+                                },
+                            )
+                        };
+                        self.apply_effects(effs).await;
+                    } else {
+                        let updated_srv = {
+                            let mut st = self.state.write();
+                            reduce(
+                                &mut st,
+                                CoreAction::ApplyServerMemberLeft {
+                                    server_id: srv_id.clone(),
+                                    user_id: uid,
+                                },
+                            );
+                            st.server_by_id(&srv_id).cloned()
+                        };
+                        if let Some(ref srv) = updated_srv {
+                            let _ = self.store.upsert_server(srv);
+                        }
+                    }
+                    self.notify_ui();
+                }
+            }
+            ServerEvent::RoleUpdated(val) => {
+                let srv_id = val
+                    .get("serverId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !srv_id.is_empty() {
+                    let roles = val
+                        .get("roles")
+                        .and_then(|v| serde_json::from_value::<Vec<ServerRole>>(v.clone()).ok())
+                        .unwrap_or_default();
+                    let member_roles = val.get("userId").and_then(|v| v.as_str()).and_then(|uid| {
+                        val.get("roleIds")
+                            .and_then(|r| serde_json::from_value::<Vec<String>>(r.clone()).ok())
+                            .map(|rids| (uid.to_string(), rids))
+                    });
+                    let updated_srv = {
+                        let mut st = self.state.write();
+                        reduce(
+                            &mut st,
+                            CoreAction::ApplyServerRolesUpdated {
+                                server_id: srv_id.clone(),
+                                roles,
+                                member_roles,
+                            },
+                        );
+                        st.server_by_id(&srv_id).cloned()
+                    };
+                    if let Some(ref srv) = updated_srv {
+                        let _ = self.store.upsert_server(srv);
+                    }
+                    self.notify_ui();
+                }
+            }
+            ServerEvent::ChannelCreated(val)
+            | ServerEvent::ChannelUpdated(val)
+            | ServerEvent::GroupUpdated(val) => {
                 let ch_val = val
                     .get("channel")
                     .or_else(|| val.get("group"))
@@ -3985,9 +4744,14 @@ impl AstraSessionEngine {
                     .unwrap_or(val);
                 if let Ok(ch) = serde_json::from_value::<NexusChannel>(ch_val) {
                     let _ = self.store.upsert_channels(std::slice::from_ref(&ch));
-                    {
+                    let updated_srv = {
                         let mut st = self.state.write();
+                        let sid = ch.server_id.clone();
                         reduce(&mut st, CoreAction::ApplyChannelCreated(ch));
+                        sid.and_then(|id| st.server_by_id(&id).cloned())
+                    };
+                    if let Some(ref srv) = updated_srv {
+                        let _ = self.store.upsert_server(srv);
                     }
                     self.notify_ui();
                 }
@@ -3999,17 +4763,37 @@ impl AstraSessionEngine {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 if !ch.is_empty() {
-                    let effs = {
+                    let srv_id_opt = val
+                        .get("serverId")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    let (effs, updated_srv) = {
                         let mut st = self.state.write();
-                        reduce(
+                        let effs = reduce(
                             &mut st,
                             CoreAction::ApplyChannelDeleted {
                                 channel_id: ch.to_string(),
                             },
-                        )
+                        );
+                        let srv = srv_id_opt.and_then(|id| st.server_by_id(&id).cloned());
+                        (effs, srv)
                     };
+                    if let Some(ref srv) = updated_srv {
+                        let _ = self.store.upsert_server(srv);
+                    }
                     self.apply_effects(effs).await;
                     self.notify_ui();
+                }
+            }
+            ServerEvent::ChatError(val) => {
+                if let Some(msg) = val
+                    .get("message")
+                    .or_else(|| val.get("error"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = self.ui_tx.send(SessionUiEvent::Notice(msg.to_string()));
                 }
             }
             ServerEvent::VoiceAuthRequired(_) => {
@@ -4177,42 +4961,7 @@ impl AstraSessionEngine {
                 self.notify_ui();
             }
             ServerEvent::DmIncomingCall(val) => {
-                let ch = val
-                    .get("channelId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let caller_obj = val.get("caller");
-                let caller_id = val
-                    .get("callerId")
-                    .or_else(|| caller_obj.and_then(|c| c.get("id")))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let caller_name = val
-                    .get("callerName")
-                    .or_else(|| caller_obj.and_then(|c| c.get("displayName")))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Собеседник")
-                    .to_string();
-                let banner = DmCallBanner {
-                    call_id: val
-                        .get("callId")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    channel_id: canonicalize_channel_id(&ch),
-                    caller_id,
-                    caller_name,
-                    target_user_id: self.current_user.id.clone(),
-                    with_video: val
-                        .get("withVideo")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                    started_at: val.get("startedAt").and_then(|v| v.as_i64()).unwrap_or(now),
-                    incoming: true,
-                };
-                if !banner.channel_id.is_empty() {
+                if let Some(banner) = self.parse_incoming_call_banner(&val, now) {
                     self.purge_expired_ringing_calls(now, CALL_RINGING_MAX_TTL_MS);
                     let (is_duplicate, is_busy) = {
                         let st = self.state.read();
@@ -4271,28 +5020,75 @@ impl AstraSessionEngine {
                     .unwrap_or("")
                     .to_string();
                 let canon_ch = canonicalize_channel_id(&ch);
+                if canon_ch.is_empty() {
+                    return;
+                }
                 let with_video = val
                     .get("withVideo")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if let Some(cid) = val
+                let glare_resolved = val
+                    .get("glareResolved")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let sig_call_id = val
                     .get("callId")
                     .and_then(|v| v.as_str())
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && !canon_ch.is_empty()
-                {
-                    self.mark_call_signal_processed(&format!("call_acc:{canon_ch}:{cid}"));
-                }
-                {
+                    .filter(|s| !s.is_empty());
+
+                let should_emit = {
                     let mut st = self.state.write();
-                    reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                    let matches_out = st.outgoing_call.as_ref().is_some_and(|out| {
+                        out.channel_id == canon_ch
+                            && sig_call_id
+                                .is_none_or(|cid| out.call_id.is_empty() || out.call_id == cid)
+                    });
+                    let matches_glare_inc = glare_resolved
+                        && st.incoming_call.as_ref().is_some_and(|inc| {
+                            inc.channel_id == canon_ch
+                                && sig_call_id
+                                    .is_none_or(|cid| inc.call_id.is_empty() || inc.call_id == cid)
+                        });
+                    if matches_out || matches_glare_inc {
+                        let eff_cid = sig_call_id
+                            .map(ToOwned::to_owned)
+                            .or_else(|| {
+                                st.outgoing_call
+                                    .as_ref()
+                                    .filter(|o| o.channel_id == canon_ch && !o.call_id.is_empty())
+                                    .map(|o| o.call_id.clone())
+                            })
+                            .or_else(|| {
+                                st.incoming_call
+                                    .as_ref()
+                                    .filter(|i| i.channel_id == canon_ch && !i.call_id.is_empty())
+                                    .map(|i| i.call_id.clone())
+                            });
+                        if matches_out {
+                            reduce(&mut st, CoreAction::SetOutgoingCall(None));
+                        }
+                        if matches_glare_inc {
+                            reduce(&mut st, CoreAction::SetIncomingCall(None));
+                        }
+                        if eff_cid.is_some() {
+                            reduce(&mut st, CoreAction::SetActiveCallId(eff_cid));
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_emit {
+                    if let Some(cid) = sig_call_id {
+                        self.mark_call_signal_processed(&format!("call_acc:{canon_ch}:{cid}"));
+                    }
+                    let _ = self.ui_tx.send(SessionUiEvent::CallAccepted {
+                        channel_id: canon_ch,
+                        with_video,
+                    });
+                    self.notify_ui();
                 }
-                let _ = self.ui_tx.send(SessionUiEvent::CallAccepted {
-                    channel_id: canon_ch,
-                    with_video,
-                });
-                self.notify_ui();
             }
             ServerEvent::DmCallDeclined(val)
             | ServerEvent::DmCallCanceled(val)
@@ -4336,6 +5132,108 @@ impl AstraSessionEngine {
                     });
                 }
             }
+            ServerEvent::FriendAccepted(val) => {
+                let user_id = val
+                    .get("userId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let friend = val
+                    .get("friend")
+                    .and_then(|v| serde_json::from_value::<NexusUser>(v.clone()).ok());
+                if !user_id.is_empty() || friend.is_some() {
+                    let uid = if !user_id.is_empty() {
+                        user_id
+                    } else {
+                        friend.as_ref().map(|u| u.id.clone()).unwrap_or_default()
+                    };
+                    let friend_label = friend
+                        .as_ref()
+                        .map(|u| u.effective_display_name().to_string());
+                    {
+                        let mut st = self.state.write();
+                        reduce(
+                            &mut st,
+                            CoreAction::ApplyFriendAccepted {
+                                user_id: uid,
+                                friend,
+                            },
+                        );
+                    }
+                    if let Some(lbl) = friend_label {
+                        let _ = self.ui_tx.send(SessionUiEvent::Notice(format!(
+                            "👥 Вы и {lbl} теперь друзья!"
+                        )));
+                    }
+                    self.notify_ui();
+                }
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let eng = self.clone();
+                    handle.spawn(async move {
+                        let _ = eng.refresh_friends().await;
+                    });
+                }
+            }
+            ServerEvent::FriendRemoved(val) => {
+                let user_id = val
+                    .get("userId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !user_id.is_empty() {
+                    {
+                        let mut st = self.state.write();
+                        reduce(&mut st, CoreAction::ApplyFriendRemoved { user_id });
+                    }
+                    self.notify_ui();
+                }
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let eng = self.clone();
+                    handle.spawn(async move {
+                        let _ = eng.refresh_friends().await;
+                    });
+                }
+            }
+            ServerEvent::FriendPresence(val) => {
+                let user_id = val
+                    .get("userId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !user_id.is_empty() {
+                    let online = val.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let last_seen = val.get("lastSeen").and_then(parse_utc_timestamp_value);
+                    let status_emoji = val
+                        .get("statusEmoji")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    let status_text = val
+                        .get("statusText")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned);
+                    let activity = val
+                        .get("activity")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    {
+                        let mut st = self.state.write();
+                        reduce(
+                            &mut st,
+                            CoreAction::ApplyFriendPresence {
+                                user_id,
+                                online,
+                                last_seen,
+                                status_emoji,
+                                status_text,
+                                activity,
+                            },
+                        );
+                    }
+                    self.notify_ui();
+                }
+            }
             ServerEvent::FeedbackUpdated(val) => {
                 if let Some(ticket) = parse_feedback_updated_payload(val) {
                     let _ = self
@@ -4352,10 +5250,25 @@ impl AstraSessionEngine {
                     let _ = self.ui_tx.send(SessionUiEvent::FeedbackRefreshRequested);
                 }
             }
-            ServerEvent::FriendsRequestReceived(val) => {
+            ServerEvent::FriendsRequestReceived(val) | ServerEvent::FriendRequest(val) => {
                 if let Ok(req) = serde_json::from_value::<FriendRequestItem>(val)
                     && (!req.id.trim().is_empty() || req.from_user.is_some())
                 {
+                    let from_id = req
+                        .from_user
+                        .as_ref()
+                        .map(|u| u.id.clone())
+                        .unwrap_or_else(|| req.user_id.clone());
+                    let already_known = {
+                        let st = self.state.read();
+                        (!from_id.is_empty()
+                            && st.friends_state.incoming_request_from(&from_id).is_some())
+                            || st
+                                .friends_state
+                                .incoming_requests
+                                .iter()
+                                .any(|r| r.id == req.id)
+                    };
                     let sender_label = req
                         .from_user
                         .as_ref()
@@ -4372,9 +5285,11 @@ impl AstraSessionEngine {
                         let mut st = self.state.write();
                         reduce(&mut st, CoreAction::ApplyIncomingFriendRequest(req));
                     }
-                    let _ = self.ui_tx.send(SessionUiEvent::Notice(format!(
-                        "👥 Новая заявка в друзья от {sender_label}"
-                    )));
+                    if !already_known {
+                        let _ = self.ui_tx.send(SessionUiEvent::Notice(format!(
+                            "👥 Новая заявка в друзья от {sender_label}"
+                        )));
+                    }
                     self.notify_ui();
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         let eng = self.clone();
@@ -4382,6 +5297,19 @@ impl AstraSessionEngine {
                             let _ = eng.refresh_friends().await;
                         });
                     }
+                }
+            }
+            ServerEvent::UserFavoriteGifs(val) => {
+                let parsed: Option<Vec<GifItem>> = val
+                    .get("gifs")
+                    .and_then(|v| serde_json::from_value::<Vec<GifItem>>(v.clone()).ok())
+                    .or_else(|| serde_json::from_value::<Vec<GifItem>>(val).ok());
+                if let Some(gifs) = parsed {
+                    {
+                        let mut st = self.state.write();
+                        reduce(&mut st, CoreAction::SetFavoriteGifs(gifs));
+                    }
+                    self.notify_ui();
                 }
             }
             _ => {}
@@ -5369,18 +6297,68 @@ impl AstraSessionEngine {
         self.http.search_gifs(query).await
     }
 
+    pub async fn fetch_favorite_gifs(&self) -> CoreResult<Vec<GifItem>> {
+        let gifs = self.http.fetch_favorite_gifs().await?;
+        let normalized = {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::SetFavoriteGifs(gifs));
+            st.favorite_gifs.clone()
+        };
+        self.notify_ui();
+        Ok(normalized)
+    }
+
+    pub async fn add_favorite_gif(&self, gif: &GifItem) -> CoreResult<Vec<GifItem>> {
+        let gifs = self.http.add_favorite_gif(gif).await?;
+        let normalized = {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::SetFavoriteGifs(gifs));
+            st.favorite_gifs.clone()
+        };
+        self.notify_ui();
+        Ok(normalized)
+    }
+
+    pub async fn remove_favorite_gif(
+        &self,
+        gif_id: &str,
+        full_url: Option<&str>,
+    ) -> CoreResult<Vec<GifItem>> {
+        let gifs = self.http.remove_favorite_gif(gif_id, full_url).await?;
+        let normalized = {
+            let mut st = self.state.write();
+            reduce(&mut st, CoreAction::SetFavoriteGifs(gifs));
+            st.favorite_gifs.clone()
+        };
+        self.notify_ui();
+        Ok(normalized)
+    }
+
     pub async fn fetch_custom_emojis(&self) -> CoreResult<Vec<CustomEmojiItem>> {
         self.http.fetch_custom_emojis().await
     }
 
     pub async fn refresh_friends(&self) -> CoreResult<FriendsState> {
         let state = self.http.fetch_friends().await?;
-        {
+        let missing_dm_peers = {
             let mut guard = self.state.write();
             reduce(&mut guard, CoreAction::ApplyFriendsState(state.clone()));
-        }
+            guard.missing_dm_peer_ids()
+        };
         self.notify_ui();
+        if !missing_dm_peers.is_empty() {
+            let eng = self.clone();
+            tokio::spawn(async move {
+                eng.hydrate_missing_dm_peers(missing_dm_peers).await;
+            });
+        }
         Ok(state)
+    }
+
+    pub async fn hydrate_missing_dm_peers(&self, peer_ids: Vec<String>) {
+        for pid in peer_ids.into_iter().take(15) {
+            let _ = self.fetch_user_info(&pid).await;
+        }
     }
 
     async fn finish_friend_action(
@@ -5399,8 +6377,20 @@ impl AstraSessionEngine {
     }
 
     pub async fn send_friend_request(&self, username_or_id: &str) -> CoreResult<String> {
-        let resp = self.http.send_friend_request(username_or_id).await?;
-        self.finish_friend_action(resp, "Запрос в друзья отправлен")
+        self.send_friend_request_with_note(username_or_id, None)
+            .await
+    }
+
+    pub async fn send_friend_request_with_note(
+        &self,
+        username_or_id: &str,
+        note: Option<&str>,
+    ) -> CoreResult<String> {
+        let resp = self
+            .http
+            .send_friend_request_with_note(username_or_id, note)
+            .await?;
+        self.finish_friend_action(resp, "Запрос дружбы отправлен")
             .await
     }
 
@@ -5419,6 +6409,18 @@ impl AstraSessionEngine {
     pub async fn remove_friend(&self, friend_id: &str) -> CoreResult<String> {
         let resp = self.http.remove_friend(friend_id).await?;
         self.finish_friend_action(resp, "Удалён из друзей").await
+    }
+
+    pub async fn block_user(&self, user_id: &str) -> CoreResult<String> {
+        let resp = self.http.block_user(user_id).await?;
+        self.finish_friend_action(resp, "Пользователь заблокирован")
+            .await
+    }
+
+    pub async fn unblock_user(&self, user_id: &str) -> CoreResult<String> {
+        let resp = self.http.unblock_user(user_id).await?;
+        self.finish_friend_action(resp, "Пользователь разблокирован")
+            .await
     }
 
     fn notify_ui(&self) {
@@ -8221,7 +9223,9 @@ mod tests {
                             .to_vec(),
                     );
                 }
-                if method == "POST" && path == "/api/friends/accept" {
+                if method == "POST"
+                    && (path == "/api/friends/accept" || path.ends_with("/accept"))
+                {
                     phase_c.store(2, Ordering::SeqCst);
                     return (
                         200,
@@ -8229,7 +9233,12 @@ mod tests {
                         br#"{"success":true}"#.to_vec(),
                     );
                 }
-                if method == "POST" && (path == "/api/friends/decline" || path == "/api/friends/remove") {
+                if (method == "POST"
+                    && (path == "/api/friends/decline"
+                        || path.ends_with("/decline")
+                        || path == "/api/friends/remove"))
+                    || (method == "DELETE" && path.starts_with("/api/friends/"))
+                {
                     phase_c.store(3, Ordering::SeqCst);
                     return (
                         200,

@@ -15,10 +15,13 @@ use crate::config::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    AppVersionsManifest, AuthLoginRequest, AuthResponse, BackgroundSyncPayload,
-    InitialDataResponse, LivekitTokenResponse, MessagesPage, NexusAttachment, NexusMessage,
-    NexusPoll, NexusUser, QrInitResponse, QrPollResponse, QrPollStatus, SendMessageRequest,
-    TicTacToeGame, VerifySessionResponse, ViewOnceConsumeResponse,
+    AppVersionsManifest, AuthLoginRequest, AuthResponse, BackgroundSyncPayload, ChannelCategory,
+    CreateRoleRequest, CreateServerChannelRequest, InitialDataResponse, InvitePreview,
+    LivekitTokenResponse, MessagesPage, NexusAttachment, NexusChannel, NexusMessage, NexusPoll,
+    NexusServer, NexusUser, QrInitResponse, QrPollResponse, QrPollStatus, SendMessageRequest,
+    ServerBanRecord, ServerInvite, ServerMember, ServerRole, TicTacToeGame, UpdateRoleRequest,
+    UpdateServerChannelRequest, VerifySessionResponse, ViewOnceConsumeResponse,
+    normalize_invite_code,
 };
 use crate::net::chunk::{
     ChunkedUploadRequest, DownloadedMedia, download_media_chunked, upload_attachment_chunked,
@@ -129,6 +132,18 @@ pub(crate) fn is_auth_rejection_detail(text: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+fn encode_uri_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Classifies HTTP `401`/`403` error payloads ONLY when they follow the server's JSON contract
 /// (`error` / `message` / `success` / `banned`), so non-JSON captive-portal, proxy, or WAF
 /// `401`/`403` responses stay retryable `CoreError::HttpStatus` instead of revoking the session.
@@ -157,6 +172,22 @@ pub(crate) fn classify_json_auth_http_error(status: u16, body: &str) -> Option<C
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    if obj
+        .get("serverScoped")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || obj
+            .get("dmBlocked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || obj
+            .get("dmPrivacy")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        return None;
+    }
+
     if obj.get("banned").and_then(|v| v.as_bool()).unwrap_or(false)
         || detail.is_some_and(contains_ban_indicator)
         || reason.is_some_and(contains_ban_indicator)
@@ -180,6 +211,7 @@ pub(crate) fn classify_json_auth_http_error(status: u16, body: &str) -> Option<C
 }
 
 const LOOPBACK_NO_PROXY_LIST: &str = "127.0.0.1,127.0.0.0/8,::1,localhost";
+const LOOPBACK_PROXY_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 
 fn is_loopback_origin_url(raw_url: &str) -> bool {
     url::Url::parse(raw_url)
@@ -509,6 +541,273 @@ pub(crate) fn resolve_proxy_url_for_target_with_env(
     }
 }
 
+fn extract_loopback_proxy_endpoint(proxy_url: &str) -> Option<(String, u16)> {
+    let normalized = normalize_env_proxy_url(proxy_url)?;
+    let parsed = url::Url::parse(&normalized).ok()?;
+    let raw_host = parsed.host_str()?;
+    if !is_loopback_host(raw_host) {
+        return None;
+    }
+    let clean_host = crate::config::strip_host_brackets(raw_host);
+    let port = parsed.port_or_known_default().or_else(|| {
+        match parsed.scheme().to_ascii_lowercase().as_str() {
+            "socks" | "socks5" | "socks5h" | "socks4" | "socks4a" => Some(1080),
+            "https" => Some(443),
+            "http" => Some(80),
+            _ => None,
+        }
+    })?;
+    Some((clean_host, port))
+}
+
+const LOOPBACK_PROXY_CACHE_TTL: Duration = Duration::from_millis(2_500);
+
+type LoopbackProbeCacheMap = std::collections::HashMap<(String, u16), (bool, Instant)>;
+
+fn loopback_probe_cache() -> &'static Mutex<LoopbackProbeCacheMap> {
+    static CACHE: std::sync::OnceLock<Mutex<LoopbackProbeCacheMap>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn clear_loopback_probe_cache() {
+    loopback_probe_cache().lock().clear();
+}
+
+fn probe_loopback_endpoint(clean_host: &str, port: u16, timeout: Duration) -> bool {
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        let addr = std::net::SocketAddr::new(ip, port);
+        return std::net::TcpStream::connect_timeout(&addr, timeout).is_ok();
+    }
+    let deadline = Instant::now() + timeout;
+    let v4 = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
+    if std::net::TcpStream::connect_timeout(&v4, timeout).is_ok() {
+        return true;
+    }
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(15));
+    let v6 = std::net::SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port);
+    std::net::TcpStream::connect_timeout(&v6, remaining).is_ok()
+}
+
+fn probe_loopback_endpoint_cached(clean_host: &str, port: u16, timeout: Duration) -> bool {
+    let key = (clean_host.to_ascii_lowercase(), port);
+    {
+        let cache = loopback_probe_cache().lock();
+        if let Some(&(ok, ts)) = cache.get(&key)
+            && ts.elapsed() < LOOPBACK_PROXY_CACHE_TTL
+        {
+            return ok;
+        }
+    }
+    let ok = probe_loopback_endpoint(clean_host, port, timeout);
+    {
+        let mut cache = loopback_probe_cache().lock();
+        if cache.len() >= 64 {
+            cache.retain(|_, (_, ts)| ts.elapsed() < LOOPBACK_PROXY_CACHE_TTL);
+        }
+        cache.insert(key, (ok, Instant::now()));
+    }
+    ok
+}
+
+/// Checks whether a loopback proxy (`127.0.0.1`, `127.x.x.x`, `localhost`, `::1`) accepts TCP
+/// connections within `timeout` (~150 ms), reusing cached probe results for ~2.5s.
+/// Returns `None` for non-loopback proxy URLs.
+pub(crate) fn is_loopback_proxy_reachable(proxy_url: &str, timeout: Duration) -> Option<bool> {
+    let (clean_host, port) = extract_loopback_proxy_endpoint(proxy_url)?;
+    Some(probe_loopback_endpoint_cached(&clean_host, port, timeout))
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProxyEnvInputs {
+    all_proxy: Option<String>,
+    http_proxy: Option<String>,
+    https_proxy: Option<String>,
+    no_proxy: Option<String>,
+}
+
+impl ProxyEnvInputs {
+    fn from_process_env() -> Self {
+        Self {
+            all_proxy: first_env_var(&["ALL_PROXY", "all_proxy"]),
+            http_proxy: first_env_var(&["HTTP_PROXY", "http_proxy"]),
+            https_proxy: first_env_var(&["HTTPS_PROXY", "https_proxy"]),
+            no_proxy: first_env_var(&["NO_PROXY", "no_proxy"]),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum VerifiedProxyConfig {
+    Direct,
+    Explicit {
+        http_proxy: Option<String>,
+        https_proxy: Option<String>,
+        no_proxy_list: String,
+    },
+    SystemDefault,
+}
+
+impl VerifiedProxyConfig {
+    fn resolve(
+        force_no_proxy: bool,
+        is_cgi: bool,
+        all_proxy: Option<&str>,
+        http_proxy: Option<&str>,
+        https_proxy: Option<&str>,
+        no_proxy: Option<&str>,
+        system_proxy: Option<&WindowsSystemProxyConfig>,
+    ) -> Self {
+        if force_no_proxy || is_cgi {
+            return Self::Direct;
+        }
+
+        let mut probe_cache: Vec<((String, u16), bool)> = Vec::new();
+        let mut filter_proxy = |raw_url: Option<String>,
+                                source_label: &str|
+         -> (Option<String>, bool) {
+            let Some(url) = raw_url else {
+                return (None, false);
+            };
+            let Some((clean_host, port)) = extract_loopback_proxy_endpoint(&url) else {
+                return (Some(url), false);
+            };
+            let reachable = if let Some((_, cached)) = probe_cache
+                .iter()
+                .find(|((h, p), _)| h == &clean_host && *p == port)
+            {
+                *cached
+            } else {
+                let ok =
+                    probe_loopback_endpoint_cached(&clean_host, port, LOOPBACK_PROXY_PROBE_TIMEOUT);
+                if !ok {
+                    tracing::warn!(
+                        proxy = %url,
+                        source = source_label,
+                        host = %clean_host,
+                        port,
+                        timeout_ms = LOOPBACK_PROXY_PROBE_TIMEOUT.as_millis() as u64,
+                        "Local loopback proxy is unreachable; ignoring stale proxy and connecting directly"
+                    );
+                }
+                probe_cache.push(((clean_host, port), ok));
+                ok
+            };
+            if reachable {
+                (Some(url), false)
+            } else {
+                (None, true)
+            }
+        };
+
+        let raw_env_http = http_proxy
+            .and_then(normalize_env_proxy_url)
+            .or_else(|| all_proxy.and_then(normalize_env_proxy_url));
+        let raw_env_https = https_proxy
+            .and_then(normalize_env_proxy_url)
+            .or_else(|| all_proxy.and_then(normalize_env_proxy_url));
+
+        if raw_env_http.is_some() || raw_env_https.is_some() {
+            let (eff_http, _) = filter_proxy(raw_env_http, "HTTP_PROXY/ALL_PROXY");
+            let (eff_https, _) = filter_proxy(raw_env_https, "HTTPS_PROXY/ALL_PROXY");
+            if eff_http.is_none() && eff_https.is_none() {
+                return Self::Direct;
+            }
+            return Self::Explicit {
+                http_proxy: eff_http,
+                https_proxy: eff_https,
+                no_proxy_list: merge_loopback_no_proxy(no_proxy),
+            };
+        }
+
+        if let Some(sys) = system_proxy {
+            let raw_sys_http = sys
+                .http_proxy
+                .as_deref()
+                .and_then(normalize_env_proxy_url)
+                .or_else(|| sys.all_proxy.as_deref().and_then(normalize_env_proxy_url));
+            let raw_sys_https = sys
+                .https_proxy
+                .as_deref()
+                .and_then(normalize_env_proxy_url)
+                .or_else(|| sys.all_proxy.as_deref().and_then(normalize_env_proxy_url));
+            let (eff_http, dropped_http) = filter_proxy(raw_sys_http, "WinINET");
+            let (eff_https, dropped_https) = filter_proxy(raw_sys_https, "WinINET");
+            if dropped_http || dropped_https {
+                if eff_http.is_none() && eff_https.is_none() {
+                    return Self::Direct;
+                }
+                return Self::Explicit {
+                    http_proxy: eff_http,
+                    https_proxy: eff_https,
+                    no_proxy_list: merge_loopback_no_proxy(no_proxy.or(sys.no_proxy.as_deref())),
+                };
+            }
+        }
+
+        Self::SystemDefault
+    }
+
+    fn from_inputs(
+        force_no_proxy: bool,
+        env_inputs: &ProxyEnvInputs,
+        read_os_system_proxy: bool,
+    ) -> Self {
+        let is_cgi = std::env::var_os("REQUEST_METHOD").is_some();
+        #[cfg(target_os = "windows")]
+        let sys_proxy = if read_os_system_proxy {
+            read_windows_system_proxy()
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "windows"))]
+        let sys_proxy: Option<WindowsSystemProxyConfig> = {
+            let _ = read_os_system_proxy;
+            None
+        };
+
+        Self::resolve(
+            force_no_proxy,
+            is_cgi,
+            env_inputs.all_proxy.as_deref(),
+            env_inputs.http_proxy.as_deref(),
+            env_inputs.https_proxy.as_deref(),
+            env_inputs.no_proxy.as_deref(),
+            sys_proxy.as_ref(),
+        )
+    }
+
+    fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        match self {
+            Self::Direct => builder.no_proxy(),
+            Self::Explicit {
+                http_proxy,
+                https_proxy,
+                no_proxy_list,
+            } => {
+                // Replace default matching so loopback targets bypass explicit proxies even if
+                // NO_PROXY is unset, and dead loopback proxies cannot be re-read from std::env.
+                let mut builder = builder.no_proxy();
+                let no_proxy_rule = reqwest::NoProxy::from_string(no_proxy_list);
+                if let Some(u) = http_proxy
+                    && let Ok(p) = reqwest::Proxy::http(u)
+                {
+                    builder = builder.proxy(p.no_proxy(no_proxy_rule.clone()));
+                }
+                if let Some(u) = https_proxy
+                    && let Ok(p) = reqwest::Proxy::https(u)
+                {
+                    builder = builder.proxy(p.no_proxy(no_proxy_rule));
+                }
+                builder
+            }
+            Self::SystemDefault => builder,
+        }
+    }
+}
+
+#[cfg(test)]
 fn apply_proxy_env_values(
     builder: reqwest::ClientBuilder,
     force_no_proxy: bool,
@@ -518,75 +817,34 @@ fn apply_proxy_env_values(
     https_proxy: Option<&str>,
     no_proxy: Option<&str>,
 ) -> reqwest::ClientBuilder {
-    if force_no_proxy || is_cgi {
-        return builder.no_proxy();
-    }
-
-    let eff_http = http_proxy
-        .and_then(normalize_env_proxy_url)
-        .or_else(|| all_proxy.and_then(normalize_env_proxy_url));
-    let eff_https = https_proxy
-        .and_then(normalize_env_proxy_url)
-        .or_else(|| all_proxy.and_then(normalize_env_proxy_url));
-    if eff_http.is_some() || eff_https.is_some() {
-        // When explicit proxy env vars are present, replace default matching so loopback
-        // targets (e.g. local mock servers) always bypass them even if NO_PROXY is unset.
-        let mut builder = builder.no_proxy();
-        let no_proxy_rule = reqwest::NoProxy::from_string(&merge_loopback_no_proxy(no_proxy));
-
-        if let Some(u) = eff_http
-            && let Ok(p) = reqwest::Proxy::http(&u)
-        {
-            builder = builder.proxy(p.no_proxy(no_proxy_rule.clone()));
-        }
-        if let Some(u) = eff_https
-            && let Ok(p) = reqwest::Proxy::https(&u)
-        {
-            builder = builder.proxy(p.no_proxy(no_proxy_rule));
-        }
-        return builder;
-    }
-
-    // No explicit env proxy set: leave reqwest's Windows/OS system proxy matcher enabled.
-    builder
-}
-
-fn configure_reqwest_proxies(
-    builder: reqwest::ClientBuilder,
-    force_no_proxy: bool,
-) -> reqwest::ClientBuilder {
-    if force_no_proxy {
-        return builder.no_proxy();
-    }
-    let is_cgi = std::env::var_os("REQUEST_METHOD").is_some();
-    let all_proxy = first_env_var(&["ALL_PROXY", "all_proxy"]);
-    let http_proxy = first_env_var(&["HTTP_PROXY", "http_proxy"]);
-    let https_proxy = first_env_var(&["HTTPS_PROXY", "https_proxy"]);
-    let no_proxy = first_env_var(&["NO_PROXY", "no_proxy"]);
-    apply_proxy_env_values(
-        builder,
-        false,
+    VerifiedProxyConfig::resolve(
+        force_no_proxy,
         is_cgi,
-        all_proxy.as_deref(),
-        http_proxy.as_deref(),
-        https_proxy.as_deref(),
-        no_proxy.as_deref(),
+        all_proxy,
+        http_proxy,
+        https_proxy,
+        no_proxy,
+        None,
     )
+    .apply(builder)
 }
 
 /// Core Anti-TSPU HTTP client maintaining dual `reqwest` pools:
 /// - `pooled`: keep-alive HTTP/1.1+HTTP/2 client for fast alt-TLS ports (`:8443/:2053/:9443`),
 ///   wrapped in `RwLock` so `on_network_changed()` can evict dead sockets on Wi-Fi <-> Cellular / VPN switches.
 /// - `ephemeral`: zero-pool (`pool_max_idle_per_host(0)`, HTTP/1.1) client for `Connection: close`
-///   anti-TSPU slicing, 9.2 KB/9.8 KB chunked transfers, and Engine.IO HTTP polling.
+///   anti-TSPU slicing, 9.2 KB/9.8 KB chunked transfers, mirror probes, and Engine.IO HTTP polling,
+///   also wrapped in `RwLock` so VPN/proxy transitions take effect immediately across all requests.
 #[derive(Clone)]
 pub struct AstraHttpClient {
     pooled: Arc<RwLock<reqwest::Client>>,
-    ephemeral: reqwest::Client,
+    ephemeral: Arc<RwLock<reqwest::Client>>,
     dns_resolver: Arc<AstraDnsResolver>,
     state: Arc<RwLock<TransportState>>,
     timeout: Duration,
     force_no_proxy: bool,
+    #[cfg(test)]
+    test_proxy_env_override: Arc<RwLock<Option<ProxyEnvInputs>>>,
     consecutive_failures: Arc<AtomicUsize>,
     failover_threshold: Arc<AtomicUsize>,
     failover_cooldown: Arc<RwLock<Duration>>,
@@ -598,65 +856,123 @@ pub struct AstraHttpClient {
 }
 
 impl AstraHttpClient {
-    fn build_pooled_client(
+    fn build_doh_client_with_proxy(proxy_cfg: &VerifiedProxyConfig) -> CoreResult<reqwest::Client> {
+        let doh_tls_cfg = build_astra_tls_config(false)?;
+        Ok(proxy_cfg
+            .apply(
+                reqwest::Client::builder()
+                    .user_agent(DEFAULT_USER_AGENT)
+                    .use_preconfigured_tls(doh_tls_cfg)
+                    .pool_max_idle_per_host(0)
+                    .http1_only()
+                    .connect_timeout(Duration::from_secs(4))
+                    .timeout(Duration::from_secs(5)),
+            )
+            .build()?)
+    }
+
+    fn build_pooled_client_with_proxy(
         dns_resolver: Arc<AstraDnsResolver>,
-        force_no_proxy: bool,
+        proxy_cfg: &VerifiedProxyConfig,
     ) -> CoreResult<reqwest::Client> {
         let tls_cfg = build_astra_tls_config(true)?;
-        Ok(configure_reqwest_proxies(
-            reqwest::Client::builder()
-                .user_agent(DEFAULT_USER_AGENT)
-                .use_preconfigured_tls(tls_cfg)
-                .dns_resolver(dns_resolver)
-                .tcp_keepalive(Duration::from_secs(30))
-                .http2_keep_alive_interval(Duration::from_secs(20))
-                .http2_keep_alive_timeout(Duration::from_secs(10))
-                .http2_keep_alive_while_idle(true)
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(20)),
-            force_no_proxy,
-        )
-        .build()?)
+        Ok(proxy_cfg
+            .apply(
+                reqwest::Client::builder()
+                    .user_agent(DEFAULT_USER_AGENT)
+                    .use_preconfigured_tls(tls_cfg)
+                    .dns_resolver(dns_resolver)
+                    .tcp_keepalive(Duration::from_secs(30))
+                    .http2_keep_alive_interval(Duration::from_secs(20))
+                    .http2_keep_alive_timeout(Duration::from_secs(10))
+                    .http2_keep_alive_while_idle(true)
+                    .connect_timeout(Duration::from_secs(10))
+                    .timeout(Duration::from_secs(20)),
+            )
+            .build()?)
+    }
+
+    fn build_ephemeral_client_with_proxy(
+        dns_resolver: Arc<AstraDnsResolver>,
+        proxy_cfg: &VerifiedProxyConfig,
+    ) -> CoreResult<reqwest::Client> {
+        let tls_cfg = build_astra_tls_config(true)?;
+        Ok(proxy_cfg
+            .apply(
+                reqwest::Client::builder()
+                    .user_agent(DEFAULT_USER_AGENT)
+                    .use_preconfigured_tls(tls_cfg)
+                    .dns_resolver(dns_resolver)
+                    .pool_max_idle_per_host(0)
+                    .http1_only()
+                    .connect_timeout(Duration::from_secs(10))
+                    .timeout(Duration::from_secs(18)),
+            )
+            .build()?)
+    }
+
+    fn current_proxy_env_inputs(&self) -> (ProxyEnvInputs, bool) {
+        #[cfg(test)]
+        if let Some(ov) = self.test_proxy_env_override.read().clone() {
+            return (ov, false);
+        }
+        (ProxyEnvInputs::from_process_env(), true)
+    }
+
+    fn resolve_verified_proxy_config(&self, force_no_proxy: bool) -> VerifiedProxyConfig {
+        let (inputs, read_os_sys) = self.current_proxy_env_inputs();
+        VerifiedProxyConfig::from_inputs(force_no_proxy, &inputs, read_os_sys)
+    }
+
+    fn rebuild_http_clients(&self, force_no_proxy: bool) -> CoreResult<()> {
+        let proxy_cfg = self.resolve_verified_proxy_config(force_no_proxy);
+        let fresh_doh = Self::build_doh_client_with_proxy(&proxy_cfg)?;
+        let fresh_pooled =
+            Self::build_pooled_client_with_proxy(self.dns_resolver.clone(), &proxy_cfg)?;
+        let fresh_ephemeral =
+            Self::build_ephemeral_client_with_proxy(self.dns_resolver.clone(), &proxy_cfg)?;
+        self.dns_resolver.set_doh_client(fresh_doh);
+        *self.pooled.write() = fresh_pooled;
+        *self.ephemeral.write() = fresh_ephemeral;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_proxy_env(
+        &self,
+        all_proxy: Option<&str>,
+        http_proxy: Option<&str>,
+        https_proxy: Option<&str>,
+        no_proxy: Option<&str>,
+    ) {
+        clear_loopback_probe_cache();
+        *self.test_proxy_env_override.write() = Some(ProxyEnvInputs {
+            all_proxy: all_proxy.map(ToOwned::to_owned),
+            http_proxy: http_proxy.map(ToOwned::to_owned),
+            https_proxy: https_proxy.map(ToOwned::to_owned),
+            no_proxy: no_proxy.map(ToOwned::to_owned),
+        });
     }
 
     pub fn new(initial_origin: impl Into<String>) -> CoreResult<Self> {
         let origin = initial_origin.into().trim_end_matches('/').to_string();
         let force_no_proxy = is_loopback_origin_url(&origin);
-
-        let doh_tls_cfg = build_astra_tls_config(false)?;
-        let doh_client = configure_reqwest_proxies(
-            reqwest::Client::builder()
-                .user_agent(DEFAULT_USER_AGENT)
-                .use_preconfigured_tls(doh_tls_cfg)
-                .pool_max_idle_per_host(0)
-                .http1_only()
-                .connect_timeout(Duration::from_secs(4))
-                .timeout(Duration::from_secs(5)),
+        let proxy_cfg = VerifiedProxyConfig::from_inputs(
             force_no_proxy,
-        )
-        .build()?;
+            &ProxyEnvInputs::from_process_env(),
+            true,
+        );
+
+        let doh_client = Self::build_doh_client_with_proxy(&proxy_cfg)?;
         let dns_resolver = AstraDnsResolver::new(doh_client);
-        let pooled = Self::build_pooled_client(dns_resolver.clone(), force_no_proxy)?;
-
-        let tls_cfg = build_astra_tls_config(true)?;
-        let ephemeral = configure_reqwest_proxies(
-            reqwest::Client::builder()
-                .user_agent(DEFAULT_USER_AGENT)
-                .use_preconfigured_tls(tls_cfg)
-                .dns_resolver(dns_resolver.clone())
-                .pool_max_idle_per_host(0)
-                .http1_only()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(18)),
-            force_no_proxy,
-        )
-        .build()?;
+        let pooled = Self::build_pooled_client_with_proxy(dns_resolver.clone(), &proxy_cfg)?;
+        let ephemeral = Self::build_ephemeral_client_with_proxy(dns_resolver.clone(), &proxy_cfg)?;
 
         let capped = is_port_443_or_cloudflare_url(&origin);
         let (origin_changed_tx, _) = broadcast::channel(16);
         Ok(Self {
             pooled: Arc::new(RwLock::new(pooled)),
-            ephemeral,
+            ephemeral: Arc::new(RwLock::new(ephemeral)),
             dns_resolver,
             state: Arc::new(RwLock::new(TransportState {
                 active_origin: origin,
@@ -667,6 +983,8 @@ impl AstraHttpClient {
             })),
             timeout: Duration::from_secs(18),
             force_no_proxy,
+            #[cfg(test)]
+            test_proxy_env_override: Arc::new(RwLock::new(None)),
             consecutive_failures: Arc::new(AtomicUsize::new(0)),
             failover_threshold: Arc::new(AtomicUsize::new(3)),
             failover_cooldown: Arc::new(RwLock::new(Duration::from_secs(15))),
@@ -678,16 +996,17 @@ impl AstraHttpClient {
         })
     }
 
-    /// Rebuilds the keep-alive connection pool, flushes DNS cache, updates VPN DNS mode,
-    /// and resets `route_16k_capped = true` (safe anti-TSPU default) on network transitions,
-    /// spawning an asynchronous 18 KB probe so uncapped networks recover automatically.
+    /// Rebuilds both the keep-alive (`pooled`) and zero-pool (`ephemeral`) HTTP clients (plus DoH),
+    /// flushes DNS cache, updates VPN DNS mode, and resets `route_16k_capped = true` (safe anti-TSPU
+    /// default) on network transitions, spawning an asynchronous 18 KB probe so uncapped networks
+    /// recover automatically.
     pub fn on_network_changed(&self, vpn_active: bool) -> CoreResult<()> {
+        clear_loopback_probe_cache();
         self.dns_resolver.set_vpn_active(vpn_active);
         self.dns_resolver.clear_cache();
         let loopback_now =
             self.force_no_proxy || is_loopback_origin_url(&self.state.read().active_origin);
-        let fresh_pooled = Self::build_pooled_client(self.dns_resolver.clone(), loopback_now)?;
-        *self.pooled.write() = fresh_pooled;
+        self.rebuild_http_clients(loopback_now)?;
         let (is_loopback, origin) = {
             let mut st = self.state.write();
             let loopback = url::Url::parse(&st.active_origin)
@@ -721,7 +1040,7 @@ impl AstraHttpClient {
         }
         let probe_url = format!("{origin}/api/ping?probe=18k");
         let resp = self
-            .ephemeral
+            .ephemeral_client()
             .get(&probe_url)
             .header("Accept-Encoding", "identity")
             .header("Connection", "close")
@@ -751,14 +1070,14 @@ impl AstraHttpClient {
         Some(true)
     }
 
-    /// Clears the DNS cache and rebuilds the keep-alive pool on transport reconnects
-    /// without forcing `route_16k_capped = true` on uncapped direct origins.
+    /// Clears the DNS cache and rebuilds both `pooled` and `ephemeral` HTTP clients on transport
+    /// reconnects without forcing `route_16k_capped = true` on uncapped direct origins.
     pub fn refresh_connections_on_reconnect(&self) -> CoreResult<()> {
+        clear_loopback_probe_cache();
         self.dns_resolver.clear_cache();
         let loopback_now =
             self.force_no_proxy || is_loopback_origin_url(&self.state.read().active_origin);
-        let fresh_pooled = Self::build_pooled_client(self.dns_resolver.clone(), loopback_now)?;
-        *self.pooled.write() = fresh_pooled;
+        self.rebuild_http_clients(loopback_now)?;
         Ok(())
     }
 
@@ -837,8 +1156,8 @@ impl AstraHttpClient {
         );
     }
 
-    pub fn ephemeral_client(&self) -> &reqwest::Client {
-        &self.ephemeral
+    pub fn ephemeral_client(&self) -> reqwest::Client {
+        self.ephemeral.read().clone()
     }
 
     /// Builds a `reqwest::Client` with automatic redirects disabled so the updater
@@ -847,11 +1166,13 @@ impl AstraHttpClient {
         let tls_cfg = build_astra_tls_config(true)?;
         let loopback_now =
             self.force_no_proxy || is_loopback_origin_url(&self.state.read().active_origin);
+        let proxy_cfg = self.resolve_verified_proxy_config(loopback_now);
         let mut builder = reqwest::Client::builder()
             .user_agent(DEFAULT_USER_AGENT)
             .use_preconfigured_tls(tls_cfg)
             .dns_resolver(self.dns_resolver.clone())
             .redirect(reqwest::redirect::Policy::none())
+            .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(6));
         builder = if pooled {
             builder
@@ -866,7 +1187,7 @@ impl AstraHttpClient {
                 .http1_only()
                 .timeout(Duration::from_secs(18))
         };
-        Ok(configure_reqwest_proxies(builder, loopback_now).build()?)
+        Ok(proxy_cfg.apply(builder).build()?)
     }
 
     pub fn dns_resolver(&self) -> Arc<AstraDnsResolver> {
@@ -878,25 +1199,39 @@ impl AstraHttpClient {
             return None;
         }
         let is_cgi = std::env::var_os("REQUEST_METHOD").is_some();
-        let all_proxy = first_env_var(&["ALL_PROXY", "all_proxy"]);
-        let http_proxy = first_env_var(&["HTTP_PROXY", "http_proxy"]);
-        let https_proxy = first_env_var(&["HTTPS_PROXY", "https_proxy"]);
-        let no_proxy = first_env_var(&["NO_PROXY", "no_proxy"]);
+        let (inputs, read_os_sys) = self.current_proxy_env_inputs();
         #[cfg(target_os = "windows")]
-        let sys_proxy = read_windows_system_proxy();
+        let sys_proxy = if read_os_sys {
+            read_windows_system_proxy()
+        } else {
+            None
+        };
         #[cfg(not(target_os = "windows"))]
-        let sys_proxy: Option<WindowsSystemProxyConfig> = None;
+        let sys_proxy: Option<WindowsSystemProxyConfig> = {
+            let _ = read_os_sys;
+            None
+        };
 
-        resolve_proxy_url_for_target_with_env_and_system(
+        let candidate = resolve_proxy_url_for_target_with_env_and_system(
             target_url,
             self.force_no_proxy,
             is_cgi,
-            all_proxy.as_deref(),
-            http_proxy.as_deref(),
-            https_proxy.as_deref(),
-            no_proxy.as_deref(),
+            inputs.all_proxy.as_deref(),
+            inputs.http_proxy.as_deref(),
+            inputs.https_proxy.as_deref(),
+            inputs.no_proxy.as_deref(),
             sys_proxy.as_ref(),
-        )
+        )?;
+        if is_loopback_proxy_reachable(&candidate, LOOPBACK_PROXY_PROBE_TIMEOUT) == Some(false) {
+            tracing::warn!(
+                proxy = %candidate,
+                target = %target_url,
+                timeout_ms = LOOPBACK_PROXY_PROBE_TIMEOUT.as_millis() as u64,
+                "Local loopback proxy is unreachable; ignoring stale proxy for target and connecting directly"
+            );
+            return None;
+        }
+        Some(candidate)
     }
 
     pub fn active_origin(&self) -> String {
@@ -945,13 +1280,9 @@ impl AstraHttpClient {
             }
             changed
         };
-        if origin_changed
-            && let Ok(fresh_pooled) = Self::build_pooled_client(
-                self.dns_resolver.clone(),
-                self.force_no_proxy || is_loopback_origin_url(&clean_origin),
-            )
-        {
-            *self.pooled.write() = fresh_pooled;
+        if origin_changed {
+            let _ = self
+                .rebuild_http_clients(self.force_no_proxy || is_loopback_origin_url(&clean_origin));
         }
         self.consecutive_failures.store(0, Ordering::Release);
     }
@@ -1041,8 +1372,8 @@ impl AstraHttpClient {
         let list = custom_candidates.unwrap_or(&default_list);
 
         self.dns_resolver.clear_cache();
-        let res =
-            discover_best_mirror(&self.ephemeral, list, stage1_timeout, stage2_timeout).await?;
+        let ephemeral = self.ephemeral_client();
+        let res = discover_best_mirror(&ephemeral, list, stage1_timeout, stage2_timeout).await?;
         self.apply_discovered_mirror(&res);
         Ok(res)
     }
@@ -1098,8 +1429,9 @@ impl AstraHttpClient {
         }
 
         self.dns_resolver.clear_cache();
+        let ephemeral = self.ephemeral_client();
         match discover_best_mirror(
-            &self.ephemeral,
+            &ephemeral,
             &other_candidates,
             Duration::from_millis(3_000),
             Duration::from_millis(3_000),
@@ -1250,7 +1582,7 @@ impl AstraHttpClient {
         };
 
         let client = if use_anti_tspu {
-            self.ephemeral.clone()
+            self.ephemeral_client()
         } else {
             self.pooled_client()
         };
@@ -1297,8 +1629,9 @@ impl AstraHttpClient {
             if (200..300).contains(&status)
                 && let Some(envelope) = try_parse_sliced_envelope(&bytes)
             {
+                let ephemeral = self.ephemeral_client();
                 let reassembled = reassemble_sliced_response(
-                    &self.ephemeral,
+                    &ephemeral,
                     &effective_origin,
                     slice_bearer,
                     envelope,
@@ -1455,12 +1788,17 @@ impl AstraHttpClient {
                 if let Ok(val) = serde_json::from_slice::<Value>(&raw.bytes)
                     && let Some(obj) = val.as_object()
                 {
-                    if obj.get("banned").and_then(|v| v.as_bool()).unwrap_or(false)
-                        || obj
-                            .get("error")
-                            .or_else(|| obj.get("message"))
-                            .and_then(|v| v.as_str())
-                            .is_some_and(contains_ban_indicator)
+                    let is_server_scoped = obj
+                        .get("serverScoped")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if !is_server_scoped
+                        && (obj.get("banned").and_then(|v| v.as_bool()).unwrap_or(false)
+                            || obj
+                                .get("error")
+                                .or_else(|| obj.get("message"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(contains_ban_indicator))
                     {
                         let reason = obj
                             .get("error")
@@ -1676,7 +2014,7 @@ impl AstraHttpClient {
             )
         };
         let client = if use_anti_tspu {
-            self.ephemeral.clone()
+            self.ephemeral_client()
         } else {
             self.pooled_client()
         };
@@ -3136,6 +3474,112 @@ impl AstraHttpClient {
         Ok(resp.gifs)
     }
 
+    /// Fetches the current user's synced favorite GIFs (`GET /api/user/favorite-gifs`).
+    pub async fn fetch_favorite_gifs(&self) -> CoreResult<Vec<crate::models::GifItem>> {
+        #[derive(serde::Deserialize)]
+        struct FavGifsResp {
+            #[serde(default, deserialize_with = "crate::models::de_null_default")]
+            gifs: Vec<crate::models::GifItem>,
+        }
+        let resp: FavGifsResp = self
+            .request_json(Method::GET, "/api/user/favorite-gifs", Option::<&()>::None)
+            .await?;
+        Ok(crate::models::normalize_and_dedup_favorite_gifs(resp.gifs))
+    }
+
+    /// Adds or updates a personal favorite GIF (`POST /api/user/favorite-gifs`).
+    pub async fn add_favorite_gif(
+        &self,
+        gif: &crate::models::GifItem,
+    ) -> CoreResult<Vec<crate::models::GifItem>> {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct AddFavGifBody {
+            action: &'static str,
+            gif_id: String,
+            id: String,
+            full_url: String,
+            url: String,
+            preview_url: String,
+            title: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            mp4_url: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            width: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            height: Option<u32>,
+        }
+        #[derive(serde::Deserialize)]
+        struct FavGifsResp {
+            #[serde(default, deserialize_with = "crate::models::de_null_default")]
+            gifs: Vec<crate::models::GifItem>,
+        }
+
+        let full_url = gif.canonical_full_url();
+        let gif_id = gif.effective_id();
+        let preview_url = gif.lightweight_preview_url();
+        let title = if gif.title.trim().is_empty() {
+            "GIF".to_string()
+        } else {
+            gif.title.trim().to_string()
+        };
+        let body = AddFavGifBody {
+            action: "add",
+            id: gif_id.clone(),
+            gif_id,
+            url: full_url.clone(),
+            full_url,
+            preview_url,
+            title,
+            mp4_url: gif.mp4_url.clone(),
+            width: gif.width.filter(|&v| v > 0),
+            height: gif.height.filter(|&v| v > 0),
+        };
+        let resp: FavGifsResp = self
+            .request_json(Method::POST, "/api/user/favorite-gifs", Some(&body))
+            .await?;
+        Ok(crate::models::normalize_and_dedup_favorite_gifs(resp.gifs))
+    }
+
+    /// Removes a personal favorite GIF (`DELETE /api/user/favorite-gifs/:id`).
+    pub async fn remove_favorite_gif(
+        &self,
+        gif_id: &str,
+        full_url: Option<&str>,
+    ) -> CoreResult<Vec<crate::models::GifItem>> {
+        #[derive(serde::Deserialize)]
+        struct FavGifsResp {
+            #[serde(default, deserialize_with = "crate::models::de_null_default")]
+            gifs: Vec<crate::models::GifItem>,
+        }
+        let canon_url = full_url
+            .map(crate::models::canonicalize_gif_full_url)
+            .filter(|s| !s.is_empty());
+        let resolved_id = if !gif_id.trim().is_empty() {
+            gif_id.trim().to_string()
+        } else if let Some(ref u) = canon_url {
+            crate::models::derive_favorite_gif_id("", u)
+        } else {
+            String::new()
+        };
+        let encoded_id = urlencoding_component(if resolved_id.is_empty() {
+            "_"
+        } else {
+            &resolved_id
+        });
+        let path = match canon_url {
+            Some(ref u) => format!(
+                "/api/user/favorite-gifs/{encoded_id}?url={}",
+                urlencoding_component(u)
+            ),
+            None => format!("/api/user/favorite-gifs/{encoded_id}"),
+        };
+        let resp: FavGifsResp = self
+            .request_json(Method::DELETE, &path, Option::<&()>::None)
+            .await?;
+        Ok(crate::models::normalize_and_dedup_favorite_gifs(resp.gifs))
+    }
+
     /// Fetches server custom emojis (`GET /api/emojis`).
     pub async fn fetch_custom_emojis(&self) -> CoreResult<Vec<crate::models::CustomEmojiItem>> {
         #[derive(serde::Deserialize)]
@@ -3160,55 +3604,69 @@ impl AstraHttpClient {
         &self,
         username_or_id: &str,
     ) -> CoreResult<crate::models::FriendActionResponse> {
+        self.send_friend_request_with_note(username_or_id, None)
+            .await
+    }
+
+    /// Sends a friend request by `@username`, `username`, or `userId` with an optional 120-char note.
+    pub async fn send_friend_request_with_note(
+        &self,
+        username_or_id: &str,
+        note: Option<&str>,
+    ) -> CoreResult<crate::models::FriendActionResponse> {
         let clean = username_or_id.trim();
         if clean.is_empty() {
             return Err(CoreError::InvalidArgument(
-                "Укажите никнейм или ID пользователя".into(),
+                "Укажите @username или ID пользователя".into(),
             ));
         }
-        self.request_json(
-            Method::POST,
-            "/api/friends/request",
-            Some(&serde_json::json!({ "username": clean })),
-        )
-        .await
+        let clean_note: String = note.unwrap_or("").trim().chars().take(120).collect();
+        let body = if clean_note.is_empty() {
+            serde_json::json!({ "username": clean })
+        } else {
+            serde_json::json!({ "username": clean, "note": clean_note })
+        };
+        self.request_json(Method::POST, "/api/friends/request", Some(&body))
+            .await
     }
 
-    /// Accepts an incoming friend request (`POST /api/friends/accept`).
+    /// Accepts an incoming friend request (`POST /api/friends/:id/accept`).
     pub async fn accept_friend_request(
         &self,
-        request_id: &str,
+        request_or_user_id: &str,
     ) -> CoreResult<crate::models::FriendActionResponse> {
-        let clean = request_id.trim();
+        let clean = request_or_user_id.trim();
         if clean.is_empty() {
             return Err(CoreError::InvalidArgument("Не указан ID заявки".into()));
         }
+        let path = format!("/api/friends/{}/accept", encode_uri_segment(clean));
         self.request_json(
             Method::POST,
-            "/api/friends/accept",
+            &path,
             Some(&serde_json::json!({ "requestId": clean })),
         )
         .await
     }
 
-    /// Declines an incoming friend request or cancels an outgoing request (`POST /api/friends/decline`).
+    /// Declines an incoming friend request or cancels an outgoing request (`POST /api/friends/:id/decline`).
     pub async fn decline_friend_request(
         &self,
-        request_id: &str,
+        request_or_user_id: &str,
     ) -> CoreResult<crate::models::FriendActionResponse> {
-        let clean = request_id.trim();
+        let clean = request_or_user_id.trim();
         if clean.is_empty() {
             return Err(CoreError::InvalidArgument("Не указан ID заявки".into()));
         }
+        let path = format!("/api/friends/{}/decline", encode_uri_segment(clean));
         self.request_json(
             Method::POST,
-            "/api/friends/decline",
+            &path,
             Some(&serde_json::json!({ "requestId": clean })),
         )
         .await
     }
 
-    /// Removes a user from the friends list (`POST /api/friends/remove`).
+    /// Removes a user from friends or cancels an outgoing request (`DELETE /api/friends/:id`).
     pub async fn remove_friend(
         &self,
         friend_id: &str,
@@ -3219,12 +3677,41 @@ impl AstraHttpClient {
                 "Не указан ID пользователя".into(),
             ));
         }
-        self.request_json(
-            Method::POST,
-            "/api/friends/remove",
-            Some(&serde_json::json!({ "friendId": clean })),
-        )
-        .await
+        let path = format!("/api/friends/{}", encode_uri_segment(clean));
+        self.request_json(Method::DELETE, &path, Option::<&()>::None)
+            .await
+    }
+
+    /// Blocks a user (`POST /api/users/:id/block`).
+    pub async fn block_user(
+        &self,
+        user_id: &str,
+    ) -> CoreResult<crate::models::FriendActionResponse> {
+        let clean = user_id.trim();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Не указан ID пользователя".into(),
+            ));
+        }
+        let path = format!("/api/users/{}/block", encode_uri_segment(clean));
+        self.request_json(Method::POST, &path, Some(&serde_json::json!({})))
+            .await
+    }
+
+    /// Unblocks a user (`DELETE /api/users/:id/block`).
+    pub async fn unblock_user(
+        &self,
+        user_id: &str,
+    ) -> CoreResult<crate::models::FriendActionResponse> {
+        let clean = user_id.trim();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Не указан ID пользователя".into(),
+            ));
+        }
+        let path = format!("/api/users/{}/block", encode_uri_segment(clean));
+        self.request_json(Method::DELETE, &path, Option::<&()>::None)
+            .await
     }
 
     pub async fn download_media(
@@ -3236,9 +3723,10 @@ impl AstraHttpClient {
         let token = self.bearer_token();
         let capped = self.is_route_16k_capped();
         let pooled = self.pooled_client();
+        let ephemeral = self.ephemeral_client();
         download_media_chunked(
             &pooled,
-            &self.ephemeral,
+            &ephemeral,
             &origin,
             token.as_deref(),
             upload_rel_path,
@@ -3257,9 +3745,10 @@ impl AstraHttpClient {
         let token = self.bearer_token().ok_or(CoreError::Unauthorized)?;
         let capped = self.is_route_16k_capped();
         let pooled = self.pooled_client();
+        let ephemeral = self.ephemeral_client();
         upload_attachment_chunked(
             &pooled,
-            &self.ephemeral,
+            &ephemeral,
             &origin,
             &token,
             req,
@@ -3267,6 +3756,567 @@ impl AstraHttpClient {
             self.timeout,
         )
         .await
+    }
+
+    // --- Multi-Server (Discord-style Servers, Categories, Channels, Roles, Members, Invites) ---
+
+    pub async fn fetch_servers(&self) -> CoreResult<Vec<NexusServer>> {
+        let val: Value = self
+            .request_json(Method::GET, "/api/servers", Option::<&()>::None)
+            .await?;
+        if val.is_array() {
+            Ok(serde_json::from_value(val)?)
+        } else if let Some(arr) = val.get("servers") {
+            Ok(serde_json::from_value(arr.clone())?)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub async fn fetch_server(&self, server_id: &str) -> CoreResult<NexusServer> {
+        let clean = server_id.trim();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID сервера".into()));
+        }
+        let val: Value = self
+            .request_json(
+                Method::GET,
+                &format!("/api/servers/{clean}"),
+                Option::<&()>::None,
+            )
+            .await?;
+        let srv_val = val.get("server").cloned().unwrap_or(val);
+        Ok(serde_json::from_value(srv_val)?)
+    }
+
+    pub async fn create_server(
+        &self,
+        name: &str,
+        icon_url: Option<&str>,
+    ) -> CoreResult<NexusServer> {
+        let clean_name = name.trim();
+        if clean_name.chars().count() < 2 {
+            return Err(CoreError::InvalidArgument(
+                "Название сервера должно содержать минимум 2 символа".into(),
+            ));
+        }
+        let mut body = json!({ "name": clean_name });
+        if let Some(icon) = icon_url.map(str::trim).filter(|s| !s.is_empty()) {
+            body["iconUrl"] = Value::String(icon.to_string());
+        }
+        let val: Value = self
+            .request_json(Method::POST, "/api/servers", Some(&body))
+            .await?;
+        let srv_val = val.get("server").cloned().unwrap_or(val);
+        Ok(serde_json::from_value(srv_val)?)
+    }
+
+    pub async fn update_server(
+        &self,
+        server_id: &str,
+        name: Option<&str>,
+        icon_url: Option<&str>,
+    ) -> CoreResult<NexusServer> {
+        let clean_id = server_id.trim();
+        if clean_id.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID сервера".into()));
+        }
+        let mut body = serde_json::Map::new();
+        if let Some(n) = name {
+            body.insert("name".into(), Value::String(n.trim().to_string()));
+        }
+        if let Some(ic) = icon_url {
+            body.insert("iconUrl".into(), Value::String(ic.trim().to_string()));
+        }
+        let val: Value = self
+            .request_json(
+                Method::PATCH,
+                &format!("/api/servers/{clean_id}"),
+                Some(&Value::Object(body)),
+            )
+            .await?;
+        let srv_val = val.get("server").cloned().unwrap_or(val);
+        Ok(serde_json::from_value(srv_val)?)
+    }
+
+    pub async fn delete_server(&self, server_id: &str) -> CoreResult<()> {
+        let clean_id = server_id.trim();
+        if clean_id.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID сервера".into()));
+        }
+        let _: Value = self
+            .request_json(
+                Method::DELETE,
+                &format!("/api/servers/{clean_id}"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn leave_server(&self, server_id: &str) -> CoreResult<()> {
+        let clean_id = server_id.trim();
+        if clean_id.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID сервера".into()));
+        }
+        let _: Value = self
+            .request_json(
+                Method::POST,
+                &format!("/api/servers/{clean_id}/leave"),
+                Some(&json!({})),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create_server_invite(
+        &self,
+        server_id: &str,
+        max_uses: u32,
+        expires_in_seconds: Option<u64>,
+    ) -> CoreResult<ServerInvite> {
+        let clean_id = server_id.trim();
+        if clean_id.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID сервера".into()));
+        }
+        let mut body = json!({ "maxUses": max_uses });
+        if let Some(secs) = expires_in_seconds.filter(|&s| s > 0) {
+            body["expiresInSeconds"] = Value::Number(secs.into());
+        }
+        let val: Value = self
+            .request_json(
+                Method::POST,
+                &format!("/api/servers/{clean_id}/invites"),
+                Some(&body),
+            )
+            .await?;
+        let inv_val = val.get("invite").cloned().unwrap_or(val);
+        Ok(serde_json::from_value(inv_val)?)
+    }
+
+    pub async fn fetch_server_invites(&self, server_id: &str) -> CoreResult<Vec<ServerInvite>> {
+        let clean_id = server_id.trim();
+        if clean_id.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID сервера".into()));
+        }
+        let val: Value = self
+            .request_json(
+                Method::GET,
+                &format!("/api/servers/{clean_id}/invites"),
+                Option::<&()>::None,
+            )
+            .await?;
+        if val.is_array() {
+            Ok(serde_json::from_value(val)?)
+        } else if let Some(arr) = val.get("invites") {
+            Ok(serde_json::from_value(arr.clone())?)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub async fn revoke_server_invite(&self, server_id: &str, code: &str) -> CoreResult<()> {
+        let clean_id = server_id.trim();
+        let clean_code = normalize_invite_code(code);
+        if clean_id.is_empty() || clean_code.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Некорректный код приглашения".into(),
+            ));
+        }
+        let _: Value = self
+            .request_json(
+                Method::DELETE,
+                &format!("/api/servers/{clean_id}/invites/{clean_code}"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn preview_invite(&self, raw_code: &str) -> CoreResult<InvitePreview> {
+        let code = normalize_invite_code(raw_code);
+        if code.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Введите код или ссылку приглашения".into(),
+            ));
+        }
+        let val: Value = self
+            .request_json(
+                Method::GET,
+                &format!("/api/invites/{code}"),
+                Option::<&()>::None,
+            )
+            .await?;
+        let inv_val = val.get("invite").cloned().unwrap_or(val);
+        Ok(serde_json::from_value(inv_val)?)
+    }
+
+    pub async fn join_invite(&self, raw_code: &str) -> CoreResult<NexusServer> {
+        let code = normalize_invite_code(raw_code);
+        if code.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Введите код или ссылку приглашения".into(),
+            ));
+        }
+        let val: Value = self
+            .request_json(
+                Method::POST,
+                &format!("/api/invites/{code}/join"),
+                Some(&json!({})),
+            )
+            .await?;
+        let srv_val = val.get("server").cloned().unwrap_or(val);
+        Ok(serde_json::from_value(srv_val)?)
+    }
+
+    pub async fn create_server_category(
+        &self,
+        server_id: &str,
+        name: &str,
+        collapsed_default: bool,
+    ) -> CoreResult<ChannelCategory> {
+        let clean_id = server_id.trim();
+        let clean_name = name.trim();
+        if clean_id.is_empty() || clean_name.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Укажите название категории".into(),
+            ));
+        }
+        let val: Value = self
+            .request_json(
+                Method::POST,
+                &format!("/api/servers/{clean_id}/categories"),
+                Some(&json!({
+                    "name": clean_name,
+                    "collapsedDefault": collapsed_default,
+                })),
+            )
+            .await?;
+        let cat_val = val.get("category").cloned().unwrap_or(val);
+        Ok(serde_json::from_value(cat_val)?)
+    }
+
+    pub async fn update_server_category(
+        &self,
+        server_id: &str,
+        category_id: &str,
+        name: Option<&str>,
+        position: Option<i32>,
+        collapsed_default: Option<bool>,
+    ) -> CoreResult<ChannelCategory> {
+        let clean_id = server_id.trim();
+        let clean_cat = category_id.trim();
+        if clean_id.is_empty() || clean_cat.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID категории".into()));
+        }
+        let mut body = serde_json::Map::new();
+        if let Some(n) = name {
+            body.insert("name".into(), Value::String(n.trim().to_string()));
+        }
+        if let Some(p) = position {
+            body.insert("position".into(), Value::Number(p.into()));
+        }
+        if let Some(c) = collapsed_default {
+            body.insert("collapsedDefault".into(), Value::Bool(c));
+        }
+        let val: Value = self
+            .request_json(
+                Method::PATCH,
+                &format!("/api/servers/{clean_id}/categories/{clean_cat}"),
+                Some(&Value::Object(body)),
+            )
+            .await?;
+        let cat_val = val.get("category").cloned().unwrap_or(val);
+        Ok(serde_json::from_value(cat_val)?)
+    }
+
+    pub async fn delete_server_category(
+        &self,
+        server_id: &str,
+        category_id: &str,
+    ) -> CoreResult<()> {
+        let clean_id = server_id.trim();
+        let clean_cat = category_id.trim();
+        if clean_id.is_empty() || clean_cat.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID категории".into()));
+        }
+        let _: Value = self
+            .request_json(
+                Method::DELETE,
+                &format!("/api/servers/{clean_id}/categories/{clean_cat}"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create_server_channel(
+        &self,
+        server_id: &str,
+        req: &CreateServerChannelRequest,
+    ) -> CoreResult<NexusChannel> {
+        let clean_id = server_id.trim();
+        if clean_id.is_empty() || req.name.trim().is_empty() {
+            return Err(CoreError::InvalidArgument("Укажите название канала".into()));
+        }
+        let val: Value = self
+            .request_json(
+                Method::POST,
+                &format!("/api/servers/{clean_id}/channels"),
+                Some(req),
+            )
+            .await?;
+        let ch_val = val.get("channel").cloned().unwrap_or(val);
+        Ok(serde_json::from_value(ch_val)?)
+    }
+
+    pub async fn update_server_channel(
+        &self,
+        server_id: &str,
+        channel_id: &str,
+        req: &UpdateServerChannelRequest,
+    ) -> CoreResult<NexusChannel> {
+        let clean_id = server_id.trim();
+        let clean_ch = channel_id.trim();
+        if clean_id.is_empty() || clean_ch.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID канала".into()));
+        }
+        let val: Value = self
+            .request_json(
+                Method::PATCH,
+                &format!("/api/servers/{clean_id}/channels/{clean_ch}"),
+                Some(req),
+            )
+            .await?;
+        let ch_val = val.get("channel").cloned().unwrap_or(val);
+        Ok(serde_json::from_value(ch_val)?)
+    }
+
+    pub async fn delete_server_channel(&self, server_id: &str, channel_id: &str) -> CoreResult<()> {
+        let clean_id = server_id.trim();
+        let clean_ch = channel_id.trim();
+        if clean_id.is_empty() || clean_ch.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID канала".into()));
+        }
+        let _: Value = self
+            .request_json(
+                Method::DELETE,
+                &format!("/api/servers/{clean_id}/channels/{clean_ch}"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn fetch_server_roles(&self, server_id: &str) -> CoreResult<Vec<ServerRole>> {
+        let clean_id = server_id.trim();
+        if clean_id.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID сервера".into()));
+        }
+        let val: Value = self
+            .request_json(
+                Method::GET,
+                &format!("/api/servers/{clean_id}/roles"),
+                Option::<&()>::None,
+            )
+            .await?;
+        if val.is_array() {
+            Ok(serde_json::from_value(val)?)
+        } else if let Some(arr) = val.get("roles") {
+            Ok(serde_json::from_value(arr.clone())?)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub async fn create_server_role(
+        &self,
+        server_id: &str,
+        req: &CreateRoleRequest,
+    ) -> CoreResult<ServerRole> {
+        let clean_id = server_id.trim();
+        if clean_id.is_empty() || req.name.trim().is_empty() {
+            return Err(CoreError::InvalidArgument("Укажите название роли".into()));
+        }
+        let val: Value = self
+            .request_json(
+                Method::POST,
+                &format!("/api/servers/{clean_id}/roles"),
+                Some(req),
+            )
+            .await?;
+        let role_val = val.get("role").cloned().unwrap_or(val);
+        Ok(serde_json::from_value(role_val)?)
+    }
+
+    pub async fn update_server_role(
+        &self,
+        server_id: &str,
+        role_id: &str,
+        req: &UpdateRoleRequest,
+    ) -> CoreResult<ServerRole> {
+        let clean_id = server_id.trim();
+        let clean_role = role_id.trim();
+        if clean_id.is_empty() || clean_role.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID роли".into()));
+        }
+        let val: Value = self
+            .request_json(
+                Method::PATCH,
+                &format!("/api/servers/{clean_id}/roles/{clean_role}"),
+                Some(req),
+            )
+            .await?;
+        let role_val = val.get("role").cloned().unwrap_or(val);
+        Ok(serde_json::from_value(role_val)?)
+    }
+
+    pub async fn delete_server_role(&self, server_id: &str, role_id: &str) -> CoreResult<()> {
+        let clean_id = server_id.trim();
+        let clean_role = role_id.trim();
+        if clean_id.is_empty() || clean_role.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID роли".into()));
+        }
+        let _: Value = self
+            .request_json(
+                Method::DELETE,
+                &format!("/api/servers/{clean_id}/roles/{clean_role}"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn fetch_server_members(
+        &self,
+        server_id: &str,
+    ) -> CoreResult<(Vec<ServerMember>, Vec<ServerBanRecord>)> {
+        let clean_id = server_id.trim();
+        if clean_id.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID сервера".into()));
+        }
+        let val: Value = self
+            .request_json(
+                Method::GET,
+                &format!("/api/servers/{clean_id}/members"),
+                Option::<&()>::None,
+            )
+            .await?;
+        let members = val
+            .get("members")
+            .and_then(|v| serde_json::from_value::<Vec<ServerMember>>(v.clone()).ok())
+            .unwrap_or_default();
+        let bans = val
+            .get("bans")
+            .and_then(|v| serde_json::from_value::<Vec<ServerBanRecord>>(v.clone()).ok())
+            .unwrap_or_default();
+        Ok((members, bans))
+    }
+
+    pub async fn set_server_member_roles(
+        &self,
+        server_id: &str,
+        user_id: &str,
+        role_ids: &[String],
+    ) -> CoreResult<Vec<String>> {
+        let clean_id = server_id.trim();
+        let clean_uid = user_id.trim();
+        if clean_id.is_empty() || clean_uid.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Не указан участник сервера".into(),
+            ));
+        }
+        let val: Value = self
+            .request_json(
+                Method::PUT,
+                &format!("/api/servers/{clean_id}/members/{clean_uid}/roles"),
+                Some(&json!({ "roleIds": role_ids })),
+            )
+            .await?;
+        let applied = val
+            .get("roleIds")
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            .unwrap_or_else(|| role_ids.to_vec());
+        Ok(applied)
+    }
+
+    pub async fn kick_server_member(&self, server_id: &str, user_id: &str) -> CoreResult<()> {
+        let clean_id = server_id.trim();
+        let clean_uid = user_id.trim();
+        if clean_id.is_empty() || clean_uid.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Не указан участник сервера".into(),
+            ));
+        }
+        let _: Value = self
+            .request_json(
+                Method::POST,
+                &format!("/api/servers/{clean_id}/members/{clean_uid}/kick"),
+                Some(&json!({})),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn ban_server_member(
+        &self,
+        server_id: &str,
+        user_id: &str,
+        reason: Option<&str>,
+    ) -> CoreResult<()> {
+        let clean_id = server_id.trim();
+        let clean_uid = user_id.trim();
+        if clean_id.is_empty() || clean_uid.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "Не указан участник сервера".into(),
+            ));
+        }
+        let body = json!({ "reason": reason.unwrap_or("").trim() });
+        let _: Value = self
+            .request_json(
+                Method::POST,
+                &format!("/api/servers/{clean_id}/members/{clean_uid}/ban"),
+                Some(&body),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn fetch_server_bans(&self, server_id: &str) -> CoreResult<Vec<ServerBanRecord>> {
+        let clean_id = server_id.trim();
+        if clean_id.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан ID сервера".into()));
+        }
+        let val: Value = self
+            .request_json(
+                Method::GET,
+                &format!("/api/servers/{clean_id}/bans"),
+                Option::<&()>::None,
+            )
+            .await?;
+        if val.is_array() {
+            Ok(serde_json::from_value(val)?)
+        } else if let Some(arr) = val.get("bans") {
+            Ok(serde_json::from_value(arr.clone())?)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub async fn unban_server_member(&self, server_id: &str, user_id: &str) -> CoreResult<()> {
+        let clean_id = server_id.trim();
+        let clean_uid = user_id.trim();
+        if clean_id.is_empty() || clean_uid.is_empty() {
+            return Err(CoreError::InvalidArgument("Не указан пользователь".into()));
+        }
+        let _: Value = self
+            .request_json(
+                Method::DELETE,
+                &format!("/api/servers/{clean_id}/bans/{clean_uid}"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(())
     }
 }
 
@@ -5048,8 +6098,9 @@ mod tests {
                         vec![("Content-Type".into(), "application/json".into())],
                         r#"{
                             "friends":[{"id":"usr_bob","username":"bob","displayName":"Bob","isOnline":true}],
-                            "incomingRequests":[{"id":"freq_in","fromUser":{"id":"usr_eva","username":"eva","displayName":"Eva"},"createdAt":1700}],
-                            "outgoingRequests":[{"id":"freq_out","toUser":{"id":"usr_dan","username":"dan","displayName":"Dan"},"createdAt":1800}]
+                            "incomingRequests":[{"id":"freq_in","fromUser":{"id":"usr_eva","username":"eva","displayName":"Eva"},"note":"Привет!","createdAt":1700}],
+                            "outgoingRequests":[{"id":"freq_out","toUser":{"id":"usr_dan","username":"dan","displayName":"Dan"},"createdAt":1800}],
+                            "blockedUsers":[{"userId":"usr_troll","user":{"id":"usr_troll","username":"troll","displayName":"Troll"},"createdAt":1900}]
                         }"#
                         .as_bytes()
                         .to_vec(),
@@ -5061,17 +6112,22 @@ mod tests {
                             .as_bytes()
                             .to_vec(),
                     ),
-                    "/api/friends/accept" | "/api/friends/decline" => (
+                    "/api/friends/freq_in/accept" | "/api/friends/freq_out/decline" => (
                         200,
                         vec![("Content-Type".into(), "application/json".into())],
                         br#"{"success":true}"#.to_vec(),
                     ),
-                    "/api/friends/remove" => (
+                    "/api/friends/usr_bob" if method == "DELETE" => (
                         200,
                         vec![("Content-Type".into(), "application/json".into())],
                         r#"{"success":true,"message":"Удален из друзей"}"#
                             .as_bytes()
                             .to_vec(),
+                    ),
+                    "/api/users/usr_troll/block" => (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"success":true,"message":"ok"}"#.to_vec(),
                     ),
                     _ => (404, vec![], br#"{"error":"unknown"}"#.to_vec()),
                 }
@@ -5111,7 +6167,16 @@ mod tests {
         );
         assert!(state.outgoing_requests[0].from_user.is_none());
 
-        let req_resp = client.send_friend_request("dan").await.expect("send req");
+        assert_eq!(
+            state.relation_for("usr_troll"),
+            crate::models::FriendshipStatus::Blocked
+        );
+        assert_eq!(state.incoming_requests[0].note, "Привет!");
+
+        let req_resp = client
+            .send_friend_request_with_note("dan", Some("Го играть"))
+            .await
+            .expect("send req");
         assert!(req_resp.success);
         assert!(
             client
@@ -5130,17 +6195,36 @@ mod tests {
         let rem_resp = client.remove_friend("usr_bob").await.expect("remove");
         assert!(rem_resp.success);
         assert_eq!(rem_resp.message.as_deref(), Some("Удален из друзей"));
+        assert!(client.block_user("usr_troll").await.expect("block").success);
+        assert!(
+            client
+                .unblock_user("usr_troll")
+                .await
+                .expect("unblock")
+                .success
+        );
+
+        assert!(
+            classify_json_auth_http_error(
+                403,
+                r#"{"dmBlocked":true,"error":"Вы заблокировали пользователя"}"#
+            )
+            .is_none()
+        );
 
         {
             let recorded = seen_requests.lock();
             assert_eq!(recorded[1].1, "/api/friends/request");
             assert_eq!(recorded[1].2["username"], "dan");
-            assert_eq!(recorded[2].1, "/api/friends/accept");
-            assert_eq!(recorded[2].2["requestId"], "freq_in");
-            assert_eq!(recorded[3].1, "/api/friends/decline");
-            assert_eq!(recorded[3].2["requestId"], "freq_out");
-            assert_eq!(recorded[4].1, "/api/friends/remove");
-            assert_eq!(recorded[4].2["friendId"], "usr_bob");
+            assert_eq!(recorded[1].2["note"], "Го играть");
+            assert_eq!(recorded[2].1, "/api/friends/freq_in/accept");
+            assert_eq!(recorded[3].1, "/api/friends/freq_out/decline");
+            assert_eq!(recorded[4].0, "DELETE");
+            assert_eq!(recorded[4].1, "/api/friends/usr_bob");
+            assert_eq!(recorded[5].0, "POST");
+            assert_eq!(recorded[5].1, "/api/users/usr_troll/block");
+            assert_eq!(recorded[6].0, "DELETE");
+            assert_eq!(recorded[6].1, "/api/users/usr_troll/block");
         }
 
         force_err.store(400, Ordering::Release);
@@ -6097,5 +7181,179 @@ mod tests {
         let dead_client = AstraHttpClient::new(format!("http://{dead_addr}")).unwrap();
         dead_client.prewarm_voice_connections().await;
         assert_eq!(dead_client.consecutive_origin_failures(), 0);
+    }
+
+    #[tokio::test]
+    async fn dead_loopback_proxy_falls_back_to_direct_and_on_network_changed_rebuilds_ephemeral() {
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_srv = direct_hits.clone();
+        let direct_origin = spawn_mock_server(move |method, path, _hdrs, _body| {
+            let hits = direct_hits_srv.clone();
+            async move {
+                if method == "GET" && (path == "/api/ping" || path.starts_with("/api/ping?")) {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true,"via":"direct"}"#.to_vec(),
+                    );
+                }
+                if method == "GET" && path == "/api/slice" {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        200,
+                        vec![("Content-Type".into(), "application/json".into())],
+                        br#"{"ok":true,"via":"direct-ephemeral"}"#.to_vec(),
+                    );
+                }
+                (404, vec![], br#"{"error":"not found"}"#.to_vec())
+            }
+        })
+        .await;
+        let direct_port = url::Url::parse(&direct_origin)
+            .unwrap()
+            .port()
+            .expect("direct mock port");
+
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = proxy_hits.clone();
+        let live_proxy_origin = spawn_mock_server(move |_method, _path, _hdrs, _body| {
+            let hits = proxy_hits_srv.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    200,
+                    vec![("Content-Type".into(), "application/json".into())],
+                    br#"{"ok":true,"via":"proxy"}"#.to_vec(),
+                )
+            }
+        })
+        .await;
+
+        // Obtain a deterministically closed loopback port (simulating closed NekoBox 127.0.0.1:2080).
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind closed");
+        let closed_port = closed_listener.local_addr().expect("closed addr").port();
+        drop(closed_listener);
+        let dead_127_proxy = format!("http://127.0.0.1:{closed_port}");
+        let dead_localhost_proxy = format!("http://localhost:{closed_port}");
+
+        assert_eq!(
+            is_loopback_proxy_reachable(&live_proxy_origin, LOOPBACK_PROXY_PROBE_TIMEOUT),
+            Some(true)
+        );
+        assert_eq!(
+            is_loopback_proxy_reachable(&dead_127_proxy, LOOPBACK_PROXY_PROBE_TIMEOUT),
+            Some(false)
+        );
+        assert_eq!(
+            is_loopback_proxy_reachable(&dead_localhost_proxy, LOOPBACK_PROXY_PROBE_TIMEOUT),
+            Some(false)
+        );
+        assert_eq!(
+            is_loopback_proxy_reachable(
+                "http://proxy.corp.example:3128",
+                LOOPBACK_PROXY_PROBE_TIMEOUT
+            ),
+            None
+        );
+
+        // Use a non-loopback hostname resolved to 127.0.0.1 via AstraDnsResolver so reqwest does NOT
+        // bypass the proxy via LOOPBACK_NO_PROXY_LIST.
+        let non_loopback_origin = format!("http://astra-proxy-fallback.test:{direct_port}");
+        let client = AstraHttpClient::new(&non_loopback_origin).expect("http client");
+
+        // 1. Live local proxy -> `on_network_changed` rebuilds BOTH `pooled` and `ephemeral` to use it.
+        client.set_test_proxy_env(
+            None,
+            Some(&live_proxy_origin),
+            Some(&live_proxy_origin),
+            None,
+        );
+        client
+            .on_network_changed(true)
+            .expect("network changed live proxy");
+        client.dns_resolver().insert_test_cache_entry(
+            "astra-proxy-fallback.test",
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        );
+
+        assert_eq!(
+            client
+                .proxy_url_for(&format!("{non_loopback_origin}/api/ping"))
+                .as_deref(),
+            Some(live_proxy_origin.as_str())
+        );
+        let pooled_via_proxy: Value = client
+            .pooled_client()
+            .get(format!("{non_loopback_origin}/api/ping"))
+            .send()
+            .await
+            .expect("pooled via live proxy")
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pooled_via_proxy["via"], "proxy");
+
+        let ephemeral_via_proxy: Value = client
+            .ephemeral_client()
+            .get(format!("{non_loopback_origin}/api/slice"))
+            .send()
+            .await
+            .expect("ephemeral via live proxy")
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ephemeral_via_proxy["via"], "proxy");
+        assert!(proxy_hits.load(Ordering::SeqCst) >= 2);
+
+        // 2. Local proxy shuts down (stale 127.0.0.1 / localhost env vars left behind):
+        //    `on_network_changed` probes loopback (~150ms), ignores dead proxy, and rebuilds
+        //    BOTH `pooled` and `ephemeral` to connect directly.
+        client.set_test_proxy_env(
+            None,
+            Some(&dead_127_proxy),
+            Some(&dead_localhost_proxy),
+            None,
+        );
+        client
+            .on_network_changed(false)
+            .expect("network changed dead loopback proxy");
+        client.dns_resolver().insert_test_cache_entry(
+            "astra-proxy-fallback.test",
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        );
+
+        assert_eq!(
+            client.proxy_url_for(&format!("{non_loopback_origin}/api/ping")),
+            None
+        );
+        assert_eq!(
+            client.proxy_url_for("wss://arlekin.com.ru:8443/socket.io/"),
+            None
+        );
+
+        let before_direct = direct_hits.load(Ordering::SeqCst);
+        let pooled_direct: Value = client
+            .pooled_client()
+            .get(format!("{non_loopback_origin}/api/ping"))
+            .send()
+            .await
+            .expect("pooled must fall back to direct connection when local proxy port is closed")
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pooled_direct["via"], "direct");
+
+        let ephemeral_direct: Value = client
+            .ephemeral_client()
+            .get(format!("{non_loopback_origin}/api/slice"))
+            .send()
+            .await
+            .expect("ephemeral must fall back to direct connection when local proxy port is closed")
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ephemeral_direct["via"], "direct-ephemeral");
+        assert!(direct_hits.load(Ordering::SeqCst) >= before_direct + 2);
     }
 }

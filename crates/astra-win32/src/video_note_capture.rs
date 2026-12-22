@@ -1087,6 +1087,39 @@ fn read_rgb32_geometry(mt: &IMFMediaType) -> Option<(u32, u32, i32)> {
     Some((w, h, stride))
 }
 
+fn build_rgb32_media_type_from_native(
+    native_mt: Option<&IMFMediaType>,
+) -> Result<IMFMediaType, String> {
+    let req_rgb = unsafe { MFCreateMediaType() }
+        .map_err(|e| format!("MFCreateMediaType(cam RGB32) failed: {e}"))?;
+    unsafe {
+        req_rgb
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|e| format!("SetGUID(cam video major) failed: {e}"))?;
+        req_rgb
+            .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+            .map_err(|e| format!("SetGUID(cam RGB32) failed: {e}"))?;
+        if let Some(mt) = native_mt {
+            let frame_size = mt
+                .GetUINT64(&MF_MT_FRAME_SIZE)
+                .map_err(|e| format!("GetUINT64(MF_MT_FRAME_SIZE) failed: {e}"))?;
+            req_rgb
+                .SetUINT64(&MF_MT_FRAME_SIZE, frame_size)
+                .map_err(|e| format!("SetUINT64(MF_MT_FRAME_SIZE) failed: {e}"))?;
+            if let Ok(frame_rate) = mt.GetUINT64(&MF_MT_FRAME_RATE) {
+                let _ = req_rgb.SetUINT64(&MF_MT_FRAME_RATE, frame_rate);
+            }
+            if let Ok(par) = mt.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO) {
+                let _ = req_rgb.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, par);
+            }
+            if let Ok(interlace) = mt.GetUINT32(&MF_MT_INTERLACE_MODE) {
+                let _ = req_rgb.SetUINT32(&MF_MT_INTERLACE_MODE, interlace);
+            }
+        }
+    }
+    Ok(req_rgb)
+}
+
 fn open_mf_camera_reader(
     selected_camera_id: Option<&str>,
     allow_fallback: bool,
@@ -1112,11 +1145,12 @@ fn open_mf_camera_reader(
 
     let setup_res = (|| -> Result<(IMFSourceReader, u32, u32, i32, u32), String> {
         let mut attrs_opt = None;
-        unsafe { MFCreateAttributes(&mut attrs_opt, 1) }
+        unsafe { MFCreateAttributes(&mut attrs_opt, 2) }
             .map_err(|e| format!("MFCreateAttributes(cam) failed: {e}"))?;
         if let Some(ref attrs) = attrs_opt {
             unsafe {
                 let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+                let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
             }
         }
         let reader = unsafe { MFCreateSourceReaderFromMediaSource(&source, attrs_opt.as_ref()) }
@@ -1143,36 +1177,18 @@ fn open_mf_camera_reader(
         }
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-        let req_rgb = unsafe { MFCreateMediaType() }
-            .map_err(|e| format!("MFCreateMediaType(cam RGB32) failed: {e}"))?;
-        unsafe {
-            req_rgb
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(|e| format!("SetGUID(cam video major) failed: {e}"))?;
-            req_rgb
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
-                .map_err(|e| format!("SetGUID(cam RGB32) failed: {e}"))?;
-        }
-
         let mut negotiated: Option<(u32, u32, i32, u32)> = None;
         for (score, idx, native_fps, mt) in ranked {
-            if let Err(err) = unsafe { reader.SetCurrentMediaType(video_stream, None, &mt) } {
-                tracing::debug!(
-                    candidate_idx = idx,
-                    score,
-                    native_fps,
-                    %err,
-                    "Camera native media type rejected; trying next candidate"
-                );
+            let Ok(req_rgb) = build_rgb32_media_type_from_native(Some(&mt)) else {
                 continue;
-            }
+            };
             if let Err(err) = unsafe { reader.SetCurrentMediaType(video_stream, None, &req_rgb) } {
                 tracing::debug!(
                     candidate_idx = idx,
                     score,
                     native_fps,
                     %err,
-                    "Camera RGB32 conversion rejected; trying next candidate"
+                    "Camera RGB32 media type candidate rejected; trying next candidate"
                 );
                 continue;
             }
@@ -1189,9 +1205,10 @@ fn open_mf_camera_reader(
         let (width, height, stride, actual_fps) = if let Some(ok) = negotiated {
             ok
         } else {
+            let fallback_rgb = build_rgb32_media_type_from_native(None)?;
             unsafe {
                 reader
-                    .SetCurrentMediaType(video_stream, None, &req_rgb)
+                    .SetCurrentMediaType(video_stream, None, &fallback_rgb)
                     .map_err(|e| {
                         format_device_access_error("веб-камере", e.code().0, &e.to_string())
                     })?;

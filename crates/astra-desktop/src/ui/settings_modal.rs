@@ -14,8 +14,8 @@ use crate::ui::login::{
 };
 use astra_core::crypto::E2EE_BACKUP_MIN_PASSPHRASE_CHARS;
 use astra_core::models::{
-    ActiveSessionRecord, NexusUser, RecoveryCodesStatus, TgProxyInfo, TgVerifyStartResponse,
-    TwoFactorSetupPayload, TwoFactorStatus, UserTelegramStatus,
+    ActiveSessionRecord, DmPrivacy, NexusUser, RecoveryCodesStatus, TgProxyInfo,
+    TgVerifyStartResponse, TwoFactorSetupPayload, TwoFactorStatus, UserTelegramStatus,
 };
 
 use crate::rtc::{VoiceConnectionState, camera_max_bitrate_bps_for_fps};
@@ -31,7 +31,6 @@ use crate::ui::prefs::{
     KEY_APPEARANCE, KEY_VOICE_DSP, PROFILE_BANNERS, PTT_QUICK_PRESETS, ScreenShareFps,
     ScreenShareResolution, banner_gradient, camera_max_bitrate_bps, edit_text_on_key_down,
     format_hex_rgb, format_last_seen_label, parse_hex_rgb, screen_share_max_bitrate_bps,
-    unix_ms_to_utc_ymdhms,
 };
 use crate::ui::profile_modal::render_inlaid_banner_surface;
 use crate::ui::theme::AstraTheme;
@@ -150,6 +149,7 @@ pub struct SettingsModalState {
     pub custom_title: String,
     pub custom_title_color: String,
     pub hide_role_badge: bool,
+    pub dm_privacy: DmPrivacy,
     pub avatar_picking: bool,
     pub pending_avatar_file: Option<PickedAttachmentFile>,
     pub avatar_notice: Option<(bool, String)>,
@@ -241,6 +241,7 @@ impl Default for SettingsModalState {
             custom_title: String::new(),
             custom_title_color: "#A855F7".to_string(),
             hide_role_badge: false,
+            dm_privacy: DmPrivacy::FriendsAndServers,
             avatar_picking: false,
             pending_avatar_file: None,
             avatar_notice: None,
@@ -403,6 +404,7 @@ impl SettingsModalState {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "#A855F7".to_string());
         self.hide_role_badge = u.hide_role_badge.unwrap_or(false);
+        self.dm_privacy = u.dm_privacy;
     }
 
     pub fn close(&mut self) {
@@ -3903,6 +3905,93 @@ fn render_profile_tab(ws: &LiveWorkspaceState, cx: &mut Context<AstraWorkspaceVi
                         cx,
                     ))
                 })
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .p_3()
+                        .rounded(px(14.0))
+                        .bg(AstraTheme::input_recessed())
+                        .border_1()
+                        .border_color(AstraTheme::divider())
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(AstraTheme::text_secondary())
+                                .child("🔒 ПРИВАТНОСТЬ ЛИЧНЫХ СООБЩЕНИЙ"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .children(DmPrivacy::ALL_OPTIONS.into_iter().map(|opt| {
+                                    let active = st.dm_privacy == opt;
+                                    let pill_id = match opt {
+                                        DmPrivacy::FriendsOnly => "btn-dm-privacy-friends",
+                                        DmPrivacy::FriendsAndServers => "btn-dm-privacy-servers",
+                                        DmPrivacy::Everyone => "btn-dm-privacy-everyone",
+                                    };
+                                    div()
+                                        .id(pill_id)
+                                        .px_3()
+                                        .py(px(6.0))
+                                        .rounded(px(10.0))
+                                        .cursor_pointer()
+                                        .bg(if active {
+                                            AstraTheme::active_channel_bg()
+                                        } else {
+                                            AstraTheme::pill_idle()
+                                        })
+                                        .hover(|s| {
+                                            if active {
+                                                s
+                                            } else {
+                                                s.bg(AstraTheme::pill_hover())
+                                            }
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            rgba(0xa78bfa77)
+                                        } else {
+                                            AstraTheme::divider()
+                                        })
+                                        .when(active, |el| {
+                                            el.shadow(AstraTheme::active_channel_glow())
+                                        })
+                                        .text_xs()
+                                        .font_weight(if active {
+                                            FontWeight::BOLD
+                                        } else {
+                                            FontWeight::SEMIBOLD
+                                        })
+                                        .text_color(if active {
+                                            AstraTheme::text_primary()
+                                        } else {
+                                            AstraTheme::text_secondary()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let AppScreen::Workspace(ref mut w) = this.screen {
+                                                w.settings_modal.dm_privacy = opt;
+                                                w.settings_modal.profile_notice = None;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(opt.label_ru())
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(AstraTheme::text_muted())
+                                .child(st.dm_privacy.description_ru()),
+                        ),
+                )
                 .when_some(st.profile_notice.as_ref(), |card, (ok, msg)| {
                     card.child(
                         div()
@@ -4749,7 +4838,7 @@ fn render_telegram_security_card(
         "Проверка статуса привязки Telegram...".to_string()
     } else if linked {
         if let Some(ts) = st.tg_status.as_ref().and_then(|s| s.linked_at) {
-            let (y, m, d, _, _, _) = unix_ms_to_utc_ymdhms(ts);
+            let (y, m, d, _, _, _) = astra_core::time::unix_ms_to_local_ymdhms(ts);
             format!("✅ Привязан • {y:04}-{m:02}-{d:02}")
         } else {
             "✅ Привязан".to_string()

@@ -20,11 +20,11 @@ use astra_core::auth::{
 use astra_core::config::{ALT_TLS_ORIGINS, MAX_UPLOAD_BYTES};
 use astra_core::crypto::{E2EE_BACKUP_MAX_FILE_BYTES, parse_p256_public_key};
 use astra_core::models::{
-    CreateFeedbackRequest, DeliveryState, DmCallBanner, E2eeAttachmentMetaItem, GifItem,
-    NexusAttachment, NexusChannel, NexusMessage, NexusPoll, NexusUser, PinnedMessageRecord,
-    ReplyFeedbackRequest, ReplyToInfo, RevokeSessionRequest, ServerHealthReport, StickerItem,
-    TwoFactorStatus, UpdateProfileRequest, VoicePeerState, canonicalize_channel_id,
-    make_dm_channel_id,
+    ChannelCategory, CreateFeedbackRequest, DeliveryState, DmCallBanner, E2eeAttachmentMetaItem,
+    GifItem, NexusAttachment, NexusChannel, NexusMessage, NexusPoll, NexusServer, NexusUser,
+    PinnedMessageRecord, ReplyFeedbackRequest, ReplyToInfo, RevokeSessionRequest,
+    ServerHealthReport, ServerPermissions, StickerItem, TwoFactorStatus, UpdateProfileRequest,
+    VoicePeerState, canonicalize_channel_id, looks_like_raw_user_id, make_dm_channel_id,
 };
 use astra_core::net::AstraHttpClient;
 use astra_core::reducer::AppState;
@@ -76,10 +76,11 @@ use crate::ui::avatar::{
     render_custom_title_badge, render_nexus_avatar, render_role_badge, resolve_avatar_url,
     resolve_cached_avatar_key,
 };
+#[cfg(not(target_os = "windows"))]
+use crate::ui::clipboard_image::gpui_clipboard_image_to_raw;
 use crate::ui::clipboard_image::{
     ChatPasteDecision, PreparedAttachmentPreview, RawClipboardImage, decide_chat_paste_action,
-    gpui_clipboard_image_to_raw, prepare_clipboard_image_attachment,
-    try_build_attachment_thumbnail_from_bytes,
+    prepare_clipboard_image_attachment, try_build_attachment_thumbnail_from_bytes,
 };
 use crate::ui::composer::{
     ComposerBuffer, ComposerKeyOutcome, PollCreateModalState, PollModalKeyOutcome,
@@ -89,6 +90,7 @@ use crate::ui::composer::{
 use crate::ui::feedback_view::{
     FeedbackMode, FeedbackUiState, MAX_FEEDBACK_ATTACHMENTS_PER_POST, render_feedback_hub,
 };
+use crate::ui::friends_view::{FriendsKeyOutcome, FriendsTab, FriendsUiState, render_friends_hub};
 use crate::ui::game_card::{render_markdown_bold_text, render_tic_tac_toe_card};
 use crate::ui::login::{
     LoginField, LoginKeyOutcome, LoginScreenState, LoginTab, QrMatrixRender,
@@ -102,23 +104,34 @@ use crate::ui::media_notes::{
     render_video_note_player, render_voice_note_player, render_voice_recording_bar,
 };
 use crate::ui::media_picker::{
-    EmojiCategoryId, MediaPickerState, MediaPickerTab, PICKER_GIF_MAX_BYTES, PICKER_GIF_MAX_DIM,
+    ChatGifContextMenuState, EmojiCategoryId, GIF_SEARCH_DEBOUNCE_MS, GifPickerSubTab,
+    MediaPickerState, MediaPickerTab, PICKER_GIF_MAX_BYTES, PICKER_GIF_MAX_DIM,
     PICKER_GIF_MAX_FRAMES, PICKER_STICKER_MAX_BYTES, PICKER_STICKER_MAX_DIM,
-    PICKER_STICKER_MAX_FRAMES, canonicalize_gif_url, decode_picker_render_image,
-    make_safe_gif_filename, picker_custom_emoji_cache_key, picker_gif_cache_key,
-    picker_sticker_cache_key, render_media_picker_popover, render_media_picker_trigger_icon,
+    PICKER_STICKER_MAX_FRAMES, decode_picker_render_image, make_safe_gif_filename,
+    picker_custom_emoji_cache_key, picker_gif_cache_key, picker_sticker_cache_key,
+    render_chat_gif_context_menu, render_media_picker_popover, render_media_picker_trigger_icon,
 };
 use crate::ui::prefs::{
     AppearancePrefs, CUSTOM_BANNER_HINT, ChatCanvasMode, DesktopPrefsStore, FeedbackStatus,
     KEY_APPEARANCE, KEY_FEEDBACK_LOCAL, KEY_PROFILE_DRAFT, KEY_RECENT_EMOJIS, KEY_VOICE_DSP,
     LocalFeedbackTicket, LocalProfileOverrides, MAX_CUSTOM_BANNER_BYTES, RenderImageDecodeLimits,
     VoiceDspPrefs, clear_all_local_banners, decode_banner_render_image,
-    decode_bounded_render_image, edit_text_on_key_down, is_ctrl_shortcut, load_local_banner_bytes,
-    load_local_banner_map, normalize_ptt_hotkey_label, remove_local_banner_file,
-    save_local_banner_file, save_local_banner_map, unix_ms_to_utc_ymdhms,
+    decode_bounded_render_image, edit_text_on_key_down, favorite_gifs_prefs_key, is_ctrl_shortcut,
+    load_local_banner_bytes, load_local_banner_map, normalize_ptt_hotkey_label,
+    remove_local_banner_file, save_local_banner_file, save_local_banner_map,
     validate_custom_banner_bytes,
 };
 use crate::ui::profile_modal::{ProfileModalState, render_profile_modal};
+use crate::ui::server_modals::{
+    AddServerInputField, AddServerModalState, AddServerTab, CategoryEditorModalState,
+    ChannelEditorInputField, ChannelEditorModalState, INVITE_EXPIRY_PRESETS,
+    INVITE_MAX_USES_PRESETS, ServerModalKeyAction, ServerModalOpOutcome, ServerSettingsInputField,
+    ServerSettingsModalState, ServerSettingsTab, ServerUiState, build_create_channel_req,
+    build_create_role_req, build_update_channel_req, build_update_role_req, parse_hex_color_rgba,
+    render_add_server_modal, render_category_editor_modal, render_channel_editor_modal,
+    render_server_header_dropdown, render_server_icon_badge, render_server_rail,
+    render_server_settings_modal,
+};
 use crate::ui::settings_modal::{
     E2eeBackupUiMode, SettingsInputField, SettingsModalState, SettingsTab,
     finish_active_slider_drag, render_settings_modal, slider_is_appearance,
@@ -133,10 +146,12 @@ use crate::ui::view_once::{
 };
 use crate::ui::voice::{
     ActiveCallDockProps, CallUiPreviewMode, DmCallOverlayProps, FULLSCREEN_CONTROLS_IDLE_SECS,
-    PeerVolumeContextMenuState, ScreenShareFullscreenAction, ScreenShareFullscreenProps,
-    VoiceStageProps, VoiceUiState, estimate_voice_stage_metrics, fullscreen_controls_visible,
+    PeerVolumeContextMenuState, ScreenPickerTab, ScreenShareFullscreenAction,
+    ScreenShareFullscreenProps, ScreenSharePickerOverlayProps, VoiceStageProps, VoiceUiState,
+    estimate_voice_stage_metrics, fullscreen_controls_visible, pick_default_source_for_tab,
     render_active_call_dock, render_dm_call_overlay, render_peer_volume_context_menu,
-    render_screen_share_fullscreen_overlay, render_voice_stage_view, should_accept_video_frame,
+    render_screen_share_fullscreen_overlay, render_screen_share_picker_overlay,
+    render_voice_stage_view, should_accept_video_frame,
 };
 use crate::ui::wallpaper::render_wallpaper_layer;
 
@@ -412,13 +427,9 @@ fn highlight_intensity_at(elapsed_ms: u64) -> f32 {
 }
 
 fn message_needs_day_divider(prev_msg: Option<&NexusMessage>, msg: &NexusMessage) -> bool {
-    let (y, m, d, _, _, _) = unix_ms_to_utc_ymdhms(msg.timestamp);
     match prev_msg {
         None => true,
-        Some(prev) => {
-            let (py, pm, pd, _, _, _) = unix_ms_to_utc_ymdhms(prev.timestamp);
-            (py, pm, pd) != (y, m, d)
-        }
+        Some(prev) => !astra_core::time::is_same_local_day(prev.timestamp, msg.timestamp),
     }
 }
 
@@ -896,6 +907,8 @@ fn extract_shutdown_call_state(screen: &mut AppScreen) -> Option<ShutdownCallCle
     ws.voice_ui.show_voice_stage = false;
     ws.voice_ui.show_audio_picker = false;
     ws.voice_ui.show_screen_picker = false;
+    ws.voice_ui.show_screen_quality_menu = false;
+    ws.voice_ui.screen_picker_loading_ids.clear();
     ws.voice_ui.active_camera_info = None;
     ws.voice_ui.mic_unavailable_reason = None;
     ws.voice_ui.capture_sources.clear();
@@ -1170,6 +1183,22 @@ struct SidebarChannelRow {
     voice_peers: Vec<VoicePeerState>,
 }
 
+struct ServerCategorySectionView {
+    category: Option<ChannelCategory>,
+    is_collapsed: bool,
+    default_create_kind: &'static str,
+    rows: Vec<SidebarChannelRow>,
+}
+
+struct ServerSidebarSnapshot {
+    servers: Vec<NexusServer>,
+    active_server: Option<NexusServer>,
+    unread_by_server: HashMap<String, u32>,
+    header_menu_open: bool,
+    can_manage_channels: bool,
+    sections: Vec<ServerCategorySectionView>,
+}
+
 pub(crate) enum AppScreen {
     RestoringSession,
     Login(Box<LoginScreenState>),
@@ -1290,6 +1319,11 @@ pub(crate) struct LiveWorkspaceState {
     // --- Stage 9 Liquid Glass Emoji / Stickers / GIF Picker ---
     pub(crate) media_picker: MediaPickerState,
     pub(crate) picker_preview_semaphore: Arc<tokio::sync::Semaphore>,
+    pub(crate) chat_gif_context_menu: Option<ChatGifContextMenuState>,
+    // --- Stage 10 Multi-Server Model (Server Rail, Categories, Roles, Invites) ---
+    pub(crate) server_ui: ServerUiState,
+    // --- Stage 11 Friends System & Contextual Online Presence ---
+    pub(crate) friends_ui: FriendsUiState,
 }
 
 impl Drop for LiveWorkspaceState {
@@ -1431,6 +1465,9 @@ impl LiveWorkspaceState {
             wallpaper_anim_last_tick: Instant::now(),
             media_picker: MediaPickerState::default(),
             picker_preview_semaphore: Arc::new(tokio::sync::Semaphore::new(6)),
+            chat_gif_context_menu: None,
+            server_ui: ServerUiState::default(),
+            friends_ui: FriendsUiState::default(),
         }
     }
 
@@ -1735,9 +1772,16 @@ impl AstraWorkspaceView {
                         }
                     }
                     Ok(VoiceEngineEvent::VideoTrackClosed { identity, kind }) => {
-                        video_slot.lock().remove(&(identity.clone(), kind));
                         let _ = voice_tx
                             .send(DesktopCoreEvent::VoiceVideoTrackClosed { identity, kind })
+                            .await;
+                    }
+                    Ok(VoiceEngineEvent::Warning(message)) => {
+                        let _ = voice_tx
+                            .send(DesktopCoreEvent::VoiceCameraNotice {
+                                message,
+                                is_error: false,
+                            })
                             .await;
                     }
                     Ok(VoiceEngineEvent::ScreenShareEnded { reason }) => {
@@ -1780,16 +1824,22 @@ impl AstraWorkspaceView {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(
                             skipped,
-                            "VoiceEngine event receiver lagged; resyncing current voice state"
+                            "VoiceEngine event receiver lagged; resyncing current voice state, participants, and video tracks"
                         );
                         let current = voice_for_events.state();
-                        if matches!(current, VoiceConnectionState::Disconnected) {
-                            let _ = voice_tx
-                                .send(DesktopCoreEvent::VoiceParticipantsChanged(Vec::new()))
-                                .await;
-                        }
+                        let participants = if matches!(
+                            current,
+                            VoiceConnectionState::Disconnected | VoiceConnectionState::Failed(_)
+                        ) {
+                            Vec::new()
+                        } else {
+                            voice_for_events.participants()
+                        };
                         let _ = voice_tx
-                            .send(DesktopCoreEvent::VoiceStateChanged(current))
+                            .send(DesktopCoreEvent::VoiceLaggedResync {
+                                state: current,
+                                participants,
+                            })
                             .await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -2084,11 +2134,18 @@ impl AstraWorkspaceView {
             }
         });
 
-        // Trigger initial page load for active channel & sync friends list
+        // Trigger initial page load for active channel & sync friends / favorite GIFs
         let initial_ch = engine.snapshot_state().active_channel_id.clone();
         let eng_friends = engine.clone();
+        let tx_fav_init = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
             let _ = eng_friends.refresh_friends().await;
+            let _ = eng_friends.refresh_servers().await;
+            if !offline_cached && let Ok(fav_gifs) = eng_friends.fetch_favorite_gifs().await {
+                let _ = tx_fav_init
+                    .send(DesktopCoreEvent::FavoriteGifsUpdated(Ok(fav_gifs)))
+                    .await;
+            }
             if let Some(ch_id) = initial_ch {
                 eng_friends.select_channel(&ch_id).await;
             }
@@ -2157,13 +2214,41 @@ impl AstraWorkspaceView {
         ws.media_picker.recent_emojis =
             DesktopPrefsStore::load_json::<Vec<String>>(&self.store, KEY_RECENT_EMOJIS)
                 .unwrap_or_default();
+        let fav_gifs_key = favorite_gifs_prefs_key(ws.snapshot.current_user_id.as_deref());
+        if !ws.snapshot.favorite_gifs.is_empty() {
+            ws.media_picker
+                .set_favorite_gifs(ws.snapshot.favorite_gifs.clone());
+            ws.media_picker.favorites_loaded_once = true;
+            let _ = DesktopPrefsStore::save_json(
+                &self.store,
+                &fav_gifs_key,
+                &ws.media_picker.favorite_gifs,
+            );
+        } else if let Some(cached_favs) =
+            DesktopPrefsStore::load_json::<Vec<GifItem>>(&self.store, &fav_gifs_key)
+        {
+            ws.media_picker.set_favorite_gifs(cached_favs);
+        }
         if ws.snapshot.realtime_connected {
             ws.last_realtime_connected_ms = Some(unix_now_ms());
             ws.last_realtime_transport = ws.snapshot.realtime_transport.clone();
         }
         let current_user_banner_seed = ws.snapshot.current_user.clone();
+        let initial_missing_dm_peers = if !offline_cached {
+            ws.snapshot.missing_dm_peer_ids()
+        } else {
+            Vec::new()
+        };
+        let eng_for_dm_hydrate = ws.engine.clone();
         self.logout_in_flight = false;
         self.screen = AppScreen::Workspace(Box::new(ws));
+        if !initial_missing_dm_peers.is_empty() {
+            cx.global::<TokioBridge>().spawn(async move {
+                eng_for_dm_hydrate
+                    .hydrate_missing_dm_peers(initial_missing_dm_peers)
+                    .await;
+            });
+        }
         self.sync_call_tone();
         if offline_cached {
             self.set_status_banner_with_level(
@@ -2762,7 +2847,12 @@ impl AstraWorkspaceView {
                                     .await
                                     .map(Box::new)
                                     .map_err(|e| e.api_error_message());
-                                let _ = tx.send(DesktopCoreEvent::QrBootstrapFinished(res)).await;
+                                let _ = tx
+                                    .send(DesktopCoreEvent::QrBootstrapFinished {
+                                        session_gen,
+                                        res,
+                                    })
+                                    .await;
                             });
                         }
                         QrApprovalOutcome::Expired => {
@@ -2785,26 +2875,61 @@ impl AstraWorkspaceView {
                     }
                 }
             }
-            DesktopCoreEvent::QrBootstrapFinished(res) => match res {
-                Ok(bundle) => {
-                    self.enter_workspace(*bundle, cx);
+            DesktopCoreEvent::QrBootstrapFinished { session_gen, res } => {
+                let is_active = matches!(
+                    self.screen,
+                    AppScreen::Login(ref login) if login.is_active_qr_generation(session_gen)
+                );
+                if !is_active {
                     return;
                 }
-                Err(err) => {
-                    if let AppScreen::Login(ref mut login) = self.screen {
-                        login.error_message =
-                            Some(format!("Ошибка загрузки данных после QR: {err}"));
+                match res {
+                    Ok(bundle) => {
+                        self.enter_workspace(*bundle, cx);
+                        return;
+                    }
+                    Err(err) => {
+                        if let AppScreen::Login(ref mut login) = self.screen {
+                            login.error_message =
+                                Some(format!("Ошибка загрузки данных после QR: {err}"));
+                        }
                     }
                 }
-            },
+            }
             DesktopCoreEvent::EngineStateChanged => {
                 let mut start_call_timer = false;
                 let mut grace_timer_to_schedule: Option<u64> = None;
+                let mut schedule_picker_fav_previews = false;
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     let prev_active_ch = ws.snapshot.active_channel_id.clone();
                     let prev_rt_connected = ws.snapshot.realtime_connected;
+                    let prev_snap_favs = ws.snapshot.favorite_gifs.clone();
                     ws.snapshot = ws.engine.snapshot_state();
+                    if ws.snapshot.favorite_gifs != prev_snap_favs {
+                        ws.media_picker
+                            .set_favorite_gifs(ws.snapshot.favorite_gifs.clone());
+                        ws.media_picker.favorites_loaded_once = true;
+                        let fav_key =
+                            favorite_gifs_prefs_key(ws.snapshot.current_user_id.as_deref());
+                        let _ = DesktopPrefsStore::save_json(
+                            &self.store,
+                            &fav_key,
+                            &ws.media_picker.favorite_gifs,
+                        );
+                        schedule_picker_fav_previews =
+                            ws.media_picker.open && ws.media_picker.tab == MediaPickerTab::Gif;
+                    }
+                    if ws.snapshot.realtime_connected {
+                        let missing_dm_peers = ws.snapshot.missing_dm_peer_ids();
+                        if !missing_dm_peers.is_empty() {
+                            let eng_hydrate = ws.engine.clone();
+                            cx.global::<TokioBridge>().spawn(async move {
+                                eng_hydrate.hydrate_missing_dm_peers(missing_dm_peers).await;
+                            });
+                        }
+                    }
                     if ws.snapshot.active_channel_id != prev_active_ch {
+                        ws.chat_gif_context_menu = None;
                         ws.trim_chat_image_cache(24, cx);
                         ws.pending_view_once = false;
                         ws.media_notes.voice_view_once = false;
@@ -2945,6 +3070,9 @@ impl AstraWorkspaceView {
                         });
                     })
                     .detach();
+                }
+                if schedule_picker_fav_previews {
+                    self.schedule_media_picker_previews(cx);
                 }
             }
             DesktopCoreEvent::SessionRevoked(reason) => {
@@ -3186,15 +3314,21 @@ impl AstraWorkspaceView {
                             start_timer = true;
                         }
                         VoiceConnectionState::Failed(_) => {
+                            fullscreen_exit_action = ws.voice_ui.clear_all_video_frames(cx);
                             ws.voice_ui.connecting_started_at = None;
                             ws.voice_ui.connected_at = None;
+                            ws.voice_ui.local_speaking = false;
+                            ws.voice_ui.participants.clear();
                             ws.voice_ui.ptt_active = false;
                             ws.voice_ui.outgoing_call_in_flight = false;
                             ws.voice_ui.outgoing_in_flight_since = None;
                             ws.voice_ui.local_screen_share_stopping = false;
                             ws.voice_ui.local_screen_preview_hidden = false;
+                            ws.voice_ui.show_audio_picker = false;
+                            ws.voice_ui.show_screen_picker = false;
+                            ws.voice_ui.show_screen_quality_menu = false;
+                            ws.voice_ui.peer_volume_menu = None;
                             ws.voice_ui.active_camera_info = None;
-                            fullscreen_exit_action = ws.voice_ui.exit_screen_share_fullscreen();
                             ws.engine.clear_active_voice_channel();
                             ws.snapshot = ws.engine.snapshot_state();
                         }
@@ -3435,6 +3569,82 @@ impl AstraWorkspaceView {
                     ws.voice_ui.participants = participants;
                 }
             }
+            DesktopCoreEvent::VoiceLaggedResync {
+                state,
+                participants,
+            } => {
+                let mut fs_action = ScreenShareFullscreenAction::None;
+                let mut me_id = String::new();
+                let mut allow_local_cam = false;
+                let mut allow_local_screen = false;
+                let active_conn = match &state {
+                    VoiceConnectionState::Connected {
+                        camera_on,
+                        screen_share_on,
+                        ..
+                    }
+                    | VoiceConnectionState::Reconnecting {
+                        camera_on,
+                        screen_share_on,
+                        ..
+                    } => {
+                        allow_local_cam = *camera_on;
+                        allow_local_screen = *screen_share_on;
+                        true
+                    }
+                    _ => false,
+                };
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    me_id = ws
+                        .snapshot
+                        .current_user
+                        .as_ref()
+                        .map(|u| u.id.clone())
+                        .unwrap_or_default();
+                    if active_conn {
+                        allow_local_screen = allow_local_screen
+                            && !ws.voice_ui.local_screen_preview_hidden
+                            && !ws.voice_ui.local_screen_share_stopping;
+                        fs_action = ws.voice_ui.prune_inactive_video_frames(
+                            &me_id,
+                            allow_local_cam,
+                            allow_local_screen,
+                            &participants,
+                            cx,
+                        );
+                    } else {
+                        fs_action = ws.voice_ui.clear_all_video_frames(cx);
+                    }
+                    ws.voice_ui.participants = participants.clone();
+                }
+                let dropped =
+                    cx.global::<TokioBridge>()
+                        .drop_pending_video_frames_where(|id, kind| {
+                            if !active_conn {
+                                return true;
+                            }
+                            if is_local_video_identity(id, &me_id) {
+                                match kind {
+                                    VideoTrackKind::Camera => !allow_local_cam,
+                                    VideoTrackKind::ScreenShare => !allow_local_screen,
+                                }
+                            } else {
+                                let peer = participants.iter().find(|p| p.identity == id);
+                                match kind {
+                                    VideoTrackKind::Camera => !peer.is_some_and(|p| p.has_video),
+                                    VideoTrackKind::ScreenShare => {
+                                        !peer.is_some_and(|p| p.has_screen)
+                                    }
+                                }
+                            }
+                        });
+                for frame in dropped {
+                    cx.drop_image(frame, None);
+                }
+                self.apply_fullscreen_action(fs_action, None, cx);
+                self.handle_core_event(DesktopCoreEvent::VoiceStateChanged(state), cx);
+                return;
+            }
             DesktopCoreEvent::VoiceLocalSpeakingChanged(speaking) => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.voice_ui.local_speaking = speaking;
@@ -3482,6 +3692,12 @@ impl AstraWorkspaceView {
                 }
             }
             DesktopCoreEvent::VoiceVideoTrackClosed { identity, kind } => {
+                let dropped = cx
+                    .global::<TokioBridge>()
+                    .drop_pending_video_frames_where(|id, k| id == identity && k == kind);
+                for frame in dropped {
+                    cx.drop_image(frame, None);
+                }
                 let fs_action = if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.voice_ui.remove_video_frame(&identity, kind, cx)
                 } else {
@@ -3984,6 +4200,95 @@ impl AstraWorkspaceView {
                     }
                 }
             }
+            DesktopCoreEvent::ScreenCaptureSourcesLoaded {
+                generation,
+                tab_override,
+                sources,
+            } => {
+                let mut should_schedule_previews = false;
+                let self_pid = current_process_pid();
+                if let AppScreen::Workspace(ref mut ws) = self.screen
+                    && ws.voice_ui.show_screen_picker
+                    && ws.voice_ui.screen_picker_gen == generation
+                {
+                    let live_ids: HashSet<&str> = sources.iter().map(|s| s.id.as_str()).collect();
+                    let stale_thumbs: Vec<String> = ws
+                        .voice_ui
+                        .screen_picker_thumbnails
+                        .keys()
+                        .filter(|k| !live_ids.contains(k.as_str()))
+                        .cloned()
+                        .collect();
+                    for key in stale_thumbs {
+                        if let Some(old) = ws.voice_ui.screen_picker_thumbnails.remove(&key) {
+                            cx.drop_image(old, None);
+                        }
+                    }
+                    let stale_icons: Vec<String> = ws
+                        .voice_ui
+                        .screen_picker_icons
+                        .keys()
+                        .filter(|k| !live_ids.contains(k.as_str()))
+                        .cloned()
+                        .collect();
+                    for key in stale_icons {
+                        if let Some(old) = ws.voice_ui.screen_picker_icons.remove(&key) {
+                            cx.drop_image(old, None);
+                        }
+                    }
+
+                    let has_apps = sources.iter().any(|s| !s.is_monitor);
+                    let tab = match tab_override {
+                        Some(explicit_tab) => explicit_tab,
+                        None if has_apps => ws.voice_ui.screen_picker_tab,
+                        None => ScreenPickerTab::Screens,
+                    };
+                    ws.voice_ui.screen_picker_tab = tab;
+                    let selection_matches_tab = ws
+                        .voice_ui
+                        .selected_capture_source_id
+                        .as_deref()
+                        .and_then(|id| sources.iter().find(|s| s.id == id))
+                        .is_some_and(|s| tab.matches_source(s));
+                    if !selection_matches_tab {
+                        ws.voice_ui.selected_capture_source_id =
+                            pick_default_source_for_tab(&sources, tab, self_pid);
+                    }
+                    ws.voice_ui.capture_sources = sources;
+                    should_schedule_previews = true;
+                }
+                if should_schedule_previews {
+                    self.schedule_screen_picker_previews(cx);
+                }
+            }
+            DesktopCoreEvent::ScreenCapturePreviewLoaded {
+                generation,
+                source_id,
+                thumbnail,
+                icon,
+            } => {
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    if ws.voice_ui.show_screen_picker && ws.voice_ui.screen_picker_gen == generation
+                    {
+                        ws.voice_ui
+                            .put_screen_picker_preview(source_id, thumbnail, icon, cx);
+                    } else {
+                        if let Some(img) = thumbnail {
+                            cx.drop_image(img, None);
+                        }
+                        if let Some(img) = icon {
+                            cx.drop_image(img, None);
+                        }
+                    }
+                } else {
+                    if let Some(img) = thumbnail {
+                        cx.drop_image(img, None);
+                    }
+                    if let Some(img) = icon {
+                        cx.drop_image(img, None);
+                    }
+                }
+            }
             DesktopCoreEvent::UserProfileFetched(res) => {
                 let updated = match res {
                     Ok(user) => {
@@ -4013,16 +4318,26 @@ impl AstraWorkspaceView {
                 }
             }
             DesktopCoreEvent::FriendActionFinished(res) => {
-                let toast = match res {
-                    Ok(msg) => (msg, ToastLevel::Success),
-                    Err(err) => (err, ToastLevel::Error),
+                let (is_ok, toast) = match res {
+                    Ok(msg) => (true, (msg, ToastLevel::Success)),
+                    Err(err) => (false, (err, ToastLevel::Error)),
                 };
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     ws.snapshot = ws.engine.snapshot_state();
+                    ws.friends_ui.busy = false;
+                    ws.friends_ui.menu_open_user_id = None;
+                    if ws.friends_ui.hub_open && ws.friends_ui.tab == FriendsTab::AddFriend {
+                        ws.friends_ui.add_notice = Some((is_ok, toast.0.clone()));
+                        if is_ok {
+                            ws.friends_ui.add_username_draft.clear();
+                            ws.friends_ui.add_note_draft.clear();
+                        }
+                    }
                     if let Some(ref mut pm) = ws.profile_modal {
                         pm.friend_busy = false;
                     }
                 }
+                self.schedule_avatar_loads(cx);
                 self.set_status_banner_with_level(toast.0, toast.1, cx);
             }
             DesktopCoreEvent::ProfileSaved {
@@ -5286,6 +5601,7 @@ impl AstraWorkspaceView {
                     if seq != ws.media_picker.gif_search_seq {
                         return;
                     }
+                    ws.media_picker.gif_search_abort = None;
                     ws.media_picker.gifs_loading = false;
                     match res {
                         Ok(gifs) => {
@@ -5311,11 +5627,56 @@ impl AstraWorkspaceView {
                     self.set_status_banner_with_level(msg, ToastLevel::Error, cx);
                 }
             }
+            DesktopCoreEvent::FavoriteGifsUpdated(res) => {
+                let mut err_toast: Option<String> = None;
+                let mut schedule = false;
+                let mut reconcile_eng = None;
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.media_picker.favorites_loading = false;
+                    match res {
+                        Ok(gifs) => {
+                            ws.media_picker.favorites_loaded_once = true;
+                            ws.snapshot = ws.engine.snapshot_state();
+                            ws.media_picker.set_favorite_gifs(gifs);
+                            let fav_key =
+                                favorite_gifs_prefs_key(ws.snapshot.current_user_id.as_deref());
+                            let _ = DesktopPrefsStore::save_json(
+                                &self.store,
+                                &fav_key,
+                                &ws.media_picker.favorite_gifs,
+                            );
+                            schedule =
+                                ws.media_picker.open && ws.media_picker.tab == MediaPickerTab::Gif;
+                        }
+                        Err(err) => {
+                            err_toast = Some(format!("Не удалось обновить избранные GIF: {err}"));
+                            reconcile_eng = Some(ws.engine.clone());
+                        }
+                    }
+                }
+                if let Some(eng) = reconcile_eng {
+                    let tx = cx.global::<TokioBridge>().sender();
+                    cx.global::<TokioBridge>().spawn(async move {
+                        if let Ok(server_gifs) = eng.fetch_favorite_gifs().await {
+                            let _ = tx
+                                .send(DesktopCoreEvent::FavoriteGifsUpdated(Ok(server_gifs)))
+                                .await;
+                        }
+                    });
+                }
+                if schedule {
+                    self.schedule_media_picker_previews(cx);
+                }
+                if let Some(msg) = err_toast {
+                    self.set_status_banner_with_level(msg, ToastLevel::Error, cx);
+                }
+            }
             DesktopCoreEvent::PickerPreviewReady { cache_key, image } => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
                     if ws.media_picker.open {
                         ws.media_picker.insert_preview(cache_key, image, cx);
                     } else {
+                        ws.media_picker.preview_aborts.remove(&cache_key);
                         cx.drop_image(image, None);
                     }
                 } else {
@@ -5324,6 +5685,7 @@ impl AstraWorkspaceView {
             }
             DesktopCoreEvent::PickerPreviewFailed { cache_key } => {
                 if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    ws.media_picker.preview_aborts.remove(&cache_key);
                     ws.media_picker.preview_loading.remove(&cache_key);
                     if ws.media_picker.preview_failed.len() >= 240 {
                         ws.media_picker.preview_failed.clear();
@@ -5443,6 +5805,59 @@ impl AstraWorkspaceView {
                     ToastLevel::Info,
                     cx,
                 );
+            }
+            DesktopCoreEvent::ServerIconUploadedResult {
+                for_create_modal,
+                res,
+            } => {
+                let mut toast: Option<(String, ToastLevel)> = None;
+                if let AppScreen::Workspace(ref mut ws) = self.screen {
+                    if for_create_modal {
+                        ws.server_ui.add_server_modal.uploading_icon = false;
+                    } else {
+                        ws.server_ui.settings_modal.uploading_icon = false;
+                    }
+                    match res {
+                        Some(Ok((url, picked))) => {
+                            if let Some(cache_key) = extract_trusted_upload_path(&url) {
+                                ws.avatar_lru.retain(|k| k != &cache_key);
+                                ws.avatar_lru.push_back(cache_key.clone());
+                                if let Some(prev) =
+                                    ws.avatar_cache.insert(cache_key, picked.preview_image)
+                                {
+                                    prev.remove_asset(cx);
+                                }
+                            }
+                            if for_create_modal {
+                                ws.server_ui.add_server_modal.icon_url_draft = url;
+                                ws.server_ui.add_server_modal.notice =
+                                    Some((true, "Иконка сервера загружена.".into()));
+                            } else {
+                                ws.server_ui.settings_modal.icon_url_draft = url;
+                                ws.server_ui.settings_modal.notice = Some((
+                                    true,
+                                    "Иконка загружена — нажмите «Сохранить изменения».".into(),
+                                ));
+                            }
+                            toast = Some(("Иконка сервера загружена".into(), ToastLevel::Success));
+                        }
+                        Some(Err(err)) => {
+                            if for_create_modal {
+                                ws.server_ui.add_server_modal.notice = Some((false, err.clone()));
+                            } else {
+                                ws.server_ui.settings_modal.notice = Some((false, err.clone()));
+                            }
+                            toast = Some((err, ToastLevel::Error));
+                        }
+                        None => {}
+                    }
+                }
+                if let Some((msg, lvl)) = toast {
+                    self.set_status_banner_with_level(msg, lvl, cx);
+                }
+            }
+            DesktopCoreEvent::ServerModalOpFinished(res) => {
+                self.handle_server_modal_op_finished(res, cx);
             }
             DesktopCoreEvent::StatusNotice(msg) => {
                 self.set_status_banner(msg, cx);
@@ -6222,6 +6637,35 @@ impl AstraWorkspaceView {
             cx.notify();
             return;
         }
+        // Client-side preflight for server voice channel permissions & user_limit (so a full channel
+        // never tears down an active voice room before backend validation).
+        if let Some(ch) = ws
+            .snapshot
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .cloned()
+            && let Some(ref sid) = ch.server_id
+            && let Some(srv) = ws.snapshot.servers.iter().find(|s| &s.id == sid)
+        {
+            let me_uid = ws
+                .snapshot
+                .current_user
+                .as_ref()
+                .map(|u| u.id.clone())
+                .or_else(|| ws.snapshot.current_user_id.clone())
+                .unwrap_or_default();
+            let active_voice_ids: Vec<String> = ws
+                .snapshot
+                .voice_states
+                .get(&channel_id)
+                .map(|peers| peers.iter().map(|p| p.user_id.clone()).collect())
+                .unwrap_or_default();
+            if let Err(reason) = srv.evaluate_voice_join(&ch, &me_uid, &active_voice_ids) {
+                self.set_status_banner_with_level(reason.user_message(), ToastLevel::Warning, cx);
+                return;
+            }
+        }
         tracing::info!(
             target: "astra_voice_perf",
             stage = "click",
@@ -6714,7 +7158,7 @@ impl AstraWorkspaceView {
             ws.voice_ui.call_card_minimized = false;
             ws.voice_ui.show_voice_stage = false;
             ws.voice_ui.show_audio_picker = false;
-            ws.voice_ui.show_screen_picker = false;
+            ws.voice_ui.close_screen_picker(cx);
         }
         self.sync_call_tone();
         cx.notify();
@@ -7077,6 +7521,7 @@ impl AstraWorkspaceView {
         if uid.is_empty() {
             return;
         }
+        let mut opened = false;
         if let AppScreen::Workspace(ref mut ws) = self.screen {
             if ws.snapshot.current_user_id.as_deref() == Some(uid.as_str()) {
                 return;
@@ -7104,13 +7549,16 @@ impl AstraWorkspaceView {
             };
             ws.composer_plus_menu_open = false;
             ws.composer_games_submenu_open = false;
-            ws.media_picker.open = false;
             ws.voice_ui.peer_volume_menu = Some(PeerVolumeContextMenuState::new(
                 uid,
                 resolved_name,
                 resolved_handle,
                 anchor_pos,
             ));
+            opened = true;
+        }
+        if opened {
+            self.close_media_picker(cx);
             cx.notify();
         }
     }
@@ -7505,18 +7953,21 @@ impl AstraWorkspaceView {
     }
 
     pub(crate) fn trigger_paste_clipboard_image(&mut self, cx: &mut Context<Self>) {
+        {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            if ws.clipboard_paste_in_flight {
+                return;
+            }
+            ws.clipboard_paste_in_flight = true;
+            ws.composer.focus();
+        }
+
+        #[cfg(not(target_os = "windows"))]
         let gpui_raw_fallback = cx
             .read_from_clipboard()
             .and_then(|item| gpui_clipboard_image_to_raw(&item));
-
-        let AppScreen::Workspace(ref mut ws) = self.screen else {
-            return;
-        };
-        if ws.clipboard_paste_in_flight {
-            return;
-        }
-        ws.clipboard_paste_in_flight = true;
-        ws.composer.focus();
 
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
@@ -7546,7 +7997,7 @@ impl AstraWorkspaceView {
                     Some(astra_win32::clipboard::WindowsClipboardImage::Dib(dib)) => {
                         Some(RawClipboardImage::WindowsDib(dib))
                     }
-                    None => gpui_raw_fallback,
+                    None => None,
                 };
                 #[cfg(not(target_os = "windows"))]
                 let raw_opt = gpui_raw_fallback;
@@ -7625,22 +8076,16 @@ impl AstraWorkspaceView {
                 return;
             };
             if screen_share_on {
-                ws.voice_ui.show_screen_picker = false;
+                ws.voice_ui.close_screen_picker(cx);
                 ws.voice_ui.local_screen_share_stopping = true;
                 ws.voice_ui.local_screen_preview_hidden = false;
             } else {
-                ws.voice_ui.show_screen_picker = !ws.voice_ui.show_screen_picker;
-                if ws.voice_ui.show_screen_picker {
-                    ws.voice_ui.show_audio_picker = false;
-                    let sources = self.platform.list_capture_sources();
-                    if ws.voice_ui.selected_capture_source_id.is_none()
-                        && let Some(first) = sources.first()
-                    {
-                        ws.voice_ui.selected_capture_source_id = Some(first.id.clone());
-                    }
-                    ws.voice_ui.capture_sources = sources;
+                let already_open = ws.voice_ui.show_screen_picker;
+                if already_open {
+                    self.close_screen_share_picker(cx);
+                } else {
+                    self.open_screen_share_picker(cx);
                 }
-                cx.notify();
                 return;
             }
             (camera_on, screen_share_on, ws.engine.clone())
@@ -7675,6 +8120,185 @@ impl AstraWorkspaceView {
             });
             cx.notify();
         }
+    }
+
+    pub(crate) fn open_screen_share_picker(&mut self, cx: &mut Context<Self>) {
+        let generation = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            ws.voice_ui.show_audio_picker = false;
+            ws.voice_ui.clear_screen_picker_previews(cx);
+            ws.voice_ui.screen_picker_gen = ws.voice_ui.screen_picker_gen.wrapping_add(1);
+            ws.voice_ui.capture_sources.clear();
+            ws.voice_ui.show_screen_picker = true;
+            ws.voice_ui.show_screen_quality_menu = false;
+            ws.voice_ui.screen_picker_gen
+        };
+        let platform = Arc::clone(&self.platform);
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let sources = tokio::task::spawn_blocking(move || platform.list_capture_sources())
+                .await
+                .unwrap_or_default();
+            let _ = tx
+                .send(DesktopCoreEvent::ScreenCaptureSourcesLoaded {
+                    generation,
+                    tab_override: None,
+                    sources,
+                })
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_screen_share_picker(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.voice_ui.close_screen_picker(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_screen_share_picker_tab(
+        &mut self,
+        tab: ScreenPickerTab,
+        cx: &mut Context<Self>,
+    ) {
+        let self_pid = current_process_pid();
+        let generation = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            ws.voice_ui.screen_picker_tab = tab;
+            if !ws.voice_ui.capture_sources.is_empty() {
+                let selection_matches_tab = ws
+                    .voice_ui
+                    .selected_capture_source_id
+                    .as_deref()
+                    .and_then(|id| ws.voice_ui.capture_sources.iter().find(|s| s.id == id))
+                    .is_some_and(|s| tab.matches_source(s));
+                if !selection_matches_tab {
+                    ws.voice_ui.selected_capture_source_id =
+                        pick_default_source_for_tab(&ws.voice_ui.capture_sources, tab, self_pid);
+                }
+            }
+            ws.voice_ui.screen_picker_gen
+        };
+        self.schedule_screen_picker_previews(cx);
+        let platform = Arc::clone(&self.platform);
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let sources = tokio::task::spawn_blocking(move || platform.list_capture_sources())
+                .await
+                .unwrap_or_default();
+            let _ = tx
+                .send(DesktopCoreEvent::ScreenCaptureSourcesLoaded {
+                    generation,
+                    tab_override: Some(tab),
+                    sources,
+                })
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn select_screen_share_source(
+        &mut self,
+        source_id: String,
+        start_now: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.voice_ui.selected_capture_source_id = Some(source_id);
+        } else {
+            return;
+        }
+        if start_now {
+            self.start_selected_screen_share(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_screen_share_audio(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.voice_ui.capture_process_audio = !ws.voice_ui.capture_process_audio;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_screen_share_quality_menu(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.voice_ui.show_screen_quality_menu = !ws.voice_ui.show_screen_quality_menu;
+            cx.notify();
+        }
+    }
+
+    fn schedule_screen_picker_previews(&mut self, cx: &mut Context<Self>) {
+        let (generation, pending) = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            if !ws.voice_ui.show_screen_picker {
+                return;
+            }
+            let tab = ws.voice_ui.screen_picker_tab;
+            let mut to_load = Vec::new();
+            for src in &ws.voice_ui.capture_sources {
+                if !tab.matches_source(src)
+                    || ws.voice_ui.screen_picker_loading_ids.contains(&src.id)
+                {
+                    continue;
+                }
+                let needs_thumb = !src.is_minimized
+                    && !ws.voice_ui.screen_picker_thumbnails.contains_key(&src.id);
+                let needs_icon =
+                    !src.is_monitor && !ws.voice_ui.screen_picker_icons.contains_key(&src.id);
+                if needs_thumb || needs_icon {
+                    ws.voice_ui.screen_picker_loading_ids.insert(src.id.clone());
+                    to_load.push(src.clone());
+                }
+            }
+            (ws.voice_ui.screen_picker_gen, to_load)
+        };
+
+        if pending.is_empty() {
+            return;
+        }
+
+        let platform = Arc::clone(&self.platform);
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            for src in pending {
+                let plat = Arc::clone(&platform);
+                let src_for_cap = src.clone();
+                let captured = tokio::task::spawn_blocking(move || {
+                    let raw = plat.capture_source_preview(&src_for_cap);
+                    let thumbnail = raw
+                        .thumbnail
+                        .and_then(|f| bgra_to_render_image(f.width, f.height, f.bgra));
+                    let icon = raw
+                        .icon
+                        .and_then(|f| bgra_to_render_image(f.width, f.height, f.bgra));
+                    (thumbnail, icon)
+                })
+                .await;
+
+                let (thumbnail, icon) = captured.unwrap_or((None, None));
+                if tx
+                    .send(DesktopCoreEvent::ScreenCapturePreviewLoaded {
+                        generation,
+                        source_id: src.id,
+                        thumbnail,
+                        icon,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
     }
 
     pub(crate) fn set_screen_share_resolution(
@@ -7730,11 +8354,19 @@ impl AstraWorkspaceView {
         let VoiceConnectionState::Connected { camera_on, .. } = ws.voice_ui.connection else {
             return;
         };
+        let tab = ws.voice_ui.screen_picker_tab;
         let chosen = ws
             .voice_ui
             .selected_capture_source_id
             .as_deref()
             .and_then(|id| ws.voice_ui.capture_sources.iter().find(|s| s.id == id))
+            .filter(|s| tab.matches_source(s))
+            .or_else(|| {
+                ws.voice_ui
+                    .capture_sources
+                    .iter()
+                    .find(|s| tab.matches_source(s))
+            })
             .or_else(|| ws.voice_ui.capture_sources.first())
             .cloned();
         let cap_audio = ws.voice_ui.capture_process_audio;
@@ -7742,7 +8374,7 @@ impl AstraWorkspaceView {
         let share_fps = ws.voice_dsp.screen_share_fps;
         let share_mbps = screen_share_max_bitrate_bps(share_res, share_fps) / 1_000_000;
         let current_pid = current_process_pid();
-        ws.voice_ui.show_screen_picker = false;
+        ws.voice_ui.close_screen_picker(cx);
         ws.voice_ui.local_screen_share_stopping = false;
         ws.voice_ui.local_screen_preview_hidden = false;
         self.voice.set_local_screen_preview_enabled(true);
@@ -8302,6 +8934,7 @@ impl AstraWorkspaceView {
         };
         ws.voice_ui.show_audio_picker = !ws.voice_ui.show_audio_picker;
         if ws.voice_ui.show_audio_picker {
+            ws.voice_ui.close_screen_picker(cx);
             let voice = self.voice.clone();
             let tx = cx.global::<TokioBridge>().sender();
             cx.global::<TokioBridge>().spawn(async move {
@@ -8435,6 +9068,10 @@ impl AstraWorkspaceView {
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
+        if let Err(reason) = ws.snapshot.evaluate_dm_with_peer(&peer_id, true) {
+            self.set_status_banner_with_level(reason, ToastLevel::Warning, cx);
+            return;
+        }
         if ws.voice_ui.outgoing_call_in_flight
             || ws.voice_ui.is_live_or_connecting()
             || ws.snapshot.outgoing_call.is_some()
@@ -8557,7 +9194,17 @@ impl AstraWorkspaceView {
             cx.notify();
             return;
         }
+        let prev_outgoing = ws.snapshot.outgoing_call.take();
+        if prev_outgoing.is_some() {
+            if let Some(ref out) = prev_outgoing
+                && out.channel_id != banner.channel_id
+            {
+                ws.engine.reset_local_call_state(Some(&out.channel_id));
+            }
+            ws.snapshot = ws.engine.snapshot_state();
+        }
         ws.snapshot.incoming_call = None;
+        ws.snapshot.outgoing_call = None;
         ws.voice_ui.ringing_started_at = None;
         ws.voice_ui.ringing_call_key = None;
         ws.voice_ui.outgoing_call_in_flight = false;
@@ -8566,6 +9213,13 @@ impl AstraWorkspaceView {
         let ch = banner.channel_id.clone();
         let caller = banner.caller_id.clone();
         cx.global::<TokioBridge>().spawn(async move {
+            if let Some(out) = prev_outgoing
+                && out.channel_id != ch
+            {
+                engine
+                    .cancel_or_end_dm_call(&out.channel_id, &out.target_user_id, true)
+                    .await;
+            }
             let _ = engine.accept_dm_call(&ch, &caller, with_video).await;
         });
         self.dismiss_incoming_call_toast();
@@ -8935,10 +9589,11 @@ impl AstraWorkspaceView {
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
+        if ws.friends_ui.busy || ws.profile_modal.as_ref().is_some_and(|pm| pm.friend_busy) {
+            return;
+        }
+        ws.friends_ui.busy = true;
         if let Some(ref mut pm) = ws.profile_modal {
-            if pm.friend_busy {
-                return;
-            }
             pm.friend_busy = true;
         }
         let engine = ws.engine.clone();
@@ -8948,6 +9603,98 @@ impl AstraWorkspaceView {
             let _ = tx.send(DesktopCoreEvent::FriendActionFinished(res)).await;
         });
         cx.notify();
+    }
+
+    pub(crate) fn submit_add_friend_from_hub(&mut self, cx: &mut Context<Self>) {
+        let (target, note_opt) = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            let clean_target = ws
+                .friends_ui
+                .add_username_draft
+                .trim()
+                .trim_start_matches('@')
+                .trim()
+                .to_string();
+            if clean_target.is_empty() {
+                ws.friends_ui.add_notice =
+                    Some((false, "Введите @username пользователя".to_string()));
+                cx.notify();
+                return;
+            }
+            let note = ws.friends_ui.add_note_draft.trim().to_string();
+            ws.friends_ui.add_notice = None;
+            (clean_target, (!note.is_empty()).then_some(note))
+        };
+        self.run_profile_friend_action(cx, move |eng| async move {
+            eng.send_friend_request_with_note(&target, note_opt.as_deref())
+                .await
+        });
+    }
+
+    pub(crate) fn trigger_block_user(&mut self, user_id: String, cx: &mut Context<Self>) {
+        self.run_profile_friend_action(
+            cx,
+            move |eng| async move { eng.block_user(&user_id).await },
+        );
+    }
+
+    pub(crate) fn trigger_unblock_user(&mut self, user_id: String, cx: &mut Context<Self>) {
+        self.run_profile_friend_action(
+            cx,
+            move |eng| async move { eng.unblock_user(&user_id).await },
+        );
+    }
+
+    pub(crate) fn open_dm_with_user(&mut self, peer: NexusUser, cx: &mut Context<Self>) {
+        let dm_target = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            if let Err(reason) = ws.snapshot.evaluate_dm_with_peer(&peer.id, false) {
+                Err(reason)
+            } else {
+                let me_id = ws
+                    .snapshot
+                    .current_user_id
+                    .as_deref()
+                    .or_else(|| ws.snapshot.current_user.as_ref().map(|u| u.id.as_str()))
+                    .unwrap_or("")
+                    .to_string();
+                if me_id.is_empty() || peer.id.is_empty() {
+                    return;
+                }
+                let dm_ch_id = make_dm_channel_id(&me_id, &peer.id);
+                ws.profile_modal = None;
+                ws.nav_section = NavSection::DirectMessages;
+                ws.friends_ui.hub_open = false;
+                ws.friends_ui.menu_open_user_id = None;
+                ws.voice_ui.show_voice_stage = false;
+                Ok((ws.engine.clone(), dm_ch_id))
+            }
+        };
+        match dm_target {
+            Ok((eng, dm_ch_id)) => {
+                cx.global::<TokioBridge>().spawn(async move {
+                    eng.select_channel(&dm_ch_id).await;
+                });
+                self.trigger_passive_voice_prewarm(cx);
+                cx.notify();
+            }
+            Err(reason) => {
+                self.set_status_banner_with_level(reason, ToastLevel::Warning, cx);
+            }
+        }
+    }
+
+    pub(crate) fn start_dm_call_checked(
+        &mut self,
+        channel_id: String,
+        peer_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_dm_call(channel_id, peer_id, false, cx);
     }
 
     pub(crate) fn trigger_send_friend_request(
@@ -9015,6 +9762,7 @@ impl AstraWorkspaceView {
         let custom_title = st.custom_title.trim().to_string();
         let custom_title_color = st.custom_title_color.trim().to_string();
         let hide_role_badge = st.hide_role_badge;
+        let dm_privacy = st.dm_privacy;
         let pending_file = st.pending_avatar_file.clone();
         let uploaded_avatar = pending_file.is_some();
 
@@ -9062,6 +9810,7 @@ impl AstraWorkspaceView {
                     status_text: Some(status_text),
                     custom_avatar_url: custom_av,
                     hide_role_badge: me_is_staff.then_some(hide_role_badge),
+                    dm_privacy: Some(dm_privacy.as_wire_str().to_string()),
                 };
 
                 let mut updated = engine
@@ -10887,6 +11636,7 @@ impl AstraWorkspaceView {
                 fetch_stickers: bool,
                 fetch_emojis: bool,
                 fetch_trending_gifs: bool,
+                fetch_favorite_gifs: bool,
             },
         }
         let action = {
@@ -10898,19 +11648,24 @@ impl AstraWorkspaceView {
             } else {
                 ws.composer_plus_menu_open = false;
                 ws.composer_games_submenu_open = false;
+                ws.chat_gif_context_menu = None;
                 ws.media_picker.open = true;
                 ws.media_picker.search_focused = false;
                 let fetch_stickers =
                     !ws.media_picker.stickers_loaded_once && !ws.media_picker.stickers_loading;
                 let fetch_emojis = ws.media_picker.custom_emojis.is_empty();
                 let fetch_trending_gifs = ws.media_picker.tab == MediaPickerTab::Gif
+                    && ws.media_picker.gif_subtab == GifPickerSubTab::Trending
                     && ws.media_picker.gif_query.trim().is_empty()
                     && ws.media_picker.trending_gifs.is_empty()
                     && !ws.media_picker.gifs_loading;
+                let fetch_favorite_gifs =
+                    !ws.media_picker.favorites_loaded_once && !ws.media_picker.favorites_loading;
                 OpenAction::Opened {
                     fetch_stickers,
                     fetch_emojis,
                     fetch_trending_gifs,
+                    fetch_favorite_gifs,
                 }
             }
         };
@@ -10921,12 +11676,16 @@ impl AstraWorkspaceView {
                 fetch_stickers,
                 fetch_emojis,
                 fetch_trending_gifs,
+                fetch_favorite_gifs,
             } => {
                 if fetch_stickers {
                     self.refresh_picker_stickers(cx);
                 }
                 if fetch_emojis {
                     self.refresh_custom_emojis_for_picker(cx);
+                }
+                if fetch_favorite_gifs {
+                    self.refresh_favorite_gifs_for_picker(cx);
                 }
                 if fetch_trending_gifs {
                     self.trigger_gif_search(String::new(), true, cx);
@@ -10956,7 +11715,7 @@ impl AstraWorkspaceView {
     }
 
     pub(crate) fn switch_media_picker_tab(&mut self, tab: MediaPickerTab, cx: &mut Context<Self>) {
-        let (fetch_stickers, fetch_trending_gifs, gif_query) = {
+        let (fetch_stickers, fetch_trending_gifs, fetch_favorite_gifs, gif_query) = {
             let AppScreen::Workspace(ref mut ws) = self.screen else {
                 return;
             };
@@ -10966,23 +11725,199 @@ impl AstraWorkspaceView {
                 && !ws.media_picker.stickers_loaded_once
                 && !ws.media_picker.stickers_loading;
             let fetch_trending_gifs = tab == MediaPickerTab::Gif
+                && ws.media_picker.gif_subtab == GifPickerSubTab::Trending
                 && ws.media_picker.gif_query.trim().is_empty()
                 && ws.media_picker.trending_gifs.is_empty()
                 && !ws.media_picker.gifs_loading;
+            let fetch_favorite_gifs = tab == MediaPickerTab::Gif
+                && !ws.media_picker.favorites_loaded_once
+                && !ws.media_picker.favorites_loading;
             (
                 fetch_stickers,
                 fetch_trending_gifs,
+                fetch_favorite_gifs,
                 ws.media_picker.gif_query.clone(),
             )
         };
         if fetch_stickers {
             self.refresh_picker_stickers(cx);
         }
+        if fetch_favorite_gifs {
+            self.refresh_favorite_gifs_for_picker(cx);
+        }
         if fetch_trending_gifs {
             self.trigger_gif_search(gif_query, true, cx);
         }
         self.schedule_media_picker_previews(cx);
         cx.notify();
+    }
+
+    pub(crate) fn switch_gif_picker_subtab(
+        &mut self,
+        subtab: GifPickerSubTab,
+        cx: &mut Context<Self>,
+    ) {
+        let (need_trending, need_favorites) = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            ws.media_picker.abort_gif_search();
+            ws.media_picker.gif_search_seq = ws.media_picker.gif_search_seq.wrapping_add(1);
+            ws.media_picker.gifs_loading = false;
+            ws.media_picker.gifs_error = None;
+            ws.media_picker.gif_query.clear();
+            ws.media_picker.search_focused = false;
+            ws.media_picker.gif_subtab = subtab;
+            let need_trending =
+                subtab == GifPickerSubTab::Trending && ws.media_picker.trending_gifs.is_empty();
+            let need_favorites = subtab == GifPickerSubTab::Favorites
+                && !ws.media_picker.favorites_loaded_once
+                && !ws.media_picker.favorites_loading;
+            (need_trending, need_favorites)
+        };
+        if need_favorites {
+            self.refresh_favorite_gifs_for_picker(cx);
+        }
+        if need_trending {
+            self.trigger_gif_search(String::new(), true, cx);
+        }
+        self.schedule_media_picker_previews(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_favorite_gifs_for_picker(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(ref mut ws) = self.screen else {
+            return;
+        };
+        if ws.media_picker.favorites_loading {
+            return;
+        }
+        ws.media_picker.favorites_loading = true;
+        let eng = ws.engine.clone();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = eng
+                .fetch_favorite_gifs()
+                .await
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::FavoriteGifsUpdated(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_favorite_gif(
+        &mut self,
+        gif: GifItem,
+        show_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let canonical_url = gif.canonical_full_url();
+        if canonical_url.is_empty() {
+            self.set_status_banner_with_level("Некорректная ссылка на GIF", ToastLevel::Error, cx);
+            return;
+        }
+        let target_key = gif.favorite_key();
+        let (eng, removing, target_id, fav_key, snapshot_favs, schedule_previews) = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            let existing_id = ws
+                .media_picker
+                .find_favorite(&canonical_url)
+                .map(|g| g.effective_id());
+            let removing = existing_id.is_some();
+            let resolved_id = existing_id.unwrap_or_else(|| gif.effective_id());
+            if removing {
+                ws.media_picker
+                    .favorite_gifs
+                    .retain(|g| g.favorite_key() != target_key);
+            } else {
+                let mut normalized = gif.clone();
+                normalized.id = resolved_id.clone();
+                normalized.url = canonical_url.clone();
+                normalized.preview_url =
+                    Some(gif.lightweight_preview_url()).filter(|s| !s.is_empty());
+                if normalized.title.trim().is_empty() {
+                    normalized.title = "GIF".to_string();
+                }
+                ws.media_picker
+                    .favorite_gifs
+                    .retain(|g| g.favorite_key() != target_key);
+                ws.media_picker.favorite_gifs.insert(0, normalized);
+            }
+            let fav_key = favorite_gifs_prefs_key(ws.snapshot.current_user_id.as_deref());
+            let snapshot_favs = ws.media_picker.favorite_gifs.clone();
+            let schedule_previews =
+                ws.media_picker.open && ws.media_picker.tab == MediaPickerTab::Gif;
+            (
+                ws.engine.clone(),
+                removing,
+                resolved_id,
+                fav_key,
+                snapshot_favs,
+                schedule_previews,
+            )
+        };
+
+        let _ = DesktopPrefsStore::save_json(&self.store, &fav_key, &snapshot_favs);
+        if schedule_previews {
+            self.schedule_media_picker_previews(cx);
+        }
+        if show_toast {
+            let msg = if removing {
+                "GIF удалена из избранного"
+            } else {
+                "⭐ GIF добавлена в избранное"
+            };
+            self.set_status_banner_with_level(msg, ToastLevel::Success, cx);
+        }
+
+        let tx = cx.global::<TokioBridge>().sender();
+        let gif_for_add = gif;
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = if removing {
+                eng.remove_favorite_gif(&target_id, Some(&canonical_url))
+                    .await
+                    .map_err(|e| e.api_error_message())
+            } else {
+                eng.add_favorite_gif(&gif_for_add)
+                    .await
+                    .map_err(|e| e.api_error_message())
+            };
+            let _ = tx.send(DesktopCoreEvent::FavoriteGifsUpdated(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_chat_gif_context_menu(
+        &mut self,
+        gif: GifItem,
+        anchor_pos: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if gif.canonical_full_url().is_empty() {
+            return;
+        }
+        let mut opened = false;
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.composer_plus_menu_open = false;
+            ws.composer_games_submenu_open = false;
+            ws.voice_ui.peer_volume_menu = None;
+            ws.chat_gif_context_menu = Some(ChatGifContextMenuState { gif, anchor_pos });
+            opened = true;
+        }
+        if opened {
+            self.close_media_picker(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_chat_gif_context_menu(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen
+            && ws.chat_gif_context_menu.take().is_some()
+        {
+            cx.notify();
+        }
     }
 
     pub(crate) fn refresh_picker_stickers(&mut self, cx: &mut Context<Self>) {
@@ -11039,26 +11974,44 @@ impl AstraWorkspaceView {
     }
 
     pub(crate) fn clear_media_picker_search(&mut self, cx: &mut Context<Self>) {
-        let trigger_gif = {
+        enum ClearOutcome {
+            NotifyOnly,
+            SchedulePreviewsOnly,
+            FetchTrending,
+        }
+        let outcome = {
             let AppScreen::Workspace(ref mut ws) = self.screen else {
                 return;
             };
             match ws.media_picker.tab {
                 MediaPickerTab::Emoji => {
                     ws.media_picker.emoji_query.clear();
-                    false
+                    ClearOutcome::NotifyOnly
                 }
                 MediaPickerTab::Gif => {
+                    ws.media_picker.abort_gif_search();
+                    ws.media_picker.gif_search_seq = ws.media_picker.gif_search_seq.wrapping_add(1);
                     ws.media_picker.gif_query.clear();
-                    true
+                    ws.media_picker.gifs_loading = false;
+                    ws.media_picker.gifs_error = None;
+                    if ws.media_picker.gif_subtab == GifPickerSubTab::Trending
+                        && ws.media_picker.trending_gifs.is_empty()
+                    {
+                        ClearOutcome::FetchTrending
+                    } else {
+                        ClearOutcome::SchedulePreviewsOnly
+                    }
                 }
-                MediaPickerTab::Stickers => false,
+                MediaPickerTab::Stickers => ClearOutcome::NotifyOnly,
             }
         };
-        if trigger_gif {
-            self.trigger_gif_search(String::new(), true, cx);
-        } else {
-            cx.notify();
+        match outcome {
+            ClearOutcome::FetchTrending => self.trigger_gif_search(String::new(), true, cx),
+            ClearOutcome::SchedulePreviewsOnly => {
+                self.schedule_media_picker_previews(cx);
+                cx.notify();
+            }
+            ClearOutcome::NotifyOnly => cx.notify(),
         }
     }
 
@@ -11068,20 +12021,42 @@ impl AstraWorkspaceView {
         immediate: bool,
         cx: &mut Context<Self>,
     ) {
+        let trimmed = query.trim().to_string();
+        let is_trending = trimmed.is_empty();
+        let reuse_cached_empty = {
+            let AppScreen::Workspace(ref mut ws) = self.screen else {
+                return;
+            };
+            ws.media_picker.abort_gif_search();
+            ws.media_picker.gif_search_seq = ws.media_picker.gif_search_seq.wrapping_add(1);
+            ws.media_picker.gifs_error = None;
+            if is_trending
+                && !immediate
+                && (ws.media_picker.gif_subtab == GifPickerSubTab::Favorites
+                    || !ws.media_picker.trending_gifs.is_empty())
+            {
+                ws.media_picker.gifs_loading = false;
+                true
+            } else {
+                false
+            }
+        };
+        if reuse_cached_empty {
+            self.schedule_media_picker_previews(cx);
+            cx.notify();
+            return;
+        }
+
         let AppScreen::Workspace(ref mut ws) = self.screen else {
             return;
         };
-        ws.media_picker.gif_search_seq = ws.media_picker.gif_search_seq.wrapping_add(1);
         let seq = ws.media_picker.gif_search_seq;
-        let trimmed = query.trim().to_string();
-        let is_trending = trimmed.is_empty();
         ws.media_picker.gifs_loading = true;
-        ws.media_picker.gifs_error = None;
         let eng = ws.engine.clone();
         let tx = cx.global::<TokioBridge>().sender();
-        cx.global::<TokioBridge>().spawn(async move {
+        let abort_handle = cx.global::<TokioBridge>().spawn_abortable(async move {
             if !immediate {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(Duration::from_millis(GIF_SEARCH_DEBOUNCE_MS)).await;
             }
             let res = if is_trending {
                 eng.fetch_trending_gifs()
@@ -11100,6 +12075,9 @@ impl AstraWorkspaceView {
                 })
                 .await;
         });
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.media_picker.gif_search_abort = Some(abort_handle);
+        }
         cx.notify();
     }
 
@@ -11170,7 +12148,7 @@ impl AstraWorkspaceView {
     }
 
     pub(crate) fn send_picker_gif(&mut self, gif: GifItem, cx: &mut Context<Self>) {
-        let canonical = canonicalize_gif_url(&gif.url);
+        let canonical = gif.canonical_full_url();
         if canonical.is_empty() {
             self.set_status_banner_with_level(
                 "GIF не содержит URL вложения",
@@ -11179,17 +12157,8 @@ impl AstraWorkspaceView {
             );
             return;
         }
-        let thumb_url = gif
-            .preview_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                canonical
-                    .starts_with("/uploads/")
-                    .then(|| format!("{canonical}?preview=1"))
-            });
+        let lightweight_preview = gif.lightweight_preview_url();
+        let thumb_url = (!lightweight_preview.is_empty()).then_some(lightweight_preview);
         let mp4_url = gif
             .mp4_url
             .as_deref()
@@ -11200,7 +12169,7 @@ impl AstraWorkspaceView {
             url: canonical,
             thumb_url,
             mp4_url,
-            file_name: Some(make_safe_gif_filename(&gif.id)),
+            file_name: Some(make_safe_gif_filename(&gif.effective_id())),
             file_type: Some("image/gif".to_string()),
             width: gif.width,
             height: gif.height,
@@ -11313,13 +12282,7 @@ impl AstraWorkspaceView {
             }
             MediaPickerTab::Gif => {
                 for gif in ws.media_picker.visible_gifs().iter().take(36) {
-                    let target = gif
-                        .preview_url
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(gif.url.trim())
-                        .to_string();
+                    let target = gif.lightweight_preview_url();
                     candidates.push((
                         picker_gif_cache_key(gif),
                         target,
@@ -11330,6 +12293,10 @@ impl AstraWorkspaceView {
                 }
             }
         }
+
+        let active_keys: HashSet<String> =
+            candidates.iter().map(|(k, _, _, _, _)| k.clone()).collect();
+        ws.media_picker.cancel_stale_previews(&active_keys);
 
         let mut jobs: Vec<(String, String, u32, usize, usize)> = Vec::new();
         for (key, raw_url, max_dim, max_frames, max_bytes) in candidates {
@@ -11352,18 +12319,29 @@ impl AstraWorkspaceView {
         let disk_cache = ws.disk_cache.clone();
         let sem = ws.picker_preview_semaphore.clone();
         let tx = cx.global::<TokioBridge>().sender();
+        let mut spawned_aborts: Vec<(String, tokio::task::AbortHandle)> =
+            Vec::with_capacity(jobs.len());
         for (cache_key, raw_url, max_dim, max_frames, max_bytes) in jobs {
-            cx.global::<TokioBridge>().spawn(spawn_picker_preview_fetch(
-                eng.clone(),
-                disk_cache.clone(),
-                sem.clone(),
-                tx.clone(),
-                cache_key,
-                raw_url,
-                max_dim,
-                max_frames,
-                max_bytes,
-            ));
+            let key_for_map = cache_key.clone();
+            let abort_handle =
+                cx.global::<TokioBridge>()
+                    .spawn_abortable(spawn_picker_preview_fetch(
+                        eng.clone(),
+                        disk_cache.clone(),
+                        sem.clone(),
+                        tx.clone(),
+                        cache_key,
+                        raw_url,
+                        max_dim,
+                        max_frames,
+                        max_bytes,
+                    ));
+            spawned_aborts.push((key_for_map, abort_handle));
+        }
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            for (k, h) in spawned_aborts {
+                ws.media_picker.preview_aborts.insert(k, h);
+            }
         }
     }
 
@@ -11768,6 +12746,72 @@ impl AstraWorkspaceView {
         for user in ws.snapshot.users.values() {
             enqueue(
                 resolve_avatar_url(Some(user), &user.avatar),
+                &ws.avatar_cache,
+                &mut ws.avatars_loading,
+                &ws.avatars_failed,
+            );
+        }
+        for friend in &ws.snapshot.friends_state.friends {
+            enqueue(
+                resolve_avatar_url(Some(friend), &friend.avatar),
+                &ws.avatar_cache,
+                &mut ws.avatars_loading,
+                &ws.avatars_failed,
+            );
+        }
+        for req in &ws.snapshot.friends_state.incoming_requests {
+            if let Some(ref from_u) = req.from_user {
+                enqueue(
+                    resolve_avatar_url(Some(from_u), &from_u.avatar),
+                    &ws.avatar_cache,
+                    &mut ws.avatars_loading,
+                    &ws.avatars_failed,
+                );
+            }
+        }
+        for req in &ws.snapshot.friends_state.outgoing_requests {
+            if let Some(ref to_u) = req.to_user {
+                enqueue(
+                    resolve_avatar_url(Some(to_u), &to_u.avatar),
+                    &ws.avatar_cache,
+                    &mut ws.avatars_loading,
+                    &ws.avatars_failed,
+                );
+            }
+        }
+        for blk in &ws.snapshot.friends_state.blocked_users {
+            if let Some(ref blk_u) = blk.user {
+                enqueue(
+                    resolve_avatar_url(Some(blk_u), &blk_u.avatar),
+                    &ws.avatar_cache,
+                    &mut ws.avatars_loading,
+                    &ws.avatars_failed,
+                );
+            }
+        }
+        for srv in &ws.snapshot.servers {
+            enqueue(
+                extract_trusted_upload_path(&srv.icon_url),
+                &ws.avatar_cache,
+                &mut ws.avatars_loading,
+                &ws.avatars_failed,
+            );
+        }
+        enqueue(
+            extract_trusted_upload_path(&ws.server_ui.add_server_modal.icon_url_draft),
+            &ws.avatar_cache,
+            &mut ws.avatars_loading,
+            &ws.avatars_failed,
+        );
+        enqueue(
+            extract_trusted_upload_path(&ws.server_ui.settings_modal.icon_url_draft),
+            &ws.avatar_cache,
+            &mut ws.avatars_loading,
+            &ws.avatars_failed,
+        );
+        if let Some(ref prev) = ws.server_ui.add_server_modal.preview {
+            enqueue(
+                extract_trusted_upload_path(&prev.server_icon_url),
                 &ws.avatar_cache,
                 &mut ws.avatars_loading,
                 &ws.avatars_failed,
@@ -13235,6 +14279,39 @@ impl AstraWorkspaceView {
                     }
                     return;
                 }
+                if ws.server_ui.any_modal_open()
+                    || (ws.server_ui.header_menu_open && event.keystroke.key == "escape")
+                {
+                    match ws.server_ui.handle_key_down(event, cx) {
+                        ServerModalKeyAction::NotHandled => {}
+                        ServerModalKeyAction::Changed | ServerModalKeyAction::Closed => {
+                            self.schedule_avatar_loads(cx);
+                            cx.notify();
+                        }
+                        ServerModalKeyAction::SubmitAddServer => {
+                            self.submit_create_server_modal(cx);
+                        }
+                        ServerModalKeyAction::PreviewInvite => {
+                            self.trigger_preview_invite_modal(cx);
+                        }
+                        ServerModalKeyAction::JoinInvite => {
+                            self.submit_join_invite_modal(cx);
+                        }
+                        ServerModalKeyAction::SubmitChannel => {
+                            self.submit_channel_editor_modal(cx);
+                        }
+                        ServerModalKeyAction::SubmitCategory => {
+                            self.submit_category_editor_modal(cx);
+                        }
+                        ServerModalKeyAction::SaveServerGeneral => {
+                            self.submit_server_general_settings(cx);
+                        }
+                        ServerModalKeyAction::SaveServerRole => {
+                            self.submit_save_selected_server_role(cx);
+                        }
+                    }
+                    return;
+                }
                 if ws.media_notes.video_note_modal_open {
                     if event.keystroke.key == "escape" {
                         self.close_video_note_modal(cx);
@@ -13273,9 +14350,26 @@ impl AstraWorkspaceView {
                     }
                     return;
                 }
+                if ws.voice_ui.show_screen_picker && event.keystroke.key == "escape" {
+                    self.close_screen_share_picker(cx);
+                    return;
+                }
                 if matches!(ws.nav_section, NavSection::Suggestions | NavSection::Fixes) {
                     if ws.feedback.handle_key_down(event, cx) {
                         cx.notify();
+                    }
+                    return;
+                }
+                if ws.nav_section == NavSection::DirectMessages
+                    && ws.friends_ui.hub_open
+                    && !ws.voice_ui.show_voice_stage
+                {
+                    match ws.friends_ui.handle_key_down(event, cx) {
+                        FriendsKeyOutcome::Changed => cx.notify(),
+                        FriendsKeyOutcome::SubmitAddFriend => {
+                            self.submit_add_friend_from_hub(cx);
+                        }
+                        FriendsKeyOutcome::NotHandled => {}
                     }
                     return;
                 }
@@ -13290,6 +14384,11 @@ impl AstraWorkspaceView {
                     return;
                 }
                 if event.keystroke.key == "escape" {
+                    if ws.chat_gif_context_menu.is_some() {
+                        ws.chat_gif_context_menu = None;
+                        cx.notify();
+                        return;
+                    }
                     if ws.voice_ui.peer_volume_menu.is_some() {
                         ws.voice_ui.peer_volume_menu = None;
                         cx.notify();
@@ -13370,15 +14469,19 @@ impl AstraWorkspaceView {
                     return;
                 }
                 if is_ctrl_shortcut(event, "v", 'м') {
+                    if ws.clipboard_paste_in_flight {
+                        return;
+                    }
                     let clipboard_has_image = {
                         #[cfg(target_os = "windows")]
-                        let win_has = astra_win32::clipboard::has_clipboard_image();
+                        {
+                            astra_win32::clipboard::has_clipboard_image()
+                        }
                         #[cfg(not(target_os = "windows"))]
-                        let win_has = false;
-                        win_has
-                            || cx
-                                .read_from_clipboard()
+                        {
+                            cx.read_from_clipboard()
                                 .is_some_and(|item| gpui_clipboard_image_to_raw(&item).is_some())
+                        }
                     };
                     match decide_chat_paste_action(
                         ws.snapshot.active_channel_id.is_some(),
@@ -15648,11 +16751,19 @@ impl AstraWorkspaceView {
         let has_more = ws.snapshot.has_more_messages(&active_id);
         let loading_older = ws.snapshot.loading_older_by_channel.contains(&active_id);
         let typing_names = ws.snapshot.typing_names_for_channel(&active_id, now_ms);
-        let server_title = if ws.snapshot.server_name.trim().is_empty() {
-            "Astra Nexus".to_string()
-        } else {
-            ws.snapshot.server_name.clone()
-        };
+        let active_server_opt = ws.snapshot.active_server().cloned();
+        let server_title = active_server_opt
+            .as_ref()
+            .map(|s| s.name.trim())
+            .filter(|n| !n.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                if ws.snapshot.server_name.trim().is_empty() {
+                    "Astra Nexus".to_string()
+                } else {
+                    ws.snapshot.server_name.clone()
+                }
+            });
         let current_user_opt = ws.snapshot.current_user.clone();
         let me_role = current_user_opt
             .as_ref()
@@ -15877,11 +16988,6 @@ impl AstraWorkspaceView {
         let ptt_mode = ws.voice_ui.ptt_mode;
         let ptt_active = ws.voice_ui.ptt_active;
         let ptt_hotkey = ws.voice_dsp.normalized_ptt_hotkey();
-        let capture_sources = ws.voice_ui.capture_sources.clone();
-        let selected_capture_source_id = ws.voice_ui.selected_capture_source_id.clone();
-        let capture_process_audio = ws.voice_ui.capture_process_audio;
-        let screen_share_resolution = ws.voice_dsp.screen_share_resolution;
-        let screen_share_fps = ws.voice_dsp.screen_share_fps;
         let camera_fps = ws.voice_dsp.camera_fps;
         let active_camera_info = ws.voice_ui.active_camera_info;
         let audio_devices = ws.voice_ui.audio_devices.clone();
@@ -15973,7 +17079,12 @@ impl AstraWorkspaceView {
         let call_card_minimized = ws.voice_ui.call_card_minimized;
 
         // Compute TopNavBar unread totals across Server vs DirectMessages tabs
-        let mut dm_unread_total = 0u32;
+        let friends_incoming_count = ws.snapshot.friends_state.incoming_count();
+        let show_friends_hub = nav_section == NavSection::DirectMessages
+            && ws.friends_ui.hub_open
+            && !show_voice_stage;
+        let is_center_hub_view = is_feedback_section || show_friends_hub;
+        let mut dm_unread_total = friends_incoming_count as u32;
         let mut server_unread_total = 0u32;
         for ch in &ws.snapshot.channels {
             let unread = ws.snapshot.unread_counts.get(&ch.id).copied().unwrap_or(0);
@@ -15984,34 +17095,17 @@ impl AstraWorkspaceView {
             }
         }
 
-        // Partition channels matching Electron Sidebar sections (Text, Voice, Groups, Saved, DMs)
-        let mut sidebar_source_channels: Vec<NexusChannel> = match nav_section {
-            NavSection::Server | NavSection::Suggestions | NavSection::Fixes => ws
-                .snapshot
-                .channels
-                .iter()
-                .filter(|c| !c.is_dm() && !c.is_saved())
-                .cloned()
-                .collect(),
-            NavSection::DirectMessages => ws
-                .snapshot
-                .channels
-                .iter()
-                .filter(|c| c.is_saved() || c.is_group())
-                .cloned()
-                .chain(ws.snapshot.sorted_dm_channels().into_iter().cloned())
-                .collect(),
-        };
-        if sidebar_source_channels.is_empty() {
-            sidebar_source_channels = channels;
-        }
-        let mut text_rows = Vec::new();
-        let mut voice_rows = Vec::new();
-        let mut group_rows = Vec::new();
-        let mut saved_rows = Vec::new();
-        let mut dm_rows = Vec::new();
-        for channel in sidebar_source_channels {
-            let unread = if channel.id == active_id {
+        // Build multi-server snapshot (Server Rail + Collapsible Categories + Permission flags)
+        let servers_list = ws.snapshot.servers.clone();
+        let unread_by_server: HashMap<String, u32> = servers_list
+            .iter()
+            .map(|s| (s.id.clone(), ws.snapshot.unread_count_for_server(&s.id)))
+            .collect();
+        let build_sidebar_row = |mut channel: NexusChannel| -> SidebarChannelRow {
+            if channel.is_dm() {
+                channel.name = ws.snapshot.resolve_dm_channel_title(&channel);
+            }
+            let unread = if !show_friends_hub && channel.id == active_id {
                 0
             } else {
                 ws.snapshot
@@ -16020,7 +17114,7 @@ impl AstraWorkspaceView {
                     .copied()
                     .unwrap_or(0)
             };
-            let is_selected = channel.id == active_id
+            let is_selected = (!show_friends_hub && channel.id == active_id)
                 || (channel.is_voice()
                     && voice_connected_room.as_deref() == Some(channel.id.as_str()));
             let peer_online = if channel.is_dm() {
@@ -16053,14 +17147,150 @@ impl AstraWorkspaceView {
             } else {
                 Vec::new()
             };
-            let row = SidebarChannelRow {
+            SidebarChannelRow {
                 channel,
                 is_selected,
                 unread,
                 peer_online,
                 peer_avatar,
                 voice_peers,
-            };
+            }
+        };
+
+        let mut server_sections: Vec<ServerCategorySectionView> = Vec::new();
+        let mut can_manage_active_server_channels = false;
+        if let Some(ref srv) = active_server_opt {
+            let my_srv_perms = srv.effective_permissions_for(&me_user_id);
+            can_manage_active_server_channels = srv.owner_id == me_user_id
+                || ServerPermissions::has(my_srv_perms, ServerPermissions::MANAGE_CHANNELS);
+            let srv_channels: Vec<NexusChannel> = ws
+                .snapshot
+                .channels_for_server(&srv.id)
+                .into_iter()
+                .cloned()
+                .collect();
+
+            if srv.categories.is_empty() {
+                let mut t_rows = Vec::new();
+                let mut v_rows = Vec::new();
+                for ch in srv_channels {
+                    if ch.is_voice() {
+                        v_rows.push(build_sidebar_row(ch));
+                    } else {
+                        t_rows.push(build_sidebar_row(ch));
+                    }
+                }
+                if !t_rows.is_empty() {
+                    server_sections.push(ServerCategorySectionView {
+                        category: None,
+                        is_collapsed: false,
+                        default_create_kind: "text",
+                        rows: t_rows,
+                    });
+                }
+                if !v_rows.is_empty() {
+                    server_sections.push(ServerCategorySectionView {
+                        category: Some(ChannelCategory {
+                            id: format!("virtual_voice_{}", srv.id),
+                            server_id: srv.id.clone(),
+                            name: "Голосовые каналы".into(),
+                            position: 1,
+                            collapsed_default: false,
+                        }),
+                        is_collapsed: false,
+                        default_create_kind: "voice",
+                        rows: v_rows,
+                    });
+                }
+            } else {
+                let mut sorted_cats = srv.categories.clone();
+                sorted_cats.sort_by(|a, b| a.position.cmp(&b.position).then(a.name.cmp(&b.name)));
+                let known_cat_ids: HashSet<&str> =
+                    sorted_cats.iter().map(|c| c.id.as_str()).collect();
+
+                let uncategorized_rows: Vec<SidebarChannelRow> = srv_channels
+                    .iter()
+                    .filter(|ch| {
+                        ch.category_id
+                            .as_deref()
+                            .map(|cid| cid.is_empty() || !known_cat_ids.contains(cid))
+                            .unwrap_or(true)
+                    })
+                    .cloned()
+                    .map(&build_sidebar_row)
+                    .collect();
+                if !uncategorized_rows.is_empty() {
+                    server_sections.push(ServerCategorySectionView {
+                        category: None,
+                        is_collapsed: false,
+                        default_create_kind: "text",
+                        rows: uncategorized_rows,
+                    });
+                }
+
+                for cat in sorted_cats {
+                    let cat_rows: Vec<SidebarChannelRow> = srv_channels
+                        .iter()
+                        .filter(|ch| ch.category_id.as_deref() == Some(cat.id.as_str()))
+                        .cloned()
+                        .map(&build_sidebar_row)
+                        .collect();
+                    let is_collapsed = ws.server_ui.is_category_collapsed(&srv.id, &cat);
+                    let lower_cat = cat.name.to_lowercase();
+                    let default_create_kind = if lower_cat.contains("голос")
+                        || lower_cat.contains("voice")
+                        || (!cat_rows.is_empty() && cat_rows.iter().all(|r| r.channel.is_voice()))
+                    {
+                        "voice"
+                    } else {
+                        "text"
+                    };
+                    server_sections.push(ServerCategorySectionView {
+                        category: Some(cat),
+                        is_collapsed,
+                        default_create_kind,
+                        rows: cat_rows,
+                    });
+                }
+            }
+        }
+        let server_sidebar_snapshot = ServerSidebarSnapshot {
+            servers: servers_list,
+            active_server: active_server_opt.clone(),
+            unread_by_server,
+            header_menu_open: ws.server_ui.header_menu_open,
+            can_manage_channels: can_manage_active_server_channels,
+            sections: server_sections,
+        };
+
+        // Partition channels for DirectMessages / Suggestions / Fixes sections
+        let mut sidebar_source_channels: Vec<NexusChannel> = match nav_section {
+            NavSection::Server | NavSection::Suggestions | NavSection::Fixes => ws
+                .snapshot
+                .channels
+                .iter()
+                .filter(|c| !c.is_dm() && !c.is_saved() && !c.is_group())
+                .cloned()
+                .collect(),
+            NavSection::DirectMessages => ws
+                .snapshot
+                .channels
+                .iter()
+                .filter(|c| c.is_saved() || c.is_group())
+                .cloned()
+                .chain(ws.snapshot.sorted_dm_channels().into_iter().cloned())
+                .collect(),
+        };
+        if sidebar_source_channels.is_empty() {
+            sidebar_source_channels = channels;
+        }
+        let mut text_rows = Vec::new();
+        let mut voice_rows = Vec::new();
+        let mut group_rows = Vec::new();
+        let mut saved_rows = Vec::new();
+        let mut dm_rows = Vec::new();
+        for channel in sidebar_source_channels {
+            let row = build_sidebar_row(channel);
             if row.channel.is_dm() {
                 dm_rows.push(row);
             } else if row.channel.is_saved() {
@@ -16074,27 +17304,82 @@ impl AstraWorkspaceView {
             }
         }
 
-        // Snapshot deduplicated online members for rightBlock MembersList (Server tab)
+        // Contextual Right Column «В сети»:
+        // - On «Сервер»: online members of the selected server (with server nicknames & role colors).
+        // - On «Личные сообщения» (and non-server tabs): strictly online friends only (never all system users).
+        let friends_only_right_panel = nav_section != NavSection::Server;
         let mut online_members: Vec<NexusUser> = Vec::new();
-        let mut seen_member_ids = HashSet::new();
-        for uid in &ws.snapshot.online_user_ids {
-            if seen_member_ids.insert(uid.clone())
-                && let Some(u) = ws.snapshot.users.get(uid)
-            {
-                online_members.push(u.clone());
+        let mut member_role_colors: HashMap<String, gpui::Rgba> = HashMap::new();
+        if friends_only_right_panel {
+            online_members = ws.snapshot.online_friends_for_dm_panel();
+        } else {
+            let mut seen_member_ids = HashSet::new();
+            let server_member_nicknames: Option<HashMap<String, String>> =
+                active_server_opt.as_ref().and_then(|srv| {
+                    if srv.members.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            srv.members
+                                .iter()
+                                .map(|m| (m.user_id.clone(), m.nickname.trim().to_string()))
+                                .collect(),
+                        )
+                    }
+                });
+            for uid in &ws.snapshot.online_user_ids {
+                if let Some(ref srv_map) = server_member_nicknames
+                    && !srv_map.contains_key(uid)
+                {
+                    continue;
+                }
+                if seen_member_ids.insert(uid.clone())
+                    && let Some(u) = ws.snapshot.users.get(uid)
+                {
+                    let mut member_clone = u.clone();
+                    if let Some(ref srv_map) = server_member_nicknames
+                        && let Some(nick) = srv_map.get(uid)
+                        && !nick.is_empty()
+                    {
+                        member_clone.display_name = nick.clone();
+                    }
+                    if let Some(ref srv) = active_server_opt
+                        && let Some(hex) = srv.top_role_color_for(uid)
+                        && let Some(col) = parse_hex_color_rgba(hex)
+                    {
+                        member_role_colors.insert(uid.clone(), col);
+                    }
+                    online_members.push(member_clone);
+                }
             }
+            if rt_connected
+                && let Some(ref cur) = current_user_opt
+                && server_member_nicknames
+                    .as_ref()
+                    .is_none_or(|m| m.contains_key(&cur.id))
+                && seen_member_ids.insert(cur.id.clone())
+            {
+                let mut cur_clone = cur.clone();
+                if let Some(ref srv_map) = server_member_nicknames
+                    && let Some(nick) = srv_map.get(&cur.id)
+                    && !nick.is_empty()
+                {
+                    cur_clone.display_name = nick.clone();
+                }
+                if let Some(ref srv) = active_server_opt
+                    && let Some(hex) = srv.top_role_color_for(&cur.id)
+                    && let Some(col) = parse_hex_color_rgba(hex)
+                {
+                    member_role_colors.insert(cur.id.clone(), col);
+                }
+                online_members.push(cur_clone);
+            }
+            online_members.sort_by(|a, b| {
+                a.effective_display_name()
+                    .to_lowercase()
+                    .cmp(&b.effective_display_name().to_lowercase())
+            });
         }
-        if rt_connected
-            && let Some(ref cur) = current_user_opt
-            && seen_member_ids.insert(cur.id.clone())
-        {
-            online_members.push(cur.clone());
-        }
-        online_members.sort_by(|a, b| {
-            a.effective_display_name()
-                .to_lowercase()
-                .cmp(&b.effective_display_name().to_lowercase())
-        });
 
         let transport_color = if self.route_16k_capped {
             AstraTheme::accent_tspu_warn()
@@ -16153,19 +17438,18 @@ impl AstraWorkspaceView {
             ws.wallpaper_anim_phase_secs =
                 (ws.wallpaper_anim_phase_secs + dt_secs * speed_mul) % 36_000.0;
         }
-        let animate_call_ui = !is_fullscreen_video
-            && (incoming_call.is_some()
-                || outgoing_call.is_some()
-                || matches!(
+        let animate_call_ui = incoming_call.is_some()
+            || outgoing_call.is_some()
+            || (!is_fullscreen_video
+                && (matches!(
                     voice_connection,
                     VoiceConnectionState::Connecting { .. }
                         | VoiceConnectionState::Reconnecting { .. }
-                )
-                || (show_voice_stage
+                ) || (show_voice_stage
                     && ((voice_local_speaking && !voice_local_muted)
                         || voice_participants
                             .iter()
-                            .any(|p| p.is_speaking && !p.is_muted))));
+                            .any(|p| p.is_speaking && !p.is_muted)))));
         if animate_call_ui {
             ws.voice_ui.call_pulse_phase_secs =
                 (ws.voice_ui.call_pulse_phase_secs + dt_secs) % 36_000.0;
@@ -16186,6 +17470,7 @@ impl AstraWorkspaceView {
         }
         ws.banner_surface_was_visible = banner_surface_visible;
         let has_admin_modal = ws.admin_modal.open;
+        let has_server_modal = ws.server_ui.any_modal_open();
         let peer_volumes_pct_snapshot = ws.voice_dsp.peer_volumes_pct.clone();
         let has_peer_volume_menu = ws.voice_ui.peer_volume_menu.is_some();
         let appearance_snapshot = ws.appearance.clone();
@@ -16197,6 +17482,7 @@ impl AstraWorkspaceView {
         let any_modal_open = has_profile_modal
             || has_settings_modal
             || has_admin_modal
+            || has_server_modal
             || media_notes_snap.video_note_modal_open
             || has_poll_modal
             || has_delete_confirm_modal;
@@ -16215,6 +17501,14 @@ impl AstraWorkspaceView {
             slider_bounds,
         )) = fullscreen_view_data
         {
+            let fs_dm_call_mini = incoming_call
+                .clone()
+                .or_else(|| outgoing_call.clone())
+                .filter(|_| call_card_minimized);
+            let fs_dm_call_expanded = incoming_call
+                .clone()
+                .or_else(|| outgoing_call.clone())
+                .filter(|_| !call_card_minimized);
             return div()
                 .id("workspace-screen-share-fullscreen-shell")
                 .relative()
@@ -16235,6 +17529,34 @@ impl AstraWorkspaceView {
                     },
                     cx,
                 ))
+                .when_some(fs_dm_call_mini, |el, banner| {
+                    el.child(div().absolute().top(px(56.0)).left_0().right_0().child(
+                        render_dm_call_overlay(
+                            DmCallOverlayProps {
+                                banner: &banner,
+                                users: &users_snapshot,
+                                avatar_cache: &avatar_cache_snapshot,
+                                minimized: true,
+                                elapsed_secs: ringing_elapsed_secs,
+                                pulse_phase_secs: call_pulse_phase_secs,
+                            },
+                            cx,
+                        ),
+                    ))
+                })
+                .when_some(fs_dm_call_expanded, |el, banner| {
+                    el.child(render_dm_call_overlay(
+                        DmCallOverlayProps {
+                            banner: &banner,
+                            users: &users_snapshot,
+                            avatar_cache: &avatar_cache_snapshot,
+                            minimized: false,
+                            elapsed_secs: ringing_elapsed_secs,
+                            pulse_phase_secs: call_pulse_phase_secs,
+                        },
+                        cx,
+                    ))
+                })
                 .when_some(status_toast_el, |el, toast| {
                     el.child(
                         div()
@@ -16253,7 +17575,7 @@ impl AstraWorkspaceView {
         } else {
             (status_toast_el, None)
         };
-        let toast_bottom_px = if show_voice_stage || is_feedback_section {
+        let toast_bottom_px = if show_voice_stage || is_center_hub_view {
             18.0 + if voice_active { 68.0 } else { 0.0 }
         } else {
             76.0 + if voice_active { 68.0 } else { 0.0 }
@@ -16297,6 +17619,17 @@ impl AstraWorkspaceView {
                             w.voice_ui.peer_volume_menu = None;
                             changed = true;
                         }
+                        if w.server_ui.header_menu_open {
+                            w.server_ui.header_menu_open = false;
+                            changed = true;
+                        }
+                        if w.friends_ui.active_input.is_some()
+                            || w.friends_ui.menu_open_user_id.is_some()
+                        {
+                            w.friends_ui.active_input = None;
+                            w.friends_ui.menu_open_user_id = None;
+                            changed = true;
+                        }
                         if w.media_picker.open {
                             close_picker = true;
                         }
@@ -16326,10 +17659,12 @@ impl AstraWorkspaceView {
                 true,
                 wallpaper_phase_secs,
             ))
-            // 1. Left Island (Sidebar, r=22px — no Discord server rail!)
+            // 1. Left Island (Sidebar + compact Server Rail on Server tab, r=22px)
             .child(self.render_sidebar_island(
                 nav_section,
                 &server_title,
+                server_sidebar_snapshot,
+                &avatar_cache_snapshot,
                 rt_connected,
                 transport_color,
                 &me_user_id,
@@ -16346,6 +17681,8 @@ impl AstraWorkspaceView {
                 voice_local_speaking,
                 &peer_volumes_pct_snapshot,
                 &users_snapshot,
+                show_friends_hub,
+                friends_incoming_count,
                 text_rows,
                 voice_rows,
                 group_rows,
@@ -16399,8 +17736,16 @@ impl AstraWorkspaceView {
                             el
                         }
                     })
+                    // Friends full-center workspace view (Online / All / Pending / Blocked / Add Friend)
+                    .when(show_friends_hub, |el| {
+                        if let AppScreen::Workspace(ref ws_ref) = self.screen {
+                            el.child(render_friends_hub(ws_ref, now_ms, cx))
+                        } else {
+                            el
+                        }
+                    })
                     // Center panel: either Voice Stage OR Scrollable Chat Timeline
-                    .when(!is_feedback_section && show_voice_stage, |el| {
+                    .when(!is_center_hub_view && show_voice_stage, |el| {
                         el.child(render_voice_stage_view(
                             VoiceStageProps {
                                 room_id: voice_connected_room.as_deref(),
@@ -16436,7 +17781,7 @@ impl AstraWorkspaceView {
                         ))
                     })
                     // Scrollable message timeline (Discord-style borderless grouping + real avatars)
-                    .when(!is_feedback_section && !show_voice_stage, |el| {
+                    .when(!is_center_hub_view && !show_voice_stage, |el| {
                         let mut timeline_nodes: Vec<gpui::AnyElement> =
                             Vec::with_capacity(messages.len() + 8);
                         for (idx, msg) in messages.iter().enumerate() {
@@ -16575,6 +17920,7 @@ impl AstraWorkspaceView {
                                 SharedString::from(format!("msg-actions-{idx}-{}", msg.id));
                             let header_ts_text = format_header_timestamp(msg.timestamp, now_ms);
                             let short_hhmm = format_short_hhmm(msg.timestamp);
+                            let call_short_hhmm = short_hhmm.clone();
 
                             let left_gutter: gpui::AnyElement = if is_grouped {
                                 div()
@@ -17140,7 +18486,7 @@ impl AstraWorkspaceView {
                                         }
                                     }
                                 };
-                                let call_sub = if ci.duration_sec > 0 {
+                                let call_base_sub = if ci.duration_sec > 0 {
                                     format!(
                                         "Длительность: {:02}:{:02}",
                                         ci.duration_sec / 60,
@@ -17153,6 +18499,7 @@ impl AstraWorkspaceView {
                                 } else {
                                     "Голосовой вызов DM".to_string()
                                 };
+                                let call_sub = format!("{call_base_sub} • {call_short_hhmm}");
                                 main_col = main_col.child(
                                     div()
                                         .max_w(px(320.0))
@@ -17655,6 +19002,11 @@ impl AstraWorkspaceView {
                                                     .into_any_element()
                                             };
 
+                                        let chat_gif_ctx = if is_gif_msg && !is_enc {
+                                            GifItem::from_chat_attachment(&att)
+                                        } else {
+                                            None
+                                        };
                                         media_preview_nodes.push(
                                             div()
                                                 .relative()
@@ -17669,6 +19021,24 @@ impl AstraWorkspaceView {
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
+                                                .when_some(chat_gif_ctx, |card, gif_ctx_item| {
+                                                    card.on_mouse_down(
+                                                        MouseButton::Right,
+                                                        cx.listener(
+                                                            move |this,
+                                                                  ev: &gpui::MouseDownEvent,
+                                                                  _window,
+                                                                  cx| {
+                                                                cx.stop_propagation();
+                                                                this.open_chat_gif_context_menu(
+                                                                    gif_ctx_item.clone(),
+                                                                    ev.position,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ),
+                                                    )
+                                                })
                                                 .child(slot)
                                                 .when(is_enc, |card| {
                                                     card.child(
@@ -18127,7 +19497,7 @@ impl AstraWorkspaceView {
                         )
                     })
                     // Editing or Reply preview chip right above composer
-                    .when(!is_feedback_section && !show_voice_stage, |el| {
+                    .when(!is_center_hub_view && !show_voice_stage, |el| {
                         let edit_banner_el = el.when_some(editing_message, |el, ed| {
                             let orig_snip = truncate_snippet(&ed.original_text, 90);
                             el.child(
@@ -18269,7 +19639,7 @@ impl AstraWorkspaceView {
                         })
                     })
                     // Live typing indicator bar
-                    .when(!is_feedback_section && !show_voice_stage && !typing_names.is_empty(), |el| {
+                    .when(!is_center_hub_view && !show_voice_stage && !typing_names.is_empty(), |el| {
                         let text = if typing_names.len() == 1 {
                             format!("{} печатает...", typing_names[0])
                         } else {
@@ -18285,13 +19655,13 @@ impl AstraWorkspaceView {
                         )
                     })
                     // Unencrypted DM warning banner above composer
-                    .when(!is_feedback_section && !show_voice_stage, |el| {
+                    .when(!is_center_hub_view && !show_voice_stage, |el| {
                         el.when_some(unencrypted_dm_banner, |el, msg| {
                             el.child(render_unencrypted_dm_banner(msg, unencrypted_dm_confirmed))
                         })
                     })
                     // Pending attachment preview chip
-                    .when(!is_feedback_section && !show_voice_stage, |el| {
+                    .when(!is_center_hub_view && !show_voice_stage, |el| {
                         el.when_some(pending_att_info.clone(), |el, (fname, fsize, thumb_opt)| {
                             let prefix = if pending_view_once { "🔥 " } else { "" };
                             el.child(
@@ -18436,7 +19806,7 @@ impl AstraWorkspaceView {
                         })
                     })
                     // Floating barsAndInput Composer capsule (r=22px, DESIGN_SPEC.md)
-                    .when(!is_feedback_section && !show_voice_stage, |el| {
+                    .when(!is_center_hub_view && !show_voice_stage, |el| {
                         el.child(div().px_4().pb_3().pt_1().child(
                             if let Some(ref rec_snap) = media_notes_snap.recording_bar {
                                 render_voice_recording_bar(rec_snap, cx).into_any_element()
@@ -18726,12 +20096,6 @@ impl AstraWorkspaceView {
                                 ptt_active,
                                 ptt_hotkey: &ptt_hotkey,
                                 show_audio_picker,
-                                show_screen_picker,
-                                capture_sources: &capture_sources,
-                                selected_source_id: selected_capture_source_id.as_deref(),
-                                capture_process_audio,
-                                screen_share_resolution,
-                                screen_share_fps,
                                 camera_fps,
                                 active_camera_info,
                                 devices: &audio_devices,
@@ -18765,7 +20129,7 @@ impl AstraWorkspaceView {
                                 &voice_room_label,
                                 cx,
                             ))
-                            .when(!is_feedback_section && !show_voice_stage, |el| {
+                            .when(!is_center_hub_view && !show_voice_stage, |el| {
                                 el.child(self.render_chat_header(
                                     &active_id,
                                     active_ch.as_ref(),
@@ -18866,10 +20230,12 @@ impl AstraWorkspaceView {
                         )
                     }),
             )
-            // 3. Right Island (MembersList, r=22px — always shown across all tabs matching App.tsx)
+            // 3. Right Island (Contextual «В сети»: friends only on DMs, server members on Server)
             .child(self.render_members_island(
                 &me_user_id,
+                friends_only_right_panel,
                 &online_members,
+                &member_role_colors,
                 &avatar_cache_snapshot,
                 cx,
             ))
@@ -18877,6 +20243,7 @@ impl AstraWorkspaceView {
                 has_profile_modal
                     || has_settings_modal
                     || has_admin_modal
+                    || has_server_modal
                     || media_notes_snap.video_note_modal_open
                     || composer_plus_open
                     || media_picker_open
@@ -18884,7 +20251,8 @@ impl AstraWorkspaceView {
                     || has_delete_confirm_modal
                     || has_unencrypted_dm_confirm_modal
                     || has_view_once_viewer
-                    || has_peer_volume_menu,
+                    || has_peer_volume_menu
+                    || show_screen_picker,
                 |el| {
                     let mut res = el;
                     if composer_plus_open {
@@ -18898,6 +20266,26 @@ impl AstraWorkspaceView {
                         ));
                     }
                     if let AppScreen::Workspace(ref ws_ref) = self.screen {
+                        if show_screen_picker {
+                            res = res.child(render_screen_share_picker_overlay(
+                                ScreenSharePickerOverlayProps {
+                                    tab: ws_ref.voice_ui.screen_picker_tab,
+                                    show_quality_menu: ws_ref.voice_ui.show_screen_quality_menu,
+                                    capture_sources: &ws_ref.voice_ui.capture_sources,
+                                    selected_source_id: ws_ref
+                                        .voice_ui
+                                        .selected_capture_source_id
+                                        .as_deref(),
+                                    capture_process_audio: ws_ref.voice_ui.capture_process_audio,
+                                    resolution: ws_ref.voice_dsp.screen_share_resolution,
+                                    fps: ws_ref.voice_dsp.screen_share_fps,
+                                    thumbnails: &ws_ref.voice_ui.screen_picker_thumbnails,
+                                    icons: &ws_ref.voice_ui.screen_picker_icons,
+                                    viewport_height: f32::from(viewport_height),
+                                },
+                                cx,
+                            ));
+                        }
                         if ws_ref.media_picker.open {
                             res = res.child(render_media_picker_popover(
                                 ws_ref,
@@ -18931,6 +20319,48 @@ impl AstraWorkspaceView {
                         if ws_ref.admin_modal.open {
                             res = res.child(render_admin_modal(self, ws_ref, cx));
                         }
+                        if ws_ref.server_ui.add_server_modal.open {
+                            res = res.child(render_add_server_modal(
+                                &ws_ref.server_ui.add_server_modal,
+                                &avatar_cache_snapshot,
+                                cx,
+                            ));
+                        }
+                        if ws_ref.server_ui.channel_modal.open {
+                            let ch_srv = ws_ref
+                                .snapshot
+                                .servers
+                                .iter()
+                                .find(|s| s.id == ws_ref.server_ui.channel_modal.server_id);
+                            res = res.child(render_channel_editor_modal(
+                                &ws_ref.server_ui.channel_modal,
+                                ch_srv,
+                                cx,
+                            ));
+                        }
+                        if ws_ref.server_ui.category_modal.open {
+                            res = res.child(render_category_editor_modal(
+                                &ws_ref.server_ui.category_modal,
+                                cx,
+                            ));
+                        }
+                        if ws_ref.server_ui.settings_modal.open
+                            && let Some(set_srv) = ws_ref
+                                .snapshot
+                                .servers
+                                .iter()
+                                .find(|s| s.id == ws_ref.server_ui.settings_modal.server_id)
+                        {
+                            res = res.child(render_server_settings_modal(
+                                &ws_ref.server_ui.settings_modal,
+                                set_srv,
+                                &me_user_id,
+                                &users_snapshot,
+                                &online_ids_snapshot,
+                                &avatar_cache_snapshot,
+                                cx,
+                            ));
+                        }
                         if let Some(ref pm) = ws_ref.profile_modal {
                             res = res.child(render_profile_modal(ws_ref, pm, now_ms, cx));
                         }
@@ -18941,6 +20371,16 @@ impl AstraWorkspaceView {
                                 menu,
                                 cur_vol_pct,
                                 has_profile_user,
+                                viewport_width,
+                                viewport_height,
+                                cx,
+                            ));
+                        }
+                        if let Some(ref gif_menu) = ws_ref.chat_gif_context_menu {
+                            let is_fav = ws_ref.media_picker.is_favorited(&gif_menu.gif.url);
+                            res = res.child(render_chat_gif_context_menu(
+                                gif_menu,
+                                is_fav,
                                 viewport_width,
                                 viewport_height,
                                 cx,
@@ -19123,6 +20563,8 @@ impl AstraWorkspaceView {
         &self,
         nav_section: NavSection,
         server_title: &str,
+        server_sidebar: ServerSidebarSnapshot,
+        avatar_cache: &HashMap<String, Arc<Image>>,
         rt_connected: bool,
         transport_color: gpui::Rgba,
         me_user_id: &str,
@@ -19139,6 +20581,8 @@ impl AstraWorkspaceView {
         voice_local_speaking: bool,
         peer_volumes_pct: &BTreeMap<String, u8>,
         users: &HashMap<String, NexusUser>,
+        friends_hub_active: bool,
+        friends_incoming_count: usize,
         text_rows: Vec<SidebarChannelRow>,
         voice_rows: Vec<SidebarChannelRow>,
         group_rows: Vec<SidebarChannelRow>,
@@ -19146,6 +20590,7 @@ impl AstraWorkspaceView {
         dm_rows: Vec<SidebarChannelRow>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let is_server_tab = nav_section == NavSection::Server;
         let header_title = match nav_section {
             NavSection::Server => server_title.to_string(),
             NavSection::DirectMessages => "Личные сообщения".to_string(),
@@ -19190,20 +20635,52 @@ impl AstraWorkspaceView {
                 ),
             };
 
-        div()
-            .relative()
+        let active_server_id_str = server_sidebar.active_server.as_ref().map(|s| s.id.as_str());
+        let rail_el = is_server_tab.then(|| {
+            render_server_rail(
+                &server_sidebar.servers,
+                active_server_id_str,
+                &server_sidebar.unread_by_server,
+                avatar_cache,
+                cx,
+            )
+        });
+        let header_badge_el = if is_server_tab && let Some(ref srv) = server_sidebar.active_server {
+            render_server_icon_badge(srv, 32.0, 10.0, true, avatar_cache)
+        } else {
+            div()
+                .size(px(32.0))
+                .flex_shrink_0()
+                .rounded(px(10.0))
+                .bg(AstraTheme::brand_badge_bg())
+                .shadow(AstraTheme::active_channel_glow())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .child(match nav_section {
+                    NavSection::Server => "⚡",
+                    NavSection::DirectMessages => "💬",
+                    NavSection::Suggestions => "💡",
+                    NavSection::Fixes => "🛠️",
+                })
+        };
+        let header_menu_open = server_sidebar.header_menu_open;
+        let dropdown_el = if is_server_tab && header_menu_open {
+            server_sidebar
+                .active_server
+                .as_ref()
+                .map(|srv| render_server_header_dropdown(srv, me_user_id, cx))
+        } else {
+            None
+        };
+
+        let right_col = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .flex_col()
-            .flex_shrink_0()
-            .w(px(266.0))
-            .h_full()
-            .rounded(px(22.0))
-            .shadow(AstraTheme::island_shadows())
-            .overflow_hidden()
-            .child(AstraTheme::glass_backdrop_layer(
-                gpui::Corners::all(px(22.0)),
-                AstraTheme::side_island_glass_params(),
-            ))
             // Top Sidebar Header
             .child(
                 div()
@@ -19212,32 +20689,16 @@ impl AstraWorkspaceView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
+                    .gap(px(6.0))
+                    .child({
+                        let mut title_block = div()
+                            .id("sidebar-server-header-title")
                             .flex()
                             .items_center()
                             .gap_2()
                             .min_w_0()
                             .flex_1()
-                            .child(
-                                div()
-                                    .size(px(32.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(10.0))
-                                    .bg(AstraTheme::brand_badge_bg())
-                                    .shadow(AstraTheme::active_channel_glow())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_sm()
-                                    .child(match nav_section {
-                                        NavSection::Server => "⚡",
-                                        NavSection::DirectMessages => "💬",
-                                        NavSection::Suggestions => "💡",
-                                        NavSection::Fixes => "🛠️",
-                                    }),
-                            )
+                            .child(header_badge_el)
                             .child(
                                 div()
                                     .min_w_0()
@@ -19285,36 +20746,103 @@ impl AstraWorkspaceView {
                                                     }),
                                             ),
                                     ),
-                            ),
-                    )
+                            );
+                        if is_server_tab {
+                            title_block = title_block
+                                .cursor_pointer()
+                                .rounded(px(8.0))
+                                .hover(|s| s.bg(AstraTheme::hover_row()))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let AppScreen::Workspace(ref mut w) = this.screen {
+                                        w.server_ui.header_menu_open =
+                                            !w.server_ui.header_menu_open;
+                                        cx.notify();
+                                    }
+                                }));
+                        }
+                        title_block
+                    })
                     .child(
                         div()
-                            .id("btn-probe-18k")
                             .flex_shrink_0()
-                            .h(px(26.0))
-                            .px_2()
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .bg(AstraTheme::pill_idle())
-                            .hover(|s| s.bg(AstraTheme::pill_hover()))
-                            .border_1()
-                            .border_color(transport_color)
                             .flex()
                             .items_center()
-                            .whitespace_nowrap()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(transport_color)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger_mirror_probe(cx);
-                            }))
-                            .child(if self.probe_in_flight {
-                                "⏳ 18КБ"
-                            } else {
-                                "📡 18КБ"
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id("btn-probe-18k")
+                                    .flex_shrink_0()
+                                    .h(px(26.0))
+                                    .px(px(7.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .bg(AstraTheme::pill_idle())
+                                    .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                    .border_1()
+                                    .border_color(transport_color)
+                                    .flex()
+                                    .items_center()
+                                    .whitespace_nowrap()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(transport_color)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_mirror_probe(cx);
+                                    }))
+                                    .child(if self.probe_in_flight {
+                                        "⏳ 18КБ"
+                                    } else {
+                                        "📡 18КБ"
+                                    }),
+                            )
+                            .when(is_server_tab, |btns| {
+                                btns.child(
+                                    div()
+                                        .id("btn-server-header-menu")
+                                        .size(px(26.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .bg(if header_menu_open {
+                                            AstraTheme::active_channel_bg()
+                                        } else {
+                                            AstraTheme::pill_idle()
+                                        })
+                                        .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                        .border_1()
+                                        .border_color(if header_menu_open {
+                                            AstraTheme::accent_primary()
+                                        } else {
+                                            rgba(0xffffff18)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(12.5))
+                                        .text_color(if header_menu_open {
+                                            AstraTheme::text_primary()
+                                        } else {
+                                            AstraTheme::text_light()
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let AppScreen::Workspace(ref mut w) = this.screen {
+                                                w.server_ui.header_menu_open =
+                                                    !w.server_ui.header_menu_open;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child("⚙"),
+                                )
                             }),
                     ),
             )
+            .when_some(dropdown_el, |col, menu| col.child(menu))
             // Scrollable Navigation Sections
             .child({
                 let nav_list = div()
@@ -19326,7 +20854,15 @@ impl AstraWorkspaceView {
                     .flex_col()
                     .gap(px(14.0));
                 match nav_section {
-                    NavSection::Server | NavSection::Suggestions | NavSection::Fixes => nav_list
+                    NavSection::Server => self.render_server_categories_list(
+                        nav_list,
+                        server_sidebar,
+                        me_user_id,
+                        peer_volumes_pct,
+                        users,
+                        cx,
+                    ),
+                    NavSection::Suggestions | NavSection::Fixes => nav_list
                         .when(!text_rows.is_empty(), |col| {
                             col.child(self.render_sidebar_section(
                                 "ТЕКСТОВЫЕ КАНАЛЫ",
@@ -19348,19 +20884,111 @@ impl AstraWorkspaceView {
                                 users,
                                 cx,
                             ))
-                        })
-                        .when(!group_rows.is_empty(), |col| {
-                            col.child(self.render_sidebar_section(
-                                "ПРИВАТНЫЕ ГРУППЫ",
-                                rgba(0x38bdf8d9),
-                                group_rows,
-                                me_user_id,
-                                peer_volumes_pct,
-                                users,
-                                cx,
-                            ))
                         }),
                     NavSection::DirectMessages => nav_list
+                        .child(
+                            div().px_2().child(
+                                div()
+                                    .id("btn-sidebar-friends")
+                                    .px(px(10.0))
+                                    .py(px(8.5))
+                                    .rounded(px(11.0))
+                                    .cursor_pointer()
+                                    .bg(if friends_hub_active {
+                                        AstraTheme::active_channel_bg()
+                                    } else {
+                                        AstraTheme::pill_idle()
+                                    })
+                                    .hover(|s| {
+                                        if friends_hub_active {
+                                            s
+                                        } else {
+                                            s.bg(AstraTheme::hover_row())
+                                        }
+                                    })
+                                    .border_1()
+                                    .border_color(if friends_hub_active {
+                                        rgba(0xa78bfa77)
+                                    } else {
+                                        rgba(0xffffff12)
+                                    })
+                                    .when(friends_hub_active, |el| {
+                                        el.shadow(AstraTheme::active_channel_glow())
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let AppScreen::Workspace(ref mut w) = this.screen {
+                                            w.nav_section = NavSection::DirectMessages;
+                                            w.voice_ui.show_voice_stage = false;
+                                            w.friends_ui.hub_open = true;
+                                            w.friends_ui.menu_open_user_id = None;
+                                            let eng = w.engine.clone();
+                                            cx.global::<TokioBridge>().spawn(async move {
+                                                let _ = eng.refresh_friends().await;
+                                            });
+                                        }
+                                        this.schedule_avatar_loads(cx);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(9.0))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .size(px(24.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(7.0))
+                                                    .bg(if friends_hub_active {
+                                                        rgba(0xa78bfa38)
+                                                    } else {
+                                                        rgba(0xffffff10)
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(13.0))
+                                                    .child("👥"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(AstraTheme::scaled_px(13.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(if friends_hub_active {
+                                                        AstraTheme::text_primary()
+                                                    } else {
+                                                        AstraTheme::text_light()
+                                                    })
+                                                    .child("Друзья"),
+                                            ),
+                                    )
+                                    .when(friends_incoming_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(6.5))
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(AstraTheme::accent_danger())
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::EXTRA_BOLD)
+                                                .text_color(AstraTheme::text_primary())
+                                                .child(if friends_incoming_count > 99 {
+                                                    "99+".to_string()
+                                                } else {
+                                                    friends_incoming_count.to_string()
+                                                }),
+                                        )
+                                    }),
+                            ),
+                        )
                         .when(!saved_rows.is_empty(), |col| {
                             col.child(self.render_sidebar_section(
                                 "ИЗБРАННОЕ",
@@ -19644,7 +21272,601 @@ impl AstraWorkspaceView {
                                     .child("⚙️"),
                             ),
                     ),
+            );
+
+        div()
+            .relative()
+            .flex()
+            .flex_shrink_0()
+            .w(px(if is_server_tab { 322.0 } else { 266.0 }))
+            .h_full()
+            .rounded(px(22.0))
+            .shadow(AstraTheme::island_shadows())
+            .overflow_hidden()
+            .child(AstraTheme::glass_backdrop_layer(
+                gpui::Corners::all(px(22.0)),
+                AstraTheme::side_island_glass_params(),
+            ))
+            .when_some(rail_el, |el, rail| el.child(rail))
+            .child(right_col)
+    }
+
+    fn render_server_categories_list(
+        &self,
+        mut nav_list: gpui::Stateful<gpui::Div>,
+        server_sidebar: ServerSidebarSnapshot,
+        me_user_id: &str,
+        peer_volumes_pct: &BTreeMap<String, u8>,
+        users: &HashMap<String, NexusUser>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let Some(srv) = server_sidebar.active_server else {
+            return nav_list.child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_xs()
+                    .text_color(AstraTheme::text_muted())
+                    .child("Нет доступных серверов. Нажмите «+» слева, чтобы создать сервер или войти по коду."),
+            );
+        };
+        let srv_id = srv.id.clone();
+        let can_manage = server_sidebar.can_manage_channels;
+
+        if server_sidebar.sections.is_empty() {
+            let sid_btn = srv_id.clone();
+            return nav_list.child(
+                div()
+                    .px_3()
+                    .py_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(AstraTheme::text_muted())
+                            .child("На этом сервере пока нет доступных каналов."),
+                    )
+                    .when(can_manage, |col| {
+                        col.child(
+                            div()
+                                .id("btn-empty-server-create-ch")
+                                .px_3()
+                                .py(px(6.0))
+                                .rounded(px(9.0))
+                                .cursor_pointer()
+                                .bg(rgba(0x7c3aed33))
+                                .hover(|s| s.bg(rgba(0x7c3aed55)))
+                                .border_1()
+                                .border_color(rgba(0xa78bfa66))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .text_center()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_create_channel_modal(
+                                        sid_btn.clone(),
+                                        None,
+                                        "text",
+                                        cx,
+                                    );
+                                }))
+                                .child("+ Создать первый канал"),
+                        )
+                    }),
+            );
+        }
+
+        for section in server_sidebar.sections {
+            let ServerCategorySectionView {
+                category,
+                is_collapsed,
+                default_create_kind,
+                rows,
+            } = section;
+            let visible_rows: Vec<SidebarChannelRow> = if is_collapsed {
+                rows.into_iter()
+                    .filter(|r| r.is_selected || !r.voice_peers.is_empty() || r.unread > 0)
+                    .collect()
+            } else {
+                rows
+            };
+
+            let mut sec_col = div().flex().flex_col().gap_1();
+            if let Some(cat) = category {
+                let is_virtual = cat.id.starts_with("virtual_voice_");
+                let cat_for_toggle = cat.clone();
+                let cat_for_edit = cat.clone();
+                let sid_toggle = srv_id.clone();
+                let sid_add = srv_id.clone();
+                let cid_add = cat.id.clone();
+                let title_upper = cat.name.to_uppercase();
+                let is_voice_cat = default_create_kind == "voice";
+
+                sec_col = sec_col.child(
+                    div()
+                        .px_3()
+                        .mb(px(2.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("cat-hdr-{}", cat.id)))
+                                .min_w_0()
+                                .flex_1()
+                                .cursor_pointer()
+                                .rounded(px(6.0))
+                                .px_1()
+                                .py(px(2.0))
+                                .hover(|s| s.bg(AstraTheme::hover_row()))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !is_virtual
+                                        && let AppScreen::Workspace(ref mut w) = this.screen
+                                    {
+                                        w.server_ui.toggle_category_collapsed(
+                                            &sid_toggle,
+                                            &cat_for_toggle,
+                                        );
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(10.0))
+                                        .flex_shrink_0()
+                                        .text_size(px(9.5))
+                                        .text_color(AstraTheme::text_muted())
+                                        .child(if is_collapsed { "▸" } else { "▾" }),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::EXTRA_BOLD)
+                                        .text_color(if is_voice_cat {
+                                            rgba(0xa855f7d9)
+                                        } else {
+                                            AstraTheme::text_muted()
+                                        })
+                                        .child(title_upper),
+                                ),
+                        )
+                        .when(can_manage && !is_virtual, |hdr| {
+                            hdr.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("cat-edit-{}", cat.id)))
+                                            .size(px(19.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(10.5))
+                                            .text_color(AstraTheme::text_muted())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_edit_category_modal(
+                                                    cat_for_edit.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("✎"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("cat-add-{}", cat.id)))
+                                            .size(px(19.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgba(0x7c3aed38)))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(AstraTheme::text_light())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.open_create_channel_modal(
+                                                    sid_add.clone(),
+                                                    Some(cid_add.clone()),
+                                                    default_create_kind,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("+"),
+                                    ),
+                            )
+                        }),
+                );
+            }
+
+            sec_col = sec_col.child(
+                div()
+                    .px_2()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .when(visible_rows.is_empty() && !is_collapsed, |col| {
+                        col.child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .text_size(px(11.0))
+                                .text_color(AstraTheme::text_muted())
+                                .child("Пусто"),
+                        )
+                    })
+                    .children(visible_rows.into_iter().map(|row| {
+                        self.render_server_channel_row(
+                            row,
+                            can_manage,
+                            me_user_id,
+                            peer_volumes_pct,
+                            users,
+                            cx,
+                        )
+                    })),
+            );
+            nav_list = nav_list.child(sec_col);
+        }
+
+        nav_list
+    }
+
+    fn render_server_channel_row(
+        &self,
+        row: SidebarChannelRow,
+        can_manage_channels: bool,
+        me_user_id: &str,
+        peer_volumes_pct: &BTreeMap<String, u8>,
+        users: &HashMap<String, NexusUser>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let SidebarChannelRow {
+            channel: ch,
+            is_selected,
+            unread,
+            peer_online: _,
+            peer_avatar: _,
+            voice_peers,
+        } = row;
+        let ch_id = ch.id.clone();
+        let ch_for_edit = ch.clone();
+        let is_voice = ch.is_voice();
+        let is_private = ch.is_private;
+        let is_connected_voice = !voice_peers.is_empty() && is_selected;
+        let limit_badge = ch.voice_limit_badge(voice_peers.len());
+        let is_voice_full =
+            is_voice && ch.user_limit > 0 && (voice_peers.len() as u32) >= ch.user_limit;
+        let prefix = if is_voice { "🔊" } else { "#" };
+
+        let mut row_el = div()
+            .id(SharedString::from(format!("srv-ch-{}", ch.id)))
+            .px(px(9.0))
+            .py(px(6.5))
+            .rounded(px(10.0))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(5.0))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if is_voice {
+                    this.join_voice_channel(ch_id.clone(), false, cx);
+                } else {
+                    let did_select = if let AppScreen::Workspace(ref mut w) = this.screen {
+                        w.voice_ui.show_voice_stage = false;
+                        w.nav_section = NavSection::Server;
+                        let eng = w.engine.clone();
+                        let target = ch_id.clone();
+                        cx.global::<TokioBridge>().spawn(async move {
+                            eng.select_channel(&target).await;
+                        });
+                        true
+                    } else {
+                        false
+                    };
+                    if did_select {
+                        this.trigger_passive_voice_prewarm(cx);
+                        cx.notify();
+                    }
+                }
+            }));
+
+        row_el = if is_selected {
+            row_el
+                .bg(AstraTheme::active_channel_bg())
+                .shadow(AstraTheme::active_channel_glow())
+                .text_color(AstraTheme::text_primary())
+        } else {
+            row_el
+                .hover(|s| s.bg(AstraTheme::hover_row()))
+                .text_color(AstraTheme::text_secondary())
+        };
+
+        let row_with_content = row_el
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .flex_shrink_0()
+                            .text_center()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if is_selected {
+                                AstraTheme::accent_primary_hover()
+                            } else {
+                                AstraTheme::text_muted()
+                            })
+                            .child(prefix),
+                    )
+                    .when(is_private, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .text_color(AstraTheme::accent_primary_light())
+                                .child("🔒"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(AstraTheme::scaled_px(13.2))
+                            .font_weight(if is_selected || unread > 0 {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_selected || unread > 0 {
+                                AstraTheme::text_primary()
+                            } else {
+                                AstraTheme::text_secondary()
+                            })
+                            .child(ch.name.clone()),
+                    ),
             )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .when_some(limit_badge, |el, badge| {
+                        el.child(
+                            div()
+                                .px(px(5.5))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(if is_voice_full {
+                                    AstraTheme::danger_soft_bg()
+                                } else {
+                                    rgba(0xffffff0f)
+                                })
+                                .border_1()
+                                .border_color(if is_voice_full {
+                                    rgba(0xef444466)
+                                } else {
+                                    rgba(0xffffff17)
+                                })
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(if is_voice_full {
+                                    AstraTheme::danger_text()
+                                } else {
+                                    AstraTheme::text_light()
+                                })
+                                .child(badge),
+                        )
+                    })
+                    .when(is_connected_voice, |el| {
+                        el.child(
+                            div()
+                                .size(px(7.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(AstraTheme::online()),
+                        )
+                    })
+                    .when(!is_voice && unread > 0, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(AstraTheme::accent_danger())
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .child(if unread > 99 {
+                                    "99+".to_string()
+                                } else {
+                                    unread.to_string()
+                                }),
+                        )
+                    })
+                    .when(can_manage_channels, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("srv-ch-edit-{}", ch.id)))
+                                .size(px(19.0))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(AstraTheme::pill_hover()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.5))
+                                .text_color(AstraTheme::text_muted())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_edit_channel_modal(ch_for_edit.clone(), cx);
+                                }))
+                                .child("⚙"),
+                        )
+                    }),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(row_with_content)
+            .when(!voice_peers.is_empty(), |col| {
+                col.child(
+                    div()
+                        .pl_6()
+                        .pr_2()
+                        .pb_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .children(voice_peers.into_iter().enumerate().map(|(peer_idx, peer)| {
+                            let peer_user = users.get(&peer.user_id);
+                            let name = peer_user
+                                .map(|u| u.effective_display_name().to_string())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    if peer.display_name.is_empty() {
+                                        peer.user_id.clone()
+                                    } else {
+                                        peer.display_name.clone()
+                                    }
+                                });
+                            let handle = peer_user
+                                .map(|u| u.username.trim())
+                                .filter(|u| !u.is_empty())
+                                .map(|u| format!("@{u}"))
+                                .unwrap_or_default();
+                            let is_remote = !peer.user_id.is_empty() && peer.user_id != me_user_id;
+                            let custom_vol_pct = if is_remote {
+                                peer_volumes_pct
+                                    .get(&peer.user_id)
+                                    .copied()
+                                    .map(|v| v.min(crate::rtc::audio::MAX_VOLUME_PCT))
+                                    .filter(|&v| v != 100)
+                            } else {
+                                None
+                            };
+                            let ctx_uid = peer.user_id.clone();
+                            let ctx_name = name.clone();
+                            let ctx_handle = handle;
+
+                            div()
+                                .id(SharedString::from(format!(
+                                    "srv-voice-peer-{}-{peer_idx}",
+                                    ch.id
+                                )))
+                                .px(px(6.0))
+                                .py(px(2.5))
+                                .rounded(px(7.0))
+                                .when(is_remote, |r| {
+                                    r.cursor_pointer()
+                                        .hover(|s| s.bg(AstraTheme::hover_row()))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(
+                                                move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_peer_volume_context_menu(
+                                                        ctx_uid.clone(),
+                                                        ctx_name.clone(),
+                                                        ctx_handle.clone(),
+                                                        ev.position,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(if peer.is_speaking {
+                                    AstraTheme::online()
+                                } else {
+                                    AstraTheme::text_muted()
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div().size(px(7.0)).flex_shrink_0().rounded_full().bg(
+                                                if peer.is_speaking {
+                                                    AstraTheme::online()
+                                                } else {
+                                                    AstraTheme::border_subtle()
+                                                },
+                                            ),
+                                        )
+                                        .child(div().truncate().child(name)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .when_some(custom_vol_pct, |x, pct| {
+                                            x.child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(if pct == 0 {
+                                                        AstraTheme::danger_soft_bg()
+                                                    } else {
+                                                        AstraTheme::pill_idle()
+                                                    })
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(if pct == 0 {
+                                                        AstraTheme::danger_text()
+                                                    } else {
+                                                        AstraTheme::accent_primary_light()
+                                                    })
+                                                    .child(format!("{pct}%")),
+                                            )
+                                        })
+                                        .when(peer.is_muted, |x| x.child("🔇"))
+                                        .when(peer.has_screen, |x| x.child("🖥️"))
+                                        .when(peer.has_camera, |x| x.child("📹")),
+                                )
+                        })),
+                )
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -19729,6 +21951,8 @@ impl AstraWorkspaceView {
                                     let did_select =
                                         if let AppScreen::Workspace(ref mut w) = this.screen {
                                             w.voice_ui.show_voice_stage = false;
+                                            w.friends_ui.hub_open = false;
+                                            w.friends_ui.menu_open_user_id = None;
                                             if matches!(
                                                 w.nav_section,
                                                 NavSection::Suggestions | NavSection::Fixes
@@ -20047,7 +22271,18 @@ impl AstraWorkspaceView {
             .font_weight(FontWeight::SEMIBOLD)
             .on_click(cx.listener(|this, _, _, cx| {
                 if let AppScreen::Workspace(ref mut w) = this.screen {
+                    let active_is_dm_family = w
+                        .active_channel()
+                        .is_some_and(|c| c.is_dm() || c.is_saved() || c.is_group());
                     w.nav_section = NavSection::DirectMessages;
+                    if !active_is_dm_family {
+                        w.friends_ui.hub_open = true;
+                        w.voice_ui.show_voice_stage = false;
+                        let eng = w.engine.clone();
+                        cx.global::<TokioBridge>().spawn(async move {
+                            let _ = eng.refresh_friends().await;
+                        });
+                    }
                 }
                 this.schedule_avatar_loads(cx);
                 cx.notify();
@@ -20091,8 +22326,61 @@ impl AstraWorkspaceView {
             .line_height(px(16.0))
             .font_weight(FontWeight::SEMIBOLD)
             .on_click(cx.listener(|this, _, _, cx| {
-                if let AppScreen::Workspace(ref mut w) = this.screen {
+                enum ServerTabSwitch {
+                    SelectServer(AstraSessionEngine, String),
+                    SelectLegacyChannel(AstraSessionEngine, String),
+                }
+                let switch_action = if let AppScreen::Workspace(ref mut w) = this.screen {
                     w.nav_section = NavSection::Server;
+                    w.friends_ui.hub_open = false;
+                    w.friends_ui.menu_open_user_id = None;
+                    w.voice_ui.show_voice_stage = false;
+                    let active_srv_id = w
+                        .snapshot
+                        .active_server()
+                        .map(|s| s.id.clone())
+                        .unwrap_or_else(|| astra_core::models::DEFAULT_SERVER_ID.to_string());
+                    let active_belongs_to_srv = w.active_channel().is_some_and(|c| {
+                        !c.is_dm()
+                            && !c.is_saved()
+                            && !c.is_group()
+                            && !c.is_voice()
+                            && (c.server_id.as_deref() == Some(active_srv_id.as_str())
+                                || (c.server_id.is_none()
+                                    && w.snapshot.servers.len() <= 1
+                                    && active_srv_id == astra_core::models::DEFAULT_SERVER_ID))
+                    });
+                    if active_belongs_to_srv {
+                        None
+                    } else if !w.snapshot.servers.is_empty() {
+                        Some(ServerTabSwitch::SelectServer(
+                            w.engine.clone(),
+                            active_srv_id,
+                        ))
+                    } else {
+                        w.snapshot
+                            .channels
+                            .iter()
+                            .find(|c| !c.is_dm() && !c.is_saved() && !c.is_group() && !c.is_voice())
+                            .map(|c| {
+                                ServerTabSwitch::SelectLegacyChannel(w.engine.clone(), c.id.clone())
+                            })
+                    }
+                } else {
+                    None
+                };
+                match switch_action {
+                    Some(ServerTabSwitch::SelectServer(eng, srv_id)) => {
+                        cx.global::<TokioBridge>().spawn(async move {
+                            eng.select_server(&srv_id).await;
+                        });
+                    }
+                    Some(ServerTabSwitch::SelectLegacyChannel(eng, ch_id)) => {
+                        cx.global::<TokioBridge>().spawn(async move {
+                            eng.select_channel(&ch_id).await;
+                        });
+                    }
+                    None => {}
                 }
                 this.schedule_avatar_loads(cx);
                 cx.notify();
@@ -20417,12 +22705,24 @@ impl AstraWorkspaceView {
             Some(c) if c.is_saved() => "🔖",
             _ => "#",
         };
-        let header_title = active_ch
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "Выберите канал".to_string());
+        let header_title = if is_dm_active {
+            dm_peer_user
+                .map(|u| u.effective_display_name().to_string())
+                .filter(|s| !s.trim().is_empty() && !looks_like_raw_user_id(s))
+                .or_else(|| {
+                    active_ch
+                        .map(|c| c.name.clone())
+                        .filter(|s| !s.trim().is_empty() && !looks_like_raw_user_id(s))
+                })
+                .unwrap_or_else(|| "Собеседник".to_string())
+        } else {
+            active_ch
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "Выберите канал".to_string())
+        };
         let peer_username = dm_peer_user
-            .map(|u| u.username.clone())
-            .or_else(|| dm_peer_id.map(ToOwned::to_owned))
+            .map(|u| u.username.trim().to_string())
+            .filter(|u| !u.is_empty() && !looks_like_raw_user_id(u))
             .unwrap_or_default();
 
         div()
@@ -20725,11 +23025,18 @@ impl AstraWorkspaceView {
     fn render_members_island(
         &self,
         me_user_id: &str,
+        friends_only_mode: bool,
         online_members: &[NexusUser],
+        member_role_colors: &HashMap<String, gpui::Rgba>,
         avatar_cache: &HashMap<String, Arc<Image>>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let count = online_members.len();
+        let header_label = if friends_only_mode {
+            format!("В СЕТИ · ДРУЗЬЯ — {count}")
+        } else {
+            format!("В СЕТИ — {count}")
+        };
         div()
             .relative()
             .flex()
@@ -20754,10 +23061,11 @@ impl AstraWorkspaceView {
                     .child(div().size(px(7.0)).rounded_full().bg(AstraTheme::online()))
                     .child(
                         div()
+                            .truncate()
                             .text_size(px(11.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(AstraTheme::text_secondary())
-                            .child(format!("В СЕТИ — {count}")),
+                            .child(header_label),
                     ),
             )
             .child(
@@ -20771,14 +23079,85 @@ impl AstraWorkspaceView {
                     .flex_col()
                     .gap_1()
                     .when(online_members.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .text_xs()
-                                .text_color(AstraTheme::text_muted())
-                                .child("Никого нет в сети"),
-                        )
+                        if friends_only_mode {
+                            col.child(
+                                div()
+                                    .mx_1()
+                                    .mt_1()
+                                    .p_3()
+                                    .rounded(px(14.0))
+                                    .bg(AstraTheme::glass_side_bg())
+                                    .border_1()
+                                    .border_color(AstraTheme::divider())
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .size(px(34.0))
+                                            .rounded_full()
+                                            .bg(rgba(0x7c3aed24))
+                                            .border_1()
+                                            .border_color(rgba(0xa78bfa38))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_sm()
+                                            .child("🌙"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(AstraTheme::text_primary())
+                                            .text_center()
+                                            .child("Друзей в сети нет"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(AstraTheme::text_muted())
+                                            .text_center()
+                                            .child("Когда ваши друзья появятся онлайн, вы увидите их здесь."),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-right-panel-open-friends")
+                                            .mt_1()
+                                            .px(px(10.0))
+                                            .py(px(5.0))
+                                            .rounded(px(9.0))
+                                            .cursor_pointer()
+                                            .bg(AstraTheme::pill_idle())
+                                            .hover(|s| s.bg(AstraTheme::active_channel_bg()))
+                                            .border_1()
+                                            .border_color(rgba(0xa78bfa48))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(AstraTheme::text_primary())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let AppScreen::Workspace(ref mut w) = this.screen
+                                                {
+                                                    w.nav_section = NavSection::DirectMessages;
+                                                    w.voice_ui.show_voice_stage = false;
+                                                    w.friends_ui.open_hub(FriendsTab::AddFriend);
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child("➕ Добавить друзей"),
+                                    ),
+                            )
+                        } else {
+                            col.child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .text_xs()
+                                    .text_color(AstraTheme::text_muted())
+                                    .child("Никого нет в сети"),
+                            )
+                        }
                     })
                     .children(online_members.iter().map(|member| {
                         let is_self = member.id == me_user_id;
@@ -20855,11 +23234,16 @@ impl AstraWorkspaceView {
                                                             .text_size(AstraTheme::scaled_px(13.5))
                                                             .font_weight(FontWeight::BOLD)
                                                             .text_color(
-                                                                if is_staff_role(&member.role) {
-                                                                    AstraTheme::accent_staff()
-                                                                } else {
-                                                                    AstraTheme::text_primary()
-                                                                },
+                                                                member_role_colors
+                                                                    .get(&member.id)
+                                                                    .copied()
+                                                                    .unwrap_or_else(|| {
+                                                                        if is_staff_role(&member.role) {
+                                                                            AstraTheme::accent_staff()
+                                                                        } else {
+                                                                            AstraTheme::text_primary()
+                                                                        }
+                                                                    }),
                                                             )
                                                             .child(name),
                                                     );
@@ -21726,6 +24110,1244 @@ impl AstraWorkspaceView {
                             }),
                     ),
             )
+    }
+
+    // =========================================================================
+    // Stage 10: Multi-Server Model Controllers (Server Rail, Categories, Roles, Invites)
+    // =========================================================================
+
+    fn handle_server_modal_op_finished(
+        &mut self,
+        res: Result<ServerModalOpOutcome, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut toast: Option<(String, ToastLevel)> = None;
+        let mut schedule_avatars = false;
+        let mut reload_members = false;
+
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.server_ui.add_server_modal.busy = false;
+            ws.server_ui.channel_modal.busy = false;
+            ws.server_ui.category_modal.busy = false;
+            ws.server_ui.settings_modal.busy = false;
+            ws.server_ui.settings_modal.loading_members = false;
+            ws.server_ui.settings_modal.loading_invites = false;
+            ws.snapshot = ws.engine.snapshot_state();
+
+            match res {
+                Ok(outcome) => match outcome {
+                    ServerModalOpOutcome::ServerCreated(srv) => {
+                        let name = srv.name.clone();
+                        ws.server_ui.add_server_modal.open = false;
+                        ws.nav_section = NavSection::Server;
+                        ws.voice_ui.show_voice_stage = false;
+                        schedule_avatars = true;
+                        toast = Some((format!("Сервер «{name}» создан"), ToastLevel::Success));
+                    }
+                    ServerModalOpOutcome::ServerJoined(srv) => {
+                        let name = srv.name.clone();
+                        ws.server_ui.add_server_modal.open = false;
+                        ws.nav_section = NavSection::Server;
+                        ws.voice_ui.show_voice_stage = false;
+                        schedule_avatars = true;
+                        toast = Some((
+                            format!("Вы присоединились к серверу «{name}»"),
+                            ToastLevel::Success,
+                        ));
+                    }
+                    ServerModalOpOutcome::InvitePreviewLoaded(prev) => {
+                        ws.server_ui.add_server_modal.preview = Some(prev);
+                        ws.server_ui.add_server_modal.notice = None;
+                        schedule_avatars = true;
+                    }
+                    ServerModalOpOutcome::ServerUpdated(srv) => {
+                        ws.server_ui.settings_modal.name_draft = srv.name.clone();
+                        ws.server_ui.settings_modal.icon_url_draft = srv.icon_url.clone();
+                        ws.server_ui.settings_modal.notice =
+                            Some((true, "Настройки сервера сохранены.".into()));
+                        schedule_avatars = true;
+                        toast = Some(("Настройки сервера обновлены".into(), ToastLevel::Success));
+                    }
+                    ServerModalOpOutcome::ServerDeleted => {
+                        ws.server_ui.close_all_modals();
+                        toast = Some(("Сервер удалён".into(), ToastLevel::Info));
+                    }
+                    ServerModalOpOutcome::ServerLeft => {
+                        ws.server_ui.close_all_modals();
+                        toast = Some(("Вы покинули сервер".into(), ToastLevel::Info));
+                    }
+                    ServerModalOpOutcome::CategorySaved(cat) => {
+                        ws.server_ui.category_modal.open = false;
+                        toast = Some((
+                            format!("Категория «{}» сохранена", cat.name),
+                            ToastLevel::Success,
+                        ));
+                    }
+                    ServerModalOpOutcome::CategoryDeleted => {
+                        ws.server_ui.category_modal.open = false;
+                        toast = Some(("Категория удалена".into(), ToastLevel::Info));
+                    }
+                    ServerModalOpOutcome::ChannelSaved(ch) => {
+                        ws.server_ui.channel_modal.open = false;
+                        toast =
+                            Some((format!("Канал «{}» сохранён", ch.name), ToastLevel::Success));
+                    }
+                    ServerModalOpOutcome::ChannelDeleted => {
+                        ws.server_ui.channel_modal.open = false;
+                        toast = Some(("Канал удалён".into(), ToastLevel::Info));
+                    }
+                    ServerModalOpOutcome::RoleCreated(role) => {
+                        let name = role.name.clone();
+                        ws.server_ui.settings_modal.load_role_into_draft(&role);
+                        ws.server_ui.settings_modal.active_input =
+                            Some(ServerSettingsInputField::RoleName);
+                        ws.server_ui.settings_modal.notice =
+                            Some((true, format!("Роль «{name}» создана.")));
+                    }
+                    ServerModalOpOutcome::RoleUpdated(role) => {
+                        let name = role.name.clone();
+                        ws.server_ui.settings_modal.load_role_into_draft(&role);
+                        ws.server_ui.settings_modal.notice =
+                            Some((true, format!("Права роли «{name}» сохранены.")));
+                        toast = Some((format!("Роль «{name}» обновлена"), ToastLevel::Success));
+                    }
+                    ServerModalOpOutcome::RoleDeleted { role_id } => {
+                        if ws.server_ui.settings_modal.selected_role_id.as_deref()
+                            == Some(role_id.as_str())
+                        {
+                            let sid = ws.server_ui.settings_modal.server_id.clone();
+                            if let Some(srv) = ws.snapshot.servers.iter().find(|s| s.id == sid)
+                                && let Some(first) = srv.roles.first()
+                            {
+                                ws.server_ui.settings_modal.load_role_into_draft(first);
+                            } else {
+                                ws.server_ui.settings_modal.selected_role_id = None;
+                            }
+                        }
+                        ws.server_ui.settings_modal.notice = Some((true, "Роль удалена.".into()));
+                    }
+                    ServerModalOpOutcome::MembersAndBansLoaded {
+                        server_id,
+                        members,
+                        bans,
+                    } => {
+                        if ws.server_ui.settings_modal.server_id == server_id {
+                            ws.server_ui.settings_modal.bans = bans;
+                        }
+                        if let Some(srv) =
+                            ws.snapshot.servers.iter_mut().find(|s| s.id == server_id)
+                            && !members.is_empty()
+                        {
+                            srv.members = members;
+                        }
+                        schedule_avatars = true;
+                    }
+                    ServerModalOpOutcome::MemberRolesUpdated => {
+                        ws.server_ui.settings_modal.notice =
+                            Some((true, "Роли участника обновлены.".into()));
+                    }
+                    ServerModalOpOutcome::MemberKicked => {
+                        ws.server_ui.settings_modal.role_picker_user_id = None;
+                        ws.server_ui.settings_modal.notice =
+                            Some((true, "Участник исключён с сервера.".into()));
+                        toast = Some(("Участник исключён".into(), ToastLevel::Info));
+                    }
+                    ServerModalOpOutcome::MemberBanned => {
+                        ws.server_ui.settings_modal.role_picker_user_id = None;
+                        ws.server_ui.settings_modal.notice =
+                            Some((true, "Участник забанен на сервере.".into()));
+                        reload_members = true;
+                        toast = Some(("Участник забанен на сервере".into(), ToastLevel::Warning));
+                    }
+                    ServerModalOpOutcome::MemberUnbanned { user_id } => {
+                        ws.server_ui
+                            .settings_modal
+                            .bans
+                            .retain(|b| b.user_id != user_id);
+                        ws.server_ui.settings_modal.notice =
+                            Some((true, "Блокировка участника снята.".into()));
+                        toast = Some(("Бан снят".into(), ToastLevel::Success));
+                    }
+                    ServerModalOpOutcome::InvitesLoaded { server_id, invites } => {
+                        if ws.server_ui.settings_modal.server_id == server_id {
+                            ws.server_ui.settings_modal.invites = invites;
+                        }
+                    }
+                    ServerModalOpOutcome::InviteCreated(inv) => {
+                        let code = inv.code.clone();
+                        copy_text_to_clipboard(&code, cx);
+                        ws.server_ui
+                            .settings_modal
+                            .invites
+                            .retain(|x| x.code != code);
+                        ws.server_ui.settings_modal.invites.insert(0, inv);
+                        ws.server_ui.settings_modal.copied_invite_code = Some(code.clone());
+                        ws.server_ui.settings_modal.notice = Some((
+                            true,
+                            format!("Код приглашения {code} создан и скопирован в буфер обмена."),
+                        ));
+                        toast = Some((
+                            format!("Код приглашения {code} скопирован"),
+                            ToastLevel::Success,
+                        ));
+                    }
+                    ServerModalOpOutcome::InviteRevoked { code } => {
+                        ws.server_ui
+                            .settings_modal
+                            .invites
+                            .retain(|i| !i.code.eq_ignore_ascii_case(&code));
+                        ws.server_ui.settings_modal.notice =
+                            Some((true, format!("Приглашение {code} отозвано.")));
+                    }
+                },
+                Err(err) => {
+                    if ws.server_ui.add_server_modal.open {
+                        ws.server_ui.add_server_modal.notice = Some((false, err.clone()));
+                    } else if ws.server_ui.channel_modal.open {
+                        ws.server_ui.channel_modal.notice = Some((false, err.clone()));
+                    } else if ws.server_ui.category_modal.open {
+                        ws.server_ui.category_modal.notice = Some((false, err.clone()));
+                    } else if ws.server_ui.settings_modal.open {
+                        ws.server_ui.settings_modal.notice = Some((false, err.clone()));
+                    }
+                    toast = Some((err, ToastLevel::Error));
+                }
+            }
+        }
+
+        if schedule_avatars {
+            self.schedule_avatar_loads(cx);
+        }
+        if reload_members {
+            self.reload_settings_members_and_bans(cx);
+        }
+        if let Some((msg, lvl)) = toast {
+            self.set_status_banner_with_level(msg, lvl, cx);
+        }
+    }
+
+    pub(crate) fn select_server_on_rail(&mut self, server_id: String, cx: &mut Context<Self>) {
+        let eng_opt = if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.nav_section = NavSection::Server;
+            ws.friends_ui.hub_open = false;
+            ws.friends_ui.menu_open_user_id = None;
+            ws.server_ui.header_menu_open = false;
+            ws.voice_ui.show_voice_stage = false;
+            Some(ws.engine.clone())
+        } else {
+            None
+        };
+        if let Some(eng) = eng_opt {
+            cx.global::<TokioBridge>().spawn(async move {
+                eng.select_server(&server_id).await;
+            });
+            self.schedule_avatar_loads(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_add_server_modal(&mut self, tab: AddServerTab, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.server_ui.header_menu_open = false;
+            ws.server_ui.add_server_modal = AddServerModalState {
+                open: true,
+                tab,
+                active_input: Some(match tab {
+                    AddServerTab::Create => AddServerInputField::ServerName,
+                    AddServerTab::JoinByCode => AddServerInputField::InviteCode,
+                }),
+                ..Default::default()
+            };
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pick_and_upload_server_icon(
+        &mut self,
+        for_create_modal: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if for_create_modal {
+                    if ws.server_ui.add_server_modal.uploading_icon {
+                        return;
+                    }
+                    ws.server_ui.add_server_modal.uploading_icon = true;
+                    ws.server_ui.add_server_modal.notice = None;
+                } else {
+                    if ws.server_ui.settings_modal.uploading_icon {
+                        return;
+                    }
+                    ws.server_ui.settings_modal.uploading_icon = true;
+                    ws.server_ui.settings_modal.notice = None;
+                }
+                ws.engine.clone()
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let file_handle = rfd::AsyncFileDialog::new()
+                .set_title("Выберите иконку сервера (PNG, JPG, WebP, GIF)")
+                .add_filter("Изображения", &["png", "jpg", "jpeg", "webp", "gif"])
+                .pick_file()
+                .await;
+            let res = match file_handle {
+                Some(h) => {
+                    let path = h.path().to_path_buf();
+                    let file_name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("server_icon.png")
+                        .to_string();
+                    let prepared = tokio::task::spawn_blocking(move || {
+                        let bytes = read_file_within_limit(
+                            &path,
+                            MAX_PROFILE_AVATAR_BYTES,
+                            "иконка сервера",
+                        )?;
+                        prepare_picked_profile_avatar(file_name, bytes)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Ошибка чтения файла: {e}")));
+
+                    let uploaded = match prepared {
+                        Ok(picked) => match engine
+                            .upload_profile_avatar(
+                                &picked.upload_file.file_name,
+                                &picked.upload_file.mime_type,
+                                &picked.upload_file.bytes,
+                            )
+                            .await
+                        {
+                            Ok(att) => Ok((att.url.trim().to_string(), picked)),
+                            Err(e) => Err(e.api_error_message()),
+                        },
+                        Err(e) => Err(e),
+                    };
+                    Some(uploaded)
+                }
+                None => None,
+            };
+            let _ = tx
+                .send(DesktopCoreEvent::ServerIconUploadedResult {
+                    for_create_modal,
+                    res,
+                })
+                .await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn submit_create_server_modal(&mut self, cx: &mut Context<Self>) {
+        let (engine, name, icon_opt) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.add_server_modal.busy {
+                    return;
+                }
+                let name = ws.server_ui.add_server_modal.name_draft.trim().to_string();
+                if name.is_empty() {
+                    ws.server_ui.add_server_modal.notice =
+                        Some((false, "Введите название сервера.".into()));
+                    cx.notify();
+                    return;
+                }
+                let icon = ws
+                    .server_ui
+                    .add_server_modal
+                    .icon_url_draft
+                    .trim()
+                    .to_string();
+                ws.server_ui.add_server_modal.busy = true;
+                ws.server_ui.add_server_modal.notice = None;
+                (ws.engine.clone(), name, (!icon.is_empty()).then_some(icon))
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .create_server(&name, icon_opt.as_deref())
+                .await
+                .map(|srv| ServerModalOpOutcome::ServerCreated(Box::new(srv)))
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_preview_invite_modal(&mut self, cx: &mut Context<Self>) {
+        let (engine, code) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.add_server_modal.busy {
+                    return;
+                }
+                let code = ws
+                    .server_ui
+                    .add_server_modal
+                    .invite_code_draft
+                    .trim()
+                    .to_string();
+                if code.is_empty() {
+                    ws.server_ui.add_server_modal.notice =
+                        Some((false, "Введите код или ссылку приглашения.".into()));
+                    cx.notify();
+                    return;
+                }
+                ws.server_ui.add_server_modal.busy = true;
+                ws.server_ui.add_server_modal.notice = None;
+                (ws.engine.clone(), code)
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .preview_invite(&code)
+                .await
+                .map(ServerModalOpOutcome::InvitePreviewLoaded)
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn submit_join_invite_modal(&mut self, cx: &mut Context<Self>) {
+        let (engine, code) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.add_server_modal.busy {
+                    return;
+                }
+                let code = ws
+                    .server_ui
+                    .add_server_modal
+                    .invite_code_draft
+                    .trim()
+                    .to_string();
+                if code.is_empty() {
+                    ws.server_ui.add_server_modal.notice =
+                        Some((false, "Введите код или ссылку приглашения.".into()));
+                    cx.notify();
+                    return;
+                }
+                ws.server_ui.add_server_modal.busy = true;
+                ws.server_ui.add_server_modal.notice = None;
+                (ws.engine.clone(), code)
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .join_invite(&code)
+                .await
+                .map(|srv| ServerModalOpOutcome::ServerJoined(Box::new(srv)))
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_create_channel_modal(
+        &mut self,
+        server_id: String,
+        category_id: Option<String>,
+        kind: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.server_ui.header_menu_open = false;
+            let clean_kind = if kind == "voice" { "voice" } else { "text" };
+            let resolved_cat = category_id.or_else(|| {
+                ws.snapshot
+                    .servers
+                    .iter()
+                    .find(|s| s.id == server_id)
+                    .and_then(|srv| {
+                        srv.categories
+                            .iter()
+                            .find(|c| {
+                                let l = c.name.to_lowercase();
+                                if clean_kind == "voice" {
+                                    l.contains("голос") || l.contains("voice")
+                                } else {
+                                    l.contains("текст") || l.contains("text")
+                                }
+                            })
+                            .or_else(|| srv.categories.first())
+                            .map(|c| c.id.clone())
+                    })
+            });
+            ws.server_ui.channel_modal = ChannelEditorModalState {
+                open: true,
+                server_id,
+                editing_channel_id: None,
+                kind: clean_kind.to_string(),
+                name_draft: String::new(),
+                category_id: resolved_cat,
+                user_limit: 0,
+                is_private: false,
+                allowed_role_ids: Vec::new(),
+                active_input: Some(ChannelEditorInputField::Name),
+                confirm_delete: false,
+                busy: false,
+                notice: None,
+            };
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_edit_channel_modal(
+        &mut self,
+        channel: NexusChannel,
+        cx: &mut Context<Self>,
+    ) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.server_ui.header_menu_open = false;
+            let server_id = channel
+                .server_id
+                .clone()
+                .or_else(|| ws.snapshot.active_server_id.clone())
+                .unwrap_or_default();
+            ws.server_ui.channel_modal = ChannelEditorModalState {
+                open: true,
+                server_id,
+                editing_channel_id: Some(channel.id.clone()),
+                kind: if channel.is_voice() {
+                    "voice".into()
+                } else {
+                    "text".into()
+                },
+                name_draft: channel.name.clone(),
+                category_id: channel.category_id.clone(),
+                user_limit: channel.user_limit,
+                is_private: channel.is_private,
+                allowed_role_ids: channel.allowed_role_ids.clone(),
+                active_input: Some(ChannelEditorInputField::Name),
+                confirm_delete: false,
+                busy: false,
+                notice: None,
+            };
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn submit_channel_editor_modal(&mut self, cx: &mut Context<Self>) {
+        let (engine, server_id, editing_id, create_req, update_req) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.channel_modal.busy {
+                    return;
+                }
+                if ws.server_ui.channel_modal.name_draft.trim().is_empty() {
+                    ws.server_ui.channel_modal.notice =
+                        Some((false, "Введите название канала.".into()));
+                    cx.notify();
+                    return;
+                }
+                ws.server_ui.channel_modal.busy = true;
+                ws.server_ui.channel_modal.notice = None;
+                (
+                    ws.engine.clone(),
+                    ws.server_ui.channel_modal.server_id.clone(),
+                    ws.server_ui.channel_modal.editing_channel_id.clone(),
+                    build_create_channel_req(&ws.server_ui.channel_modal),
+                    build_update_channel_req(&ws.server_ui.channel_modal),
+                )
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = match editing_id {
+                Some(ch_id) => engine
+                    .update_server_channel(&server_id, &ch_id, &update_req)
+                    .await
+                    .map(|ch| ServerModalOpOutcome::ChannelSaved(Box::new(ch)))
+                    .map_err(|e| e.api_error_message()),
+                None => engine
+                    .create_server_channel(&server_id, &create_req)
+                    .await
+                    .map(|ch| ServerModalOpOutcome::ChannelSaved(Box::new(ch)))
+                    .map_err(|e| e.api_error_message()),
+            };
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_delete_channel_from_modal(&mut self, cx: &mut Context<Self>) {
+        let (engine, server_id, ch_id) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.channel_modal.busy {
+                    return;
+                }
+                let Some(ch_id) = ws.server_ui.channel_modal.editing_channel_id.clone() else {
+                    return;
+                };
+                ws.server_ui.channel_modal.busy = true;
+                ws.server_ui.channel_modal.notice = None;
+                (
+                    ws.engine.clone(),
+                    ws.server_ui.channel_modal.server_id.clone(),
+                    ch_id,
+                )
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .delete_server_channel(&server_id, &ch_id)
+                .await
+                .map(|()| ServerModalOpOutcome::ChannelDeleted)
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_create_category_modal(&mut self, server_id: String, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.server_ui.header_menu_open = false;
+            ws.server_ui.category_modal = CategoryEditorModalState {
+                open: true,
+                server_id,
+                editing_category_id: None,
+                name_draft: String::new(),
+                collapsed_default: false,
+                input_focused: true,
+                confirm_delete: false,
+                busy: false,
+                notice: None,
+            };
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_edit_category_modal(
+        &mut self,
+        category: ChannelCategory,
+        cx: &mut Context<Self>,
+    ) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.server_ui.header_menu_open = false;
+            ws.server_ui.category_modal = CategoryEditorModalState {
+                open: true,
+                server_id: category.server_id,
+                editing_category_id: Some(category.id),
+                name_draft: category.name,
+                collapsed_default: category.collapsed_default,
+                input_focused: true,
+                confirm_delete: false,
+                busy: false,
+                notice: None,
+            };
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn submit_category_editor_modal(&mut self, cx: &mut Context<Self>) {
+        let (engine, server_id, editing_id, name, collapsed_default) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.category_modal.busy {
+                    return;
+                }
+                let name = ws.server_ui.category_modal.name_draft.trim().to_string();
+                if name.is_empty() {
+                    ws.server_ui.category_modal.notice =
+                        Some((false, "Введите название категории.".into()));
+                    cx.notify();
+                    return;
+                }
+                ws.server_ui.category_modal.busy = true;
+                ws.server_ui.category_modal.notice = None;
+                (
+                    ws.engine.clone(),
+                    ws.server_ui.category_modal.server_id.clone(),
+                    ws.server_ui.category_modal.editing_category_id.clone(),
+                    name,
+                    ws.server_ui.category_modal.collapsed_default,
+                )
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = match editing_id {
+                Some(cat_id) => engine
+                    .update_server_category(
+                        &server_id,
+                        &cat_id,
+                        Some(&name),
+                        None,
+                        Some(collapsed_default),
+                    )
+                    .await
+                    .map(ServerModalOpOutcome::CategorySaved)
+                    .map_err(|e| e.api_error_message()),
+                None => engine
+                    .create_server_category(&server_id, &name, collapsed_default)
+                    .await
+                    .map(ServerModalOpOutcome::CategorySaved)
+                    .map_err(|e| e.api_error_message()),
+            };
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_delete_category_from_modal(&mut self, cx: &mut Context<Self>) {
+        let (engine, server_id, cat_id) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.category_modal.busy {
+                    return;
+                }
+                let Some(cat_id) = ws.server_ui.category_modal.editing_category_id.clone() else {
+                    return;
+                };
+                ws.server_ui.category_modal.busy = true;
+                ws.server_ui.category_modal.notice = None;
+                (
+                    ws.engine.clone(),
+                    ws.server_ui.category_modal.server_id.clone(),
+                    cat_id,
+                )
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .delete_server_category(&server_id, &cat_id)
+                .await
+                .map(|()| ServerModalOpOutcome::CategoryDeleted)
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_server_settings_modal(
+        &mut self,
+        server_id: String,
+        tab: ServerSettingsTab,
+        auto_load_invites: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let opened = if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.server_ui.header_menu_open = false;
+            if let Some(srv) = ws.snapshot.servers.iter().find(|s| s.id == server_id) {
+                let mut modal = ServerSettingsModalState {
+                    open: true,
+                    server_id: srv.id.clone(),
+                    tab,
+                    active_input: match tab {
+                        ServerSettingsTab::General => Some(ServerSettingsInputField::ServerName),
+                        ServerSettingsTab::Roles => Some(ServerSettingsInputField::RoleName),
+                        ServerSettingsTab::Members => Some(ServerSettingsInputField::MemberSearch),
+                        ServerSettingsTab::Invites => None,
+                    },
+                    name_draft: srv.name.clone(),
+                    icon_url_draft: srv.icon_url.clone(),
+                    ..Default::default()
+                };
+                let initial_role = srv
+                    .roles
+                    .iter()
+                    .find(|r| !r.is_everyone)
+                    .or_else(|| srv.roles.first());
+                if let Some(r) = initial_role {
+                    modal.load_role_into_draft(r);
+                }
+                ws.server_ui.settings_modal = modal;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !opened {
+            return;
+        }
+        if tab == ServerSettingsTab::Members {
+            self.reload_settings_members_and_bans(cx);
+        }
+        if tab == ServerSettingsTab::Invites || auto_load_invites {
+            self.reload_settings_invites(cx);
+        }
+        self.schedule_avatar_loads(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn switch_server_settings_tab(
+        &mut self,
+        tab: ServerSettingsTab,
+        cx: &mut Context<Self>,
+    ) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            ws.server_ui.settings_modal.tab = tab;
+            ws.server_ui.settings_modal.notice = None;
+            ws.server_ui.settings_modal.role_picker_user_id = None;
+            ws.server_ui.settings_modal.confirm_delete_server = false;
+            ws.server_ui.settings_modal.confirm_leave_server = false;
+            ws.server_ui.settings_modal.active_input = match tab {
+                ServerSettingsTab::General => Some(ServerSettingsInputField::ServerName),
+                ServerSettingsTab::Roles => Some(ServerSettingsInputField::RoleName),
+                ServerSettingsTab::Members => Some(ServerSettingsInputField::MemberSearch),
+                ServerSettingsTab::Invites => None,
+            };
+        }
+        match tab {
+            ServerSettingsTab::Members => self.reload_settings_members_and_bans(cx),
+            ServerSettingsTab::Invites => self.reload_settings_invites(cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn reload_settings_members_and_bans(&mut self, cx: &mut Context<Self>) {
+        let (engine, server_id) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                let sid = ws.server_ui.settings_modal.server_id.clone();
+                if sid.is_empty() {
+                    return;
+                }
+                ws.server_ui.settings_modal.loading_members = true;
+                (ws.engine.clone(), sid)
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .fetch_server_members_and_bans(&server_id)
+                .await
+                .map(
+                    |(members, bans)| ServerModalOpOutcome::MembersAndBansLoaded {
+                        server_id,
+                        members,
+                        bans,
+                    },
+                )
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+    }
+
+    fn reload_settings_invites(&mut self, cx: &mut Context<Self>) {
+        let (engine, server_id) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                let sid = ws.server_ui.settings_modal.server_id.clone();
+                if sid.is_empty() {
+                    return;
+                }
+                ws.server_ui.settings_modal.loading_invites = true;
+                (ws.engine.clone(), sid)
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .fetch_server_invites(&server_id)
+                .await
+                .map(|invites| ServerModalOpOutcome::InvitesLoaded { server_id, invites })
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+    }
+
+    pub(crate) fn submit_server_general_settings(&mut self, cx: &mut Context<Self>) {
+        let (engine, server_id, name, icon) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.settings_modal.busy {
+                    return;
+                }
+                let name = ws.server_ui.settings_modal.name_draft.trim().to_string();
+                if name.is_empty() {
+                    ws.server_ui.settings_modal.notice =
+                        Some((false, "Название сервера не может быть пустым.".into()));
+                    cx.notify();
+                    return;
+                }
+                let icon = ws
+                    .server_ui
+                    .settings_modal
+                    .icon_url_draft
+                    .trim()
+                    .to_string();
+                ws.server_ui.settings_modal.busy = true;
+                ws.server_ui.settings_modal.notice = None;
+                (
+                    ws.engine.clone(),
+                    ws.server_ui.settings_modal.server_id.clone(),
+                    name,
+                    icon,
+                )
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .update_server(&server_id, Some(&name), Some(&icon))
+                .await
+                .map(|srv| ServerModalOpOutcome::ServerUpdated(Box::new(srv)))
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_owner_delete_server(
+        &mut self,
+        server_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.settings_modal.busy {
+                    return;
+                }
+                ws.server_ui.settings_modal.busy = true;
+                ws.server_ui.settings_modal.notice = None;
+                ws.engine.clone()
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .delete_server(&server_id)
+                .await
+                .map(|()| ServerModalOpOutcome::ServerDeleted)
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_leave_server(&mut self, server_id: String, cx: &mut Context<Self>) {
+        let engine = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                ws.server_ui.header_menu_open = false;
+                if ws.server_ui.settings_modal.open {
+                    if ws.server_ui.settings_modal.busy {
+                        return;
+                    }
+                    ws.server_ui.settings_modal.busy = true;
+                    ws.server_ui.settings_modal.notice = None;
+                }
+                ws.engine.clone()
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .leave_server(&server_id)
+                .await
+                .map(|()| ServerModalOpOutcome::ServerLeft)
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_create_server_role(&mut self, cx: &mut Context<Self>) {
+        let (engine, server_id) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.settings_modal.busy {
+                    return;
+                }
+                ws.server_ui.settings_modal.busy = true;
+                ws.server_ui.settings_modal.notice = None;
+                (
+                    ws.engine.clone(),
+                    ws.server_ui.settings_modal.server_id.clone(),
+                )
+            }
+            _ => return,
+        };
+        let req = build_create_role_req();
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .create_server_role(&server_id, &req)
+                .await
+                .map(ServerModalOpOutcome::RoleCreated)
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn select_role_in_settings(&mut self, role_id: String, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(ref mut ws) = self.screen {
+            let sid = ws.server_ui.settings_modal.server_id.clone();
+            if let Some(srv) = ws.snapshot.servers.iter().find(|s| s.id == sid)
+                && let Some(role) = srv.roles.iter().find(|r| r.id == role_id)
+            {
+                ws.server_ui.settings_modal.load_role_into_draft(role);
+                ws.server_ui.settings_modal.notice = None;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn submit_save_selected_server_role(&mut self, cx: &mut Context<Self>) {
+        let (engine, server_id, role_id, req) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.settings_modal.busy {
+                    return;
+                }
+                let Some(role_id) = ws.server_ui.settings_modal.selected_role_id.clone() else {
+                    return;
+                };
+                if !ws.server_ui.settings_modal.role_is_everyone
+                    && ws
+                        .server_ui
+                        .settings_modal
+                        .role_name_draft
+                        .trim()
+                        .is_empty()
+                {
+                    ws.server_ui.settings_modal.notice =
+                        Some((false, "Название роли не может быть пустым.".into()));
+                    cx.notify();
+                    return;
+                }
+                ws.server_ui.settings_modal.busy = true;
+                ws.server_ui.settings_modal.notice = None;
+                (
+                    ws.engine.clone(),
+                    ws.server_ui.settings_modal.server_id.clone(),
+                    role_id,
+                    build_update_role_req(&ws.server_ui.settings_modal),
+                )
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .update_server_role(&server_id, &role_id, &req)
+                .await
+                .map(ServerModalOpOutcome::RoleUpdated)
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_delete_selected_server_role(&mut self, cx: &mut Context<Self>) {
+        let (engine, server_id, role_id) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.settings_modal.busy || ws.server_ui.settings_modal.role_is_everyone
+                {
+                    return;
+                }
+                let Some(role_id) = ws.server_ui.settings_modal.selected_role_id.clone() else {
+                    return;
+                };
+                ws.server_ui.settings_modal.busy = true;
+                ws.server_ui.settings_modal.notice = None;
+                (
+                    ws.engine.clone(),
+                    ws.server_ui.settings_modal.server_id.clone(),
+                    role_id,
+                )
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .delete_server_role(&server_id, &role_id)
+                .await
+                .map(|()| ServerModalOpOutcome::RoleDeleted { role_id })
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_set_member_roles(
+        &mut self,
+        user_id: String,
+        role_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (engine, server_id) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.settings_modal.busy {
+                    return;
+                }
+                ws.server_ui.settings_modal.busy = true;
+                ws.server_ui.settings_modal.notice = None;
+                (
+                    ws.engine.clone(),
+                    ws.server_ui.settings_modal.server_id.clone(),
+                )
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .set_server_member_roles(&server_id, &user_id, &role_ids)
+                .await
+                .map(|_| ServerModalOpOutcome::MemberRolesUpdated)
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_kick_server_member(&mut self, user_id: String, cx: &mut Context<Self>) {
+        let (engine, server_id) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.settings_modal.busy {
+                    return;
+                }
+                ws.server_ui.settings_modal.busy = true;
+                ws.server_ui.settings_modal.notice = None;
+                (
+                    ws.engine.clone(),
+                    ws.server_ui.settings_modal.server_id.clone(),
+                )
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .kick_server_member(&server_id, &user_id)
+                .await
+                .map(|()| ServerModalOpOutcome::MemberKicked)
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_ban_server_member(&mut self, user_id: String, cx: &mut Context<Self>) {
+        let (engine, server_id) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.settings_modal.busy {
+                    return;
+                }
+                ws.server_ui.settings_modal.busy = true;
+                ws.server_ui.settings_modal.notice = None;
+                (
+                    ws.engine.clone(),
+                    ws.server_ui.settings_modal.server_id.clone(),
+                )
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .ban_server_member(&server_id, &user_id, None)
+                .await
+                .map(|()| ServerModalOpOutcome::MemberBanned)
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_unban_server_member(&mut self, user_id: String, cx: &mut Context<Self>) {
+        let (engine, server_id) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.settings_modal.busy {
+                    return;
+                }
+                ws.server_ui.settings_modal.busy = true;
+                ws.server_ui.settings_modal.notice = None;
+                (
+                    ws.engine.clone(),
+                    ws.server_ui.settings_modal.server_id.clone(),
+                )
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .unban_server_member(&server_id, &user_id)
+                .await
+                .map(|()| ServerModalOpOutcome::MemberUnbanned { user_id })
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_create_server_invite(&mut self, cx: &mut Context<Self>) {
+        let (engine, server_id, max_uses, expires_secs) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.settings_modal.busy {
+                    return;
+                }
+                let max_uses = INVITE_MAX_USES_PRESETS
+                    .get(ws.server_ui.settings_modal.invite_max_uses_idx)
+                    .map(|(u, _)| *u)
+                    .unwrap_or(0);
+                let expires_secs = INVITE_EXPIRY_PRESETS
+                    .get(ws.server_ui.settings_modal.invite_expiry_idx)
+                    .and_then(|(s, _)| *s);
+                ws.server_ui.settings_modal.busy = true;
+                ws.server_ui.settings_modal.notice = None;
+                (
+                    ws.engine.clone(),
+                    ws.server_ui.settings_modal.server_id.clone(),
+                    max_uses,
+                    expires_secs,
+                )
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .create_server_invite(&server_id, max_uses, expires_secs)
+                .await
+                .map(ServerModalOpOutcome::InviteCreated)
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_revoke_server_invite(&mut self, code: String, cx: &mut Context<Self>) {
+        let (engine, server_id) = match self.screen {
+            AppScreen::Workspace(ref mut ws) => {
+                if ws.server_ui.settings_modal.busy {
+                    return;
+                }
+                ws.server_ui.settings_modal.busy = true;
+                ws.server_ui.settings_modal.notice = None;
+                (
+                    ws.engine.clone(),
+                    ws.server_ui.settings_modal.server_id.clone(),
+                )
+            }
+            _ => return,
+        };
+        let tx = cx.global::<TokioBridge>().sender();
+        cx.global::<TokioBridge>().spawn(async move {
+            let res = engine
+                .revoke_server_invite(&server_id, &code)
+                .await
+                .map(|()| ServerModalOpOutcome::InviteRevoked { code })
+                .map_err(|e| e.api_error_message());
+            let _ = tx.send(DesktopCoreEvent::ServerModalOpFinished(res)).await;
+        });
+        cx.notify();
     }
 }
 
@@ -23379,48 +27001,15 @@ fn is_near_timeline_bottom(offset_y: f32, max_offset_y: f32, threshold_px: f32) 
 }
 
 fn format_short_hhmm(ms: i64) -> String {
-    let (_, _, _, hh, mm, _) = unix_ms_to_utc_ymdhms(ms);
-    format!("{hh:02}:{mm:02}")
+    astra_core::time::format_local_short_hhmm(ms)
 }
 
 fn format_header_timestamp(msg_ms: i64, now_ms: i64) -> String {
-    let (y, m, d, hh, mm, _) = unix_ms_to_utc_ymdhms(msg_ms);
-    let msg_day = msg_ms.div_euclid(86_400_000);
-    let now_day = now_ms.div_euclid(86_400_000);
-    if msg_day == now_day {
-        format!("Сегодня, {hh:02}:{mm:02}")
-    } else if msg_day + 1 == now_day {
-        format!("Вчера, {hh:02}:{mm:02}")
-    } else {
-        format!("{d:02}.{m:02}.{y} {hh:02}:{mm:02}")
-    }
+    astra_core::time::format_local_header_timestamp(msg_ms, now_ms)
 }
 
 fn format_day_divider(msg_ms: i64, now_ms: i64) -> String {
-    let msg_day = msg_ms.div_euclid(86_400_000);
-    let now_day = now_ms.div_euclid(86_400_000);
-    if msg_day == now_day {
-        return "Сегодня".to_string();
-    }
-    if msg_day + 1 == now_day {
-        return "Вчера".to_string();
-    }
-    let (y, m, d, _, _, _) = unix_ms_to_utc_ymdhms(msg_ms);
-    let month_name = match m {
-        1 => "января",
-        2 => "февраля",
-        3 => "марта",
-        4 => "апреля",
-        5 => "мая",
-        6 => "июня",
-        7 => "июля",
-        8 => "августа",
-        9 => "сентября",
-        10 => "октября",
-        11 => "ноября",
-        _ => "декабря",
-    };
-    format!("{d} {month_name} {y}")
+    astra_core::time::format_local_day_divider(msg_ms, now_ms)
 }
 
 fn should_group_message(prev: Option<&NexusMessage>, curr: &NexusMessage) -> bool {
@@ -23439,9 +27028,7 @@ fn should_group_message(prev: Option<&NexusMessage>, curr: &NexusMessage) -> boo
     if (curr.timestamp - prev.timestamp).abs() > 5 * 60 * 1000 {
         return false;
     }
-    let (py, pm, pd, _, _, _) = unix_ms_to_utc_ymdhms(prev.timestamp);
-    let (cy, cm, cd, _, _, _) = unix_ms_to_utc_ymdhms(curr.timestamp);
-    (py, pm, pd) == (cy, cm, cd)
+    astra_core::time::is_same_local_day(prev.timestamp, curr.timestamp)
 }
 
 pub(crate) fn update_source_label(source: UpdateSourceKind) -> &'static str {

@@ -8,6 +8,7 @@ pub mod realtime;
 pub mod reducer;
 pub mod session;
 pub mod store;
+pub mod time;
 pub mod updater;
 
 pub use config::*;

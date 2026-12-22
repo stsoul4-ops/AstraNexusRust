@@ -449,6 +449,7 @@ impl AuthManager {
             .map(|r| r.channel)
             .collect();
         let cached_users = self.store.list_users().unwrap_or_default();
+        let cached_servers = self.store.list_servers().unwrap_or_default();
         let server_name = self.store.get_meta(META_KEY_SERVER_NAME).ok().flatten();
         let bundle = BootstrapBundle {
             token: clean_token,
@@ -456,6 +457,7 @@ impl AuthManager {
             e2ee_identity,
             initial_data: InitialDataResponse {
                 server_name,
+                servers: cached_servers,
                 user: Some(effective_user),
                 channels: cached_channels,
                 users: cached_users,
@@ -1014,6 +1016,10 @@ impl AuthManager {
         }
         let all_users: Vec<NexusUser> = users_map.values().cloned().collect();
         self.store.upsert_users(&all_users)?;
+
+        if !init.servers.is_empty() {
+            let _ = self.store.replace_servers(&init.servers);
+        }
 
         // Build full channel list = server/group channels + Saved + synthesized DM channels for contacts
         let mut channels = init.channels.clone();

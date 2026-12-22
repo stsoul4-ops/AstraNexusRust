@@ -14,6 +14,12 @@ pub struct NexusChannel {
     pub admin_ids: Vec<String>,
     pub member_ids: Vec<String>,
     pub created_at: Option<i64>,
+    pub server_id: Option<String>,
+    pub category_id: Option<String>,
+    pub position: i32,
+    pub user_limit: u32,
+    pub is_private: bool,
+    pub allowed_role_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -33,8 +39,20 @@ struct NexusChannelWire {
     admin_ids: Vec<String>,
     #[serde(default, deserialize_with = "de_null_default")]
     member_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::time::de_opt_utc_ts_ms")]
     created_at: Option<i64>,
+    #[serde(default)]
+    server_id: Option<String>,
+    #[serde(default)]
+    category_id: Option<String>,
+    #[serde(default)]
+    position: Option<i32>,
+    #[serde(default)]
+    user_limit: Option<u32>,
+    #[serde(default)]
+    is_private: Option<bool>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    allowed_role_ids: Vec<String>,
 }
 
 impl From<NexusChannelWire> for NexusChannel {
@@ -51,6 +69,12 @@ impl From<NexusChannelWire> for NexusChannel {
             admin_ids: w.admin_ids,
             member_ids: w.member_ids,
             created_at: w.created_at,
+            server_id: w.server_id.filter(|s| !s.trim().is_empty()),
+            category_id: w.category_id.filter(|s| !s.trim().is_empty()),
+            position: w.position.unwrap_or(0),
+            user_limit: w.user_limit.unwrap_or(0),
+            is_private: w.is_private.unwrap_or(false),
+            allowed_role_ids: w.allowed_role_ids,
         }
     }
 }
@@ -74,6 +98,18 @@ impl NexusChannel {
 
     pub fn is_voice(&self) -> bool {
         self.kind == "voice"
+    }
+
+    /// Formats the voice channel participant limit badge (`00 / 10`) when `user_limit > 0`.
+    pub fn voice_limit_badge(&self, current_participants: usize) -> Option<String> {
+        if self.is_voice() && self.user_limit > 0 {
+            Some(format!(
+                "{current_participants:02} / {:02}",
+                self.user_limit
+            ))
+        } else {
+            None
+        }
     }
 }
 
@@ -140,9 +176,9 @@ struct PinnedMessageRecordWire {
     preview_text: Option<String>,
     #[serde(default)]
     text: Option<String>,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "crate::time::de_utc_ts_ms")]
     timestamp: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::time::de_opt_utc_ts_ms")]
     pinned_at: Option<i64>,
 }
 
@@ -166,7 +202,7 @@ pub struct CloudDraftRecord {
     pub text: String,
     #[serde(default)]
     pub reply_to_id: Option<String>,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "crate::time::de_utc_ts_ms")]
     pub updated_at: i64,
 }
 
@@ -229,5 +265,15 @@ mod tests {
         assert_eq!(ch, "dm:usr_100_aaaa_usr_200_bbbb");
         assert_eq!(canonicalize_channel_id("general"), "general");
         assert_eq!(canonicalize_channel_id("dm:bob_alice"), "dm:alice_bob");
+
+        let vc = NexusChannel {
+            id: "vc_1".into(),
+            name: "Голосовой".into(),
+            kind: "voice".into(),
+            user_limit: 10,
+            ..Default::default()
+        };
+        assert_eq!(vc.voice_limit_badge(0).as_deref(), Some("00 / 10"));
+        assert_eq!(vc.voice_limit_badge(3).as_deref(), Some("03 / 10"));
     }
 }

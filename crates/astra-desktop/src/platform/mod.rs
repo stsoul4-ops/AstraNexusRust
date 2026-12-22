@@ -41,8 +41,23 @@ pub struct ScreenCaptureSource {
     pub id: String,
     pub title: String,
     pub is_monitor: bool,
+    pub is_primary: bool,
+    pub is_minimized: bool,
     pub process_id: u32,
     pub handle_raw: isize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScreenCaptureRawFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScreenCaptureSourcePreview {
+    pub thumbnail: Option<ScreenCaptureRawFrame>,
+    pub icon: Option<ScreenCaptureRawFrame>,
 }
 
 #[allow(dead_code)]
@@ -70,6 +85,11 @@ pub trait DesktopPlatformHooks: Send + Sync {
 
     /// Lists available displays and top-level windows (with `PID` for WASAPI Process Loopback).
     fn list_capture_sources(&self) -> Vec<ScreenCaptureSource>;
+
+    /// Captures a lightweight one-shot BGRA preview thumbnail (and optional window icon) for `source`.
+    fn capture_source_preview(&self, _source: &ScreenCaptureSource) -> ScreenCaptureSourcePreview {
+        ScreenCaptureSourcePreview::default()
+    }
 
     /// Detects whether this build was installed via Setup installer or runs as Portable.
     fn detect_install_mode(&self) -> astra_core::updater::InstallMode {

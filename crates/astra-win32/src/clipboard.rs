@@ -63,15 +63,21 @@ fn fmt_gif() -> u32 {
     register_format_once(&FMT, w!("GIF"))
 }
 
-fn format_priority_list() -> [(u32, Option<ClipboardEncodedFormat>); 7] {
+fn fmt_image_gif() -> u32 {
+    static FMT: OnceLock<u32> = OnceLock::new();
+    register_format_once(&FMT, w!("image/gif"))
+}
+
+fn format_priority_list() -> [(u32, Option<ClipboardEncodedFormat>); 8] {
     [
+        (fmt_gif(), Some(ClipboardEncodedFormat::Gif)),
+        (fmt_image_gif(), Some(ClipboardEncodedFormat::Gif)),
         (fmt_png(), Some(ClipboardEncodedFormat::Png)),
         (fmt_image_png(), Some(ClipboardEncodedFormat::Png)),
         (CF_DIBV5.0 as u32, None),
         (CF_DIB.0 as u32, None),
         (fmt_jfif(), Some(ClipboardEncodedFormat::Jpeg)),
         (fmt_image_jpeg(), Some(ClipboardEncodedFormat::Jpeg)),
-        (fmt_gif(), Some(ClipboardEncodedFormat::Gif)),
     ]
 }
 

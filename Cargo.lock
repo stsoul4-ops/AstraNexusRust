@@ -341,11 +341,12 @@ dependencies = [
 
 [[package]]
 name = "astra-core"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
  "base64 0.22.1",
+ "chrono",
  "futures-util",
  "getrandom 0.3.4",
  "hex",
@@ -375,13 +376,14 @@ dependencies = [
 
 [[package]]
 name = "astra-desktop"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "astra-core",
  "astra-win32",
  "async-channel",
  "async-trait",
  "base64 0.22.1",
+ "chrono",
  "cpal",
  "futures-util",
  "gpui",
@@ -409,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "astra-ffi"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "astra-core",
  "parking_lot",
@@ -423,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "astra-win32"
-version = "2.0.3"
+version = "2.0.4"
 dependencies = [
  "base64 0.22.1",
  "serde_json",

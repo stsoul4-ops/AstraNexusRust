@@ -25,7 +25,7 @@ type DnsCache = Arc<RwLock<HashMap<String, (Instant, Vec<IpAddr>)>>>;
 /// - Caches resolved IPs in `Arc<RwLock<...>>` for `DNS_CACHE_TTL` (300s) and exposes
 ///   `clear_cache()` and `set_vpn_active()` for instant recovery on Wi-Fi <-> Cellular / VPN switches.
 pub struct AstraDnsResolver {
-    doh_client: reqwest::Client,
+    doh_client: RwLock<reqwest::Client>,
     doh_endpoints: Vec<String>,
     cache: DnsCache,
     vpn_active: AtomicBool,
@@ -34,7 +34,7 @@ pub struct AstraDnsResolver {
 impl AstraDnsResolver {
     pub fn new(doh_client: reqwest::Client) -> Arc<Self> {
         Arc::new(Self {
-            doh_client,
+            doh_client: RwLock::new(doh_client),
             doh_endpoints: DOH_ENDPOINTS.iter().map(|s| (*s).to_string()).collect(),
             cache: Arc::new(RwLock::new(HashMap::new())),
             vpn_active: AtomicBool::new(false),
@@ -47,11 +47,15 @@ impl AstraDnsResolver {
         doh_endpoints: Vec<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            doh_client,
+            doh_client: RwLock::new(doh_client),
             doh_endpoints,
             cache: Arc::new(RwLock::new(HashMap::new())),
             vpn_active: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_doh_client(&self, doh_client: reqwest::Client) {
+        *self.doh_client.write() = doh_client;
     }
 
     pub fn set_vpn_active(&self, active: bool) {
@@ -77,9 +81,10 @@ impl AstraDnsResolver {
     }
 
     pub async fn resolve_host(&self, host: &str) -> CoreResult<Vec<IpAddr>> {
+        let doh_client = self.doh_client.read().clone();
         resolve_host_inner(
             host.to_string(),
-            self.doh_client.clone(),
+            doh_client,
             self.doh_endpoints.clone(),
             self.cache.clone(),
             self.vpn_active.load(Ordering::Relaxed),
@@ -198,7 +203,7 @@ async fn resolve_host_inner(
 impl Resolve for AstraDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
-        let doh_client = self.doh_client.clone();
+        let doh_client = self.doh_client.read().clone();
         let doh_endpoints = self.doh_endpoints.clone();
         let cache = self.cache.clone();
         let vpn_active = self.vpn_active.load(Ordering::Relaxed);

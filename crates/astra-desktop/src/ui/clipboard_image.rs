@@ -14,6 +14,10 @@ pub const MAX_CLIPBOARD_IMAGE_DIM: u32 = 16_384;
 pub const MAX_CLIPBOARD_DECODED_BYTES: u64 = 256 * 1024 * 1024;
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
+fn has_gif_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RawClipboardImage {
     Encoded {
@@ -63,6 +67,7 @@ pub fn decide_chat_paste_action(
     }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn gpui_clipboard_image_to_raw(item: &ClipboardItem) -> Option<RawClipboardImage> {
     item.entries().iter().find_map(|entry| {
         let ClipboardEntry::Image(img) = entry else {
@@ -217,6 +222,36 @@ pub fn prepare_clipboard_image_attachment(
     timestamp_ms: i64,
     max_upload_bytes: usize,
 ) -> Result<PreparedClipboardAttachment, String> {
+    if let RawClipboardImage::Encoded {
+        ref bytes,
+        format_hint,
+    } = raw
+        && (has_gif_signature(bytes) || format_hint == Some(image::ImageFormat::Gif))
+        && has_gif_signature(bytes)
+    {
+        if bytes.len() > max_upload_bytes {
+            let got_mb = bytes.len() as f64 / (1024.0 * 1024.0);
+            let max_mb = max_upload_bytes as f64 / (1024.0 * 1024.0);
+            return Err(format!(
+                "Изображение из буфера слишком большое ({got_mb:.1} МБ > лимит {max_mb:.0} МБ)"
+            ));
+        }
+        let decoded = decode_dynamic_image_bounded(bytes, Some(image::ImageFormat::Gif))?;
+        let preview = build_attachment_thumbnail_from_dynamic(&decoded)
+            .ok_or_else(|| "Не удалось построить миниатюру для GIF из буфера обмена".to_string())?;
+        let RawClipboardImage::Encoded { bytes, .. } = raw else {
+            unreachable!();
+        };
+        return Ok(PreparedClipboardAttachment {
+            file: PickedAttachmentFile {
+                file_name: format!("clipboard_{}.gif", timestamp_ms.max(0)),
+                mime_type: "image/gif".to_string(),
+                bytes,
+            },
+            preview,
+        });
+    }
+
     let (decoded, verified_png_bytes) = match raw {
         RawClipboardImage::WindowsDib(dib) => {
             let bmp = wrap_windows_dib_as_bmp(&dib)?;
@@ -328,6 +363,26 @@ mod tests {
         assert!(prepared.file.bytes.starts_with(&PNG_SIGNATURE));
         assert_eq!(prepared.preview.width, 4);
         assert_eq!(prepared.preview.height, 3);
+
+        // Animated/raw GIF bytes MUST be preserved as `.gif` (`image/gif`) without PNG re-encoding.
+        let mut gif_bytes = Vec::new();
+        {
+            let frame = image::Frame::new(ImageBuffer::from_pixel(2, 2, Rgba([200, 50, 100, 255])));
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            enc.encode_frame(frame).expect("encode gif");
+        }
+        let prepared_gif = prepare_clipboard_image_attachment(
+            RawClipboardImage::Encoded {
+                bytes: gif_bytes.clone(),
+                format_hint: Some(image::ImageFormat::Gif),
+            },
+            1_734_800_999_000,
+            1024 * 1024,
+        )
+        .expect("prepare gif attachment");
+        assert_eq!(prepared_gif.file.file_name, "clipboard_1734800999000.gif");
+        assert_eq!(prepared_gif.file.mime_type, "image/gif");
+        assert_eq!(prepared_gif.file.bytes, gif_bytes);
     }
 
     #[test]

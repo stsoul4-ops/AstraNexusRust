@@ -117,7 +117,7 @@ function Resolve-WorkspaceVersion {
             }
         }
     }
-    return "2.0.3"
+    return "2.0.4"
 }
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot

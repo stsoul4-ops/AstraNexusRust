@@ -1,10 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use crate::time::{de_opt_utc_ts_ms, de_utc_ts_ms, de_utc_ts_ms_map, de_utc_ts_ms_nested_map};
 
 use super::channel::{ChannelSettingsRecord, CloudDraftRecord, NexusChannel, PinnedMessageRecord};
 use super::message::{E2eeEnvelope, NexusAttachment, NexusMessage, ReplyToInfo};
+use super::server::NexusServer;
 use super::user::{FriendRequestItem, FriendsState, NexusUser, UserCustomMeta};
 use super::{de_null_default, first_non_empty, pick_non_empty_vec};
 
@@ -116,7 +121,7 @@ struct QrInitResponseWire {
     payload: Option<String>,
     #[serde(default)]
     qr_payload: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_utc_ts_ms")]
     expires_at: Option<i64>,
 }
 
@@ -163,6 +168,7 @@ pub struct MessagesPage {
 #[serde(rename_all = "camelCase", from = "InitialDataResponseWire")]
 pub struct InitialDataResponse {
     pub server_name: Option<String>,
+    pub servers: Vec<NexusServer>,
     pub user: Option<NexusUser>,
     pub channels: Vec<NexusChannel>,
     pub messages: Vec<NexusMessage>,
@@ -178,6 +184,7 @@ pub struct InitialDataResponse {
     pub muted_channel_ids: Vec<String>,
     pub archived_channel_ids: Vec<String>,
     pub friends_state: Option<FriendsState>,
+    pub favorite_gifs: Vec<GifItem>,
     pub read_receipts: HashMap<String, HashMap<String, i64>>,
     pub server_time: Option<i64>,
 }
@@ -187,13 +194,15 @@ pub struct InitialDataResponse {
 struct InitialDataResponseWire {
     #[serde(default)]
     server_name: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    servers: Vec<NexusServer>,
     #[serde(default)]
     user: Option<NexusUser>,
     #[serde(default, deserialize_with = "de_null_default")]
     channels: Vec<NexusChannel>,
     #[serde(default, deserialize_with = "de_null_default")]
     messages: Vec<NexusMessage>,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_utc_ts_ms_map")]
     last_message_at_by_channel: HashMap<String, i64>,
     #[serde(default, deserialize_with = "de_null_default")]
     users: Vec<NexusUser>,
@@ -220,8 +229,10 @@ struct InitialDataResponseWire {
     #[serde(default)]
     friends_state: Option<FriendsState>,
     #[serde(default, deserialize_with = "de_null_default")]
+    favorite_gifs: Vec<GifItem>,
+    #[serde(default, deserialize_with = "de_utc_ts_ms_nested_map")]
     read_receipts: HashMap<String, HashMap<String, i64>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_utc_ts_ms")]
     server_time: Option<i64>,
 }
 
@@ -234,6 +245,7 @@ impl From<InitialDataResponseWire> for InitialDataResponse {
         };
         Self {
             server_name: w.server_name,
+            servers: w.servers,
             user: w.user,
             channels: w.channels,
             messages: w.messages,
@@ -249,6 +261,7 @@ impl From<InitialDataResponseWire> for InitialDataResponse {
             muted_channel_ids: w.muted_channel_ids,
             archived_channel_ids: w.archived_channel_ids,
             friends_state: w.friends_state,
+            favorite_gifs: normalize_and_dedup_favorite_gifs(w.favorite_gifs),
             read_receipts: w.read_receipts,
             server_time: w.server_time,
         }
@@ -272,7 +285,7 @@ pub struct SyncCallSignal {
     pub with_video: Option<bool>,
     #[serde(default)]
     pub reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_utc_ts_ms")]
     pub at: Option<i64>,
 }
 
@@ -297,9 +310,9 @@ pub struct BackgroundSyncPayload {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BackgroundSyncPayloadWire {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_utc_ts_ms")]
     server_time: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_utc_ts_ms")]
     ts: Option<i64>,
     #[serde(default, deserialize_with = "de_null_default")]
     messages: Vec<NexusMessage>,
@@ -313,7 +326,7 @@ struct BackgroundSyncPayloadWire {
     deleted_message_ids: Vec<String>,
     #[serde(default, deserialize_with = "de_null_default")]
     cleared_channel_ids: Vec<String>,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_utc_ts_ms_nested_map")]
     read_receipts: HashMap<String, HashMap<String, i64>>,
     #[serde(default, deserialize_with = "de_null_default")]
     channel_settings: HashMap<String, ChannelSettingsRecord>,
@@ -566,7 +579,7 @@ pub struct DmCallBanner {
     pub target_user_id: String,
     #[serde(default)]
     pub with_video: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_utc_ts_ms")]
     pub started_at: i64,
     #[serde(default)]
     pub incoming: bool,
@@ -642,7 +655,9 @@ pub struct OutboxItem {
     pub state: OutboxState,
     pub retry_count: u32,
     pub last_error: Option<String>,
+    #[serde(default, deserialize_with = "de_utc_ts_ms")]
     pub created_at: i64,
+    #[serde(default, deserialize_with = "de_utc_ts_ms")]
     pub updated_at: i64,
 }
 
@@ -679,22 +694,335 @@ pub struct StickerPack {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "GifItemWire")]
 pub struct GifItem {
-    #[serde(default, deserialize_with = "de_null_default")]
     pub id: String,
-    #[serde(default, deserialize_with = "de_null_default")]
     pub title: String,
-    #[serde(default, deserialize_with = "de_null_default")]
     pub url: String,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_url: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mp4_url: Option<String>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GifItemWire {
+    #[serde(default, deserialize_with = "de_null_default")]
+    id: String,
+    #[serde(default)]
+    gif_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    url: String,
+    #[serde(default)]
+    full_url: Option<String>,
+    #[serde(default)]
+    preview_url: Option<String>,
+    #[serde(default)]
+    mp4_url: Option<String>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default, deserialize_with = "de_opt_utc_ts_ms")]
+    created_at: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_utc_ts_ms")]
+    added_at: Option<i64>,
+}
+
+impl From<GifItemWire> for GifItem {
+    fn from(w: GifItemWire) -> Self {
+        let raw_url = first_non_empty([Some(w.url), w.full_url]);
+        let url = canonicalize_gif_full_url(&raw_url);
+        let raw_id = first_non_empty([Some(w.id), w.gif_id]);
+        let id = if url.is_empty() {
+            raw_id.trim().to_string()
+        } else {
+            derive_favorite_gif_id(&raw_id, &url)
+        };
+        let preview_url = if url.is_empty() {
+            w.preview_url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            Some(ensure_gif_preview_url(&url, w.preview_url.as_deref())).filter(|s| !s.is_empty())
+        };
+        let mp4_url = w
+            .mp4_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let title_trimmed = w.title.trim();
+        let title = if title_trimmed.is_empty() {
+            "GIF".to_string()
+        } else {
+            title_trimmed.to_string()
+        };
+        Self {
+            id,
+            title,
+            url,
+            preview_url,
+            mp4_url,
+            width: w.width.filter(|&v| v > 0),
+            height: w.height.filter(|&v| v > 0),
+            created_at: w.created_at.or(w.added_at),
+        }
+    }
+}
+
+impl GifItem {
+    /// Returns the full canonical GIF URL (never containing `?preview=1`).
+    pub fn canonical_full_url(&self) -> String {
+        canonicalize_gif_full_url(&self.url)
+    }
+
+    /// Returns the lightweight preview URL (`/uploads/...?preview=1` for cached/uploaded GIFs).
+    pub fn lightweight_preview_url(&self) -> String {
+        ensure_gif_preview_url(&self.url, self.preview_url.as_deref())
+    }
+
+    /// Case-normalized comparison key across mirrors, query strings, and chat attachments.
+    pub fn favorite_key(&self) -> String {
+        normalize_gif_favorite_key(&self.url)
+    }
+
+    /// Stable identifier suitable for `DELETE /api/user/favorite-gifs/:id`.
+    pub fn effective_id(&self) -> String {
+        derive_favorite_gif_id(&self.id, &self.url)
+    }
+
+    /// Builds a normalized `GifItem` from a chat GIF `NexusAttachment`.
+    pub fn from_chat_attachment(att: &NexusAttachment) -> Option<Self> {
+        let url = canonicalize_gif_full_url(&att.url);
+        if url.is_empty() {
+            return None;
+        }
+        let id = derive_favorite_gif_id("", &url);
+        let preview_url =
+            Some(ensure_gif_preview_url(&url, att.thumb_url.as_deref())).filter(|s| !s.is_empty());
+        let raw_name = att.file_name.as_deref().unwrap_or("").trim();
+        let clean_title = raw_name
+            .strip_suffix(".gif")
+            .or_else(|| raw_name.strip_suffix(".GIF"))
+            .unwrap_or(raw_name)
+            .trim();
+        let title = if clean_title.is_empty() || clean_title.eq_ignore_ascii_case("gif") {
+            "GIF".to_string()
+        } else {
+            clean_title.chars().take(80).collect()
+        };
+        Some(Self {
+            id,
+            title,
+            url,
+            preview_url,
+            mp4_url: att
+                .mp4_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            width: att.width.filter(|&v| v > 0),
+            height: att.height.filter(|&v| v > 0),
+            created_at: None,
+        })
+    }
+}
+
+fn sanitize_gif_id_chars(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        .take(64)
+        .collect()
+}
+
+/// Normalizes a GIF URL to its full canonical path without `?preview=1` or mirror origin prefix.
+pub fn canonicalize_gif_full_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return String::new();
+    }
+    let no_frag = trimmed.split('#').next().unwrap_or("").trim();
+    if no_frag.is_empty() {
+        return String::new();
+    }
+
+    let parsed = if no_frag.starts_with("http://") || no_frag.starts_with("https://") {
+        Url::parse(no_frag).ok()
+    } else {
+        let rel = if no_frag.starts_with('/') {
+            no_frag.to_string()
+        } else {
+            format!("/{no_frag}")
+        };
+        Url::parse(&format!("https://arlekin.com.ru{rel}")).ok()
+    };
+
+    if let Some(u) = parsed {
+        let is_absolute = no_frag.starts_with("http://") || no_frag.starts_with("https://");
+        if is_absolute
+            && let Some(host) = u.host_str()
+            && host.to_ascii_lowercase().starts_with("media")
+            && host.to_ascii_lowercase().ends_with(".tenor.com")
+        {
+            let segs: Vec<&str> = u.path().trim_matches('/').split('/').collect();
+            if segs.len() == 2 && segs[1].to_ascii_lowercase().ends_with(".gif") {
+                let tenor_id = sanitize_gif_id_chars(segs[0]);
+                let clean_slug = sanitize_gif_id_chars(segs[1]);
+                if tenor_id.len() >= 8
+                    && tenor_id.len() <= 48
+                    && clean_slug.to_ascii_lowercase().ends_with(".gif")
+                {
+                    return format!("/uploads/gifcache/{tenor_id}__{clean_slug}");
+                }
+            }
+        }
+
+        if u.path() == "/api/media/chunk" {
+            if let Some((_, inner)) = u.query_pairs().find(|(k, _)| k == "path") {
+                let inner_trimmed = inner.trim();
+                if !inner_trimmed.is_empty() && inner_trimmed != no_frag {
+                    return canonicalize_gif_full_url(inner_trimmed);
+                }
+            }
+            return String::new();
+        }
+
+        if u.path().starts_with("/uploads/") {
+            if u.path().contains("..") {
+                return String::new();
+            }
+            return u.path().to_string();
+        }
+
+        if is_absolute {
+            let mut cleaned = u;
+            let kept_pairs: Vec<(String, String)> = cleaned
+                .query_pairs()
+                .filter(|(k, _)| k != "preview")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            if kept_pairs.is_empty() {
+                cleaned.set_query(None);
+            } else {
+                let mut pairs = cleaned.query_pairs_mut();
+                pairs.clear();
+                for (k, v) in kept_pairs {
+                    pairs.append_pair(&k, &v);
+                }
+            }
+            cleaned.set_fragment(None);
+            return cleaned.into();
+        }
+    }
+
+    let base = no_frag.split('?').next().unwrap_or("").trim();
+    if base.contains("..") {
+        return String::new();
+    }
+    if base.starts_with("uploads/") {
+        format!("/{base}")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Ensures cached/uploaded `/uploads/...` GIFs always resolve to their lightweight `?preview=1` stream.
+pub fn ensure_gif_preview_url(full_url: &str, preview_url: Option<&str>) -> String {
+    let candidate = preview_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| full_url.trim());
+    if candidate.is_empty() {
+        return String::new();
+    }
+    let canon = canonicalize_gif_full_url(candidate);
+    if canon.starts_with("/uploads/") {
+        format!("{canon}?preview=1")
+    } else {
+        candidate.to_string()
+    }
+}
+
+/// Produces a stable case-normalized comparison key for matching favorite GIFs in picker and chat.
+pub fn normalize_gif_favorite_key(raw_url: &str) -> String {
+    let canon = canonicalize_gif_full_url(raw_url);
+    if canon.starts_with("/uploads/") {
+        canon.to_ascii_lowercase()
+    } else {
+        canon
+    }
+}
+
+/// Derives a canonical GIF ID matching `/opt/astra-nexus/v120-features.js`.
+pub fn derive_favorite_gif_id(raw_id: &str, full_url: &str) -> String {
+    let canon = canonicalize_gif_full_url(full_url);
+    if let Some(rest) = canon.strip_prefix("/uploads/gifcache/") {
+        let file_name = rest.rsplit('/').next().unwrap_or(rest);
+        let stem = file_name
+            .strip_suffix(".gif")
+            .or_else(|| file_name.strip_suffix(".GIF"))
+            .unwrap_or(file_name);
+        if let Some((tenor_id, _)) = stem.split_once("__") {
+            let clean = sanitize_gif_id_chars(tenor_id);
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+    }
+
+    let trimmed_id = raw_id.trim();
+    let without_ext = trimmed_id
+        .strip_suffix(".gif")
+        .or_else(|| trimmed_id.strip_suffix(".GIF"))
+        .unwrap_or(trimmed_id);
+    let cleaned_raw = sanitize_gif_id_chars(without_ext);
+    if !cleaned_raw.is_empty() && !cleaned_raw.eq_ignore_ascii_case("gif") {
+        return cleaned_raw;
+    }
+
+    let key = normalize_gif_favorite_key(&canon);
+    let digest = Sha256::digest(key.as_bytes());
+    let mut hex_prefix = String::with_capacity(20);
+    hex_prefix.push_str("gif_");
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex_prefix, "{b:02x}");
+    }
+    hex_prefix
+}
+
+/// Normalizes and deduplicates a favorite GIF list while preserving server ordering.
+pub fn normalize_and_dedup_favorite_gifs(items: Vec<GifItem>) -> Vec<GifItem> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen = HashSet::with_capacity(items.len());
+    for mut item in items {
+        let full = canonicalize_gif_full_url(&item.url);
+        if full.is_empty() {
+            continue;
+        }
+        let key = normalize_gif_favorite_key(&full);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        item.id = derive_favorite_gif_id(&item.id, &full);
+        item.preview_url = Some(ensure_gif_preview_url(&full, item.preview_url.as_deref()))
+            .filter(|s| !s.is_empty());
+        item.url = full;
+        if item.title.trim().is_empty() {
+            item.title = "GIF".to_string();
+        }
+        out.push(item);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

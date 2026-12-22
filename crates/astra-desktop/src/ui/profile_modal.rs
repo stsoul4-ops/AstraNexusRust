@@ -7,7 +7,6 @@ use gpui::{
 
 use astra_core::models::{FriendshipStatus, NexusUser, make_dm_channel_id};
 
-use crate::runtime::TokioBridge;
 use crate::ui::avatar::{
     RoleBadgeVariant, render_custom_title_badge, render_nexus_avatar, render_role_badge,
     resolve_avatar_url,
@@ -342,7 +341,7 @@ pub fn render_profile_modal(
                                         )),
                                 )
                                 .when(!is_self && !me_id.is_empty(), |row| {
-                                    let dm_open_ch = dm_ch_id.clone();
+                                    let dm_open_user = user.clone();
                                     let dm_audio_ch = dm_ch_id.clone();
                                     let dm_audio_uid = target_uid.clone();
                                     let dm_video_ch = dm_ch_id;
@@ -367,20 +366,10 @@ pub fn render_profile_modal(
                                                     .text_xs()
                                                     .font_weight(FontWeight::BOLD)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let AppScreen::Workspace(ref mut w) =
-                                                            this.screen
-                                                        {
-                                                            w.profile_modal = None;
-                                                            w.voice_ui.show_voice_stage = false;
-                                                            let eng = w.engine.clone();
-                                                            let ch = dm_open_ch.clone();
-                                                            cx.global::<TokioBridge>().spawn(
-                                                                async move {
-                                                                    eng.select_channel(&ch).await;
-                                                                },
-                                                            );
-                                                            cx.notify();
-                                                        }
+                                                        this.open_dm_with_user(
+                                                            dm_open_user.clone(),
+                                                            cx,
+                                                        );
                                                     }))
                                                     .child("💬 Написать"),
                                             )
@@ -589,20 +578,22 @@ pub fn render_profile_modal(
                             let busy = state.friend_busy;
                             let friend_status = ws.snapshot.friendship_status(&user.id);
                             let uid_for_remove = user.id.clone();
+                            let uid_for_block = user.id.clone();
+                            let uid_for_unblock = user.id.clone();
                             let add_target = if !user.username.trim().is_empty() {
                                 user.username.clone()
                             } else {
                                 user.id.clone()
                             };
-                            match friend_status {
-                                FriendshipStatus::Friend => div()
+                            if matches!(friend_status, FriendshipStatus::Blocked) {
+                                div()
                                     .mt_3()
                                     .px_3()
-                                    .py(px(7.0))
+                                    .py(px(8.0))
                                     .rounded(px(12.0))
-                                    .bg(AstraTheme::emerald_soft_bg())
+                                    .bg(AstraTheme::danger_soft_bg())
                                     .border_1()
-                                    .border_color(gpui::rgba(0x10b98148))
+                                    .border_color(gpui::rgba(0xef444455))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -611,85 +602,70 @@ pub fn render_profile_modal(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(AstraTheme::emerald_text())
-                                            .child("✓ У вас в друзьях"),
+                                            .text_color(AstraTheme::danger_text())
+                                            .child("🚫 Пользователь заблокирован"),
                                     )
                                     .child(
                                         div()
-                                            .id("btn-profile-friend-remove")
-                                            .px(px(10.0))
-                                            .py(px(4.0))
+                                            .id("btn-profile-user-unblock")
+                                            .px(px(11.0))
+                                            .py(px(4.5))
                                             .rounded(px(9.0))
                                             .when(!busy, |el| el.cursor_pointer())
                                             .when(busy, |el| el.opacity(0.6))
-                                            .bg(AstraTheme::danger_soft_bg())
+                                            .bg(AstraTheme::pill_idle())
                                             .hover(|s| {
                                                 if busy {
                                                     s
                                                 } else {
-                                                    s.bg(gpui::rgba(0xef444455))
+                                                    s.bg(AstraTheme::emerald_soft_bg())
                                                 }
                                             })
                                             .border_1()
-                                            .border_color(gpui::rgba(0xef444444))
+                                            .border_color(AstraTheme::divider())
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::BOLD)
-                                            .text_color(AstraTheme::danger_text())
+                                            .text_color(AstraTheme::text_primary())
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.trigger_remove_friend(
-                                                    uid_for_remove.clone(),
+                                                this.trigger_unblock_user(
+                                                    uid_for_unblock.clone(),
                                                     cx,
                                                 );
                                             }))
-                                            .child(if busy { "…" } else { "Удалить" }),
+                                            .child(if busy {
+                                                "…"
+                                            } else {
+                                                "Разблокировать"
+                                            }),
                                     )
-                                    .into_any_element(),
-                                FriendshipStatus::IncomingRequest { request_id } => {
-                                    let accept_id = request_id.clone();
-                                    let decline_id = request_id;
-                                    div()
-                                        .mt_3()
+                                    .into_any_element()
+                            } else {
+                                let primary_el = match friend_status {
+                                    FriendshipStatus::Blocked => unreachable!(),
+                                    FriendshipStatus::Friend => div()
+                                        .px_3()
+                                        .py(px(7.0))
+                                        .rounded(px(12.0))
+                                        .bg(AstraTheme::emerald_soft_bg())
+                                        .border_1()
+                                        .border_color(gpui::rgba(0x10b98148))
                                         .flex()
                                         .items_center()
+                                        .justify_between()
                                         .gap_2()
                                         .child(
                                             div()
-                                                .id("btn-profile-friend-accept")
-                                                .flex_1()
-                                                .py(px(8.0))
-                                                .rounded(px(12.0))
-                                                .when(!busy, |el| el.cursor_pointer())
-                                                .when(busy, |el| el.opacity(0.65))
-                                                .bg(AstraTheme::accent_e2ee())
-                                                .hover(|s| {
-                                                    if busy {
-                                                        s
-                                                    } else {
-                                                        s.bg(gpui::rgba(0x0ea572ff))
-                                                    }
-                                                })
-                                                .text_center()
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
-                                                .text_color(AstraTheme::bg_void())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.trigger_accept_friend_request(
-                                                        accept_id.clone(),
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(if busy {
-                                                    "⏳ Принятие..."
-                                                } else {
-                                                    "✓ Принять запрос"
-                                                }),
+                                                .text_color(AstraTheme::emerald_text())
+                                                .child("✓ У вас в друзьях"),
                                         )
                                         .child(
                                             div()
-                                                .id("btn-profile-friend-decline")
-                                                .px_3()
-                                                .py(px(8.0))
-                                                .rounded(px(12.0))
+                                                .id("btn-profile-friend-remove")
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(9.0))
                                                 .when(!busy, |el| el.cursor_pointer())
                                                 .when(busy, |el| el.opacity(0.6))
                                                 .bg(AstraTheme::danger_soft_bg())
@@ -702,45 +678,186 @@ pub fn render_profile_modal(
                                                 })
                                                 .border_1()
                                                 .border_color(gpui::rgba(0xef444444))
-                                                .text_xs()
+                                                .text_size(px(11.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(AstraTheme::danger_text())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.trigger_decline_friend_request(
-                                                        decline_id.clone(),
-                                                        false,
+                                                    this.trigger_remove_friend(
+                                                        uid_for_remove.clone(),
                                                         cx,
                                                     );
                                                 }))
-                                                .child("✕ Отклонить"),
+                                                .child(if busy { "…" } else { "Удалить" }),
                                         )
-                                        .into_any_element()
-                                }
-                                FriendshipStatus::OutgoingRequest { request_id } => div()
+                                        .into_any_element(),
+                                    FriendshipStatus::IncomingRequest { request_id } => {
+                                        let accept_id = request_id.clone();
+                                        let decline_id = request_id;
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("btn-profile-friend-accept")
+                                                    .flex_1()
+                                                    .py(px(8.0))
+                                                    .rounded(px(12.0))
+                                                    .when(!busy, |el| el.cursor_pointer())
+                                                    .when(busy, |el| el.opacity(0.65))
+                                                    .bg(AstraTheme::accent_e2ee())
+                                                    .hover(|s| {
+                                                        if busy {
+                                                            s
+                                                        } else {
+                                                            s.bg(gpui::rgba(0x0ea572ff))
+                                                        }
+                                                    })
+                                                    .text_center()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(AstraTheme::bg_void())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.trigger_accept_friend_request(
+                                                            accept_id.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(if busy {
+                                                        "⏳ Принятие..."
+                                                    } else {
+                                                        "✓ Принять запрос"
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-profile-friend-decline")
+                                                    .px_3()
+                                                    .py(px(8.0))
+                                                    .rounded(px(12.0))
+                                                    .when(!busy, |el| el.cursor_pointer())
+                                                    .when(busy, |el| el.opacity(0.6))
+                                                    .bg(AstraTheme::danger_soft_bg())
+                                                    .hover(|s| {
+                                                        if busy {
+                                                            s
+                                                        } else {
+                                                            s.bg(gpui::rgba(0xef444455))
+                                                        }
+                                                    })
+                                                    .border_1()
+                                                    .border_color(gpui::rgba(0xef444444))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(AstraTheme::danger_text())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.trigger_decline_friend_request(
+                                                            decline_id.clone(),
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("✕ Отклонить"),
+                                            )
+                                            .into_any_element()
+                                    }
+                                    FriendshipStatus::OutgoingRequest { request_id } => div()
+                                        .px_3()
+                                        .py(px(7.0))
+                                        .rounded(px(12.0))
+                                        .bg(AstraTheme::input_recessed())
+                                        .border_1()
+                                        .border_color(gpui::rgba(0xa78bfa48))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(AstraTheme::text_secondary())
+                                                .child("⏳ Запрос отправлен"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-profile-friend-cancel")
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(9.0))
+                                                .when(!busy, |el| el.cursor_pointer())
+                                                .when(busy, |el| el.opacity(0.6))
+                                                .bg(AstraTheme::pill_idle())
+                                                .hover(|s| {
+                                                    if busy {
+                                                        s
+                                                    } else {
+                                                        s.bg(AstraTheme::pill_hover())
+                                                    }
+                                                })
+                                                .border_1()
+                                                .border_color(AstraTheme::divider())
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(AstraTheme::text_primary())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.trigger_decline_friend_request(
+                                                        request_id.clone(),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(if busy {
+                                                    "…"
+                                                } else {
+                                                    "Отменить"
+                                                }),
+                                        )
+                                        .into_any_element(),
+                                    FriendshipStatus::None => div()
+                                        .id("btn-profile-friend-add")
+                                        .py(px(8.0))
+                                        .rounded(px(12.0))
+                                        .when(!busy, |el| el.cursor_pointer())
+                                        .when(busy, |el| el.opacity(0.65))
+                                        .bg(gpui::rgba(0x7c3aed59))
+                                        .hover(|s| {
+                                            if busy {
+                                                s
+                                            } else {
+                                                s.bg(gpui::rgba(0x7c3aed8c))
+                                            }
+                                        })
+                                        .border_1()
+                                        .border_color(gpui::rgba(0xa78bfa66))
+                                        .text_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(AstraTheme::text_primary())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.trigger_send_friend_request(
+                                                add_target.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(if busy {
+                                            "⏳ Отправка..."
+                                        } else {
+                                            "➕ Добавить в друзья"
+                                        })
+                                        .into_any_element(),
+                                };
+                                div()
                                     .mt_3()
-                                    .px_3()
-                                    .py(px(7.0))
-                                    .rounded(px(12.0))
-                                    .bg(AstraTheme::input_recessed())
-                                    .border_1()
-                                    .border_color(gpui::rgba(0xa78bfa48))
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(primary_el)
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(AstraTheme::text_secondary())
-                                            .child("⏳ Запрос отправлен"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("btn-profile-friend-cancel")
-                                            .px(px(10.0))
-                                            .py(px(4.0))
-                                            .rounded(px(9.0))
+                                            .id("btn-profile-user-block")
+                                            .py(px(6.0))
+                                            .rounded(px(10.0))
                                             .when(!busy, |el| el.cursor_pointer())
                                             .when(busy, |el| el.opacity(0.6))
                                             .bg(AstraTheme::pill_idle())
@@ -748,54 +865,21 @@ pub fn render_profile_modal(
                                                 if busy {
                                                     s
                                                 } else {
-                                                    s.bg(AstraTheme::pill_hover())
+                                                    s.bg(AstraTheme::danger_soft_bg())
                                                 }
                                             })
                                             .border_1()
                                             .border_color(AstraTheme::divider())
+                                            .text_center()
                                             .text_size(px(11.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(AstraTheme::text_primary())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(AstraTheme::text_muted())
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.trigger_decline_friend_request(
-                                                    request_id.clone(),
-                                                    true,
-                                                    cx,
-                                                );
+                                                this.trigger_block_user(uid_for_block.clone(), cx);
                                             }))
-                                            .child(if busy { "…" } else { "Отменить" }),
+                                            .child("🚫 Заблокировать пользователя"),
                                     )
-                                    .into_any_element(),
-                                FriendshipStatus::None => div()
-                                    .id("btn-profile-friend-add")
-                                    .mt_3()
-                                    .py(px(8.0))
-                                    .rounded(px(12.0))
-                                    .when(!busy, |el| el.cursor_pointer())
-                                    .when(busy, |el| el.opacity(0.65))
-                                    .bg(gpui::rgba(0x7c3aed59))
-                                    .hover(|s| {
-                                        if busy {
-                                            s
-                                        } else {
-                                            s.bg(gpui::rgba(0x7c3aed8c))
-                                        }
-                                    })
-                                    .border_1()
-                                    .border_color(gpui::rgba(0xa78bfa66))
-                                    .text_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(AstraTheme::text_primary())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.trigger_send_friend_request(add_target.clone(), cx);
-                                    }))
-                                    .child(if busy {
-                                        "⏳ Отправка..."
-                                    } else {
-                                        "➕ Добавить в друзья"
-                                    })
-                                    .into_any_element(),
+                                    .into_any_element()
                             }
                         }),
                 ),

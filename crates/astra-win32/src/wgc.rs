@@ -9,37 +9,62 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+    GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW, ReleaseDC, SRCCOPY,
+    SelectObject, SetStretchBltMode, StretchBlt,
 };
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+#[cfg(target_pointer_width = "64")]
+use windows::Win32::UI::WindowsAndMessaging::GetClassLongPtrW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    DI_NORMAL, DrawIconEx, EnumWindows, GCLP_HICON, GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
+    GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    WM_GETICON, WS_CHILD, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, Interface, factory};
 
-use crate::{CaptureSourceInfo, CapturedVideoFrame};
+use crate::{
+    CaptureSourceInfo, CapturedSourcePreviewBgra, CapturedVideoFrame, WindowFilterCandidate,
+    clean_window_display_title, fit_aspect_rect, format_monitor_display_title,
+    should_include_capturable_window,
+};
 
-/// Enumerates active Windows displays (`HMONITOR`) for full-monitor WGC screen sharing.
+pub const PICKER_THUMBNAIL_WIDTH: u32 = 320;
+pub const PICKER_THUMBNAIL_HEIGHT: u32 = 180;
+pub const PICKER_ICON_DIM: u32 = 32;
+const PW_RENDER_FULL_CONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
+
+/// Enumerates active Windows displays (`HMONITOR`) for full-monitor WGC screen sharing,
+/// ordering the primary display first with clean titles (`"Экран 1 · Основной"`, `"Экран 2"`).
 pub fn list_capturable_monitors() -> Vec<CaptureSourceInfo> {
     let mut results: Vec<CaptureSourceInfo> = Vec::new();
     let ptr = (&mut results as *mut Vec<CaptureSourceInfo>) as isize;
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(enum_monitors_cb), LPARAM(ptr));
+    }
+    results.sort_by_key(|m| !m.is_primary);
+    for (i, item) in results.iter_mut().enumerate() {
+        item.title = format_monitor_display_title(i + 1, item.is_primary);
     }
     results
 }
@@ -56,23 +81,13 @@ unsafe extern "system" fn enum_monitors_cb(
         let ok = GetMonitorInfoW(hmonitor, &mut info.monitorInfo as *mut MONITORINFO).as_bool();
         let list = &mut *(lparam.0 as *mut Vec<CaptureSourceInfo>);
         let idx = list.len() + 1;
-        let title = if ok {
-            let rc = info.monitorInfo.rcMonitor;
-            let w = (rc.right - rc.left).abs();
-            let h = (rc.bottom - rc.top).abs();
-            let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
-            if is_primary {
-                format!("Экран {idx} (Основной, {w}×{h})")
-            } else {
-                format!("Экран {idx} ({w}×{h})")
-            }
-        } else {
-            format!("Экран {idx}")
-        };
+        let is_primary = ok && (info.monitorInfo.dwFlags & 1) != 0;
         list.push(CaptureSourceInfo {
             id: format!("monitor:{}", hmonitor.0 as isize),
-            title,
+            title: format_monitor_display_title(idx, is_primary),
             is_monitor: true,
+            is_primary,
+            is_minimized: false,
             process_id: 0,
             hwnd_raw: hmonitor.0 as isize,
         });
@@ -80,18 +95,21 @@ unsafe extern "system" fn enum_monitors_cb(
     }
 }
 
-/// Enumerates visible top-level Windows application/game windows along with their `HWND` and `PID`
-/// so the caller can pair Windows Graphics Capture with WASAPI Process Loopback for that exact game!
+/// Enumerates visible top-level Windows application/game windows (filtering out overlays,
+/// cloaked UWP shells, and toolwindows) with clean titles and `PID`s for WASAPI Process Loopback.
 pub fn list_capturable_windows() -> Vec<CaptureSourceInfo> {
     let mut results: Vec<CaptureSourceInfo> = Vec::new();
     let ptr = (&mut results as *mut Vec<CaptureSourceInfo>) as isize;
     unsafe {
         let _ = EnumWindows(Some(enum_windows_cb), LPARAM(ptr));
     }
+    let self_pid = crate::current_process_id();
+    // Place external applications/games first, and Astra's own window neatly at the end.
+    results.sort_by_key(|w| (w.process_id == self_pid, w.is_minimized));
     results
 }
 
-/// Returns all capturable sources: monitors first, followed by visible top-level windows with PIDs.
+/// Returns all capturable sources: monitors first, followed by filtered top-level windows.
 pub fn list_all_capture_sources() -> Vec<CaptureSourceInfo> {
     let mut all = list_capturable_monitors();
     all.extend(list_capturable_windows());
@@ -103,6 +121,18 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
+
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+
         let len = GetWindowTextLengthW(hwnd);
         if len <= 0 {
             return BOOL(1);
@@ -112,26 +142,441 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if written <= 0 {
             return BOOL(1);
         }
-        let title = String::from_utf16_lossy(&buf[..written as usize])
-            .trim()
-            .to_string();
-        if title.is_empty() {
-            return BOOL(1);
-        }
+        let raw_title = String::from_utf16_lossy(&buf[..written as usize]);
+
+        let mut class_buf = [0u16; 256];
+        let class_len = GetClassNameW(hwnd, &mut class_buf);
+        let class_name = if class_len > 0 {
+            String::from_utf16_lossy(&class_buf[..class_len as usize])
+        } else {
+            String::new()
+        };
+
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 {
             return BOOL(1);
         }
+
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let is_minimized = IsIconic(hwnd).as_bool();
+        let has_owner = GetWindow(hwnd, GW_OWNER)
+            .ok()
+            .is_some_and(|owner| !owner.0.is_null());
+
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rc);
+        let width = (rc.right - rc.left).max(0);
+        let height = (rc.bottom - rc.top).max(0);
+
+        let candidate = WindowFilterCandidate {
+            title: &raw_title,
+            class_name: &class_name,
+            is_visible: true,
+            is_cloaked: false,
+            is_minimized,
+            is_child: (style & WS_CHILD.0) != 0,
+            is_tool_window: (ex_style & WS_EX_TOOLWINDOW.0) != 0,
+            is_app_window: (ex_style & WS_EX_APPWINDOW.0) != 0,
+            is_no_activate: (ex_style & WS_EX_NOACTIVATE.0) != 0,
+            has_owner,
+            width,
+            height,
+            process_id: pid,
+        };
+        if !should_include_capturable_window(&candidate) {
+            return BOOL(1);
+        }
+
+        let title = clean_window_display_title(&raw_title);
+        if title.is_empty() {
+            return BOOL(1);
+        }
+
         let list = &mut *(lparam.0 as *mut Vec<CaptureSourceInfo>);
         list.push(CaptureSourceInfo {
             id: format!("hwnd:{}", hwnd.0 as isize),
             title,
             is_monitor: false,
+            is_primary: false,
+            is_minimized,
             process_id: pid,
             hwnd_raw: hwnd.0 as isize,
         });
         BOOL(1)
+    }
+}
+
+/// Captures a single lightweight one-shot preview (16:9 thumbnail + small app icon for windows)
+/// without spinning up any continuous WGC capture session or background polling loop.
+pub fn capture_source_preview_bgra(
+    is_monitor: bool,
+    handle_raw: isize,
+) -> CapturedSourcePreviewBgra {
+    if handle_raw == 0 {
+        return CapturedSourcePreviewBgra::default();
+    }
+    if is_monitor {
+        CapturedSourcePreviewBgra {
+            thumbnail: capture_monitor_thumbnail_bgra(
+                handle_raw,
+                PICKER_THUMBNAIL_WIDTH,
+                PICKER_THUMBNAIL_HEIGHT,
+            ),
+            icon: None,
+        }
+    } else {
+        CapturedSourcePreviewBgra {
+            thumbnail: capture_window_thumbnail_bgra(
+                handle_raw,
+                PICKER_THUMBNAIL_WIDTH,
+                PICKER_THUMBNAIL_HEIGHT,
+            ),
+            icon: capture_window_icon_bgra(handle_raw, PICKER_ICON_DIM),
+        }
+    }
+}
+
+pub fn capture_monitor_thumbnail_bgra(
+    hmonitor_raw: isize,
+    out_w: u32,
+    out_h: u32,
+) -> Option<CapturedVideoFrame> {
+    if hmonitor_raw == 0 || out_w == 0 || out_h == 0 {
+        return None;
+    }
+    unsafe {
+        let hmon = HMONITOR(hmonitor_raw as *mut _);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut MONITORINFO).as_bool() {
+            return None;
+        }
+        let rc = info.monitorInfo.rcMonitor;
+        let src_w = (rc.right - rc.left).max(0) as u32;
+        let src_h = (rc.bottom - rc.top).max(0) as u32;
+        let (dst_x, dst_y, dst_w, dst_h) = fit_aspect_rect(src_w, src_h, out_w, out_h)?;
+
+        let screen_dc = GetDC(None);
+        if screen_dc.0.is_null() {
+            return None;
+        }
+        let dst_dc = CreateCompatibleDC(Some(screen_dc));
+        if dst_dc.0.is_null() {
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        let Some((dib, bits_ptr, byte_len)) =
+            create_top_down_dib(screen_dc, out_w, out_h, [0x16, 0x0b, 0x0d, 0xFF])
+        else {
+            let _ = DeleteDC(dst_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        };
+
+        let old_obj = SelectObject(dst_dc, HGDIOBJ(dib.0));
+        let _ = SetStretchBltMode(dst_dc, COLORONCOLOR);
+        let blt_ok = StretchBlt(
+            dst_dc,
+            dst_x,
+            dst_y,
+            dst_w,
+            dst_h,
+            Some(screen_dc),
+            rc.left,
+            rc.top,
+            src_w as i32,
+            src_h as i32,
+            SRCCOPY,
+        )
+        .as_bool();
+
+        let out = if blt_ok {
+            let mut bgra = std::slice::from_raw_parts(bits_ptr, byte_len).to_vec();
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
+            Some(CapturedVideoFrame {
+                width: out_w,
+                height: out_h,
+                bgra,
+            })
+        } else {
+            None
+        };
+
+        let _ = SelectObject(dst_dc, old_obj);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(dst_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        out
+    }
+}
+
+pub fn capture_window_thumbnail_bgra(
+    hwnd_raw: isize,
+    out_w: u32,
+    out_h: u32,
+) -> Option<CapturedVideoFrame> {
+    if hwnd_raw == 0 || out_w == 0 || out_h == 0 {
+        return None;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || IsHungAppWindow(hwnd).as_bool()
+        {
+            return None;
+        }
+
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return None;
+        }
+        let raw_w = (rc.right - rc.left).max(0) as u32;
+        let raw_h = (rc.bottom - rc.top).max(0) as u32;
+        if raw_w < 64 || raw_h < 48 {
+            return None;
+        }
+        let src_w = raw_w.min(3840);
+        let src_h = raw_h.min(2400);
+        let (dst_x, dst_y, dst_w, dst_h) = fit_aspect_rect(src_w, src_h, out_w, out_h)?;
+
+        let screen_dc = GetDC(None);
+        if screen_dc.0.is_null() {
+            return None;
+        }
+        let src_dc = CreateCompatibleDC(Some(screen_dc));
+        let dst_dc = CreateCompatibleDC(Some(screen_dc));
+        if src_dc.0.is_null() || dst_dc.0.is_null() {
+            if !src_dc.0.is_null() {
+                let _ = DeleteDC(src_dc);
+            }
+            if !dst_dc.0.is_null() {
+                let _ = DeleteDC(dst_dc);
+            }
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        let src_bmp = CreateCompatibleBitmap(screen_dc, src_w as i32, src_h as i32);
+        if src_bmp.0.is_null() {
+            let _ = DeleteDC(src_dc);
+            let _ = DeleteDC(dst_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        let Some((dst_dib, bits_ptr, byte_len)) =
+            create_top_down_dib(screen_dc, out_w, out_h, [0x16, 0x0b, 0x0d, 0xFF])
+        else {
+            let _ = DeleteObject(HGDIOBJ(src_bmp.0));
+            let _ = DeleteDC(src_dc);
+            let _ = DeleteDC(dst_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        };
+
+        let old_src = SelectObject(src_dc, HGDIOBJ(src_bmp.0));
+        let old_dst = SelectObject(dst_dc, HGDIOBJ(dst_dib.0));
+
+        let printed = PrintWindow(hwnd, src_dc, PW_RENDER_FULL_CONTENT).as_bool()
+            || PrintWindow(hwnd, src_dc, PRINT_WINDOW_FLAGS(0)).as_bool();
+
+        let out = if printed {
+            let _ = SetStretchBltMode(dst_dc, COLORONCOLOR);
+            let blt_ok = StretchBlt(
+                dst_dc,
+                dst_x,
+                dst_y,
+                dst_w,
+                dst_h,
+                Some(src_dc),
+                0,
+                0,
+                src_w as i32,
+                src_h as i32,
+                SRCCOPY,
+            )
+            .as_bool();
+
+            if blt_ok {
+                let mut bgra = std::slice::from_raw_parts(bits_ptr, byte_len).to_vec();
+                let mut non_black_pixels = 0usize;
+                for px in bgra.as_chunks_mut::<4>().0 {
+                    // Count pixels inside the drawn image that aren't pure black/backdrop.
+                    if (px[0] != 0 || px[1] != 0 || px[2] != 0) && px[0..3] != [0x16, 0x0b, 0x0d] {
+                        non_black_pixels += 1;
+                    }
+                    px[3] = 0xFF;
+                }
+                if non_black_pixels >= 32 {
+                    Some(CapturedVideoFrame {
+                        width: out_w,
+                        height: out_h,
+                        bgra,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let _ = SelectObject(dst_dc, old_dst);
+        let _ = SelectObject(src_dc, old_src);
+        let _ = DeleteObject(HGDIOBJ(dst_dib.0));
+        let _ = DeleteObject(HGDIOBJ(src_bmp.0));
+        let _ = DeleteDC(dst_dc);
+        let _ = DeleteDC(src_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        out
+    }
+}
+
+pub fn capture_window_icon_bgra(hwnd_raw: isize, dim: u32) -> Option<CapturedVideoFrame> {
+    if hwnd_raw == 0 || dim == 0 {
+        return None;
+    }
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut _);
+        if !IsWindow(Some(hwnd)).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+            return None;
+        }
+
+        let mut hicon = HICON::default();
+        for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+            let mut res: usize = 0;
+            if SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(kind as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                35,
+                Some(&mut res),
+            )
+            .0 != 0
+                && res != 0
+            {
+                hicon = HICON(res as *mut _);
+                break;
+            }
+        }
+
+        #[cfg(target_pointer_width = "64")]
+        if hicon.0.is_null() {
+            for idx in [GCLP_HICON, GCLP_HICONSM] {
+                let ptr = GetClassLongPtrW(hwnd, idx);
+                if ptr != 0 {
+                    hicon = HICON(ptr as *mut _);
+                    break;
+                }
+            }
+        }
+
+        if hicon.0.is_null() {
+            return None;
+        }
+
+        let screen_dc = GetDC(None);
+        if screen_dc.0.is_null() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.0.is_null() {
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        }
+
+        // Pre-fill with dark Astra badge surface (`#171229`) so OS alpha-blending produces clean opaque edges.
+        let bg_pixel = [0x29u8, 0x12, 0x17, 0xFF];
+        let Some((dib, bits_ptr, byte_len)) = create_top_down_dib(screen_dc, dim, dim, bg_pixel)
+        else {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return None;
+        };
+
+        let old_obj = SelectObject(mem_dc, HGDIOBJ(dib.0));
+        let drawn = DrawIconEx(
+            mem_dc, 0, 0, hicon, dim as i32, dim as i32, 0, None, DI_NORMAL,
+        )
+        .is_ok();
+
+        let out = if drawn {
+            let mut bgra = std::slice::from_raw_parts(bits_ptr, byte_len).to_vec();
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
+            Some(CapturedVideoFrame {
+                width: dim,
+                height: dim,
+                bgra,
+            })
+        } else {
+            None
+        };
+
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        out
+    }
+}
+
+unsafe fn create_top_down_dib(
+    screen_dc: HDC,
+    width: u32,
+    height: u32,
+    fill_bgra: [u8; 4],
+) -> Option<(windows::Win32::Graphics::Gdi::HBITMAP, *mut u8, usize)> {
+    unsafe {
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: byte_len as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(
+            Some(screen_dc),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            None,
+            0,
+        )
+        .ok()?;
+        if dib.0.is_null() || bits_ptr.is_null() {
+            if !dib.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(dib.0));
+            }
+            return None;
+        }
+        let slice = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, byte_len);
+        for px in slice.as_chunks_mut::<4>().0 {
+            *px = fill_bgra;
+        }
+        Some((dib, bits_ptr as *mut u8, byte_len))
     }
 }
 
@@ -306,7 +751,17 @@ impl WgcWindowCapture {
                     let Some(pool) = pool.as_ref() else {
                         return Ok(());
                     };
-                    if let Ok(frame) = pool.TryGetNextFrame() {
+                    loop {
+                        if !running_cb.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mut latest = None;
+                        while let Ok(next) = pool.TryGetNextFrame() {
+                            latest = Some(next);
+                        }
+                        let Some(frame) = latest else {
+                            break;
+                        };
                         let content_raw = frame.ContentSize().unwrap_or(SizeInt32 {
                             Width: 0,
                             Height: 0,

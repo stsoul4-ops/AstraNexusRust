@@ -71,8 +71,10 @@ impl DesktopPlatformHooks for MacOsPlatformHooks {
     fn list_capture_sources(&self) -> Vec<ScreenCaptureSource> {
         vec![ScreenCaptureSource {
             id: "monitor:primary".into(),
-            title: "Основной дисплей (macOS)".into(),
+            title: "Экран 1 · Основной".into(),
             is_monitor: true,
+            is_primary: true,
+            is_minimized: false,
             process_id: 0,
             handle_raw: 0,
         }]

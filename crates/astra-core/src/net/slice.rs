@@ -51,6 +51,21 @@ pub fn try_parse_sliced_envelope(body: &[u8]) -> Option<SlicedEnvelope> {
     }
 }
 
+const MAX_SLICE_REASSEMBLY_DEADLINE: Duration = Duration::from_secs(90);
+
+fn compute_slice_reassembly_budget(request_timeout: Duration, slice_count: usize) -> Duration {
+    let waves = slice_count.max(1).div_ceil(SLICE_WORKERS.max(1));
+    let wave_budget = request_timeout.saturating_add(
+        Duration::from_millis(200).saturating_mul(u32::try_from(waves).unwrap_or(u32::MAX)),
+    );
+    let min_budget = request_timeout.saturating_mul(2);
+    let max_budget = request_timeout
+        .saturating_mul(6)
+        .min(MAX_SLICE_REASSEMBLY_DEADLINE)
+        .max(request_timeout);
+    wave_budget.max(min_budget).min(max_budget)
+}
+
 /// Reassembles a sliced JSON response using up to `SLICE_WORKERS` (4) parallel ephemeral
 /// `GET /api/slice?id=<id>&offset=<off>&len=7800` requests.
 ///
@@ -118,6 +133,8 @@ pub async fn reassemble_sliced_response(
         cursor = cursor.saturating_add(expected_len);
     }
 
+    let overall_budget = compute_slice_reassembly_budget(request_timeout, ranges.len());
+    let deadline = tokio::time::Instant::now() + overall_budget;
     let sem = Arc::new(Semaphore::new(SLICE_WORKERS));
     let cancel = Arc::new(AtomicBool::new(false));
     let base = origin.trim_end_matches('/').to_string();
@@ -149,11 +166,23 @@ pub async fn reassemble_sliced_response(
                 if cancel_c.load(Ordering::Acquire) {
                     return Err(CoreError::SlicedEnvelope("slice reassembly cancelled".into()));
                 }
+                let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+                else {
+                    return Err(CoreError::SlicedEnvelope(
+                        "slice reassembly deadline exceeded".into(),
+                    ));
+                };
+                if remaining.is_zero() {
+                    return Err(CoreError::SlicedEnvelope(
+                        "slice reassembly deadline exceeded".into(),
+                    ));
+                }
+                let attempt_timeout = request_timeout.min(remaining);
                 let mut req = cli
                     .get(&url)
                     .header("Connection", "close")
                     .header("Cache-Control", "no-store")
-                    .timeout(request_timeout);
+                    .timeout(attempt_timeout);
                 if let Some(ref t) = tok {
                     req = req.bearer_auth(t);
                 }
@@ -227,7 +256,20 @@ pub async fn reassemble_sliced_response(
                     }
                 }
                 if attempt < 3 && !cancel_c.load(Ordering::Acquire) {
-                    tokio::time::sleep(Duration::from_millis(retry_delay_ms)).await;
+                    let sleep_dur = Duration::from_millis(retry_delay_ms);
+                    let Some(rem_after) =
+                        deadline.checked_duration_since(tokio::time::Instant::now())
+                    else {
+                        return Err(CoreError::SlicedEnvelope(
+                            "slice reassembly deadline exceeded".into(),
+                        ));
+                    };
+                    if rem_after <= sleep_dur {
+                        return Err(CoreError::SlicedEnvelope(
+                            "slice reassembly deadline exceeded".into(),
+                        ));
+                    }
+                    tokio::time::sleep(sleep_dur).await;
                 }
             }
             Err(last_err)
@@ -240,7 +282,20 @@ pub async fn reassemble_sliced_response(
         spawn_one(&mut join_set, off, len);
     }
 
-    while let Some(joined) = join_set.join_next().await {
+    loop {
+        let next_item = match tokio::time::timeout_at(deadline, join_set.join_next()).await {
+            Ok(opt) => opt,
+            Err(_) => {
+                cancel.store(true, Ordering::Release);
+                join_set.abort_all();
+                return Err(CoreError::SlicedEnvelope(
+                    "slice reassembly deadline exceeded".into(),
+                ));
+            }
+        };
+        let Some(joined) = next_item else {
+            break;
+        };
         let res = match joined {
             Ok(inner) => inner,
             Err(e) => Err(CoreError::SlicedEnvelope(format!(

@@ -294,12 +294,13 @@ pub(crate) fn process_voice_capture_frame(
     (pcm, speaking)
 }
 
-fn audio_source_options_for(cfg: VoiceDspConfig) -> AudioSourceOptions {
-    let cfg = cfg.sanitized();
+fn audio_source_options_for(_cfg: VoiceDspConfig) -> AudioSourceOptions {
+    // Disable libwebrtc's internal APM on NativeAudioSource because Astra runs its own
+    // 4-stage DSP pipeline (AEC3 -> RNNoise/Gate/EQ -> post-AGC2 -> gain) upstream.
     AudioSourceOptions {
-        echo_cancellation: cfg.echo_cancellation,
-        noise_suppression: cfg.noise_suppression && cfg.ns_strength_pct > 0,
-        auto_gain_control: cfg.auto_gain_control,
+        echo_cancellation: false,
+        noise_suppression: false,
+        auto_gain_control: false,
     }
 }
 
@@ -366,6 +367,19 @@ fn stop_all_remote_video_tasks(
     }
 }
 
+fn stop_all_remote_audio_tasks(
+    active_audio_stoppers: &Mutex<HashMap<String, (String, Arc<AtomicBool>)>>,
+) {
+    let leftover: Vec<Arc<AtomicBool>> = active_audio_stoppers
+        .lock()
+        .drain()
+        .map(|(_, (_, f))| f)
+        .collect();
+    for flag in leftover {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_detached_room_for_reconnect(
     dc_room_id: String,
@@ -373,6 +387,7 @@ async fn prepare_detached_room_for_reconnect(
     cam_parts: DetachedCameraParts,
     screen_parts: DetachedScreenShareParts,
     active_video_stoppers: &Mutex<HashMap<(String, VideoTrackKind), Arc<AtomicBool>>>,
+    active_audio_stoppers: &Mutex<HashMap<String, (String, Arc<AtomicBool>)>>,
     parts_ref: &RwLock<HashMap<String, VoiceParticipantView>>,
     mixer_ref: &ParticipantAudioMixer,
     muted_ref: &AtomicBool,
@@ -380,9 +395,17 @@ async fn prepare_detached_room_for_reconnect(
     state_ref: &RwLock<VoiceConnectionState>,
     ev_tx: &broadcast::Sender<VoiceEngineEvent>,
 ) {
+    let had_screen_share = screen_parts.had_screen_share;
     finish_detached_camera_parts(cam_parts, ev_tx, false).await;
     finish_detached_screen_share_parts(screen_parts, ev_tx, false).await;
+    if had_screen_share {
+        let _ = ev_tx.send(VoiceEngineEvent::ScreenShareEnded {
+            reason: "Демонстрация экрана остановлена из-за переподключения к голосовому серверу"
+                .to_string(),
+        });
+    }
     stop_all_remote_video_tasks(active_video_stoppers, ev_tx);
+    stop_all_remote_audio_tasks(active_audio_stoppers);
     parts_ref.write().clear();
     mixer_ref.clear();
     let _ = ev_tx.send(VoiceEngineEvent::ParticipantsChanged(Vec::new()));
@@ -1072,16 +1095,62 @@ impl LiveKitVoiceEngine {
 
         struct JoinAttemptRollbackGuard {
             state: Arc<RwLock<VoiceConnectionState>>,
+            active_audio_source: Arc<RwLock<Option<NativeAudioSource>>>,
             events_tx: broadcast::Sender<VoiceEngineEvent>,
             join_gen: Arc<AtomicU64>,
             expected_gen: u64,
             audio_cancel: Option<Arc<AtomicBool>>,
+            audio_handle: Option<tokio::task::JoinHandle<OpenedAudioStreams>>,
+            stop_signal: Option<Arc<AtomicBool>>,
+            room: Option<Room>,
+            input_guard: Option<SendStreamGuard>,
+            output_guard: Option<SendStreamGuard>,
             armed: bool,
         }
 
         impl JoinAttemptRollbackGuard {
             fn disarm(&mut self) {
                 self.armed = false;
+            }
+
+            async fn rollback_now(&mut self, update_disconnected_state: bool) {
+                if !self.armed {
+                    return;
+                }
+                self.armed = false;
+                if let Some(flag) = self.stop_signal.take() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                if self.join_gen.load(Ordering::Acquire) == self.expected_gen {
+                    *self.active_audio_source.write() = None;
+                }
+                let audio_cancel = self.audio_cancel.take();
+                if let Some(ref cancel) = audio_cancel {
+                    cancel.store(true, Ordering::Release);
+                }
+                if let Some(handle) = self.audio_handle.take() {
+                    discard_audio_open_handle(
+                        handle,
+                        audio_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(true))),
+                    );
+                }
+                let in_g = self.input_guard.take();
+                let out_g = self.output_guard.take();
+                if in_g.is_some() || out_g.is_some() {
+                    let _ = tokio::task::spawn_blocking(move || drop((in_g, out_g))).await;
+                }
+                if let Some(room) = self.room.take() {
+                    close_room_bounded(room).await;
+                }
+                if update_disconnected_state
+                    && self.join_gen.load(Ordering::Acquire) == self.expected_gen
+                    && matches!(*self.state.read(), VoiceConnectionState::Connecting { .. })
+                {
+                    *self.state.write() = VoiceConnectionState::Disconnected;
+                    let _ = self.events_tx.send(VoiceEngineEvent::StateChanged(
+                        VoiceConnectionState::Disconnected,
+                    ));
+                }
             }
         }
 
@@ -1090,8 +1159,38 @@ impl LiveKitVoiceEngine {
                 if !self.armed {
                     return;
                 }
-                if let Some(ref cancel) = self.audio_cancel {
+                self.armed = false;
+                if let Some(flag) = self.stop_signal.take() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                if self.join_gen.load(Ordering::Acquire) == self.expected_gen {
+                    *self.active_audio_source.write() = None;
+                }
+                let audio_cancel = self.audio_cancel.take();
+                if let Some(ref cancel) = audio_cancel {
                     cancel.store(true, Ordering::Release);
+                }
+                if let Some(handle) = self.audio_handle.take() {
+                    discard_audio_open_handle(
+                        handle,
+                        audio_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(true))),
+                    );
+                }
+                let in_g = self.input_guard.take();
+                let out_g = self.output_guard.take();
+                if in_g.is_some() || out_g.is_some() {
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        rt.spawn_blocking(move || drop((in_g, out_g)));
+                    } else {
+                        drop((in_g, out_g));
+                    }
+                }
+                if let Some(room) = self.room.take()
+                    && let Ok(rt) = tokio::runtime::Handle::try_current()
+                {
+                    rt.spawn(async move {
+                        close_room_bounded(room).await;
+                    });
                 }
                 if self.join_gen.load(Ordering::Acquire) == self.expected_gen
                     && matches!(*self.state.read(), VoiceConnectionState::Connecting { .. })
@@ -1106,10 +1205,16 @@ impl LiveKitVoiceEngine {
 
         let mut join_rollback = JoinAttemptRollbackGuard {
             state: self.state.clone(),
+            active_audio_source: self.active_audio_source.clone(),
             events_tx: self.events_tx.clone(),
             join_gen: self.join_gen.clone(),
             expected_gen: my_gen,
             audio_cancel: None,
+            audio_handle: None,
+            stop_signal: None,
+            room: None,
+            input_guard: None,
+            output_guard: None,
             armed: true,
         };
 
@@ -1140,7 +1245,8 @@ impl LiveKitVoiceEngine {
                 (cancel, handle, warmed_clock)
             }
         };
-        join_rollback.audio_cancel = Some(audio_cancel.clone());
+        join_rollback.audio_cancel = Some(audio_cancel);
+        join_rollback.audio_handle = Some(audio_handle);
 
         let ConnectedLivekitRoom {
             room,
@@ -1167,8 +1273,7 @@ impl LiveKitVoiceEngine {
         {
             Ok(res) => res,
             Err(msg) => {
-                join_rollback.disarm();
-                discard_audio_open_handle(audio_handle, audio_cancel);
+                join_rollback.rollback_now(false).await;
                 if self.is_generation_current(my_gen) {
                     let failed = VoiceConnectionState::Failed(msg.clone());
                     *self.state.write() = failed.clone();
@@ -1180,24 +1285,31 @@ impl LiveKitVoiceEngine {
 
         let connected_at = Instant::now();
         let stop_signal = Arc::new(AtomicBool::new(false));
-        self.seed_remote_participants(&room);
-
-        let (audio_source, mic_publication, mic_pub_err, via_join, mic_publish_ms) = match self
-            .ensure_room_microphone_published(
-                &room,
-                audio_source,
-                config.opus_bitrate_bps,
-                config.start_muted,
-                my_gen,
-                &mut gen_rx,
-            )
-            .await
+        join_rollback.stop_signal = Some(stop_signal.clone());
+        join_rollback.room = Some(room);
         {
-            Ok(res) => res,
-            Err(cancel_err) => {
-                discard_audio_open_handle(audio_handle, audio_cancel);
-                close_room_bounded(room).await;
-                return Err(cancel_err);
+            let room_ref = join_rollback.room.as_ref().expect("connected room");
+            self.seed_remote_participants(room_ref);
+        }
+
+        let (audio_source, mic_publication, mic_pub_err, via_join, mic_publish_ms) = {
+            let room_ref = join_rollback.room.as_ref().expect("connected room");
+            match self
+                .ensure_room_microphone_published(
+                    room_ref,
+                    audio_source,
+                    config.opus_bitrate_bps,
+                    config.start_muted,
+                    my_gen,
+                    &mut gen_rx,
+                )
+                .await
+            {
+                Ok(res) => res,
+                Err(cancel_err) => {
+                    join_rollback.rollback_now(true).await;
+                    return Err(cancel_err);
+                }
             }
         };
 
@@ -1212,12 +1324,15 @@ impl LiveKitVoiceEngine {
         );
 
         if !self.is_generation_current(my_gen) {
-            discard_audio_open_handle(audio_handle, audio_cancel);
-            close_room_bounded(room).await;
+            join_rollback.rollback_now(true).await;
             return Err("Подключение отменено".into());
         }
 
-        let streams = match audio_handle.await {
+        let audio_open_res = match join_rollback.audio_handle.take() {
+            Some(h) => h.await.map_err(|e| e.to_string()),
+            None => Err("audio open handle missing".to_string()),
+        };
+        let streams = match audio_open_res {
             Ok(s) => s,
             Err(join_err) => {
                 tracing::warn!(%join_err, "Parallel audio stream open task failed");
@@ -1239,14 +1354,11 @@ impl LiveKitVoiceEngine {
                 }
             }
         };
+        join_rollback.input_guard = streams.input_guard;
+        join_rollback.output_guard = streams.output_guard;
 
         if !self.is_generation_current(my_gen) {
-            if streams.input_guard.is_some() || streams.output_guard.is_some() {
-                let in_g = streams.input_guard;
-                let out_g = streams.output_guard;
-                let _ = tokio::task::spawn_blocking(move || drop((in_g, out_g))).await;
-            }
-            close_room_bounded(room).await;
+            join_rollback.rollback_now(true).await;
             return Err("Подключение отменено".into());
         }
 
@@ -1257,15 +1369,13 @@ impl LiveKitVoiceEngine {
             mic_open_ms = streams.mic_open_ms,
             speaker_open_ms = streams.speaker_open_ms,
             warmed_before_join = warmed_before_join || streams.warmed_before_join,
-            mic_ok = streams.input_guard.is_some(),
-            speaker_ok = streams.output_guard.is_some(),
+            mic_ok = join_rollback.input_guard.is_some(),
+            speaker_ok = join_rollback.output_guard.is_some(),
             t_plus_ms = join_origin.elapsed().as_millis() as u64,
             "Local cpal input/output streams ready"
         );
 
         let mic_unavailable_reason = mic_pub_err.or(streams.input_err);
-        let input_guard = streams.input_guard;
-        let output_guard = streams.output_guard;
         let input_stream_id = streams.input_stream_id;
         let output_stream_id = streams.output_stream_id;
         let audio_fail_tx = streams.audio_fail_tx;
@@ -1296,8 +1406,12 @@ impl LiveKitVoiceEngine {
                 let is_muted = muted_mic.load(Ordering::Relaxed);
                 let (pcm, speaking) = if is_muted {
                     apm.sync_config(cfg);
-                    // Always drain buffered speaker audio so AEC3 keeps adapting during mute/PTT pauses.
+                    // Always drain buffered speaker audio and feed real mic frames into AEC3 pre-filter
+                    // so echo/delay adaptation stays warm during mute/PTT pauses while transmitting zeros.
                     apm.drain_reverse_ring(&reverse_ring_mic);
+                    if let Err(err) = apm.process_pre_frame(&mut raw_frame, cfg) {
+                        tracing::warn!(%err, "WebRTC APM pre capture frame error (muted)");
+                    }
                     rnnoise_vad.reset_speaking();
                     ([0i16; APM_FRAME_SAMPLES], false)
                 } else {
@@ -1329,37 +1443,43 @@ impl LiveKitVoiceEngine {
             }
         });
 
-        let remote_participants = room.remote_participants().len();
-        tracing::info!(
-            target: "astra_voice_perf",
-            stage = "connected_summary",
-            room_id = %config.room_id,
-            ws_url = %connected_ws_url,
-            transport = ?connected_transport,
-            total_ms = join_origin.elapsed().as_millis() as u64,
-            connect_ms,
-            mic_publish_ms,
-            mic_open_ms = streams.mic_open_ms,
-            speaker_open_ms = streams.speaker_open_ms,
-            via_join,
-            remote_participants,
-            ping_ms = initial_ping_ms,
-            "Voice room connected"
-        );
-        log_room_ice_diagnostics(
-            &room,
-            &config.room_id,
-            &connected_ws_url,
-            connected_transport,
-            "post_mic_publish",
-        )
-        .await;
+        {
+            let room_ref = join_rollback.room.as_ref().expect("connected room");
+            let remote_participants = room_ref.remote_participants().len();
+            tracing::info!(
+                target: "astra_voice_perf",
+                stage = "connected_summary",
+                room_id = %config.room_id,
+                ws_url = %connected_ws_url,
+                transport = ?connected_transport,
+                total_ms = join_origin.elapsed().as_millis() as u64,
+                connect_ms,
+                mic_publish_ms,
+                mic_open_ms = streams.mic_open_ms,
+                speaker_open_ms = streams.speaker_open_ms,
+                via_join,
+                remote_participants,
+                ping_ms = initial_ping_ms,
+                "Voice room connected"
+            );
+            log_room_ice_diagnostics(
+                room_ref,
+                &config.room_id,
+                &connected_ws_url,
+                connected_transport,
+                "post_mic_publish",
+            )
+            .await;
+        }
 
+        let room = join_rollback.room.take();
+        let input_guard = join_rollback.input_guard.take();
+        let output_guard = join_rollback.output_guard.take();
         let room_id = config.room_id.clone();
         let res = self
             .activate_session_and_spawn_events(
                 Some(my_gen),
-                Some(room),
+                room,
                 mic_publication,
                 room_events,
                 room_id,
@@ -2067,7 +2187,9 @@ impl LiveKitVoiceEngine {
         let session_ref = self.session.clone();
         let ev_tx = self.events_tx.clone();
         type ActiveVideoStoppers = Arc<Mutex<HashMap<(String, VideoTrackKind), Arc<AtomicBool>>>>;
+        type ActiveAudioStoppers = Arc<Mutex<HashMap<String, (String, Arc<AtomicBool>)>>>;
         let active_video_stoppers: ActiveVideoStoppers = Arc::new(Mutex::new(HashMap::new()));
+        let active_audio_stoppers: ActiveAudioStoppers = Arc::new(Mutex::new(HashMap::new()));
 
         tokio::spawn(async move {
             let mut unexpected_disconnect = false;
@@ -2140,6 +2262,7 @@ impl LiveKitVoiceEngine {
                             cam_parts,
                             screen_parts,
                             &active_video_stoppers,
+                            &active_audio_stoppers,
                             &parts_ref,
                             &mixer_ref,
                             &muted_ref,
@@ -2205,6 +2328,21 @@ impl LiveKitVoiceEngine {
                         let id = p.identity().to_string();
                         parts_ref.write().remove(&id);
                         mixer_ref.remove_participant(&id);
+                        let removed_audio: Vec<Arc<AtomicBool>> = {
+                            let mut amap = active_audio_stoppers.lock();
+                            let akeys: Vec<String> = amap
+                                .iter()
+                                .filter(|(_, (pid, _))| pid == &id)
+                                .map(|(sid, _)| sid.clone())
+                                .collect();
+                            akeys
+                                .into_iter()
+                                .filter_map(|sid| amap.remove(&sid).map(|(_, f)| f))
+                                .collect()
+                        };
+                        for flag in removed_audio {
+                            flag.store(true, Ordering::SeqCst);
+                        }
                         // Stop & clean any active video/screen renderers for the departing peer.
                         let removed: Vec<(String, VideoTrackKind, Arc<AtomicBool>)> = {
                             let mut map = active_video_stoppers.lock();
@@ -2285,6 +2423,13 @@ impl LiveKitVoiceEngine {
                                 }
 
                                 let track_sid = publication.sid().to_string();
+                                let track_stop = Arc::new(AtomicBool::new(false));
+                                if let Some((_, old_stop)) = active_audio_stoppers.lock().insert(
+                                    track_sid.clone(),
+                                    (identity.clone(), track_stop.clone()),
+                                ) {
+                                    old_stop.store(true, Ordering::SeqCst);
+                                }
                                 let mut stream = NativeAudioStream::new(
                                     audio_track.rtc_track(),
                                     VOICE_SAMPLE_RATE as i32,
@@ -2292,14 +2437,20 @@ impl LiveKitVoiceEngine {
                                 );
                                 let mx = mixer_ref.clone();
                                 let stop_a = stop_ev.clone();
+                                let audio_stoppers_c = active_audio_stoppers.clone();
                                 let first_frame_flag = first_remote_audio_frame_logged.clone();
                                 let is_mic_audio =
                                     publication.source() != TrackSource::ScreenshareAudio;
                                 tokio::spawn(async move {
-                                    while !stop_a.load(Ordering::Relaxed) {
+                                    while !stop_a.load(Ordering::Relaxed)
+                                        && !track_stop.load(Ordering::Relaxed)
+                                    {
                                         let Some(frame) = stream.next().await else {
                                             break;
                                         };
+                                        if track_stop.load(Ordering::Relaxed) {
+                                            break;
+                                        }
                                         if is_mic_audio
                                             && !first_frame_flag.load(Ordering::Relaxed)
                                             && !first_frame_flag.swap(true, Ordering::AcqRel)
@@ -2316,7 +2467,19 @@ impl LiveKitVoiceEngine {
                                         }
                                         mx.push_track_mono_i16(&track_sid, &identity, &frame.data);
                                     }
-                                    mx.remove_track(&track_sid);
+                                    let should_remove_mixer = {
+                                        let mut amap = audio_stoppers_c.lock();
+                                        let is_current = amap
+                                            .get(&track_sid)
+                                            .is_some_and(|(_, cur)| Arc::ptr_eq(cur, &track_stop));
+                                        if is_current {
+                                            amap.remove(&track_sid);
+                                        }
+                                        is_current
+                                    };
+                                    if should_remove_mixer {
+                                        mx.remove_track(&track_sid);
+                                    }
                                 });
                             }
                             RemoteTrack::Video(video_track) => {
@@ -2397,7 +2560,12 @@ impl LiveKitVoiceEngine {
                         participant,
                     } => match track {
                         RemoteTrack::Audio(_) => {
-                            mixer_ref.remove_track(&publication.sid().to_string());
+                            let track_sid = publication.sid().to_string();
+                            if let Some((_, flag)) = active_audio_stoppers.lock().remove(&track_sid)
+                            {
+                                flag.store(true, Ordering::SeqCst);
+                            }
+                            mixer_ref.remove_track(&track_sid);
                         }
                         RemoteTrack::Video(_) => {
                             let identity = participant.identity().to_string();
@@ -2434,11 +2602,11 @@ impl LiveKitVoiceEngine {
                         publication,
                     } => {
                         let is_muted = publication.is_muted();
+                        let identity = participant.identity().to_string();
                         if publication.source() == TrackSource::Microphone
                             || (publication.kind() == TrackKind::Audio
                                 && publication.source() != TrackSource::ScreenshareAudio)
                         {
-                            let identity = participant.identity().to_string();
                             let changed = {
                                 let mut map = parts_ref.write();
                                 if let Some(entry) = map.get_mut(&identity) {
@@ -2452,6 +2620,43 @@ impl LiveKitVoiceEngine {
                                     false
                                 }
                             };
+                            if changed {
+                                let mut list: Vec<_> = parts_ref.read().values().cloned().collect();
+                                list.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+                                let _ = ev_tx.send(VoiceEngineEvent::ParticipantsChanged(list));
+                            }
+                        } else if publication.kind() == TrackKind::Video
+                            || matches!(
+                                publication.source(),
+                                TrackSource::Camera | TrackSource::Screenshare
+                            )
+                        {
+                            let kind = if publication.source() == TrackSource::Screenshare {
+                                VideoTrackKind::ScreenShare
+                            } else {
+                                VideoTrackKind::Camera
+                            };
+                            let changed = {
+                                let mut map = parts_ref.write();
+                                if let Some(entry) = map.get_mut(&identity) {
+                                    let active = !is_muted;
+                                    if kind == VideoTrackKind::ScreenShare {
+                                        let diff = entry.has_screen != active;
+                                        entry.has_screen = active;
+                                        diff
+                                    } else {
+                                        let diff = entry.has_video != active;
+                                        entry.has_video = active;
+                                        diff
+                                    }
+                                } else {
+                                    false
+                                }
+                            };
+                            if is_muted {
+                                let _ = ev_tx
+                                    .send(VoiceEngineEvent::VideoTrackClosed { identity, kind });
+                            }
                             if changed {
                                 let mut list: Vec<_> = parts_ref.read().values().cloned().collect();
                                 list.sort_by(|a, b| a.display_name.cmp(&b.display_name));
@@ -2621,6 +2826,7 @@ impl LiveKitVoiceEngine {
                                 cam_parts,
                                 screen_parts,
                                 &active_video_stoppers,
+                                &active_audio_stoppers,
                                 &parts_ref,
                                 &mixer_ref,
                                 &muted_ref,
@@ -2669,6 +2875,7 @@ impl LiveKitVoiceEngine {
             if unexpected_disconnect || !stop_ev.load(Ordering::Relaxed) {
                 stop_ev.store(true, Ordering::SeqCst);
                 stop_all_remote_video_tasks(&active_video_stoppers, &ev_tx);
+                stop_all_remote_audio_tasks(&active_audio_stoppers);
 
                 // Only tear down `session` if it is still THIS session (`Arc::ptr_eq` on `stop_signal`)
                 let maybe_sess = {
@@ -3953,112 +4160,89 @@ impl VoiceEngine for LiveKitVoiceEngine {
                 match loopback_res {
                     Ok(aud_g) => {
                         audio_guard = Some(aud_g);
+                        let screen_audio_track = LocalAudioTrack::create_audio_track(
+                            "screen-audio",
+                            RtcAudioSource::Native(screen_audio_src),
+                        );
+                        let audio_opts = TrackPublishOptions {
+                            source: TrackSource::ScreenshareAudio,
+                            audio_encoding: Some(AudioEncoding {
+                                max_bitrate: 128_000,
+                            }),
+                            dtx: false,
+                            red: true,
+                            ..Default::default()
+                        };
+                        let pub_audio_res = tokio::select! {
+                            biased;
+                            _ = wait_generation_changed(&mut gen_rx, start_gen) => None,
+                            res = tokio::time::timeout(
+                                LIVEKIT_PUBLISH_VIDEO_TIMEOUT,
+                                local_participant.publish_track(LocalTrack::Audio(screen_audio_track), audio_opts),
+                            ) => Some(res),
+                        };
+                        match pub_audio_res {
+                            Some(Ok(Ok(pub_audio))) => {
+                                audio_sid = Some(pub_audio.sid());
+                            }
+                            Some(Ok(Err(err))) => {
+                                tracing::warn!(
+                                    %err,
+                                    "ScreenshareAudio publish failed; continuing screen share without system audio"
+                                );
+                                if let Some(g) = audio_guard.take() {
+                                    let _ = tokio::task::spawn_blocking(move || g.join_blocking())
+                                        .await;
+                                }
+                                audio_source_opt = None;
+                                self.emit_event(VoiceEngineEvent::Warning(format!(
+                                    "Демонстрация экрана запущена без звука: не удалось опубликовать аудиодорожку ({err})"
+                                )));
+                            }
+                            Some(Err(_elapsed)) => {
+                                tracing::warn!(
+                                    "ScreenshareAudio publish timed out; continuing screen share without system audio"
+                                );
+                                if let Some(g) = audio_guard.take() {
+                                    let _ = tokio::task::spawn_blocking(move || g.join_blocking())
+                                        .await;
+                                }
+                                audio_source_opt = None;
+                                self.emit_event(VoiceEngineEvent::Warning(
+                                    "Демонстрация экрана запущена без звука (таймаут публикации аудио)"
+                                        .into(),
+                                ));
+                            }
+                            None => {
+                                cleanup_screen_share_setup(
+                                    cap_stop,
+                                    wgc_guard,
+                                    audio_guard,
+                                    video_sid,
+                                    audio_sid,
+                                    video_source_opt.take(),
+                                    audio_source_opt.take(),
+                                    &local_participant,
+                                    &local_identity,
+                                    &self.events_tx,
+                                )
+                                .await;
+                                set_state_screen_share_on(&self.state, &self.events_tx, false);
+                                return Err("Подключение прервано".into());
+                            }
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(
                             pid,
                             exclude_pid,
                             %err,
-                            "WASAPI Process Loopback start failed; rolling back screen share"
+                            "WASAPI Process Loopback start failed; continuing screen share without system audio"
                         );
-                        cleanup_screen_share_setup(
-                            cap_stop,
-                            wgc_guard,
-                            audio_guard,
-                            video_sid,
-                            audio_sid,
-                            video_source_opt.take(),
-                            audio_source_opt.take(),
-                            &local_participant,
-                            &local_identity,
-                            &self.events_tx,
-                        )
-                        .await;
-                        set_state_screen_share_on(&self.state, &self.events_tx, false);
-                        return Err(format!(
-                            "Не удалось запустить захват звука (WASAPI loopback): {err}"
-                        ));
-                    }
-                }
-
-                let screen_audio_track = LocalAudioTrack::create_audio_track(
-                    "screen-audio",
-                    RtcAudioSource::Native(screen_audio_src),
-                );
-                let audio_opts = TrackPublishOptions {
-                    source: TrackSource::ScreenshareAudio,
-                    audio_encoding: Some(AudioEncoding {
-                        max_bitrate: 128_000,
-                    }),
-                    dtx: false,
-                    red: true,
-                    ..Default::default()
-                };
-                let pub_audio_res = tokio::select! {
-                    biased;
-                    _ = wait_generation_changed(&mut gen_rx, start_gen) => None,
-                    res = tokio::time::timeout(
-                        LIVEKIT_PUBLISH_VIDEO_TIMEOUT,
-                        local_participant.publish_track(LocalTrack::Audio(screen_audio_track), audio_opts),
-                    ) => Some(res),
-                };
-                match pub_audio_res {
-                    Some(Ok(Ok(pub_audio))) => {
-                        audio_sid = Some(pub_audio.sid());
-                    }
-                    Some(Ok(Err(err))) => {
-                        tracing::warn!(%err, "ScreenshareAudio publish failed; rolling back screen share");
-                        cleanup_screen_share_setup(
-                            cap_stop,
-                            wgc_guard,
-                            audio_guard,
-                            video_sid,
-                            audio_sid,
-                            video_source_opt.take(),
-                            audio_source_opt.take(),
-                            &local_participant,
-                            &local_identity,
-                            &self.events_tx,
-                        )
-                        .await;
-                        set_state_screen_share_on(&self.state, &self.events_tx, false);
-                        return Err(format!(
-                            "Не удалось опубликовать звук демонстрации экрана: {err}"
-                        ));
-                    }
-                    Some(Err(_elapsed)) => {
-                        cleanup_screen_share_setup(
-                            cap_stop,
-                            wgc_guard,
-                            audio_guard,
-                            video_sid,
-                            audio_sid,
-                            video_source_opt.take(),
-                            audio_source_opt.take(),
-                            &local_participant,
-                            &local_identity,
-                            &self.events_tx,
-                        )
-                        .await;
-                        set_state_screen_share_on(&self.state, &self.events_tx, false);
-                        return Err("Таймаут публикации звука демонстрации экрана (8 с)".into());
-                    }
-                    None => {
-                        cleanup_screen_share_setup(
-                            cap_stop,
-                            wgc_guard,
-                            audio_guard,
-                            video_sid,
-                            audio_sid,
-                            video_source_opt.take(),
-                            audio_source_opt.take(),
-                            &local_participant,
-                            &local_identity,
-                            &self.events_tx,
-                        )
-                        .await;
-                        set_state_screen_share_on(&self.state, &self.events_tx, false);
-                        return Err("Подключение прервано".into());
+                        audio_source_opt = None;
+                        self.emit_event(VoiceEngineEvent::Warning(format!(
+                            "Демонстрация экрана работает без системного звука: {err}"
+                        )));
                     }
                 }
             }
@@ -6044,21 +6228,19 @@ mod tests {
     async fn audio_source_options_reflect_dsp_prefs_and_update_live_on_native_source() {
         let initial = audio_source_options_for(VoiceDspConfig {
             noise_suppression: true,
-            ns_strength_pct: 0,
+            ns_strength_pct: 85,
             voice_gate_pct: 10,
             echo_cancellation: true,
-            auto_gain_control: false,
+            auto_gain_control: true,
             eq_low_db: 0,
             eq_mid_db: 0,
             eq_high_db: 0,
             input_gain_pct: 100,
         });
-        assert!(initial.echo_cancellation);
         assert!(
-            !initial.noise_suppression,
-            "ns_strength_pct == 0 must disable WebRTC NS"
+            !initial.echo_cancellation && !initial.noise_suppression && !initial.auto_gain_control,
+            "NativeAudioSource must always disable libwebrtc APM to avoid double-processing after custom DSP"
         );
-        assert!(!initial.auto_gain_control);
 
         let engine = LiveKitVoiceEngine::new();
         let src = NativeAudioSource::new(initial, VOICE_SAMPLE_RATE, 1, 0);
@@ -6068,7 +6250,7 @@ mod tests {
             noise_suppression: true,
             ns_strength_pct: 75,
             voice_gate_pct: 25,
-            echo_cancellation: false,
+            echo_cancellation: true,
             auto_gain_control: true,
             eq_low_db: 3,
             eq_mid_db: 0,
@@ -6080,8 +6262,8 @@ mod tests {
 
         let live_opts = src.audio_options();
         assert!(!live_opts.echo_cancellation);
-        assert!(live_opts.noise_suppression);
-        assert!(live_opts.auto_gain_control);
+        assert!(!live_opts.noise_suppression);
+        assert!(!live_opts.auto_gain_control);
     }
 
     #[tokio::test]

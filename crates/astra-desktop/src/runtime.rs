@@ -24,7 +24,7 @@ use astra_core::net::MirrorDiscoveryResult;
 use astra_core::session::{E2eeBackupImportSummary, IncomingMessageNotice};
 use astra_core::updater::{UpdateCheckOutcome, UpdateDownloadProgress, VerifiedUpdateFile};
 
-use crate::platform::PlatformEvent;
+use crate::platform::{PlatformEvent, ScreenCaptureSource};
 use crate::rtc::audio::AudioDevicesSnapshot;
 use crate::rtc::voice_notes::{CameraDeviceEntry, MediaAudioPcm, VideoNoteRecorder};
 use crate::rtc::{
@@ -33,6 +33,7 @@ use crate::rtc::{
 };
 use crate::ui::clipboard_image::{PreparedAttachmentPreview, PreparedClipboardAttachment};
 use crate::ui::prefs::LocalFeedbackTicket;
+use crate::ui::voice::ScreenPickerTab;
 
 #[derive(Debug, Clone)]
 pub struct PickedAttachmentFile {
@@ -88,7 +89,10 @@ pub enum DesktopCoreEvent {
         session_gen: u64,
         outcome: QrApprovalOutcome,
     },
-    QrBootstrapFinished(Result<Box<BootstrapBundle>, String>),
+    QrBootstrapFinished {
+        session_gen: u64,
+        res: Result<Box<BootstrapBundle>, String>,
+    },
     EngineStateChanged,
     SessionRevoked(String),
     AccountDeleted(String),
@@ -118,6 +122,10 @@ pub enum DesktopCoreEvent {
     // --- Stage 3 Voice, Video & Calls ---
     VoiceStateChanged(VoiceConnectionState),
     VoiceParticipantsChanged(Vec<VoiceParticipantView>),
+    VoiceLaggedResync {
+        state: VoiceConnectionState,
+        participants: Vec<VoiceParticipantView>,
+    },
     VoiceLocalSpeakingChanged(bool),
     VoicePingUpdated(u32),
     /// Coalesced wake signal indicating 1+ tracks have a newer `RenderImage` waiting in `TokioBridge`.
@@ -299,6 +307,18 @@ pub enum DesktopCoreEvent {
         is_trending: bool,
         res: Result<Vec<GifItem>, String>,
     },
+    FavoriteGifsUpdated(Result<Vec<GifItem>, String>),
+    ScreenCaptureSourcesLoaded {
+        generation: u64,
+        tab_override: Option<ScreenPickerTab>,
+        sources: Vec<ScreenCaptureSource>,
+    },
+    ScreenCapturePreviewLoaded {
+        generation: u64,
+        source_id: String,
+        thumbnail: Option<Arc<RenderImage>>,
+        icon: Option<Arc<RenderImage>>,
+    },
     PickerPreviewReady {
         cache_key: String,
         image: Arc<RenderImage>,
@@ -338,6 +358,11 @@ pub enum DesktopCoreEvent {
     },
     UserTelegramUnlinked(Result<bool, String>),
     TgCountdownTick,
+    ServerModalOpFinished(Result<crate::ui::server_modals::ServerModalOpOutcome, String>),
+    ServerIconUploadedResult {
+        for_create_modal: bool,
+        res: Option<Result<(String, PickedProfileAvatar), String>>,
+    },
     LoggedOut,
     StatusNotice(String),
 }
@@ -441,6 +466,13 @@ impl TokioBridge {
         F: Future<Output = ()> + Send + 'static,
     {
         self.handle.spawn(fut);
+    }
+
+    pub fn spawn_abortable<F>(&self, fut: F) -> tokio::task::AbortHandle
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.handle.spawn(fut).abort_handle()
     }
 }
 

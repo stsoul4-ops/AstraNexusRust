@@ -14,7 +14,10 @@ use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
 use image::{AnimationDecoder, Delay, DynamicImage, Frame, ImageDecoder};
 
-use astra_core::models::{CustomEmojiItem, GifItem, StickerItem, StickerPack};
+use astra_core::models::{
+    CustomEmojiItem, GifItem, StickerItem, StickerPack, canonicalize_gif_full_url,
+    ensure_gif_preview_url, normalize_and_dedup_favorite_gifs, normalize_gif_favorite_key,
+};
 
 use crate::ui::prefs::record_recent_emoji;
 use crate::ui::theme::AstraTheme;
@@ -27,6 +30,7 @@ pub const PICKER_STICKER_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const PICKER_GIF_MAX_DIM: u32 = 200;
 pub const PICKER_GIF_MAX_FRAMES: usize = 40;
 pub const PICKER_GIF_MAX_BYTES: usize = 3 * 1024 * 1024;
+pub const GIF_SEARCH_DEBOUNCE_MS: u64 = 270;
 const MIN_PICKER_FRAME_DELAY_MS: u32 = 20;
 const DEFAULT_PICKER_FRAME_DELAY_MS: u32 = 100;
 const MAX_PICKER_FRAME_DELAY_MS: u32 = 10_000;
@@ -37,6 +41,19 @@ pub enum MediaPickerTab {
     Emoji,
     Stickers,
     Gif,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GifPickerSubTab {
+    #[default]
+    Trending,
+    Favorites,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatGifContextMenuState {
+    pub gif: GifItem,
+    pub anchor_pos: gpui::Point<Pixels>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -883,6 +900,7 @@ pub fn filter_emojis(query: &str, category: EmojiCategoryId) -> Vec<&'static Emo
         .collect()
 }
 
+#[cfg(test)]
 pub fn canonicalize_gif_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1125,16 +1143,22 @@ pub struct MediaPickerState {
     pub stickers_error: Option<String>,
     pub stickers_loaded_once: bool,
     pub custom_emojis: Vec<CustomEmojiItem>,
+    pub gif_subtab: GifPickerSubTab,
+    pub favorite_gifs: Vec<GifItem>,
+    pub favorites_loaded_once: bool,
+    pub favorites_loading: bool,
     pub trending_gifs: Vec<GifItem>,
     pub gif_results: Vec<GifItem>,
     pub gif_query: String,
     pub gifs_loading: bool,
     pub gifs_error: Option<String>,
     pub gif_search_seq: u64,
+    pub gif_search_abort: Option<tokio::task::AbortHandle>,
     pub preview_cache: HashMap<String, Arc<RenderImage>>,
     pub preview_order: VecDeque<String>,
     pub preview_loading: HashSet<String>,
     pub preview_failed: HashSet<String>,
+    pub preview_aborts: HashMap<String, tokio::task::AbortHandle>,
     pub sending_media: bool,
     pub anchor_btn_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
 }
@@ -1154,16 +1178,22 @@ impl Default for MediaPickerState {
             stickers_error: None,
             stickers_loaded_once: false,
             custom_emojis: Vec::new(),
+            gif_subtab: GifPickerSubTab::Trending,
+            favorite_gifs: Vec::new(),
+            favorites_loaded_once: false,
+            favorites_loading: false,
             trending_gifs: Vec::new(),
             gif_results: Vec::new(),
             gif_query: String::new(),
             gifs_loading: false,
             gifs_error: None,
             gif_search_seq: 0,
+            gif_search_abort: None,
             preview_cache: HashMap::new(),
             preview_order: VecDeque::new(),
             preview_loading: HashSet::new(),
             preview_failed: HashSet::new(),
+            preview_aborts: HashMap::new(),
             sending_media: false,
             anchor_btn_bounds: Rc::new(RefCell::new(None)),
         }
@@ -1182,15 +1212,61 @@ impl MediaPickerState {
             .or_else(|| self.sticker_packs.first())
     }
 
+    pub fn is_showing_favorites(&self) -> bool {
+        self.gif_query.trim().is_empty() && self.gif_subtab == GifPickerSubTab::Favorites
+    }
+
     pub fn visible_gifs(&self) -> &[GifItem] {
-        if self.gif_query.trim().is_empty() && !self.trending_gifs.is_empty() {
-            &self.trending_gifs
+        if self.gif_query.trim().is_empty() {
+            match self.gif_subtab {
+                GifPickerSubTab::Favorites => &self.favorite_gifs,
+                GifPickerSubTab::Trending => &self.trending_gifs,
+            }
         } else {
             &self.gif_results
         }
     }
 
+    pub fn is_favorited(&self, raw_url: &str) -> bool {
+        let key = normalize_gif_favorite_key(raw_url);
+        !key.is_empty() && self.favorite_gifs.iter().any(|g| g.favorite_key() == key)
+    }
+
+    pub fn find_favorite(&self, raw_url: &str) -> Option<&GifItem> {
+        let key = normalize_gif_favorite_key(raw_url);
+        if key.is_empty() {
+            return None;
+        }
+        self.favorite_gifs.iter().find(|g| g.favorite_key() == key)
+    }
+
+    pub fn set_favorite_gifs(&mut self, items: Vec<GifItem>) {
+        self.favorite_gifs = normalize_and_dedup_favorite_gifs(items);
+    }
+
+    pub fn abort_gif_search(&mut self) {
+        if let Some(handle) = self.gif_search_abort.take() {
+            handle.abort();
+        }
+    }
+
+    pub fn cancel_stale_previews(&mut self, active_keys: &HashSet<String>) {
+        let stale: Vec<String> = self
+            .preview_aborts
+            .keys()
+            .filter(|k| !active_keys.contains(*k))
+            .cloned()
+            .collect();
+        for key in stale {
+            if let Some(handle) = self.preview_aborts.remove(&key) {
+                handle.abort();
+            }
+            self.preview_loading.remove(&key);
+        }
+    }
+
     pub fn insert_preview(&mut self, key: String, image: Arc<RenderImage>, cx: &mut App) {
+        self.preview_aborts.remove(&key);
         self.preview_loading.remove(&key);
         self.preview_failed.remove(&key);
         self.preview_order.retain(|k| k != &key);
@@ -1209,6 +1285,10 @@ impl MediaPickerState {
     }
 
     pub fn drop_all_previews(&mut self, cx: &mut App) {
+        self.abort_gif_search();
+        for (_, handle) in self.preview_aborts.drain() {
+            handle.abort();
+        }
         self.preview_order.clear();
         self.preview_loading.clear();
         self.preview_failed.clear();
@@ -1287,13 +1367,13 @@ pub fn picker_sticker_cache_key(stk: &StickerItem) -> String {
 }
 
 pub fn picker_gif_cache_key(gif: &GifItem) -> String {
-    let target = gif
-        .preview_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(gif.url.trim());
-    format!("gif:{target}")
+    let target = ensure_gif_preview_url(&gif.url, gif.preview_url.as_deref());
+    let key_src = if target.is_empty() {
+        canonicalize_gif_full_url(&gif.url)
+    } else {
+        target
+    };
+    format!("gif:{key_src}")
 }
 
 pub fn picker_custom_emoji_cache_key(ce: &CustomEmojiItem) -> String {
@@ -2049,10 +2129,90 @@ fn render_stickers_tab(mp: &MediaPickerState, cx: &mut Context<AstraWorkspaceVie
         .child(content)
 }
 
+fn render_gif_subtab_pill(
+    id: &'static str,
+    label: SharedString,
+    active: bool,
+    target: GifPickerSubTab,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .h(px(28.0))
+        .rounded(px(9.0))
+        .cursor_pointer()
+        .bg(if active {
+            AstraTheme::active_channel_bg()
+        } else {
+            rgba(0x00000000)
+        })
+        .border_1()
+        .border_color(if active {
+            AstraTheme::accent_primary()
+        } else {
+            rgba(0x00000000)
+        })
+        .hover(|s| {
+            s.bg(if active {
+                AstraTheme::active_channel_bg()
+            } else {
+                AstraTheme::pill_hover()
+            })
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if active {
+            AstraTheme::text_primary()
+        } else {
+            AstraTheme::text_secondary()
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.switch_gif_picker_subtab(target, cx);
+        }))
+        .child(label)
+}
+
 fn render_gif_tab(mp: &MediaPickerState, cx: &mut Context<AstraWorkspaceView>) -> gpui::Div {
     let sending_now = mp.sending_media;
+    let query_empty = mp.gif_query.trim().is_empty();
+    let showing_favorites = mp.is_showing_favorites();
     let visible = mp.visible_gifs();
     let cur_query = mp.gif_query.clone();
+    let fav_count = mp.favorite_gifs.len();
+    let fav_label: SharedString = if fav_count > 0 {
+        format!("⭐ Избранное · {fav_count}").into()
+    } else {
+        "⭐ Избранное".into()
+    };
+
+    let subtab_bar = div()
+        .flex_shrink_0()
+        .p(px(3.0))
+        .rounded(px(12.0))
+        .bg(AstraTheme::input_recessed())
+        .border_1()
+        .border_color(AstraTheme::divider())
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(render_gif_subtab_pill(
+            "picker-gif-subtab-trending",
+            "🔥 Тренды".into(),
+            query_empty && mp.gif_subtab == GifPickerSubTab::Trending,
+            GifPickerSubTab::Trending,
+            cx,
+        ))
+        .child(render_gif_subtab_pill(
+            "picker-gif-subtab-favorites",
+            fav_label,
+            showing_favorites,
+            GifPickerSubTab::Favorites,
+            cx,
+        ));
 
     let mut content = div()
         .id("picker-gif-scroll")
@@ -2061,7 +2221,13 @@ fn render_gif_tab(mp: &MediaPickerState, cx: &mut Context<AstraWorkspaceView>) -
         .overflow_y_scroll()
         .pr(px(2.0));
 
-    if mp.gifs_loading && visible.is_empty() {
+    let is_loading_active_view = if showing_favorites {
+        mp.favorites_loading && visible.is_empty()
+    } else {
+        mp.gifs_loading && visible.is_empty()
+    };
+
+    if is_loading_active_view {
         content = content.child(
             div()
                 .py_12()
@@ -2072,7 +2238,8 @@ fn render_gif_tab(mp: &MediaPickerState, cx: &mut Context<AstraWorkspaceView>) -
                 .text_color(AstraTheme::text_muted())
                 .child("⏳ Загрузка GIF..."),
         );
-    } else if let Some(ref err) = mp.gifs_error {
+    } else if !showing_favorites && mp.gifs_error.is_some() && visible.is_empty() {
+        let err = mp.gifs_error.clone().unwrap_or_default();
         content = content.child(
             div()
                 .py_8()
@@ -2106,15 +2273,22 @@ fn render_gif_tab(mp: &MediaPickerState, cx: &mut Context<AstraWorkspaceView>) -
                 ),
         );
     } else if visible.is_empty() {
+        let empty_msg = if showing_favorites {
+            "⭐ Избранных GIF пока нет — наведите на GIF в пикере или нажмите ПКМ по GIF в чате"
+        } else {
+            "GIF не найдены"
+        };
         content = content.child(
             div()
                 .py_12()
+                .px_4()
                 .flex()
                 .items_center()
                 .justify_center()
+                .text_center()
                 .text_xs()
                 .text_color(AstraTheme::text_muted())
-                .child("GIF не найдены"),
+                .child(empty_msg),
         );
     } else {
         let mut grid = div().grid().grid_cols(2).gap(px(8.0));
@@ -2123,7 +2297,10 @@ fn render_gif_tab(mp: &MediaPickerState, cx: &mut Context<AstraWorkspaceView>) -
             let cached = mp.preview_cache.get(&cache_key).cloned();
             let is_loading = mp.preview_loading.contains(&cache_key);
             let is_failed = mp.preview_failed.contains(&cache_key);
+            let is_fav = mp.is_favorited(&gif.url);
             let gif_send = gif.clone();
+            let gif_fav = gif.clone();
+            let card_group = SharedString::from(format!("picker-gif-grp-{idx}"));
 
             let inner: gpui::AnyElement = if let Some(render_img) = cached {
                 let img_id =
@@ -2131,7 +2308,7 @@ fn render_gif_tab(mp: &MediaPickerState, cx: &mut Context<AstraWorkspaceView>) -
                 img(ImageSource::Render(render_img))
                     .id(img_id)
                     .size_full()
-                    .object_fit(ObjectFit::Cover)
+                    .object_fit(ObjectFit::Contain)
                     .into_any_element()
             } else {
                 div()
@@ -2151,14 +2328,56 @@ fn render_gif_tab(mp: &MediaPickerState, cx: &mut Context<AstraWorkspaceView>) -
                     .into_any_element()
             };
 
+            let star_btn = div()
+                .id(SharedString::from(format!("picker-gif-fav-{idx}")))
+                .absolute()
+                .top(px(6.0))
+                .right(px(6.0))
+                .size(px(26.0))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(rgba(0x0b0816cc))
+                .border_1()
+                .border_color(if is_fav {
+                    rgba(0xfbbf2488)
+                } else {
+                    rgba(0xffffff2e)
+                })
+                .hover(|s| {
+                    s.bg(rgba(0x16112ae6)).border_color(if is_fav {
+                        rgba(0xfbbf24dd)
+                    } else {
+                        AstraTheme::accent_primary()
+                    })
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(if is_fav {
+                    rgba(0xfbbf24ff)
+                } else {
+                    rgba(0xf8fafcee)
+                })
+                .opacity(0.0)
+                .group_hover(card_group.clone(), |s| s.opacity(1.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_favorite_gif(gif_fav.clone(), false, cx);
+                }))
+                .child(if is_fav { "★" } else { "☆" });
+
             grid = grid.child(
                 div()
                     .id(SharedString::from(format!("picker-gif-card-{idx}")))
-                    .h(px(104.0))
+                    .relative()
+                    .group(card_group)
+                    .h(px(116.0))
                     .rounded(px(13.0))
                     .overflow_hidden()
                     .cursor_pointer()
-                    .bg(AstraTheme::input_recessed())
+                    .bg(rgba(0x0b0816e6))
                     .border_1()
                     .border_color(rgba(0xffffff18))
                     .hover(|s| s.border_color(AstraTheme::accent_primary()))
@@ -2167,7 +2386,8 @@ fn render_gif_tab(mp: &MediaPickerState, cx: &mut Context<AstraWorkspaceView>) -
                             this.send_picker_gif(gif_send.clone(), cx);
                         }
                     }))
-                    .child(inner),
+                    .child(inner)
+                    .child(star_btn),
             );
         }
         content = content.child(grid);
@@ -2187,7 +2407,111 @@ fn render_gif_tab(mp: &MediaPickerState, cx: &mut Context<AstraWorkspaceView>) -
             mp.search_focused,
             cx,
         ))
+        .child(subtab_bar)
         .child(content)
+}
+
+pub fn render_chat_gif_context_menu(
+    menu: &ChatGifContextMenuState,
+    is_favorited: bool,
+    viewport_width: Pixels,
+    viewport_height: Pixels,
+    cx: &mut Context<AstraWorkspaceView>,
+) -> gpui::AnyElement {
+    let vp_w = f32::from(viewport_width).max(320.0);
+    let vp_h = f32::from(viewport_height).max(240.0);
+    let menu_w = 236.0_f32;
+    let menu_h = 46.0_f32;
+    let raw_x = f32::from(menu.anchor_pos.x);
+    let raw_y = f32::from(menu.anchor_pos.y);
+    let left_px = raw_x.clamp(12.0, (vp_w - menu_w - 12.0).max(12.0));
+    let top_px = raw_y.clamp(12.0, (vp_h - menu_h - 12.0).max(12.0));
+
+    let gif_target = menu.gif.clone();
+    let (icon, label, icon_color) = if is_favorited {
+        ("★", "Удалить из избранного", rgba(0xfbbf24ff))
+    } else {
+        (
+            "☆",
+            "Добавить в избранное",
+            AstraTheme::accent_primary_light(),
+        )
+    };
+
+    div()
+        .id("chat-gif-context-menu-root")
+        .absolute()
+        .inset_0()
+        .child(
+            div()
+                .id("chat-gif-context-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_move(
+                    cx.listener(|this, ev, _window, cx| this.handle_glass_cursor_move(ev, cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.close_chat_gif_context_menu(cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_chat_gif_context_menu(cx);
+                    }),
+                ),
+        )
+        .child(
+            div()
+                .id("chat-gif-context-menu-card")
+                .absolute()
+                .left(px(left_px))
+                .top(px(top_px))
+                .w(px(menu_w))
+                .p(px(5.0))
+                .rounded(px(14.0))
+                .occlude()
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgba(0xffffff28))
+                .shadow(AstraTheme::center_island_shadows())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(AstraTheme::glass_backdrop_layer(
+                    gpui::Corners::all(px(14.0)),
+                    AstraTheme::picker_glass_params(),
+                ))
+                .child(
+                    div()
+                        .id("chat-gif-context-menu-fav-action")
+                        .w_full()
+                        .h(px(34.0))
+                        .px_3()
+                        .rounded(px(10.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(AstraTheme::active_channel_bg()))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_chat_gif_context_menu(cx);
+                            this.toggle_favorite_gif(gif_target.clone(), true, cx);
+                        }))
+                        .child(div().text_size(px(14.0)).text_color(icon_color).child(icon))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(AstraTheme::text_primary())
+                                .child(label),
+                        ),
+                ),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -2230,6 +2554,50 @@ mod tests {
             canonicalize_gif_url("/uploads/gifcache/abc__cat.gif?preview=1&v=2"),
             "/uploads/gifcache/abc__cat.gif?v=2"
         );
+    }
+
+    #[test]
+    fn media_picker_favorite_gifs_subtabs_and_lightweight_preview_keys() {
+        let mut mp = MediaPickerState::default();
+        let trend = GifItem {
+            id: "TrEnd12345".into(),
+            title: "trending".into(),
+            url: "/uploads/gifcache/TrEnd12345__wave.gif".into(),
+            preview_url: None,
+            ..Default::default()
+        };
+        let fav = GifItem {
+            id: "FaV9876543".into(),
+            title: "favorite".into(),
+            url: "/uploads/gifcache/FaV9876543__smile.gif".into(),
+            preview_url: None,
+            ..Default::default()
+        };
+        mp.trending_gifs = vec![trend.clone()];
+        mp.set_favorite_gifs(vec![fav.clone()]);
+
+        // Lightweight preview cache key always enforces ?preview=1 for /uploads/ paths
+        assert_eq!(
+            picker_gif_cache_key(&fav),
+            "gif:/uploads/gifcache/FaV9876543__smile.gif?preview=1"
+        );
+        assert!(mp.is_favorited(
+            "https://arlekin.com.ru:8443/uploads/gifcache/FaV9876543__smile.gif?preview=1"
+        ));
+        assert!(!mp.is_favorited(&trend.url));
+
+        // Subtab switching with empty query
+        assert_eq!(mp.visible_gifs().len(), 1);
+        assert_eq!(mp.visible_gifs()[0].id, "TrEnd12345");
+        mp.gif_subtab = GifPickerSubTab::Favorites;
+        assert!(mp.is_showing_favorites());
+        assert_eq!(mp.visible_gifs().len(), 1);
+        assert_eq!(mp.visible_gifs()[0].id, "FaV9876543");
+
+        // Non-empty query overrides subtab and shows search results
+        mp.gif_query = "кот".into();
+        assert!(!mp.is_showing_favorites());
+        assert!(mp.visible_gifs().is_empty());
     }
 
     #[test]

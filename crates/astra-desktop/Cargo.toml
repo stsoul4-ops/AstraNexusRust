@@ -29,6 +29,7 @@ hex.workspace = true
 url.workspace = true
 reqwest.workspace = true
 uuid.workspace = true
+chrono.workspace = true
 qrcode.workspace = true
 rfd.workspace = true
 cpal.workspace = true
