@@ -7955,14 +7955,25 @@ impl AstraWorkspaceView {
         );
         self.updater_state = UpdaterUiState::Checking;
         self.set_status_banner_with_level(
-            "Этап 1/3: Проверка обновлений (GitHub Releases → резервное зеркало)...",
+            "Этап 1/3: Проверка обновлений (зеркала Astra → резерв GitHub)...",
             ToastLevel::Info,
             cx,
         );
         let updater = AntiTspuUpdater::new(self.http.clone(), install_mode.is_portable());
         let tx = cx.global::<TokioBridge>().sender();
         cx.global::<TokioBridge>().spawn(async move {
-            let res = updater.check_for_update().await.map_err(|e| e.to_string());
+            let res = match tokio::time::timeout(
+                std::time::Duration::from_secs(25),
+                updater.check_for_update(),
+            )
+            .await
+            {
+                Ok(inner) => inner.map_err(|e| e.to_string()),
+                Err(_) => Err(
+                    "Серверы обновлений не ответили вовремя — проверьте подключение и повторите"
+                        .to_string(),
+                ),
+            };
             let _ = tx.send(DesktopCoreEvent::UpdateCheckFinished(res)).await;
         });
         cx.notify();

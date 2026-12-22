@@ -61,6 +61,8 @@ pub const SLICE_WORKERS: usize = 4;
 /// `/api/media/chunk` sizes & ceiling.
 pub const MEDIA_CHUNK_SIZE_DIRECT: usize = 131_072;
 pub const MEDIA_CHUNK_SIZE_ANTI_TSPU: usize = 9_800;
+/// Safe Cloudflare ceiling: TLS cert chain (~5 KB) + CF/Node headers (~1 KB) + 7.2 KB stays well under 16 KB TSPU limit.
+pub const MEDIA_CHUNK_SIZE_CLOUDFLARE_ANTI_TSPU: usize = 7_200;
 pub const MEDIA_CHUNK_MAX_BYTES: usize = 105 * 1024 * 1024;
 pub const MEDIA_DOWNLOAD_WORKERS_DIRECT: usize = 4;
 pub const MEDIA_DOWNLOAD_WORKERS_ANTI_TSPU: usize = 6;

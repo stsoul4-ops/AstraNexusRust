@@ -5896,7 +5896,7 @@ fn render_security_tab(
                                         format!("Текущая версия: v{}", env!("CARGO_PKG_VERSION"))
                                     }
                                     UpdaterUiState::Checking => {
-                                        "⏳ Проверка GitHub Releases и зеркал...".to_string()
+                                        "⏳ Проверка зеркал Astra (резерв: GitHub)...".to_string()
                                     }
                                     UpdaterUiState::UpToDate => format!(
                                         "✅ Установлена актуальная версия v{}",
